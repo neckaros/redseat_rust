@@ -36,7 +36,6 @@ use super::{
 
 // region:    --- Library Role
 
-
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ServerLibraryInvitation {
     pub code: String,

@@ -1,5 +1,5 @@
-use crate::model::libraries::LibraryMessageExt;
 use crate::domain::backup::BackupProcessStatusExt;
+use crate::model::libraries::LibraryMessageExt;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
@@ -379,10 +379,10 @@ fn event_matches_subscription(
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::backup::BackupProcessStatusExt;
     use super::{
         backup_snapshot_events, coalesce_backup_snapshot_event, event_data_for_user, SseEvent,
     };
+    use crate::domain::backup::BackupProcessStatusExt;
     use crate::domain::library::{LibraryRole, LibraryType};
     use crate::domain::{
         backup::{Backup, BackupMessage, BackupProcessStatus, BackupStatus, BackupWithStatus},

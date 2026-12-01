@@ -1463,8 +1463,8 @@ impl SqliteLibraryStore {
 
 #[cfg(test)]
 mod tests {
-    use crate::domain::media::MediaForAddExt;
     use super::{media_backup_query, SqliteLibraryStore};
+    use crate::domain::media::MediaForAddExt;
     use crate::domain::media::{FileType, MediaForAdd};
     use crate::model::{
         medias::{MediaQuery, RsSort},
