@@ -140,7 +140,3 @@ rev = "04a9d8e5212d01ee1dd9478eadd9caade4f8b0d4"
 x86_64-pc-windows-msvc = { triplet = "x64-windows-static-md", dependencies = ["libheif[aom,hevc]"] }
 
 aarch64-pc-windows-msvc = { triplet = "arm64-windows-static-md", dependencies = ["libheif[aom,hevc]"] }
-
-# Temporary: rs-plugin-common-interfaces 0.46.0 is not published yet. Remove once it is.
-[patch.crates-io]
-rs-plugin-common-interfaces = { path = "../redseat-interfaces/rs-plugin-common-interfaces" }
