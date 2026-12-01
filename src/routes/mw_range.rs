@@ -24,6 +24,38 @@ pub struct RangeDefinition {
 }
 
 impl RangeDefinition {
+    /// The first and last byte (inclusive) this range asks of a file of `total` bytes:
+    /// `start-end` (the end clamped to the file), `start-` (to the end) or `-n` (the
+    /// last `n` bytes). `None` when no byte of the file is asked for.
+    pub fn resolve(&self, total: u64) -> Option<(u64, u64)> {
+        let last = total.checked_sub(1)?;
+        let (start, end) = match (self.start, self.end) {
+            (Some(start), end) => (start, end.unwrap_or(last).min(last)),
+            (None, Some(count)) if count > 0 => (total.saturating_sub(count), last),
+            (None, Some(_)) => return None,
+            (None, None) => (0, last),
+        };
+        (start <= end).then_some((start, end))
+    }
+
+    /// The same request for a part of the file that starts `offset` bytes in and runs
+    /// to its end, `len` bytes long when known: an encrypted media's data after its
+    /// header and thumbnail, or a password-encrypted file after its nonce. A suffix
+    /// range stays a suffix, kept within the part.
+    pub fn within(&self, offset: u64, len: Option<u64>) -> RangeDefinition {
+        match (self.start, self.end, len) {
+            (None, Some(count), Some(len)) => RangeDefinition {
+                start: Some(offset + len.saturating_sub(count)),
+                end: None,
+            },
+            (None, Some(_), None) => self.clone(),
+            (start, end, _) => RangeDefinition {
+                start: Some(offset + start.unwrap_or(0)),
+                end: end.map(|end| end + offset),
+            },
+        }
+    }
+
     pub fn header(&self) -> (reqwest::header::HeaderName, reqwest::header::HeaderValue) {
         let value = format!(
             "bytes={}-{}",
@@ -75,6 +107,57 @@ pub fn parse_range(range: String) -> Result<RangeDefinition> {
         start: range.get(0).unwrap_or(&None).clone(),
         end: range.get(1).unwrap_or(&None).clone(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_range, RangeDefinition};
+
+    fn range(start: Option<u64>, end: Option<u64>) -> RangeDefinition {
+        RangeDefinition { start, end }
+    }
+
+    #[test]
+    fn resolves_ranges_against_the_file_size() {
+        // Bounded, with its end past the file clamped: a range in the second half of
+        // the file used to be served to the end with a wrong Content-Range.
+        assert_eq!(
+            range(Some(1500), Some(1999)).resolve(2000),
+            Some((1500, 1999))
+        );
+        assert_eq!(
+            range(Some(1500), Some(5000)).resolve(2000),
+            Some((1500, 1999))
+        );
+        assert_eq!(range(Some(0), Some(99)).resolve(2000), Some((0, 99)));
+        // Open, suffix, whole.
+        assert_eq!(range(Some(100), None).resolve(2000), Some((100, 1999)));
+        assert_eq!(range(None, Some(500)).resolve(2000), Some((1500, 1999)));
+        assert_eq!(range(None, Some(5000)).resolve(2000), Some((0, 1999)));
+        assert_eq!(range(None, None).resolve(2000), Some((0, 1999)));
+        // Nothing to serve.
+        assert_eq!(range(Some(2000), None).resolve(2000), None);
+        assert_eq!(range(Some(10), Some(5)).resolve(2000), None);
+        assert_eq!(range(None, Some(0)).resolve(2000), None);
+        assert_eq!(range(Some(0), None).resolve(0), None);
+        let parsed = parse_range("bytes=-500".to_owned()).unwrap();
+        assert_eq!(parsed.resolve(2000), Some((1500, 1999)));
+    }
+
+    #[test]
+    fn moves_ranges_into_a_part_of_the_file() {
+        let moved = range(Some(10), Some(19)).within(400, Some(1000));
+        assert_eq!((moved.start, moved.end), (Some(410), Some(419)));
+        let moved = range(Some(10), None).within(400, None);
+        assert_eq!((moved.start, moved.end), (Some(410), None));
+        // A suffix stays at the end of the file, never reaching before the part.
+        let moved = range(None, Some(100)).within(400, Some(1000));
+        assert_eq!((moved.start, moved.end), (Some(1300), None));
+        let moved = range(None, Some(5000)).within(400, Some(1000));
+        assert_eq!((moved.start, moved.end), (Some(400), None));
+        let moved = range(None, Some(100)).within(16, None);
+        assert_eq!((moved.start, moved.end), (None, Some(100)));
+    }
 }
 
 #[async_trait]

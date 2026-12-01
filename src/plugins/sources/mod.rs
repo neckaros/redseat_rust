@@ -98,6 +98,16 @@ impl FromStr for RangeResponse {
 }
 
 impl RangeResponse {
+    /// The same range seen from `offset` bytes into the file, for a part of it served
+    /// as a whole (see `RangeDefinition::within`).
+    pub fn relative_to(&self, offset: u64) -> RangeResponse {
+        RangeResponse {
+            size: self.size.map(|size| size.saturating_sub(offset)),
+            start: self.start.map(|start| start.saturating_sub(offset)),
+            end: self.end.map(|end| end.saturating_sub(offset)),
+        }
+    }
+
     pub fn header_value(&self) -> String {
         format!(
             "bytes {}-{}/{}",

@@ -403,63 +403,37 @@ impl Source for PathProvider {
                 SourcesError::Io(err)
             }
         })?;
-        let metadata = file.metadata().await?;
-
-        let mut size = metadata.len();
-
-        let total_size = metadata.len();
-
+        let total_size = file.metadata().await?.len();
         let mut filereader = BufReader::with_capacity(FILE_IO_BUFFER_SIZE, file);
-
-        let mut range_response = RangeResponse {
-            size: Some(total_size.clone()),
-            start: None,
-            end: None,
-        };
+        let mime = guess.first().map(|g| g.to_string());
 
         if let Some(range) = &range {
-            if let Some(start) = range.start {
-                if start < size {
-                    filereader.seek(std::io::SeekFrom::Start(start)).await?;
-                    range_response.start = Some(start.clone());
-                    size = size - start;
-                    range_response.size = Some(size.clone());
-                }
-            }
-            if let Some(end) = range.end {
-                if end <= size {
-                    let start = range.start.unwrap_or(0);
-                    let taken = filereader.take(end - start + 1);
-                    size = end - start + 1;
-                    range_response.end = Some(end.clone());
-                    range_response.size = Some(total_size.clone());
-                    //println!("range: {}", &range_response.header_value());
-                    return Ok(SourceRead::Stream(FileStreamResult {
-                        stream: Box::pin(taken),
-                        size: Some(size),
-                        accept_range: true,
-                        range: Some(range_response),
-                        mime: guess.first().and_then(|g| Some(g.to_string())),
-                        name: filename,
-                        cleanup: None,
-                    }));
-                }
-            } else {
-                range_response.end = Some(total_size - 1);
-                range_response.size = Some(total_size.clone());
-            }
+            let (start, end) = range
+                .resolve(total_size)
+                .ok_or(crate::Error::RangeNotSatisfiable(total_size))?;
+            filereader.seek(std::io::SeekFrom::Start(start)).await?;
+            let size = end - start + 1;
+            return Ok(SourceRead::Stream(FileStreamResult {
+                stream: Box::pin(filereader.take(size)),
+                size: Some(size),
+                accept_range: true,
+                range: Some(RangeResponse {
+                    size: Some(total_size),
+                    start: Some(start),
+                    end: Some(end),
+                }),
+                mime,
+                name: filename,
+                cleanup: None,
+            }));
         }
 
         Ok(SourceRead::Stream(FileStreamResult {
             stream: Box::pin(filereader),
-            size: Some(size),
+            size: Some(total_size),
             accept_range: true,
-            range: if range.is_some() {
-                Some(range_response)
-            } else {
-                None
-            },
-            mime: guess.first().and_then(|g| Some(g.to_string())),
+            range: None,
+            mime,
             name: filename,
             cleanup: None,
         }))
@@ -745,5 +719,101 @@ mod tests {
             PathProvider::storage_filename("folder/video.mp4?download=true"),
             "folder_video.mp4_download=true"
         );
+    }
+
+    /// Reads `range` of `source` and returns the bytes and the range answered.
+    async fn read_range(
+        provider: &PathProvider,
+        source: &str,
+        range: Option<RangeDefinition>,
+    ) -> (Vec<u8>, Option<RangeResponse>, Option<u64>) {
+        let SourceRead::Stream(mut reader) = provider.get_file(source, range).await.unwrap() else {
+            panic!("a local file is a stream");
+        };
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader.stream, &mut bytes)
+            .await
+            .unwrap();
+        (bytes, reader.range, reader.size)
+    }
+
+    #[tokio::test]
+    async fn serves_byte_ranges_anywhere_in_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let data: Vec<u8> = (0..2000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(dir.path().join("file.bin"), &data).unwrap();
+        let provider = PathProvider::new_for_local(dir.path().to_path_buf());
+        let range = |start, end| Some(RangeDefinition { start, end });
+
+        // A bounded range in the second half of the file.
+        let (bytes, answered, size) =
+            read_range(&provider, "file.bin", range(Some(1500), Some(1599))).await;
+        assert_eq!(bytes, data[1500..=1599]);
+        assert_eq!(size, Some(100));
+        assert_eq!(answered.unwrap().header_value(), "bytes 1500-1599/2000");
+
+        // Open and suffix ranges.
+        let (bytes, answered, _) = read_range(&provider, "file.bin", range(Some(1990), None)).await;
+        assert_eq!(bytes, data[1990..]);
+        assert_eq!(answered.unwrap().header_value(), "bytes 1990-1999/2000");
+        let (bytes, _, _) = read_range(&provider, "file.bin", range(None, Some(5))).await;
+        assert_eq!(bytes, data[1995..]);
+
+        // The whole file, then a range outside it.
+        let (bytes, answered, size) = read_range(&provider, "file.bin", None).await;
+        assert_eq!(
+            (bytes.len(), answered.is_none(), size),
+            (2000, true, Some(2000))
+        );
+        assert!(matches!(
+            provider.get_file("file.bin", range(Some(2000), None)).await,
+            Err(crate::Error::RangeNotSatisfiable(2000))
+        ));
+    }
+
+    /// The ranges of an encrypted media's data, as `library_file` asks for them: the
+    /// client addresses the data after the header and thumbnail, and gets an answer
+    /// relative to it.
+    #[tokio::test]
+    async fn serves_ranges_of_an_encrypted_media_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let offset = crate::model::medias::CRYPTO_HEADER_SIZE + 48;
+        let data: Vec<u8> = (0..1024u32).map(|i| (i % 253) as u8).collect();
+        let mut file = vec![0xEE; offset as usize];
+        file.extend_from_slice(&data);
+        std::fs::write(dir.path().join("media"), &file).unwrap();
+        let provider = PathProvider::new_for_local(dir.path().to_path_buf());
+
+        for (asked, expected, header) in [
+            (
+                RangeDefinition {
+                    start: Some(512),
+                    end: Some(527),
+                },
+                512..528,
+                "bytes 512-527/1024",
+            ),
+            (
+                RangeDefinition {
+                    start: Some(1000),
+                    end: None,
+                },
+                1000..1024,
+                "bytes 1000-1023/1024",
+            ),
+            (
+                RangeDefinition {
+                    start: None,
+                    end: Some(32),
+                },
+                992..1024,
+                "bytes 992-1023/1024",
+            ),
+        ] {
+            let in_file = asked.within(offset, Some(data.len() as u64));
+            let (bytes, answered, _) = read_range(&provider, "media", Some(in_file)).await;
+            assert_eq!(bytes, data[expected]);
+            assert_eq!(answered.unwrap().relative_to(offset).header_value(), header);
+        }
     }
 }
