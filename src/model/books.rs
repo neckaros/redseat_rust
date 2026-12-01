@@ -1,3 +1,4 @@
+use crate::domain::deleted::RsDeletedExt;
 use std::{collections::HashMap, io::Cursor};
 
 use async_recursion::async_recursion;

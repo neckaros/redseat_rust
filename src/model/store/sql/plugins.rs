@@ -27,24 +27,6 @@ use std::collections::HashMap;
 
 // region:    --- plugin Settings
 
-impl FromSql for PluginSettings {
-    fn column_result(value: ValueRef) -> FromSqlResult<Self> {
-        String::column_result(value).and_then(|as_string| {
-            let r = serde_json::from_str::<PluginSettings>(&as_string)
-                .map_err(|_| FromSqlError::InvalidType)?;
-
-            Ok(r)
-        })
-    }
-}
-
-impl ToSql for PluginSettings {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        let r = serde_json::to_string(&self)
-            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        Ok(ToSqlOutput::from(r))
-    }
-}
 // endregion:    ---
 
 /// Serialize params to DB: store only name → value mapping

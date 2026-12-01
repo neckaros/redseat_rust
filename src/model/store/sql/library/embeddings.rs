@@ -1,3 +1,4 @@
+use crate::domain::media::MediaForAddExt;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 

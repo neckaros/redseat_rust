@@ -415,16 +415,7 @@ impl<'a> QueryWhereType<'a> {
     }
 }
 
-#[derive(
-    Debug, Serialize, Deserialize, Clone, PartialEq, strum_macros::Display, EnumString, Default,
-)]
-#[strum(serialize_all = "UPPERCASE")]
-#[serde(rename_all = "UPPERCASE")]
-pub enum SqlOrder {
-    ASC,
-    #[default]
-    DESC,
-}
+pub use rs_plugin_common_interfaces::domain::media::SqlOrder;
 
 #[derive(Debug)]
 pub struct OrderBuilder {

@@ -1,3 +1,4 @@
+use crate::domain::media::MediaForAddExt;
 use std::u64;
 
 use chrono::Utc;
@@ -60,8 +61,12 @@ pub struct MediaBackup {
     pub source_hash: Option<String>,
 }
 
-impl RsSort {
-    pub fn to_media_query(&self) -> String {
+pub trait RsSortExt {
+    fn to_media_query(&self) -> String;
+}
+
+impl RsSortExt for RsSort {
+    fn to_media_query(&self) -> String {
         match self {
             RsSort::Rating => "rating".to_owned(),
             _ => format!("m.{}", self),
@@ -1459,6 +1464,7 @@ impl SqliteLibraryStore {
 #[cfg(test)]
 mod tests {
     use super::{media_backup_query, SqliteLibraryStore};
+    use crate::domain::media::MediaForAddExt;
     use crate::domain::media::{FileType, MediaForAdd};
     use crate::model::{
         medias::{MediaQuery, RsSort},

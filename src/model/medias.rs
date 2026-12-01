@@ -1,3 +1,5 @@
+use crate::domain::deleted::RsDeletedExt;
+use crate::domain::media::MediaForAddExt;
 use std::{
     io::{self, Cursor, Read},
     path::PathBuf,
@@ -191,133 +193,9 @@ mod video_processing_times_tests {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaQuery {
-    #[serde(default)]
-    pub sort: RsSort,
-    #[serde(default)]
-    pub order: SqlOrder,
-
-    pub added_before: Option<i64>,
-    pub added_after: Option<i64>,
-
-    pub created_before: Option<i64>,
-    pub created_after: Option<i64>,
-
-    pub modified_before: Option<i64>,
-    pub modified_after: Option<i64>,
-
-    pub before: Option<i64>,
-    pub after: Option<i64>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default)]
-    pub tags_confidence: Option<u16>,
-    #[serde(default)]
-    pub people: Vec<String>,
-    #[serde(default)]
-    pub series: Vec<String>,
-    pub movie: Option<String>,
-    pub book: Option<String>,
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub types: Vec<FileType>,
-
-    pub text: Option<String>,
-
-    pub long: Option<f64>,
-    pub lat: Option<f64>,
-    pub distance: Option<f64>,
-    #[serde(default)]
-    pub gps_square: Vec<f64>,
-
-    pub min_duration: Option<u64>,
-    pub max_duration: Option<u64>,
-
-    pub min_rating: Option<f32>,
-    pub max_rating: Option<f32>,
-
-    pub min_size: Option<u64>,
-    pub max_size: Option<u64>,
-
-    pub vcodec: Option<String>,
-
-    pub uploadkey: Option<String>,
-
-    pub page_key: Option<String>,
-
-    /// For legacy if user put serialized query in filter field
-    pub filter: Option<String>,
-}
-
-impl FromSql for MediaQuery {
-    fn column_result(value: ValueRef) -> FromSqlResult<Self> {
-        String::column_result(value).and_then(|as_string| {
-            let r = serde_json::from_str::<MediaQuery>(&as_string)
-                .map_err(|_| FromSqlError::InvalidType)?;
-
-            Ok(r)
-        })
-    }
-}
-
-impl ToSql for MediaQuery {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        let r = serde_json::to_string(&self)
-            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        Ok(ToSqlOutput::from(r))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaFileQuery {
-    #[serde(default)]
-    pub unsupported_mime: Vec<String>,
-
-    pub page: Option<u32>,
-
-    #[serde(default)]
-    pub raw: bool,
-}
-
-#[derive(
-    Debug, Serialize, Deserialize, Clone, PartialEq, strum_macros::Display, EnumString, Default,
-)]
-#[strum(serialize_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
-pub enum RsSort {
-    #[default]
-    Modified,
-    Added,
-    Created,
-    Rating,
-    Name,
-    Size,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RsSortOrder {
-    pub order: SqlOrder,
-    pub sort: RsSort,
-}
-
-impl MediaQuery {
-    pub fn new_empty() -> MediaQuery {
-        MediaQuery {
-            tags: vec![],
-            ..Default::default()
-        }
-    }
-    pub fn from_after(after: i64) -> MediaQuery {
-        MediaQuery {
-            after: Some(after),
-            ..Default::default()
-        }
-    }
-}
+pub use rs_plugin_common_interfaces::domain::media::{
+    MediaFileQuery, MediaQuery, RsSort, RsSortOrder,
+};
 
 pub struct MediaSource {
     pub id: String,
@@ -1512,7 +1390,7 @@ impl ModelController {
                         key,
                         &nonce,
                         plaintext_start,
-                    ));
+                    )?);
                     stream_reader.stream = decrypted;
                 }
             } else {

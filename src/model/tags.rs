@@ -1,3 +1,4 @@
+use crate::domain::deleted::RsDeletedExt;
 use std::vec;
 
 use crate::domain::tag::TagForUpdate;
