@@ -386,6 +386,19 @@ impl ModelController {
         Ok(path)
     }
 
+    /// The size of a stored file, read with a one-byte range. `None` when the source
+    /// does not say (not a stream).
+    async fn stored_size(source: &dyn Source, path: &str) -> RsResult<Option<u64>> {
+        let probe = RangeDefinition {
+            start: Some(0),
+            end: Some(0),
+        };
+        Ok(match source.get_file(path, Some(probe)).await? {
+            SourceRead::Stream(reader) => reader.range.and_then(|range| range.size),
+            _ => None,
+        })
+    }
+
     /// Wraps a SourceRead stream with CTR decryption (consumes and rebuilds).
     fn decrypt_source_read(source_read: SourceRead, key: &[u8; 32]) -> SourceRead {
         match source_read {
@@ -1221,21 +1234,32 @@ impl ModelController {
         let client_range = range.clone();
 
         let m = self.source_for_library(library_id).await?;
+        // A client-encrypted media is served without its header and thumbnail: the
+        // client's range addresses that data part (see `RangeDefinition::within`).
+        // Raw requests address the whole file and go through untouched.
+        let crypted_data_offset = CRYPTO_HEADER_SIZE + existing.thumb_size.unwrap_or(0);
         if crypted && !query.raw {
-            range = Some(RangeDefinition {
-                start: Some(CRYPTO_HEADER_SIZE + existing.thumb_size.unwrap_or(0)),
-                end: None,
-            })
+            range = Some(
+                client_range
+                    .as_ref()
+                    .map(|r| r.within(crypted_data_offset, existing.size))
+                    .unwrap_or(RangeDefinition {
+                        start: Some(crypted_data_offset),
+                        end: None,
+                    }),
+            );
         }
         // For password-encrypted files, adjust range to account for CTR nonce prefix
         if encryption_key.is_some() {
-            range = match range {
-                Some(r) => Some(RangeDefinition {
-                    start: Some(CTR_NONCE_SIZE + r.start.unwrap_or(0)),
-                    end: r.end.map(|e| e + CTR_NONCE_SIZE),
-                }),
-                None => None, // No range = read full file including nonce
+            // A suffix must stay within the plaintext: it needs the stored size.
+            let plaintext_len = match &range {
+                Some(r) if r.is_suffix() => Self::stored_size(m.as_ref(), &existing.source)
+                    .await?
+                    .map(|size| size.saturating_sub(CTR_NONCE_SIZE)),
+                _ => None,
             };
+            // No range = read full file including nonce
+            range = range.map(|r| r.within(CTR_NONCE_SIZE, plaintext_len));
         }
         let is_rar = Self::is_rar_archive(&existing.name, &existing.mime);
         let archive_page =
@@ -1336,10 +1360,17 @@ impl ModelController {
             return Self::extract_zip_page(reader, page, Some(temp_path)).await;
         }
 
-        if crypted {
+        if crypted && !query.raw {
             if let SourceRead::Stream(reader) = &mut reader_response {
-                reader.range = None;
-                reader.size = existing.size;
+                // The answer describes the data part: a 206 relative to it for a range
+                // request, the whole data part (200) otherwise.
+                reader.range = match client_range {
+                    Some(_) => reader
+                        .range
+                        .take()
+                        .map(|r| r.relative_to(crypted_data_offset)),
+                    None => None,
+                };
             }
         }
 
@@ -1381,8 +1412,28 @@ impl ModelController {
                 let mut nonce = [0u8; 16];
                 tokio::io::AsyncReadExt::read_exact(&mut nonce_read.stream, &mut nonce).await?;
 
-                let plaintext_start = original_range.start.unwrap_or(0);
                 if let SourceRead::Stream(ref mut stream_reader) = reader_response {
+                    // Never decrypt the nonce as data (a suffix longer than the
+                    // plaintext, when the stored size could not be read).
+                    if let Some(answered) = &stream_reader.range {
+                        if answered.start.is_some_and(|start| start < CTR_NONCE_SIZE) {
+                            let plaintext =
+                                answered.size.unwrap_or(0).saturating_sub(CTR_NONCE_SIZE);
+                            return Err(crate::Error::RangeNotSatisfiable(plaintext));
+                        }
+                    }
+                    // The provider resolved the range in the file, nonce included (a
+                    // suffix range too): the plaintext starts 16 bytes earlier, and the
+                    // client gets plaintext coordinates.
+                    stream_reader.range = stream_reader
+                        .range
+                        .take()
+                        .map(|r| r.relative_to(CTR_NONCE_SIZE));
+                    let plaintext_start = stream_reader
+                        .range
+                        .as_ref()
+                        .and_then(|r| r.start)
+                        .unwrap_or(original_range.start.unwrap_or(0));
                     let placeholder: AsyncReadPinBox = Box::pin(tokio::io::empty());
                     let original_stream = std::mem::replace(&mut stream_reader.stream, placeholder);
                     let decrypted: AsyncReadPinBox = Box::pin(CtrDecryptReader::new_at_offset(

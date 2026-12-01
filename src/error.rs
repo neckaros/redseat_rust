@@ -56,6 +56,8 @@ pub enum Error {
     // Range Error
     InvalidRangeHeader,
     NoRangeHeader,
+    /// The range asks for no byte of the file, of this size.
+    RangeNotSatisfiable(u64),
 
     BackupProcessNotFound(String),
 
@@ -271,6 +273,13 @@ impl Error {
             Self::UnavailableForCryptedLibraries => (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 ClientError::NOT_FOR_CRYPTED_LIBRARY,
+            ),
+
+            Self::RangeNotSatisfiable(size) => (
+                StatusCode::RANGE_NOT_SATISFIABLE,
+                ClientError::Custom {
+                    message: format!("The range is outside the file ({size} bytes)"),
+                },
             ),
 
             Self::LoginFail => (StatusCode::FORBIDDEN, ClientError::LOGIN_FAIL),
