@@ -84,7 +84,7 @@ axum-extra = { version = "0.9.2", features = ["query"] }
 http = "1.1.0"
 extism = "1.13.0"
 rs-plugin-common-interfaces = { version = "0.45.0", features = ["rusqlite"] }
-redseat-crypto = { version = "0.2.0", features = ["tokio"] }
+redseat-crypto = { version = "0.2.1", features = ["tokio"] }
 async-recursion = "1.1.0"
 async-compression = { version = "0.4.6", features = ["tokio"] }
 youtube_dl = { version = "0.10.0", features = ["tokio", "downloader-rustls-tls"] }
