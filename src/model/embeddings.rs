@@ -1,3 +1,4 @@
+use crate::domain::media::MediaForAddExt;
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,

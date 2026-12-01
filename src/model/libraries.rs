@@ -36,49 +36,6 @@ use super::{
 
 // region:    --- Library Role
 
-impl From<u8> for &LibraryRole {
-    fn from(level: u8) -> Self {
-        if level < 9 {
-            return &LibraryRole::None;
-        } else if level < 20 {
-            return &LibraryRole::Read;
-        } else if level < 30 {
-            return &LibraryRole::Write;
-        } else if level == 254 {
-            return &LibraryRole::Admin;
-        }
-        return &LibraryRole::None;
-    }
-}
-impl From<&LibraryRole> for u8 {
-    fn from(role: &LibraryRole) -> Self {
-        match role {
-            &LibraryRole::Admin => 254,
-            &LibraryRole::Write => 20,
-            &LibraryRole::Read => 10,
-            &LibraryRole::None => 0,
-        }
-    }
-}
-
-impl PartialOrd for LibraryRole {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        let a = u8::from(self);
-        let b = u8::from(other);
-        Some(a.cmp(&b))
-    }
-}
-
-impl core::fmt::Display for LibraryRole {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        match self {
-            LibraryRole::Admin => write!(f, "admin"),
-            LibraryRole::Read => write!(f, "read"),
-            LibraryRole::Write => write!(f, "write"),
-            LibraryRole::None => write!(f, "none"),
-        }
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ServerLibraryInvitation {
@@ -296,8 +253,12 @@ pub struct LibrarySocketMessage {
     pub library: ServerLibraryForRead,
 }
 
-impl LibraryMessage {
-    pub fn for_socket(&self, user: &ConnectedUser) -> Option<LibrarySocketMessage> {
+pub trait LibraryMessageExt {
+    fn for_socket(&self, user: &ConnectedUser) -> Option<LibrarySocketMessage>;
+}
+
+impl LibraryMessageExt for LibraryMessage {
+    fn for_socket(&self, user: &ConnectedUser) -> Option<LibrarySocketMessage> {
         if let Some(library) = map_library_for_user(self.library.clone(), user) {
             Some(LibrarySocketMessage {
                 action: self.action.clone(),

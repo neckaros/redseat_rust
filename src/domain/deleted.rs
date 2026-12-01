@@ -1,68 +1,35 @@
-use std::default;
-
 use rs_plugin_common_interfaces::ElementType;
-use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc::Sender;
+
+pub use rs_plugin_common_interfaces::domain::deleted::RsDeleted;
 
 use crate::tools::clock::now;
 
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct RsDeleted {
-    pub id: String,
-    pub date: i64,
-    #[serde(rename = "type")]
-    pub kind: ElementType,
+/// Deletion records dated now.
+pub trait RsDeletedExt {
+    fn now(kind: ElementType, id: String) -> RsDeleted {
+        RsDeleted::new(kind, id, now().timestamp_millis())
+    }
+    fn media(id: String) -> RsDeleted {
+        Self::now(ElementType::Media, id)
+    }
+    fn tag(id: String) -> RsDeleted {
+        Self::now(ElementType::Tag, id)
+    }
+    fn person(id: String) -> RsDeleted {
+        Self::now(ElementType::Person, id)
+    }
+    fn episode(id: String) -> RsDeleted {
+        Self::now(ElementType::Episode, id)
+    }
+    fn serie(id: String) -> RsDeleted {
+        Self::now(ElementType::Serie, id)
+    }
+    fn movie(id: String) -> RsDeleted {
+        Self::now(ElementType::Movie, id)
+    }
+    fn book(id: String) -> RsDeleted {
+        Self::now(ElementType::Book, id)
+    }
 }
 
-impl RsDeleted {
-    pub fn media(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Media,
-        }
-    }
-    pub fn tag(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Tag,
-        }
-    }
-    pub fn person(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Person,
-        }
-    }
-    pub fn episode(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Episode,
-        }
-    }
-    pub fn serie(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Serie,
-        }
-    }
-    pub fn movie(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Movie,
-        }
-    }
-    pub fn book(id: String) -> Self {
-        Self {
-            id,
-            date: now().timestamp_millis(),
-            kind: ElementType::Book,
-        }
-    }
-}
+impl RsDeletedExt for RsDeleted {}

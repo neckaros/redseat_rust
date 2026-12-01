@@ -16,66 +16,6 @@ use rusqlite::{
     OptionalExtension, ToSql,
 };
 
-impl FromSql for LibraryRole {
-    fn column_result(value: ValueRef) -> FromSqlResult<Self> {
-        String::column_result(value).and_then(|as_string| {
-            let r = LibraryRole::from_str(&as_string).map_err(|_| FromSqlError::InvalidType);
-            r
-        })
-    }
-}
-
-impl ToSql for LibraryRole {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        match self {
-            LibraryRole::Admin => "admin".to_sql(),
-            LibraryRole::Read => "read".to_sql(),
-            LibraryRole::Write => "write".to_sql(),
-            LibraryRole::None => "none".to_sql(),
-        }
-    }
-}
-
-// endregion: ---
-
-impl FromSql for LibraryType {
-    fn column_result(value: ValueRef) -> FromSqlResult<Self> {
-        String::column_result(value).and_then(|as_string| {
-            LibraryType::from_str(&as_string).map_err(|_| FromSqlError::InvalidType)
-        })
-    }
-}
-
-impl ToSql for LibraryType {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        let l = &self.clone();
-        let r = l.to_string();
-        Ok(ToSqlOutput::from(r))
-    }
-}
-
-// region:    --- Library Settings
-
-impl FromSql for ServerLibrarySettings {
-    fn column_result(value: ValueRef) -> FromSqlResult<Self> {
-        String::column_result(value).and_then(|as_string| {
-            let r = serde_json::from_str::<ServerLibrarySettings>(&as_string)
-                .map_err(|_| FromSqlError::InvalidType)?;
-
-            Ok(r)
-        })
-    }
-}
-
-impl ToSql for ServerLibrarySettings {
-    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
-        let r = serde_json::to_string(&self)
-            .map_err(|err| rusqlite::Error::ToSqlConversionFailure(Box::new(err)))?;
-        Ok(ToSqlOutput::from(r))
-    }
-}
-// endregion:    ---
-
 impl SqliteStore {
     // region:    --- Libraries
     pub async fn get_library(&self, library_id: &str) -> Result<Option<ServerLibrary>> {

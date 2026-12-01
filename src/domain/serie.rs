@@ -1,27 +1,8 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use strum_macros::{Display, EnumString};
-
-pub use rs_plugin_common_interfaces::domain::serie::Serie;
-pub use rs_plugin_common_interfaces::domain::serie::SerieStatus;
+pub use rs_plugin_common_interfaces::domain::serie::{
+    Serie, SerieStatus, SerieWithAction, SeriesMessage,
+};
 
 use crate::plugins::medias::imdb::ImdbContext;
-
-use super::ElementAction;
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SerieWithAction {
-    pub action: ElementAction,
-    pub serie: rs_plugin_common_interfaces::domain::ItemWithRelations<Serie>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct SeriesMessage {
-    pub library: String,
-    pub series: Vec<SerieWithAction>,
-}
 
 #[async_trait::async_trait]
 pub trait SerieExt {

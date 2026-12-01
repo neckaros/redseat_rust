@@ -1,29 +1,8 @@
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+pub use rs_plugin_common_interfaces::domain::episode::{
+    Episode, EpisodeWithAction, EpisodeWithShow, EpisodesMessage,
+};
 
-use super::ElementAction;
-use crate::{plugins::medias::imdb::ImdbContext, tools::serialization_tools::rating_serializer};
-pub use rs_plugin_common_interfaces::domain::episode::Episode;
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct EpisodeWithShow {
-    pub name: String,
-    pub episode: Episode,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodeWithAction {
-    pub action: ElementAction,
-    pub episode: Episode,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodesMessage {
-    pub library: String,
-    pub episodes: Vec<EpisodeWithAction>,
-}
+use crate::plugins::medias::imdb::ImdbContext;
 
 #[async_trait::async_trait]
 pub trait EpisodeExt {

@@ -37,7 +37,8 @@ redseat-rust/
 | Plugin development | `src/plugins/` | WASM via Extism, `Source` trait |
 | External tool wrappers | `src/tools/video_tools.rs` | FFmpeg builder pattern |
 | Config/env variables | `src/server.rs` | `REDSEAT_*` env vars |
-| Encryption | `src/tools/encryption.rs` | AES-256-CBC streaming |
+| Encryption | `redseat-crypto` crate (`../redseat-interfaces/redseat-crypto`) | Shared with clients; `src/tools/encryption.rs` only re-exports it. Change the format there, never here |
+| API data types (DTOs, SSE events) | `rs-plugin-common-interfaces/src/domain` (`../redseat-interfaces`) | Shared with the Rust client `redseat-api`; `src/domain/*` re-exports them and keeps server-only helpers as `*Ext` traits. A new API type goes in the shared crate |
 | Scheduled tasks | `src/tools/scheduler/` | 15s tick loop |
 | Library update and settings | `src/model/libraries.rs` + `src/domain/library.rs` | See `docs/LIBRARIES.md`; a new setting goes in both `ServerLibrarySettings` and `ServerLibrarySettingsPatch` |
 | Direct HTTPS (label, certificate, addresses) | `src/direct/` | See `docs/DIRECT_HTTPS.md`, keep it updated |

@@ -350,23 +350,22 @@ impl YydlContext {
     }
 }
 
-impl RsProgress {
-    pub fn from_ytdl(str: &str) -> Option<Self> {
-        let mut split = str.split("progress=");
-        if let Some(progress_part) = split.nth(1) {
-            let mut parts = progress_part.split("-");
-            Some(Self {
-                id: nanoid!(),
-                current: parts.next().and_then(|p| p.parse::<u64>().ok()),
-                total: parts
-                    .next()
-                    .and_then(|p| p.replace("\"", "").parse::<u64>().ok()),
-                kind: RsProgressType::Download,
-                filename: None,
-            })
-        } else {
-            None
-        }
+/// Reads a progress line printed by yt-dlp.
+pub fn progress_from_ytdl(str: &str) -> Option<RsProgress> {
+    let mut split = str.split("progress=");
+    if let Some(progress_part) = split.nth(1) {
+        let mut parts = progress_part.split("-");
+        Some(RsProgress {
+            id: nanoid!(),
+            current: parts.next().and_then(|p| p.parse::<u64>().ok()),
+            total: parts
+                .next()
+                .and_then(|p| p.replace("\"", "").parse::<u64>().ok()),
+            kind: RsProgressType::Download,
+            filename: None,
+        })
+    } else {
+        None
     }
 }
 
@@ -462,7 +461,7 @@ impl YtDlCommandBuilder {
         let mut out = ReaderStream::new(child.stdout.take().unwrap()).filter_map(|f| {
             let r = f
                 .ok()
-                .and_then(|b| from_utf8(&b).ok().and_then(RsProgress::from_ytdl));
+                .and_then(|b| from_utf8(&b).ok().and_then(progress_from_ytdl));
             r
         });
         if let Some(progress) = progress {
@@ -584,7 +583,7 @@ impl YtDlCommandBuilder {
         let stderr = ReaderStream::new(child.stderr.take().unwrap()).filter_map(|f| {
             let r = f.ok().and_then(|b| {
                 from_utf8(&b).ok().and_then(|b| {
-                    RsProgress::from_ytdl(b).and_then(|p| Some(ProgressStreamItem::Progress(p)))
+                    progress_from_ytdl(b).and_then(|p| Some(ProgressStreamItem::Progress(p)))
                 })
             });
             r

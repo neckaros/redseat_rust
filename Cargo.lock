@@ -5349,10 +5349,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "redseat-crypto"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "744656c543db76dc2fb598895edf4a4b1d63c493e9d458cc30900b97835c58a6"
+dependencies = [
+ "aes 0.8.4",
+ "base64 0.22.1",
+ "cbc",
+ "ctr",
+ "getrandom 0.3.4",
+ "pbkdf2 0.12.2",
+ "sha1 0.10.6",
+ "thiserror 2.0.18",
+ "tokio",
+]
+
+[[package]]
 name = "redseat-rust"
 version = "0.1.0"
 dependencies = [
- "aes 0.8.4",
  "async-compression",
  "async-recursion",
  "async-stream",
@@ -5369,7 +5385,6 @@ dependencies = [
  "clap",
  "crc32fast",
  "cron",
- "ctr",
  "derive_more 0.99.20",
  "dirs",
  "extism",
@@ -5399,12 +5414,12 @@ dependencies = [
  "ndarray",
  "ort",
  "ort-sys",
- "pbkdf2 0.12.2",
  "pkg-config",
  "query_external_ip",
  "quickraw",
  "rand 0.8.5",
  "rcgen 0.12.1",
+ "redseat-crypto",
  "regex",
  "reqwest 0.12.28",
  "rlimit",
@@ -5419,7 +5434,6 @@ dependencies = [
  "serde_with",
  "serial_test",
  "sevenz-rust",
- "sha1 0.10.6",
  "sha2 0.10.9",
  "socket2 0.6.3",
  "stream-map-any",
@@ -5662,9 +5676,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.43.0"
+version = "0.45.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "66acd9bab8a58032cb8b7054e2025cded1ef6a6d617b4de1346d6e527ae5c018"
+checksum = "ed920bcc57204d63aba214434b7ea9e8e81790a0ee32027dc22f5d010d0f34ec"
 dependencies = [
  "base64 0.22.1",
  "regex",

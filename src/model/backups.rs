@@ -1,3 +1,4 @@
+use crate::domain::backup::BackupProcessStatusExt;
 use std::{io::Cursor, path::PathBuf};
 
 use axum::{
@@ -836,7 +837,7 @@ impl ModelController {
 
         let backup = if let Some(password) = backup_info.password.clone() {
             let key = derive_key(password.clone());
-            let iv = random_iv();
+            let iv = random_iv()?;
             let encrypted_size = if let Some(source_size) = source_size {
                 Some(estimated_encrypted_size(
                     source_size,

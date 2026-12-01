@@ -198,6 +198,12 @@ impl From<WebPEncodingError> for RsError {
     }
 }
 
+impl From<redseat_crypto::Error> for Error {
+    fn from(error: redseat_crypto::Error) -> Self {
+        Error::Error(format!("Encryption error: {error}"))
+    }
+}
+
 impl From<&str> for Error {
     fn from(error: &str) -> Self {
         Error::Error(error.to_string())

@@ -1,3 +1,5 @@
+use crate::domain::backup::BackupErrorExt;
+use crate::domain::backup::BackupProcessStatusExt;
 use crate::domain::backup::{
     Backup, BackupError, BackupFile, BackupFileProgress, BackupProcessStatus,
 };
