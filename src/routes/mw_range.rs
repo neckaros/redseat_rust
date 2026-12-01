@@ -41,19 +41,25 @@ impl RangeDefinition {
     /// The same request for a part of the file that starts `offset` bytes in and runs
     /// to its end, `len` bytes long when known: an encrypted media's data after its
     /// header and thumbnail, or a password-encrypted file after its nonce. A suffix
-    /// range stays a suffix, kept within the part.
+    /// range stays a suffix, kept within the part when its length is known. Sums
+    /// saturate: a huge end reaches the end of the file, a huge start nothing.
     pub fn within(&self, offset: u64, len: Option<u64>) -> RangeDefinition {
         match (self.start, self.end, len) {
             (None, Some(count), Some(len)) => RangeDefinition {
-                start: Some(offset + len.saturating_sub(count)),
+                start: Some(offset.saturating_add(len.saturating_sub(count))),
                 end: None,
             },
             (None, Some(_), None) => self.clone(),
             (start, end, _) => RangeDefinition {
-                start: Some(offset + start.unwrap_or(0)),
-                end: end.map(|end| end + offset),
+                start: Some(offset.saturating_add(start.unwrap_or(0))),
+                end: end.map(|end| end.saturating_add(offset)),
             },
         }
+    }
+
+    /// Whether this is a suffix range (`bytes=-n`, the last bytes).
+    pub fn is_suffix(&self) -> bool {
+        self.start.is_none() && self.end.is_some()
     }
 
     pub fn header(&self) -> (reqwest::header::HeaderName, reqwest::header::HeaderValue) {
@@ -157,6 +163,20 @@ mod tests {
         assert_eq!((moved.start, moved.end), (Some(400), None));
         let moved = range(None, Some(100)).within(16, None);
         assert_eq!((moved.start, moved.end), (None, Some(100)));
+        assert!(range(None, Some(100)).is_suffix());
+        assert!(!range(Some(0), Some(100)).is_suffix());
+    }
+
+    #[test]
+    fn huge_ranges_saturate_instead_of_overflowing() {
+        // `bytes=0-18446744073709551615`: the end reaches the end of the file.
+        let moved = range(Some(0), Some(u64::MAX)).within(400, Some(1000));
+        assert_eq!((moved.start, moved.end), (Some(400), Some(u64::MAX)));
+        assert_eq!(moved.resolve(1400), Some((400, 1399)));
+        // A start past everything asks for nothing (416), never wraps into the file.
+        let moved = range(Some(u64::MAX - 10), None).within(400, Some(1000));
+        assert_eq!(moved.start, Some(u64::MAX));
+        assert_eq!(moved.resolve(1400), None);
     }
 }
 

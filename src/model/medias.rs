@@ -386,6 +386,19 @@ impl ModelController {
         Ok(path)
     }
 
+    /// The size of a stored file, read with a one-byte range. `None` when the source
+    /// does not say (not a stream).
+    async fn stored_size(source: &dyn Source, path: &str) -> RsResult<Option<u64>> {
+        let probe = RangeDefinition {
+            start: Some(0),
+            end: Some(0),
+        };
+        Ok(match source.get_file(path, Some(probe)).await? {
+            SourceRead::Stream(reader) => reader.range.and_then(|range| range.size),
+            _ => None,
+        })
+    }
+
     /// Wraps a SourceRead stream with CTR decryption (consumes and rebuilds).
     fn decrypt_source_read(source_read: SourceRead, key: &[u8; 32]) -> SourceRead {
         match source_read {
@@ -1238,8 +1251,15 @@ impl ModelController {
         }
         // For password-encrypted files, adjust range to account for CTR nonce prefix
         if encryption_key.is_some() {
+            // A suffix must stay within the plaintext: it needs the stored size.
+            let plaintext_len = match &range {
+                Some(r) if r.is_suffix() => Self::stored_size(m.as_ref(), &existing.source)
+                    .await?
+                    .map(|size| size.saturating_sub(CTR_NONCE_SIZE)),
+                _ => None,
+            };
             // No range = read full file including nonce
-            range = range.map(|r| r.within(CTR_NONCE_SIZE, None));
+            range = range.map(|r| r.within(CTR_NONCE_SIZE, plaintext_len));
         }
         let is_rar = Self::is_rar_archive(&existing.name, &existing.mime);
         let archive_page =
@@ -1393,6 +1413,15 @@ impl ModelController {
                 tokio::io::AsyncReadExt::read_exact(&mut nonce_read.stream, &mut nonce).await?;
 
                 if let SourceRead::Stream(ref mut stream_reader) = reader_response {
+                    // Never decrypt the nonce as data (a suffix longer than the
+                    // plaintext, when the stored size could not be read).
+                    if let Some(answered) = &stream_reader.range {
+                        if answered.start.is_some_and(|start| start < CTR_NONCE_SIZE) {
+                            let plaintext =
+                                answered.size.unwrap_or(0).saturating_sub(CTR_NONCE_SIZE);
+                            return Err(crate::Error::RangeNotSatisfiable(plaintext));
+                        }
+                    }
                     // The provider resolved the range in the file, nonce included (a
                     // suffix range too): the plaintext starts 16 bytes earlier, and the
                     // client gets plaintext coordinates.
