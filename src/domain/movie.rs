@@ -1,5 +1,5 @@
 pub use rs_plugin_common_interfaces::domain::movie::{
-    Movie, MovieForUpdate, MovieStatus, MovieWithAction, MoviesMessage,
+    Movie, MovieForUpdate, MovieQuery, MovieStatus, MovieWithAction, MoviesMessage, RsMovieSort,
 };
 
 use crate::plugins::medias::imdb::ImdbContext;

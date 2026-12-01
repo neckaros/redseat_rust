@@ -1,6 +1,6 @@
 use rs_plugin_common_interfaces::ElementType;
 
-pub use rs_plugin_common_interfaces::domain::deleted::RsDeleted;
+pub use rs_plugin_common_interfaces::domain::deleted::{DeletedQuery, RsDeleted};
 
 use crate::tools::clock::now;
 

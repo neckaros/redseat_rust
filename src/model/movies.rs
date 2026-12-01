@@ -1,4 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
+pub use crate::domain::movie::{MovieQuery, RsMovieSort};
 use std::{collections::HashMap, io::Cursor};
 
 use async_recursion::async_recursion;
@@ -37,54 +38,6 @@ use super::{
     ModelController,
 };
 use crate::routes::sse::SseEvent;
-
-#[derive(
-    Debug, Serialize, Deserialize, Clone, PartialEq, strum_macros::Display, EnumString, Default,
-)]
-#[strum(serialize_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
-#[serde(untagged)]
-pub enum RsMovieSort {
-    Modified,
-    Added,
-    Created,
-    #[default]
-    Name,
-    Digitalairdate,
-    #[strum(default)]
-    Custom(String),
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct MovieQuery {
-    pub person: Option<String>,
-    pub role: Option<crate::domain::people::PersonType>,
-    pub after: Option<i64>,
-    pub in_digital: Option<bool>,
-
-    pub watched: Option<bool>,
-
-    #[serde(default)]
-    pub sort: RsMovieSort,
-    pub order: Option<SqlOrder>,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
-
-impl MovieQuery {
-    pub fn new_empty() -> MovieQuery {
-        MovieQuery {
-            after: None,
-            ..Default::default()
-        }
-    }
-    pub fn from_after(after: i64) -> MovieQuery {
-        MovieQuery {
-            after: Some(after),
-            ..Default::default()
-        }
-    }
-}
 
 impl ModelController {
     async fn lookup_movie_metadata(

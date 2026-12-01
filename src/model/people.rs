@@ -1,4 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
+pub use crate::domain::people::PeopleQuery;
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -86,34 +87,6 @@ pub struct PersonForAdd {
 pub struct PersonForInsert {
     pub id: String,
     pub person: PersonForAdd,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct PeopleQuery {
-    pub after: Option<i64>,
-    pub name: Option<String>,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
-
-impl PeopleQuery {
-    pub fn new_empty() -> PeopleQuery {
-        PeopleQuery {
-            ..Default::default()
-        }
-    }
-    pub fn from_after(after: i64) -> PeopleQuery {
-        PeopleQuery {
-            after: Some(after),
-            ..Default::default()
-        }
-    }
-    pub fn from_name(name: &str) -> PeopleQuery {
-        PeopleQuery {
-            name: Some(name.to_owned()),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

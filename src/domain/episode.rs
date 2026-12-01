@@ -1,5 +1,5 @@
 pub use rs_plugin_common_interfaces::domain::episode::{
-    Episode, EpisodeWithAction, EpisodeWithShow, EpisodesMessage,
+    Episode, EpisodeQuery, EpisodeWithAction, EpisodeWithShow, EpisodesMessage,
 };
 
 use crate::plugins::medias::imdb::ImdbContext;
