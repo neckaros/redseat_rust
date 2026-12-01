@@ -1,5 +1,5 @@
 pub use rs_plugin_common_interfaces::domain::book::{
-    Book, BookForUpdate, BookWithAction, BooksMessage,
+    Book, BookForUpdate, BookQuery, BookWithAction, BooksMessage, RsBookSort,
 };
 #[cfg(test)]
 use rs_plugin_common_interfaces::domain::other_ids::OtherIds;

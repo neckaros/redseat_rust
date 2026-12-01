@@ -1,3 +1,4 @@
+pub use crate::domain::media_progress::MediasProgressMessage;
 use rs_plugin_common_interfaces::ElementType;
 use serde::{Deserialize, Serialize};
 
@@ -20,13 +21,6 @@ pub struct MediaProgressesQuery {
     pub media: Option<String>,
     #[serde(default)]
     pub order: SqlOrder,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct MediasProgressMessage {
-    pub library: String,
-    pub progress: RsMediaProgress,
 }
 
 impl ModelController {

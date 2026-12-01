@@ -1,3 +1,4 @@
+pub use crate::domain::book::{BookQuery, RsBookSort};
 use crate::domain::deleted::RsDeletedExt;
 use std::{collections::HashMap, io::Cursor};
 
@@ -38,42 +39,6 @@ use super::{
     users::{ConnectedUser, HistoryQuery},
     ModelController,
 };
-
-#[derive(
-    Debug, Serialize, Deserialize, Clone, PartialEq, strum_macros::Display, EnumString, Default,
-)]
-#[strum(serialize_all = "camelCase")]
-#[serde(rename_all = "camelCase")]
-pub enum RsBookSort {
-    #[default]
-    Modified,
-    Added,
-    Name,
-    Year,
-    Volume,
-    Chapter,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct BookQuery {
-    pub person: Option<String>,
-    pub role: Option<crate::domain::people::PersonType>,
-    pub after: Option<i64>,
-    pub name: Option<String>,
-    pub serie_ref: Option<String>,
-    pub isbn13: Option<String>,
-    pub openlibrary_edition_id: Option<String>,
-    pub openlibrary_work_id: Option<String>,
-    pub google_books_volume_id: Option<String>,
-    pub asin: Option<String>,
-    #[serde(default)]
-    pub sort: RsBookSort,
-    #[serde(default)]
-    pub order: SqlOrder,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
 
 const BOOK_SERIES_ID_KEYS: &[&str] = &["olwid", "anilist", "mangadex", "mal"];
 

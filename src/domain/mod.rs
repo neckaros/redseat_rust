@@ -31,6 +31,7 @@ pub mod book;
 pub mod channel;
 pub mod credential;
 pub mod deleted;
+pub mod embedding;
 pub mod episode;
 pub mod ffmpeg;
 pub mod library;

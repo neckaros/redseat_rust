@@ -1,3 +1,4 @@
+pub use crate::domain::library::{LibrarySocketMessage, ServerLibraryForRead};
 use std::{cmp::Ordering, collections::HashSet, io::ErrorKind, path::PathBuf, str::FromStr};
 
 use nanoid::nanoid;
@@ -43,67 +44,6 @@ pub struct ServerLibraryInvitation {
     pub library: String,
     pub roles: Vec<LibraryRole>,
     pub limits: LibraryLimits,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct ServerLibraryForRead {
-    pub id: String,
-    pub name: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root: Option<String>,
-    #[serde(rename = "type")]
-    pub kind: LibraryType,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub crypt: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<ServerLibrarySettings>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub roles: Option<Vec<LibraryRole>>,
-    #[serde(default)]
-    #[serde(rename = "passwordProtected")]
-    pub password_protected: bool,
-
-    #[serde(default)]
-    pub hidden: bool,
-}
-impl From<ServerLibrary> for ServerLibraryForRead {
-    fn from(lib: ServerLibrary) -> Self {
-        ServerLibraryForRead {
-            id: lib.id,
-            name: lib.name,
-            source: Some(lib.source),
-            root: lib.root,
-            kind: lib.kind,
-            crypt: lib.crypt,
-            settings: Some(lib.settings),
-            roles: None,
-            password_protected: lib.password.is_some(),
-
-            ..Default::default()
-        }
-    }
-}
-impl ServerLibraryForRead {
-    pub fn is_virtual(&self) -> bool {
-        self.source.as_deref() == Some("virtual")
-    }
-
-    fn into_with_role(lib: ServerLibrary, roles: &Vec<LibraryRole>) -> Self {
-        ServerLibraryForRead {
-            id: lib.id,
-            name: lib.name,
-            source: Some(lib.source),
-            root: lib.root,
-            kind: lib.kind,
-            crypt: lib.crypt,
-            settings: Some(lib.settings),
-            roles: Some(roles.to_owned()),
-            password_protected: lib.password.is_some(),
-            ..Default::default()
-        }
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -211,7 +151,7 @@ pub(super) fn map_library_for_user(
         ConnectedUser::Server(user) => {
             let rights = user.libraries.iter().find(|x| x.id == library.id);
             if let Some(rights) = rights {
-                let mut library_out = ServerLibraryForRead::into_with_role(library, &rights.roles);
+                let mut library_out = ServerLibraryForRead::with_roles(library, &rights.roles);
                 library_out.hidden = hidden;
                 if !rights.has_role(&LibraryRole::Admin) {
                     library_out.root = None;
@@ -232,8 +172,7 @@ pub(super) fn map_library_for_user(
             }
         }
         ConnectedUser::UploadKey(key) => {
-            let mut library_out =
-                ServerLibraryForRead::into_with_role(library, &vec![LibraryRole::Write]);
+            let mut library_out = ServerLibraryForRead::with_roles(library, &[LibraryRole::Write]);
             if library_out.id == key.library {
                 library_out.root = None;
                 library_out.settings = None;
@@ -243,13 +182,6 @@ pub(super) fn map_library_for_user(
             }
         }
     }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LibrarySocketMessage {
-    pub action: ElementAction,
-    pub library: ServerLibraryForRead,
 }
 
 pub trait LibraryMessageExt {

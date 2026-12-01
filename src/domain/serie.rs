@@ -1,5 +1,5 @@
 pub use rs_plugin_common_interfaces::domain::serie::{
-    Serie, SerieStatus, SerieWithAction, SeriesMessage,
+    Serie, SerieQuery, SerieStatus, SerieWithAction, SeriesMessage,
 };
 
 use crate::plugins::medias::imdb::ImdbContext;

@@ -1,4 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
+pub use crate::domain::episode::EpisodeQuery;
 use std::collections::{HashMap, HashSet};
 
 use async_recursion::async_recursion;
@@ -43,48 +44,9 @@ use super::{
 };
 use crate::routes::sse::SseEvent;
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct EpisodeQuery {
-    pub serie_ref: Option<String>,
-    pub season: Option<u32>,
-
-    #[serde(default)]
-    pub not_seasons: Vec<u32>,
-
-    pub after: Option<i64>,
-
-    pub aired_before: Option<i64>,
-    pub aired_after: Option<i64>,
-
-    #[serde(default)]
-    pub sorts: Vec<RsSortOrder>,
-
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
-
 pub struct EpisodeSyncResult {
     pub episodes: Vec<Episode>,
     pub changes: Vec<EpisodeWithAction>,
-}
-
-impl EpisodeQuery {
-    pub fn new_empty() -> EpisodeQuery {
-        EpisodeQuery {
-            ..Default::default()
-        }
-    }
-    pub fn from_after(after: i64) -> EpisodeQuery {
-        EpisodeQuery {
-            after: Some(after),
-            ..Default::default()
-        }
-    }
-
-    pub fn limit_or_default(&self) -> u32 {
-        self.limit.unwrap_or(200)
-    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

@@ -1,4 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
+pub use crate::domain::serie::SerieQuery;
 use std::{collections::HashMap, io::Cursor};
 
 use async_recursion::async_recursion;
@@ -44,37 +45,6 @@ use super::{
     ModelController,
 };
 use crate::routes::sse::SseEvent;
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct SerieQuery {
-    pub person: Option<String>,
-    pub role: Option<crate::domain::people::PersonType>,
-    pub after: Option<i64>,
-
-    pub name: Option<String>,
-
-    #[serde(default)]
-    pub sort: RsSort,
-    #[serde(default)]
-    pub order: SqlOrder,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
-
-impl SerieQuery {
-    pub fn new_empty() -> SerieQuery {
-        SerieQuery {
-            after: None,
-            ..Default::default()
-        }
-    }
-    pub fn from_after(after: i64) -> SerieQuery {
-        SerieQuery {
-            after: Some(after),
-            ..Default::default()
-        }
-    }
-}
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]

@@ -1,3 +1,4 @@
+pub use crate::domain::deleted::DeletedQuery;
 use rs_plugin_common_interfaces::ElementType;
 use serde::{Deserialize, Serialize};
 
@@ -8,19 +9,6 @@ use crate::{
 };
 
 use super::{store::sql::SqlOrder, users::ConnectedUser, ModelController};
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DeletedQuery {
-    pub after: Option<i64>,
-    #[serde(rename = "type")]
-    pub kind: Option<ElementType>,
-
-    #[serde(default)]
-    pub order: SqlOrder,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
 
 impl ModelController {
     pub async fn get_deleted(
