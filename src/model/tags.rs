@@ -1,5 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
-pub use crate::domain::tag::TagQuery;
+pub use crate::domain::tag::{TagForAdd, TagQuery};
 use std::vec;
 
 use crate::domain::tag::TagForUpdate;
@@ -28,23 +28,6 @@ use super::{
 };
 use crate::routes::sse::SseEvent;
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct TagForAdd {
-    pub name: String,
-    pub parent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[serde(rename = "type")]
-    pub kind: Option<String>,
-    pub alt: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub thumb: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub params: Option<Value>,
-    #[serde(default)]
-    pub generated: bool,
-    pub otherids: Option<OtherIds>,
-}
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct TagForInsert {

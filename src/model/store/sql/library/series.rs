@@ -363,7 +363,10 @@ impl SqliteLibraryStore {
 #[cfg(test)]
 mod tests {
     use super::SqliteLibraryStore;
-    use crate::{domain::serie::Serie, model::series::SerieForUpdate};
+    use crate::{
+        domain::serie::Serie,
+        model::series::{SerieForUpdate, SerieForUpdateExt},
+    };
 
     #[tokio::test]
     async fn series_book_identity_fields_roundtrip() {

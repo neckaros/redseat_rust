@@ -130,7 +130,7 @@ pub struct TraktPeopleSearchElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::people::PersonForUpdate;
+    use crate::model::people::{PersonForUpdate, PersonForUpdateExt};
     #[test]
     fn metadata_refresh_person_converts_and_updates_provider_fields() {
         let raw: TraktPerson = serde_json::from_value(serde_json::json!({
