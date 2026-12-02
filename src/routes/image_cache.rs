@@ -186,6 +186,8 @@ impl ImageCache {
             .read_to_end(&mut bytes)
             .await?;
         if bytes.len() as u64 > limit {
+            // Its length is unknown: the declared one may be the uploader's.
+            headers.remove(CONTENT_LENGTH);
             headers.insert(CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
             vary_by_credentials(&mut headers);
             let rest = std::io::Cursor::new(bytes).chain(image.stream);
@@ -337,6 +339,7 @@ mod tests {
             Some(REVALIDATE)
         );
         assert!(header(&response, ETAG).is_none());
+        assert!(header(&response, CONTENT_LENGTH).is_none());
         assert_eq!(body(response).await, b"a large poster");
     }
 
