@@ -34,6 +34,8 @@ They live in the library's local folder (`dataPath`, `.redseat` of a path librar
 Every image route answers through `routes/image_cache.rs` (`ImageCache`): `GET .../medias/:id/image`, `.../series/:id/image`, `.../series/:id/seasons/:season/episodes/:number/image`, `.../movies/:id/image`, `.../books/:id/image`, `.../people/:id/image`, `.../people/faces/:faceId/image` and `.../channels/:id/image`. Images need authentication and belong to their user, so every answer is `private`, never `public`.
 
 - **Versioned URL**: a request whose `v` query parameter is the image's current version gets `Cache-Control: private, max-age=31536000, immutable`. A new image has a new version, so a new URL.
+- **Every image response** has `Vary: authorization, sharetoken` (added beside any other `Vary`): a browser never reuses one user's cached image for another who signs in with other headers.
+- **Larger than 64 MiB** (`image_files::MAX_IMAGE_BYTES`, read before trusting the declared size, which for a `crypt` library is the uploader's): streamed as it is, `private, no-cache` without an `ETag`.
 - **Anything else** (no `v`, another version, an image without version): `Cache-Control: private, no-cache` and an `ETag`, the first 16 bytes of the SHA-256 of the bytes served (decrypted for a password-encrypted library, as stored for a `crypt` one). A request whose `If-None-Match` names it gets `304 Not Modified` without body.
 
 | Image | Version |
