@@ -46,7 +46,7 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
     bind_downloads_to_series, ImageRequestOptions, ImageUploadOptions, LookupPagination,
-    RatingUpdateBody, SseLookupSearchEvent, SseLookupSearchResult,
+    RatingUpdateBody, SseLookupSearchEvent,
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -308,14 +308,13 @@ async fn handler_lookup_stream(
     let stream = async_stream::stream! {
         while let Some(mut batch) = rx.recv().await {
             bind_downloads_to_series(&mut batch.results, &serie_id, season, Some(number));
-            let results = SseLookupSearchResult::from_groups(&batch.results);
-            if let Ok(data) = serde_json::to_string(&SseLookupSearchEvent {
-                source_id: &batch.source_id,
-                source_name: &batch.source_name,
-                results: &results,
-                downloads: &batch.results,
-                next_page_key: batch.next_page_key.as_deref(),
-            }) {
+            let event = SseLookupSearchEvent::new(
+                batch.source_id,
+                batch.source_name,
+                batch.results,
+                batch.next_page_key,
+            );
+            if let Ok(data) = serde_json::to_string(&event) {
                 yield Ok(Event::default().event("results").data(data));
             }
         }
@@ -360,14 +359,13 @@ async fn handler_lookup_season_stream(
     let stream = async_stream::stream! {
         while let Some(mut batch) = rx.recv().await {
             bind_downloads_to_series(&mut batch.results, &serie_id, season, None);
-            let results = SseLookupSearchResult::from_groups(&batch.results);
-            if let Ok(data) = serde_json::to_string(&SseLookupSearchEvent {
-                source_id: &batch.source_id,
-                source_name: &batch.source_name,
-                results: &results,
-                downloads: &batch.results,
-                next_page_key: batch.next_page_key.as_deref(),
-            }) {
+            let event = SseLookupSearchEvent::new(
+                batch.source_id,
+                batch.source_name,
+                batch.results,
+                batch.next_page_key,
+            );
+            if let Ok(data) = serde_json::to_string(&event) {
                 yield Ok(Event::default().event("results").data(data));
             }
         }

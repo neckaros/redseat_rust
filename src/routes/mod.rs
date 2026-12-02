@@ -1,15 +1,20 @@
 use rs_plugin_common_interfaces::{
     domain::media::FileEpisode,
     lookup::{
-        RsLookupBook, RsLookupMatchType, RsLookupMetadataResults, RsLookupMovie,
-        RsLookupPersonFilter, RsLookupSerieFilter, RsLookupTagFilter,
+        RsLookupBook, RsLookupMovie, RsLookupPersonFilter, RsLookupSerieFilter, RsLookupTagFilter,
     },
-    request::{RsGroupDownload, RsRequest},
+    request::RsGroupDownload,
     ImageType,
 };
 use serde::{Deserialize, Serialize};
 
 pub use crate::domain::image::ImageRequestOptions;
+/// The payloads of the search streams' `results` events: what one source found.
+/// `SearchResultGroup` for a metadata search, `SseLookupSearchEvent` for a file
+/// search.
+pub use rs_plugin_common_interfaces::lookup::{
+    SearchResultGroup, SseLookupSearchEvent, SseLookupSearchResult,
+};
 
 pub mod backups;
 pub mod credentials;
@@ -40,24 +45,6 @@ pub mod tags;
 pub struct DeleteWithMediasQuery {
     #[serde(default)]
     pub delete_medias: bool,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SseSearchEvent<'a> {
-    pub source_id: &'a str,
-    pub source_name: &'a str,
-    #[serde(flatten)]
-    pub data: &'a RsLookupMetadataResults,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SearchResultGroup {
-    pub source_id: String,
-    pub source_name: String,
-    #[serde(flatten)]
-    pub data: RsLookupMetadataResults,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -168,44 +155,6 @@ fn parse_sources(source: Option<&str>) -> Option<Vec<String>> {
     })
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SseLookupSearchEvent<'a> {
-    pub source_id: &'a str,
-    pub source_name: &'a str,
-    /// Legacy flattened results. This must remain unchanged so older clients
-    /// continue to see every request in a grouped download.
-    pub results: &'a [SseLookupSearchResult<'a>],
-    /// Complete download groups for clients that understand grouped results.
-    pub downloads: &'a [RsGroupDownload],
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub next_page_key: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SseLookupSearchResult<'a> {
-    pub request: &'a RsRequest,
-    pub match_type: Option<RsLookupMatchType>,
-}
-
-impl<'a> SseLookupSearchResult<'a> {
-    pub fn from_groups(groups: &'a [RsGroupDownload]) -> Vec<Self> {
-        groups
-            .iter()
-            .flat_map(|download| {
-                download
-                    .requests
-                    .iter()
-                    .map(|request| SseLookupSearchResult {
-                        request,
-                        match_type: download.match_type.clone(),
-                    })
-            })
-            .collect()
-    }
-}
-
 pub fn bind_downloads_to_movie(downloads: &mut [RsGroupDownload], movie_id: &str) {
     for download in downloads {
         for request in &mut download.requests {
@@ -267,10 +216,77 @@ pub fn bind_downloads_to_series(
 mod tests {
     use super::{
         bind_downloads_to_movie, bind_downloads_to_series, parse_lookup_filters, LookupPagination,
-        SseLookupSearchEvent, SseLookupSearchResult,
+        SearchResultGroup, SseLookupSearchEvent,
     };
+    use rs_plugin_common_interfaces::domain::movie::Movie;
     use rs_plugin_common_interfaces::domain::person::PersonType;
+    use rs_plugin_common_interfaces::lookup::{
+        RsLookupMatchType, RsLookupMetadataResult, RsLookupMetadataResultWrapper,
+        RsLookupMetadataResults,
+    };
     use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+
+    /// The payloads of the search streams as this server defined them until they
+    /// moved to `rs-plugin-common-interfaces` 0.48.0. The shared types must give
+    /// the same JSON.
+    mod legacy {
+        use rs_plugin_common_interfaces::lookup::{RsLookupMatchType, RsLookupMetadataResults};
+        use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+        use serde::Serialize;
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct SseSearchEvent<'a> {
+            pub source_id: &'a str,
+            pub source_name: &'a str,
+            #[serde(flatten)]
+            pub data: &'a RsLookupMetadataResults,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct SearchResultGroup {
+            pub source_id: String,
+            pub source_name: String,
+            #[serde(flatten)]
+            pub data: RsLookupMetadataResults,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct SseLookupSearchEvent<'a> {
+            pub source_id: &'a str,
+            pub source_name: &'a str,
+            pub results: &'a [SseLookupSearchResult<'a>],
+            pub downloads: &'a [RsGroupDownload],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub next_page_key: Option<&'a str>,
+        }
+
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        pub struct SseLookupSearchResult<'a> {
+            pub request: &'a RsRequest,
+            pub match_type: Option<RsLookupMatchType>,
+        }
+
+        impl<'a> SseLookupSearchResult<'a> {
+            pub fn from_groups(groups: &'a [RsGroupDownload]) -> Vec<Self> {
+                groups
+                    .iter()
+                    .flat_map(|download| {
+                        download
+                            .requests
+                            .iter()
+                            .map(|request| SseLookupSearchResult {
+                                request,
+                                match_type: download.match_type.clone(),
+                            })
+                    })
+                    .collect()
+            }
+        }
+    }
 
     #[test]
     fn lookup_pagination_normalizes_name_and_source_but_preserves_page_key() {
@@ -369,12 +385,13 @@ mod tests {
             ..Default::default()
         };
 
-        let results = SseLookupSearchResult::from_groups(std::slice::from_ref(&group));
+        let event =
+            SseLookupSearchEvent::new("plugin-id".into(), "Plugin name".into(), vec![group], None);
 
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].request, &first);
-        assert_eq!(results[1].request, &second);
-        assert!(std::ptr::eq(results[0].request, &group.requests[0]));
+        assert_eq!(event.results.len(), 2);
+        assert_eq!(event.results[0].request, first);
+        assert_eq!(event.results[1].request, second);
+        assert_eq!(event.downloads[0].requests, [first, second]);
     }
 
     #[test]
@@ -388,14 +405,12 @@ mod tests {
             }],
             ..Default::default()
         };
-        let results = SseLookupSearchResult::from_groups(std::slice::from_ref(&group));
-        let event = SseLookupSearchEvent {
-            source_id: "plugin-id",
-            source_name: "Plugin name",
-            results: &results,
-            downloads: std::slice::from_ref(&group),
-            next_page_key: Some("cursor-2"),
-        };
+        let event = SseLookupSearchEvent::new(
+            "plugin-id".into(),
+            "Plugin name".into(),
+            vec![group],
+            Some("cursor-2".into()),
+        );
         let value = serde_json::to_value(event).expect("serialize lookup event");
 
         assert_eq!(value["results"].as_array().map(Vec::len), Some(1));
@@ -405,6 +420,139 @@ mod tests {
         assert_eq!(
             value["downloads"][0]["requests"].as_array().map(Vec::len),
             Some(1)
+        );
+    }
+
+    #[test]
+    fn lookup_stream_event_keeps_the_json_of_the_server_structs() {
+        let request = |url: &str| RsRequest {
+            url: url.to_string(),
+            plugin_id: Some("plugin-id".to_string()),
+            plugin_name: Some("Plugin name".to_string()),
+            ..Default::default()
+        };
+        let mut downloads = vec![
+            RsGroupDownload {
+                group: true,
+                group_filename: Some("Alien (1979)".to_string()),
+                requests: vec![
+                    request("https://example.test/alien.cd1.mkv"),
+                    request("https://example.test/alien.cd2.mkv"),
+                ],
+                match_type: Some(RsLookupMatchType::ExactId),
+                ..Default::default()
+            },
+            RsGroupDownload {
+                requests: vec![request("https://example.test/alien.mkv")],
+                ..Default::default()
+            },
+        ];
+        bind_downloads_to_movie(&mut downloads, "movie-id");
+
+        for next_page_key in [Some("cursor-2"), None] {
+            let results = legacy::SseLookupSearchResult::from_groups(&downloads);
+            let expected = serde_json::to_string(&legacy::SseLookupSearchEvent {
+                source_id: "plugin-id",
+                source_name: "Plugin name",
+                results: &results,
+                downloads: &downloads,
+                next_page_key,
+            })
+            .expect("serialize legacy lookup event");
+
+            let event = SseLookupSearchEvent::new(
+                "plugin-id".to_string(),
+                "Plugin name".to_string(),
+                downloads.clone(),
+                next_page_key.map(str::to_string),
+            );
+            assert_eq!(
+                serde_json::to_string(&event).expect("serialize lookup event"),
+                expected
+            );
+        }
+
+        // The legacy `results` field: every request, with its download's match type.
+        let event =
+            SseLookupSearchEvent::new("plugin-id".into(), "Plugin name".into(), downloads, None);
+        let value = serde_json::to_value(&event).expect("serialize lookup event");
+        let results = value["results"].as_array().expect("results");
+        assert_eq!(results.len(), 3);
+        assert_eq!(
+            results[1]["request"]["url"],
+            "https://example.test/alien.cd2.mkv"
+        );
+        assert_eq!(results[1]["request"]["movie"], "movie-id");
+        assert_eq!(results[1]["matchType"], "exactId");
+        assert_eq!(results[2]["matchType"], serde_json::Value::Null);
+        assert!(value.get("nextPageKey").is_none());
+
+        // The fields around the downloads, in the order clients have always received.
+        let empty = SseLookupSearchEvent::new(
+            "plugin-id".into(),
+            "Plugin name".into(),
+            vec![],
+            Some("cursor-2".into()),
+        );
+        assert_eq!(
+            serde_json::to_string(&empty).expect("serialize lookup event"),
+            r#"{"sourceId":"plugin-id","sourceName":"Plugin name","results":[],"downloads":[],"nextPageKey":"cursor-2"}"#
+        );
+    }
+
+    #[test]
+    fn metadata_search_event_keeps_the_json_of_the_server_structs() {
+        for next_page_key in [Some("2".to_string()), None] {
+            let data = RsLookupMetadataResults {
+                results: vec![RsLookupMetadataResultWrapper {
+                    metadata: RsLookupMetadataResult::Movie(Movie {
+                        id: "tmdb:348".to_string(),
+                        name: "Alien".to_string(),
+                        year: Some(1979),
+                        ..Default::default()
+                    }),
+                    relations: None,
+                    match_type: Some(RsLookupMatchType::ExactText),
+                }],
+                next_page_key,
+            };
+            // What the stream handlers sent, and what the search routes returned.
+            let expected = serde_json::to_string(&legacy::SseSearchEvent {
+                source_id: "plugin-id",
+                source_name: "Plugin name",
+                data: &data,
+            })
+            .expect("serialize legacy search event");
+            let expected_group = serde_json::to_string(&legacy::SearchResultGroup {
+                source_id: "plugin-id".to_string(),
+                source_name: "Plugin name".to_string(),
+                data: data.clone(),
+            })
+            .expect("serialize legacy search group");
+            assert_eq!(expected, expected_group);
+
+            let group = SearchResultGroup {
+                source_id: "plugin-id".to_string(),
+                source_name: "Plugin name".to_string(),
+                data,
+            };
+            assert_eq!(
+                serde_json::to_string(&group).expect("serialize search group"),
+                expected
+            );
+        }
+
+        let empty = SearchResultGroup {
+            source_id: "plugin-id".to_string(),
+            source_name: "Plugin name".to_string(),
+            data: RsLookupMetadataResults {
+                results: vec![],
+                next_page_key: Some("2".to_string()),
+            },
+        };
+        assert_eq!(
+            serde_json::to_string(&empty).expect("serialize search group"),
+            r#"{"sourceId":"plugin-id","sourceName":"Plugin name","results":[],"nextPageKey":"2"}"#
         );
     }
 

@@ -31,9 +31,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use super::{
-    ImageRequestOptions, RatingUpdateBody, SearchQuery, SearchResultGroup, SseSearchEvent,
-};
+use super::{ImageRequestOptions, RatingUpdateBody, SearchQuery, SearchResultGroup};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
@@ -203,10 +201,10 @@ async fn handler_search_people_stream(
 
     let stream = async_stream::stream! {
         while let Some((source_id, source_name, batch)) = rx.recv().await {
-            if let Ok(data) = serde_json::to_string(&SseSearchEvent {
-                source_id: &source_id,
-                source_name: &source_name,
-                data: &batch,
+            if let Ok(data) = serde_json::to_string(&SearchResultGroup {
+                source_id,
+                source_name,
+                data: batch,
             }) {
                 yield Ok(Event::default().event("results").data(data));
             }
