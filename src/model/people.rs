@@ -1,5 +1,5 @@
 use crate::domain::deleted::RsDeletedExt;
-pub use crate::domain::people::PeopleQuery;
+pub use crate::domain::people::{PeopleQuery, PersonForAdd, PersonForUpdate, PersonForUpdateExt};
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -60,132 +60,9 @@ use crate::routes::sse::SseEvent;
 pub const DEFAULT_FACE_THRESHOLD: f32 = 0.4;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct PersonForAdd {
-    pub name: String,
-    pub socials: Option<Vec<RsLink>>,
-    #[serde(rename = "type")]
-    pub kind: Option<PersonType>,
-    pub alt: Option<Vec<String>>,
-    pub portrait: Option<String>,
-    pub params: Option<Value>,
-    pub birthday: Option<i64>,
-    #[serde(default)]
-    pub generated: bool,
-
-    pub imdb: Option<String>,
-    pub slug: Option<String>,
-    pub tmdb: Option<u64>,
-    pub trakt: Option<u64>,
-
-    pub death: Option<i64>,
-    pub gender: Option<Gender>,
-    pub country: Option<String>,
-    pub bio: Option<String>,
-    pub otherids: Option<OtherIds>,
-}
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct PersonForInsert {
     pub id: String,
     pub person: PersonForAdd,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct PersonForUpdate {
-    pub name: Option<String>,
-    pub socials: Option<Vec<RsLink>>,
-
-    #[serde(rename = "type")]
-    pub kind: Option<PersonType>,
-
-    pub alt: Option<Vec<String>>,
-    pub add_alts: Option<Vec<String>>,
-    pub remove_alts: Option<Vec<String>>,
-
-    pub add_social_url: Option<String>,
-    pub add_socials: Option<Vec<RsLink>>,
-    pub remove_socials: Option<Vec<RsLink>>,
-
-    pub portrait: Option<String>,
-    pub params: Option<Value>,
-    pub birthday: Option<i64>,
-    pub generated: Option<bool>,
-
-    pub imdb: Option<String>,
-    pub slug: Option<String>,
-    pub tmdb: Option<u64>,
-    pub trakt: Option<u64>,
-
-    pub death: Option<i64>,
-    pub gender: Option<Gender>,
-    pub country: Option<String>,
-    pub bio: Option<String>,
-    pub otherids: Option<OtherIds>,
-    pub add_otherids: Option<Vec<String>>,
-    pub remove_otherids: Option<Vec<String>>,
-}
-
-impl PersonForUpdate {
-    pub fn from_refresh(person: &Person, new_person: Person) -> Self {
-        let mut updates = PersonForUpdate {
-            ..Default::default()
-        };
-
-        if person.name != new_person.name {
-            updates.name = Some(new_person.name);
-        }
-        if person.bio != new_person.bio {
-            updates.bio = new_person.bio;
-        }
-        if person.imdb != new_person.imdb {
-            updates.imdb = new_person.imdb;
-        }
-        if person.tmdb != new_person.tmdb {
-            updates.tmdb = new_person.tmdb;
-        }
-        if person.slug != new_person.slug {
-            updates.slug = new_person.slug;
-        }
-        if person.birthday != new_person.birthday {
-            updates.birthday = new_person.birthday;
-        }
-        if person.death != new_person.death {
-            updates.death = new_person.death;
-        }
-
-        if person.country != new_person.country {
-            updates.country = new_person.country;
-        }
-        if person.gender != new_person.gender {
-            updates.gender = new_person.gender;
-        }
-        if person.trakt != new_person.trakt {
-            updates.trakt = new_person.trakt;
-        }
-        if person.kind != new_person.kind {
-            updates.kind = new_person.kind;
-        }
-        if let Some(returned) = new_person.socials {
-            let existing = person.socials.as_deref().unwrap_or_default();
-            let mut added = Vec::new();
-            for link in returned {
-                if !existing.contains(&link) && !added.contains(&link) {
-                    added.push(link);
-                }
-            }
-            if !added.is_empty() {
-                updates.add_socials = Some(added);
-            }
-        }
-        let ids = crate::domain::merge_refresh_ids(
-            person.otherids.as_ref(),
-            new_person.otherids.as_ref(),
-        );
-        if ids != person.otherids {
-            updates.otherids = ids;
-        }
-        updates
-    }
 }
 
 lazy_static! {

@@ -34,6 +34,7 @@ pub mod deleted;
 pub mod embedding;
 pub mod episode;
 pub mod ffmpeg;
+pub mod image;
 pub mod library;
 pub mod media;
 pub mod media_progress;

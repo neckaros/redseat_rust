@@ -9,7 +9,7 @@ use rs_plugin_common_interfaces::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::tools::image_tools::ImageSize;
+pub use crate::domain::image::ImageRequestOptions;
 
 pub mod backups;
 pub mod credentials;
@@ -481,15 +481,6 @@ mod tests {
         assert_eq!(association.season, Some(2));
         assert_eq!(association.episode, Some(4));
     }
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ImageRequestOptions {
-    size: Option<ImageSize>,
-    #[serde(rename = "type")]
-    kind: Option<ImageType>,
-    #[serde(default)]
-    defaulting: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

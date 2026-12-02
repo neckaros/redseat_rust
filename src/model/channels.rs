@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+pub use crate::domain::channel::ChannelQuery;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::ImageType;
 use serde::{Deserialize, Serialize};
@@ -32,16 +33,6 @@ use super::{
     entity_images::EntityImageConfig, store::sql::library::SqliteLibraryStore, tags::TagForAdd,
     users::ConnectedUser, ModelController,
 };
-
-#[derive(Debug, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct ChannelQuery {
-    #[serde(alias = "groupTag")]
-    pub tag: Option<String>,
-    pub name: Option<String>,
-    pub limit: Option<u32>,
-    pub offset: Option<u32>,
-}
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
