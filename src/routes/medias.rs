@@ -1,6 +1,10 @@
 use std::{io::Cursor, path::PathBuf, str::FromStr};
 
-use super::{mw_range::RangeDefinition, ImageRequestOptions, ImageUploadOptions};
+use super::{
+    image_cache::{ImageCache, VersionedImage},
+    mw_range::RangeDefinition,
+    ImageRequestOptions, ImageUploadOptions,
+};
 use crate::{
     domain::{
         library::LibraryType,
@@ -766,18 +770,15 @@ async fn handler_image(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(query): Query<ImageRequestOptions>,
+    cache: ImageCache,
 ) -> Result<Response> {
+    let version = cache
+        .version_of(&mc, &library_id, VersionedImage::Media(&media_id), &user)
+        .await;
     let reader_response = mc
         .media_image(&library_id, &media_id, query.size, &user)
         .await?;
-
-    let headers = reader_response
-        .hearders()
-        .map_err(|_| Error::GenericRedseatError)?;
-    let stream = ReaderStream::new(reader_response.stream);
-    let body = Body::from_stream(stream);
-
-    Ok((headers, body).into_response())
+    cache.respond(reader_response, version).await
 }
 
 #[debug_handler]

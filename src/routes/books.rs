@@ -34,8 +34,8 @@ use crate::{
         ModelController,
     },
     routes::{
-        bind_downloads_to_book, parse_lookup_filters, ImageRequestOptions, LookupPagination,
-        RatingUpdateBody, SearchResultGroup, SseLookupSearchEvent,
+        bind_downloads_to_book, image_cache::ImageCache, parse_lookup_filters, ImageRequestOptions,
+        LookupPagination, RatingUpdateBody, SearchResultGroup, SseLookupSearchEvent,
     },
     Error, Result,
 };
@@ -465,6 +465,7 @@ async fn handler_image(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(query): Query<ImageRequestOptions>,
+    cache: ImageCache,
 ) -> Result<Response> {
     let reader_response = mc
         .book_image(
@@ -477,12 +478,7 @@ async fn handler_image(
         .await;
 
     if let Ok(reader_response) = reader_response {
-        let headers = reader_response
-            .hearders()
-            .map_err(|_| Error::GenericRedseatError)?;
-        let stream = ReaderStream::new(reader_response.stream);
-        let body = Body::from_stream(stream);
-        Ok((headers, body).into_response())
+        cache.respond(reader_response, None).await
     } else if query.defaulting {
         let reader_response = mc
             .book_image(
@@ -493,12 +489,7 @@ async fn handler_image(
                 &user,
             )
             .await?;
-        let headers = reader_response
-            .hearders()
-            .map_err(|_| Error::GenericRedseatError)?;
-        let stream = ReaderStream::new(reader_response.stream);
-        let body = Body::from_stream(stream);
-        Ok((headers, body).into_response())
+        cache.respond(reader_response, None).await
     } else if let Err(err) = reader_response {
         Err(Error::NotFound(format!(
             "Unable to find book image: {} {} {:?}",

@@ -26,7 +26,10 @@ use crate::{
     Error, Result,
 };
 
-use super::ImageRequestOptions;
+use super::{
+    image_cache::{ImageCache, VersionedImage},
+    ImageRequestOptions,
+};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
@@ -78,16 +81,20 @@ async fn handler_image(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(query): Query<ImageRequestOptions>,
+    cache: ImageCache,
 ) -> Result<Response> {
+    let version = cache
+        .version_of(
+            &mc,
+            &library_id,
+            VersionedImage::Channel(&channel_id),
+            &user,
+        )
+        .await;
     let reader_response = mc
         .channel_image(&library_id, &channel_id, query.kind, query.size, &user)
         .await?;
-    let headers = reader_response
-        .hearders()
-        .map_err(|_| Error::GenericRedseatError)?;
-    let stream = ReaderStream::new(reader_response.stream);
-    let body = Body::from_stream(stream);
-    Ok((headers, body).into_response())
+    cache.respond(reader_response, version).await
 }
 
 async fn handler_import(
