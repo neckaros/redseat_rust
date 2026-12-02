@@ -35,8 +35,7 @@ use crate::{
     },
     routes::{
         bind_downloads_to_book, parse_lookup_filters, ImageRequestOptions, LookupPagination,
-        RatingUpdateBody, SearchResultGroup, SseLookupSearchEvent, SseLookupSearchResult,
-        SseSearchEvent,
+        RatingUpdateBody, SearchResultGroup, SseLookupSearchEvent,
     },
     Error, Result,
 };
@@ -335,7 +334,7 @@ async fn handler_search_books_stream(
 
     let stream = async_stream::stream! {
         while let Some((source_id, source_name, batch)) = rx.recv().await {
-            if let Ok(data) = serde_json::to_string(&SseSearchEvent { source_id: &source_id, source_name: &source_name, data: &batch }) {
+            if let Ok(data) = serde_json::to_string(&SearchResultGroup { source_id, source_name, data: batch }) {
                 yield Ok(Event::default().event("results").data(data));
             }
         }
@@ -424,14 +423,13 @@ async fn handler_lookup_stream(
     let stream = async_stream::stream! {
         while let Some(mut batch) = rx.recv().await {
             bind_downloads_to_book(&mut batch.results, &book_id);
-            let results = SseLookupSearchResult::from_groups(&batch.results);
-            if let Ok(data) = serde_json::to_string(&SseLookupSearchEvent {
-                source_id: &batch.source_id,
-                source_name: &batch.source_name,
-                results: &results,
-                downloads: &batch.results,
-                next_page_key: batch.next_page_key.as_deref(),
-            }) {
+            let event = SseLookupSearchEvent::new(
+                batch.source_id,
+                batch.source_name,
+                batch.results,
+                batch.next_page_key,
+            );
+            if let Ok(data) = serde_json::to_string(&event) {
                 yield Ok(Event::default().event("results").data(data));
             }
         }
