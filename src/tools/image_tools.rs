@@ -43,6 +43,7 @@ use super::convert::{
     raw::is_raw,
 };
 
+pub mod color;
 pub mod image_magick;
 
 pub type ImageResult<T> = core::result::Result<T, ImageError>;
@@ -448,12 +449,19 @@ pub async fn convert_image_reader_native(
     tokio::task::spawn_blocking(move || save_image_native(image, format, quality, fast)).await?
 }
 
+/// Encodes `image` to `format`. JPEG and PNG carry its ICC profile; the other formats
+/// carry none, so a Display P3 image is turned into sRGB first (see [`color`]).
 pub fn save_image_native(
     image: ImageAndProfile,
     format: ImageFormat,
     quality: Option<u16>,
     fast: bool,
 ) -> RsResult<Vec<u8>> {
+    let image = if matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
+        image
+    } else {
+        image.into_srgb()
+    };
     let data = if format == ImageFormat::WebP {
         webp::Encoder::from_image(&image.image)
             .map_err(|e| ImageError::UnableToDecodeWebp(e.into()))?
@@ -476,6 +484,12 @@ pub fn save_image_native(
             }
             encoder.write_image(&image.image.into_bytes(), width, height, color.into())?;
         } else if format == ImageFormat::Jpeg {
+            // JPEG has no alpha and 8 bits a channel only.
+            let pixels = match image.image {
+                DynamicImage::ImageLuma8(_) | DynamicImage::ImageRgb8(_) => image.image,
+                other => DynamicImage::ImageRgb8(other.into_rgb8()),
+            };
+            let color = pixels.color();
             let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(
                 &mut buffer,
                 quality.unwrap_or(80) as u8,
@@ -485,7 +499,7 @@ pub fn save_image_native(
                 let r = encoder.set_icc_profile(profile);
                 //println!("result! {:?}", r);
             }
-            encoder.write_image(&image.image.into_bytes(), width, height, color.into())?;
+            encoder.write_image(&pixels.into_bytes(), width, height, color.into())?;
         } else if format == ImageFormat::Png {
             let mut encoder = image::codecs::png::PngEncoder::new(&mut buffer);
             if let Some(profile) = image.profile {
@@ -699,6 +713,61 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    /// The mean of each channel, red, green and blue.
+    fn mean_rgb(image: &DynamicImage) -> [f64; 3] {
+        let rgb = image.to_rgb8();
+        let mut sums = [0f64; 3];
+        for px in rgb.pixels() {
+            for (sum, value) in sums.iter_mut().zip(px.0) {
+                *sum += f64::from(value);
+            }
+        }
+        sums.map(|sum| sum / f64::from(rgb.width() * rgb.height()))
+    }
+
+    fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+        a.iter().zip(b).map(|(a, b)| (a - b).abs()).sum()
+    }
+
+    #[test]
+    fn a_display_p3_photo_keeps_its_profile_in_jpeg_and_is_srgb_otherwise() {
+        let heic = read_heic_file_to_image(include_bytes!("../../test_data/image.heic"))
+            .expect("the HEIC fixture decodes");
+        assert!(heic.profile.as_deref().is_some_and(color::icc_is_p3));
+        // The photo's own profile, on a muted red that P3 to sRGB changes plainly
+        // (about (215, 93, 31)).
+        let small = ImageAndProfile {
+            image: DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+                64,
+                64,
+                image::Rgb([200, 100, 50]),
+            )),
+            profile: heic.profile,
+        };
+        let p3 = mean_rgb(&small.image);
+        let srgb = mean_rgb(&color::p3_to_srgb(small.image.clone()));
+        assert!(distance(p3, srgb) > 30.0);
+
+        // JPEG keeps the pixels and the profile.
+        let jpeg = save_image_native(small.clone(), ImageFormat::Jpeg, Some(95), true).unwrap();
+        let mut decoder = image::codecs::jpeg::JpegDecoder::new(Cursor::new(&jpeg)).unwrap();
+        let icc = decoder.icc_profile().unwrap();
+        assert!(icc.as_deref().is_some_and(color::icc_is_p3));
+        let jpeg = DynamicImage::from_decoder(decoder).unwrap();
+        assert!(distance(mean_rgb(&jpeg), p3) < distance(mean_rgb(&jpeg), srgb));
+
+        // AVIF and WebP carry no profile: their pixels are sRGB.
+        for format in [ImageFormat::Avif, ImageFormat::WebP] {
+            let encoded = save_image_native(small.clone(), format, Some(95), true).unwrap();
+            let decoded = image::load_from_memory_with_format(&encoded, format).unwrap();
+            let mean = mean_rgb(&decoded);
+            assert!(
+                distance(mean, srgb) < distance(mean, p3),
+                "{format:?}: {mean:?} should be near {srgb:?}, not {p3:?}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn convert() {
