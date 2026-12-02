@@ -62,12 +62,12 @@ pub use crate::domain::image::ImageSize;
 /// portraits, faces, the entity image cache. Lossy WebP, see [`save_image_native`].
 pub const STORED_IMAGE_FORMAT: ImageFormat = ImageFormat::WebP;
 /// WebP quality of media thumbnails and of resized copies (512 pixels).
-pub const THUMB_QUALITY: u16 = 70;
+pub const THUMB_QUALITY: u16 = 55;
 /// WebP quality of posters, backdrops, logos and other images of books, movies,
 /// series and channels, kept at their own size.
-pub const POSTER_QUALITY: u16 = 75;
+pub const POSTER_QUALITY: u16 = 65;
 /// WebP quality of face crops and of the entity image cache.
-pub const PORTRAIT_QUALITY: u16 = 80;
+pub const PORTRAIT_QUALITY: u16 = 70;
 
 #[serde_as]
 #[derive(Debug, Serialize, strum_macros::AsRefStr, From)]
