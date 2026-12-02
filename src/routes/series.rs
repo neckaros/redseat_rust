@@ -35,6 +35,7 @@ use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
+    image_cache::{ImageCache, VersionedImage},
     ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody, SearchQuery,
     SearchResultGroup,
 };
@@ -287,7 +288,16 @@ async fn handler_image(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(query): Query<ImageRequestOptions>,
+    cache: ImageCache,
 ) -> Result<Response> {
+    let version = cache
+        .version_of(
+            &mc,
+            &library_id,
+            VersionedImage::Serie(&serie_id, &query.kind),
+            &user,
+        )
+        .await;
     let reader_response = mc
         .serie_image(
             &library_id,
@@ -299,13 +309,7 @@ async fn handler_image(
         .await;
 
     if let Ok(reader_response) = reader_response {
-        let headers = reader_response
-            .hearders()
-            .map_err(|_| Error::GenericRedseatError)?;
-        let stream = ReaderStream::new(reader_response.stream);
-        let body = Body::from_stream(stream);
-
-        Ok((headers, body).into_response())
+        cache.respond(reader_response, version).await
     } else if query.defaulting {
         if query.kind.as_ref().unwrap_or(&ImageType::Poster) == &ImageType::Card {
             let reader_response = mc
@@ -317,13 +321,8 @@ async fn handler_image(
                     &user,
                 )
                 .await?;
-            let headers = reader_response
-                .hearders()
-                .map_err(|_| Error::GenericRedseatError)?;
-            let stream = ReaderStream::new(reader_response.stream);
-            let body = Body::from_stream(stream);
-
-            Ok((headers, body).into_response())
+            // Another image than the version names: revalidated.
+            cache.respond(reader_response, None).await
         } else if let Err(err) = reader_response {
             Err(Error::NotFound(format!(
                 "Unable to find serie image with defaulting: {} {} {:?}",

@@ -29,6 +29,25 @@ They live in the library's local folder (`dataPath`, `.redseat` of a path librar
 - **Reading a slot** (`model/image_files.rs`): its `.avif` file first, then its `.webp`. Since the move to WebP nothing writes AVIF, and every write of a slot removes its `.avif` and `.webp` (and every size, for the original), so an `.avif` that exists is the newest image of its slot. Servers before AVIF wrote `.webp` files that the AVIF servers ignored: a stale one beside an `.avif` is never read, and the conversion replaces it; a slot that only has such a `.webp` is served from it again, as those servers did.
 - **Writing a slot**: under `image_files::IMAGE_FILES_LOCK`, remove its files, write the `.webp`.
 
+### Caching of images
+
+Every image route answers through `routes/image_cache.rs` (`ImageCache`): `GET .../medias/:id/image`, `.../series/:id/image`, `.../series/:id/seasons/:season/episodes/:number/image`, `.../movies/:id/image`, `.../books/:id/image`, `.../people/:id/image`, `.../people/faces/:faceId/image` and `.../channels/:id/image`. Images need authentication and belong to their user, so every answer is `private`, never `public`.
+
+- **Versioned URL**: a request whose `v` query parameter is the image's current version gets `Cache-Control: private, max-age=31536000, immutable`. A new image has a new version, so a new URL.
+- **Anything else** (no `v`, another version, an image without version): `Cache-Control: private, no-cache` and an `ETag`, the first 16 bytes of the SHA-256 of the bytes served (decrypted for a password-encrypted library, as stored for a `crypt` one). A request whose `If-None-Match` names it gets `304 Not Modified` without body.
+
+| Image | Version |
+|-------|---------|
+| Media thumbnail (`crypt` libraries too) | `thumbv` (`0` when null) |
+| Serie, movie | `posterv`, `backgroundv` or `cardv` by `type` (`poster` when absent); other types have none |
+| Person | `posterv`, raised by a new image of any type |
+| Channel | `posterv` (`0` when null), raised by a new image of any type |
+| Book, episode, face, any external id (`imdb:...`) | none |
+
+A `defaulting` answer that serves another image than asked (a serie or movie card that falls back to its background) is revalidated, never immutable.
+
+The rule that makes it safe: **every write of a versioned slot raises its version, after writing the file**, and the route reads the version before the image. The bytes it sends are never older than the version it compares, so an immutable answer never holds an image older than its URL. Media thumbnails raise `thumbv` both when uploaded and when the server generates them (`generate_thumb`). The AVIF to WebP conversion keeps the versions: the image is the same, and a client that cached the AVIF keeps it.
+
 ### Conversion of the AVIF images
 
 `WebpImagesTask` (`tools/scheduler/webp_images.rs`) starts two minutes after each start of the server. It goes through the libraries one at a time and converts every `.avif` file of their image folders, one at a time, resting after each file as long as it took (about half of one core at most). An AVIF image is decoded and encoded again as WebP at the quality of its folder; another format stored under the `.avif` name is moved to the `.webp` name as it is. The image versions (`thumbv`...) do not change: clients that cached an AVIF keep it.

@@ -2892,6 +2892,11 @@ impl ModelController {
             &ConnectedUser::ServerAdmin,
         )
         .await?;
+        // A new thumbnail is a new version: clients cache each version as immutable.
+        self.store
+            .get_library_store(library_id)?
+            .update_media_thumb(media_id.to_owned())
+            .await?;
 
         Ok(())
     }

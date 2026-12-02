@@ -31,7 +31,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::io::{ReaderStream, StreamReader};
 
-use super::{ImageRequestOptions, RatingUpdateBody, SearchQuery, SearchResultGroup};
+use super::{
+    image_cache::{ImageCache, VersionedImage},
+    ImageRequestOptions, RatingUpdateBody, SearchQuery, SearchResultGroup,
+};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
@@ -124,18 +127,15 @@ async fn handler_image(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(query): Query<ImageRequestOptions>,
+    cache: ImageCache,
 ) -> Result<Response> {
+    let version = cache
+        .version_of(&mc, &library_id, VersionedImage::Person(&tag_id), &user)
+        .await;
     let reader_response = mc
         .person_image(&library_id, &tag_id, query.kind, query.size, &user)
         .await?;
-
-    let headers = reader_response
-        .hearders()
-        .map_err(|_| Error::GenericRedseatError)?;
-    let stream = ReaderStream::new(reader_response.stream);
-    let body = Body::from_stream(stream);
-
-    Ok((headers, body).into_response())
+    cache.respond(reader_response, version).await
 }
 
 async fn handler_post_image(
@@ -403,6 +403,7 @@ async fn handler_get_face_image(
     Path((library_id, face_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
+    cache: ImageCache,
 ) -> Result<Response> {
     let image_bytes = mc.get_face_image(&library_id, &face_id, &user).await?;
     let mut headers = axum::http::HeaderMap::new();
@@ -413,7 +414,7 @@ async fn handler_get_face_image(
             .parse()
             .map_err(|_| crate::Error::GenericRedseatError)?,
     );
-    Ok((headers, Body::from(image_bytes)).into_response())
+    Ok(cache.respond_bytes(headers, image_bytes))
 }
 
 #[derive(Deserialize)]
