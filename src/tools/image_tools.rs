@@ -58,6 +58,17 @@ pub static IMAGES_MIME_FULL_BROWSER_SUPPORT: [&str; 5] = [
 
 pub use crate::domain::image::ImageSize;
 
+/// The format of every image the server makes and stores: media thumbnails, posters,
+/// portraits, faces, the entity image cache. Lossy WebP, see [`save_image_native`].
+pub const STORED_IMAGE_FORMAT: ImageFormat = ImageFormat::WebP;
+/// WebP quality of media thumbnails and of resized copies (512 pixels).
+pub const THUMB_QUALITY: u16 = 55;
+/// WebP quality of posters, backdrops, logos and other images of books, movies,
+/// series and channels, kept at their own size.
+pub const POSTER_QUALITY: u16 = 65;
+/// WebP quality of face crops and of the entity image cache.
+pub const PORTRAIT_QUALITY: u16 = 70;
+
 #[serde_as]
 #[derive(Debug, Serialize, strum_macros::AsRefStr, From)]
 pub enum ImageError {
@@ -181,14 +192,84 @@ fn is_heic(data: &[u8]) -> bool {
     //println!("Magic: {:?}", magic);
     matches!(magic, b"ftypheic" | b"ftypheix" | b"ftypmif1" | b"ftypmsf1")
 }
-fn is_avif(data: &[u8]) -> bool {
+pub(crate) fn is_avif(data: &[u8]) -> bool {
     // Check if the data is large enough to contain the magic bytes
     if data.len() < 12 {
         return false;
     }
     // HEIC magic bytes typically start at offset 4
     let magic = &data[4..12];
-    matches!(magic, b"ftypavif")
+    matches!(magic, b"ftypavif" | b"ftypavis")
+}
+
+/// Bytes [`image_mime`] needs to recognize an image.
+pub const IMAGE_MIME_SNIFF_LEN: usize = 16;
+
+/// The media type of the image in `data`, read from its first bytes, whatever its
+/// file is named.
+pub fn image_mime(data: &[u8]) -> Option<&'static str> {
+    if data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if data.starts_with(b"GIF8") {
+        Some("image/gif")
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if is_avif(data) {
+        Some("image/avif")
+    } else if is_heic(data) {
+        Some("image/heic")
+    } else if is_jxl(data) {
+        Some("image/jxl")
+    } else {
+        None
+    }
+}
+
+/// The file extension of an image media type from [`image_mime`].
+pub fn image_mime_extension(mime: &str) -> &'static str {
+    match mime {
+        "image/jpeg" => "jpg",
+        "image/png" => "png",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/avif" => "avif",
+        "image/heic" => "heic",
+        "image/jxl" => "jxl",
+        _ => "bin",
+    }
+}
+
+/// Gives `reader` the media type of the bytes it holds instead of the one its file
+/// name suggests, and a file name with the matching extension. It reads the first
+/// bytes and puts them back in front of the stream.
+pub async fn with_sniffed_image_mime(
+    mut reader: crate::plugins::sources::FileStreamResult<AsyncReadPinBox>,
+) -> RsResult<crate::plugins::sources::FileStreamResult<AsyncReadPinBox>> {
+    let mut head = Vec::with_capacity(IMAGE_MIME_SNIFF_LEN);
+    let mut chunk = [0u8; IMAGE_MIME_SNIFF_LEN];
+    while head.len() < IMAGE_MIME_SNIFF_LEN {
+        let read = reader
+            .stream
+            .read(&mut chunk[..IMAGE_MIME_SNIFF_LEN - head.len()])
+            .await?;
+        if read == 0 {
+            break;
+        }
+        head.extend_from_slice(&chunk[..read]);
+    }
+    let mime = image_mime(&head);
+    reader.mime = Some(mime.unwrap_or("application/octet-stream").to_string());
+    if let (Some(mime), Some(name)) = (mime, reader.name.as_mut()) {
+        let stem = std::path::Path::new(name.as_str())
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| name.clone());
+        *name = format!("{}.{}", stem, image_mime_extension(mime));
+    }
+    reader.stream = Box::pin(Cursor::new(head).chain(reader.stream));
+    Ok(reader)
 }
 #[derive(Default, Debug, Clone)]
 pub struct ImageAndProfile {
@@ -256,7 +337,7 @@ pub async fn resize_image_reader(
     let config = get_config().await;
 
     let data = if config.imagesUseIm {
-        resize_image_reader_im(reader, size).await?
+        resize_image_reader_im(reader, size, format, quality).await?
     } else {
         resize_image_reader_native(reader, size, format, quality, fast).await?
     };
@@ -272,7 +353,8 @@ pub async fn resize_image_reader_to_image(
     let config = get_config().await;
 
     if config.imagesUseIm {
-        let data = resize_image_reader_im(reader, size).await?;
+        // What it encoded before stored images moved to WebP: the embeddings read these pixels.
+        let data = resize_image_reader_im(reader, size, ImageFormat::Avif, None).await?;
         Ok(tokio::task::spawn_blocking(move || image::load_from_memory(&data)).await??)
     } else {
         Ok(resized_image_native(reader, size).await?.image)
@@ -306,12 +388,19 @@ pub async fn resize_image_reader_native(
 pub async fn resize_image_reader_im(
     mut reader: AsyncReadPinBox,
     size: u32,
+    format: ImageFormat,
+    quality: Option<u16>,
 ) -> ImageResult<Vec<u8>> {
     let mut builder = ImageCommandBuilder::new();
     builder.auto_orient();
-    builder.set_quality(80);
+    builder.set_quality(quality.unwrap_or(80));
     builder.set_size(&format!("{}x{}^", size, size));
-    let data = builder.run("avif", &mut reader).await?;
+    let data = builder
+        .run(
+            &ImageCommandBuilder::image_format_to_extension(&format),
+            &mut reader,
+        )
+        .await?;
     Ok(data)
 }
 

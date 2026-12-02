@@ -1411,7 +1411,7 @@ impl ModelController {
         let (cropped, _offset_x, _offset_y) =
             FaceRecognitionService::crop_face_with_padding(&image, &bbox_for_crop, 0.3)?;
 
-        // Resize to match person image sizing and convert to AVIF format
+        // Resize to match person image sizing and encode it as a stored image (WebP)
         use crate::tools::image_tools::{save_image_native, ImageAndProfile};
         use image::{GenericImageView, ImageFormat};
         let target_size = ImageSize::Thumb.to_size(); // 258
@@ -1427,7 +1427,12 @@ impl ModelController {
                 image: resized,
                 profile: None,
             };
-            save_image_native(image_and_profile, ImageFormat::Avif, Some(70), false)
+            save_image_native(
+                image_and_profile,
+                crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                Some(crate::tools::image_tools::PORTRAIT_QUALITY),
+                false,
+            )
         })
         .await
         .map_err(|e| RsError::Error(format!("Task join error: {}", e)))??;

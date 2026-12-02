@@ -237,7 +237,11 @@ impl EncryptLibraryTask {
                 let path = entry.path();
                 if path.is_dir() {
                     pending.push(path);
-                } else if path.is_file() && !path.to_string_lossy().contains(".redseat-encryption-")
+                } else if path.is_file()
+                    && !path.to_string_lossy().contains(".redseat-encryption-")
+                    && !path
+                        .to_string_lossy()
+                        .ends_with(crate::model::image_files::CONVERTING_SUFFIX)
                 {
                     result.push(path);
                 }

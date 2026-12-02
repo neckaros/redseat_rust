@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use self::{
     backup::BackupTask, embedding::EmbeddingTask, encrypt_library::EncryptLibraryTask,
     face_recognition::FaceRecognitionTask, iptv_refresh::IptvRefreshTask, refresh::RefreshTask,
-    request_progress::RequestProgressTask, series::SerieTask,
+    request_progress::RequestProgressTask, series::SerieTask, webp_images::WebpImagesTask,
 };
 
 use super::{
@@ -34,6 +34,7 @@ pub mod iptv_refresh;
 pub mod refresh;
 pub mod request_progress;
 pub mod series;
+pub mod webp_images;
 
 #[derive(Debug, Clone)]
 pub struct RsScheduler {
@@ -321,6 +322,7 @@ pub enum RsTaskType {
     EncryptLibrary,
     IptvRefresh,
     Embedding,
+    WebpImages,
 }
 
 #[derive(Debug)]
@@ -361,6 +363,10 @@ impl RsSchedulerItem {
             }
             RsTaskType::Embedding => {
                 let deserialized: EmbeddingTask = serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::WebpImages => {
+                let deserialized: WebpImagesTask = serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
         }

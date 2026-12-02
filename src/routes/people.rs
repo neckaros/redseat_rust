@@ -408,7 +408,10 @@ async fn handler_get_face_image(
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
-        "image/avif".parse().unwrap(),
+        crate::tools::image_tools::image_mime(&image_bytes)
+            .unwrap_or("application/octet-stream")
+            .parse()
+            .map_err(|_| crate::Error::GenericRedseatError)?,
     );
     Ok((headers, Body::from(image_bytes)).into_response())
 }
