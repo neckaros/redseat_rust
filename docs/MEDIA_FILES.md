@@ -1,6 +1,6 @@
 # Media files and range requests
 
-`GET /libraries/:libraryid/medias/:id` serves a media's file (`routes/medias.rs::handler_get_file`, `model/medias.rs::library_file`). Query: `raw` (the file as stored), `unsupportedMime` (photos converted to WebP), `page` (archives and albums).
+`GET /libraries/:libraryid/medias/:id` serves a media's file (`routes/medias.rs::handler_get_file`, `model/medias.rs::library_file`). Query: `raw` (the file as stored), `unsupportedMime` (photos browsers cannot show, HEIC, RAW..., converted to JPEG with their colour profile), `page` (archives and albums).
 
 ## Ranges
 

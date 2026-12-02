@@ -1465,8 +1465,10 @@ impl ModelController {
                         None,
                     )
                     .await?;
+                // JPEG: quick to encode, and it keeps the colour profile, so a Display
+                // P3 photo keeps its colours where the viewer can show them.
                 let resized =
-                    convert_image_reader(data.stream, image::ImageFormat::WebP, Some(80), true)
+                    convert_image_reader(data.stream, image::ImageFormat::Jpeg, Some(85), true)
                         .await?;
                 let len = resized.len();
                 let resized = Cursor::new(resized);
@@ -1475,8 +1477,8 @@ impl ModelController {
                     size: Some(len as u64),
                     accept_range: false,
                     range: None,
-                    mime: Some("image/webp".to_owned()),
-                    name: Some("converted.webp".to_owned()),
+                    mime: Some("image/jpeg".to_owned()),
+                    name: Some("converted.jpg".to_owned()),
                     cleanup: None,
                 }))
             } else {

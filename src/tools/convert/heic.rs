@@ -11,7 +11,7 @@ use libheif_sys as lh;
 
 use crate::error::RsError;
 use crate::error::RsResult;
-use crate::tools::image_tools::ImageAndProfile;
+use crate::tools::image_tools::{color, ImageAndProfile};
 
 fn is_float(heif_image: *mut lh::heif_image) -> bool {
     if heif_image.is_null() {
@@ -142,9 +142,13 @@ pub fn read_heic_file_to_image(heif_data: &[u8]) -> RsResult<ImageAndProfile> {
 
     // Pass the raw pointer, careful not to double-free in helper if it took ownership (helper does not take ownership of handle)
     // A picture with no colour profile, or one that cannot be read, is still a picture.
-    let profile = heic_get_color_profile(handle.0)
-        .ok()
-        .and_then(|infos| infos.1);
+    // Without an ICC profile, an `nclx` colour box can still say Display P3: no image
+    // format here can carry that, so those pixels are made sRGB below.
+    let (nclx_p3, profile) = match heic_get_color_profile(handle.0) {
+        Ok((primaries, None)) => (primaries.as_deref() == Some(color::P3_PRIMARIES), None),
+        Ok((_, icc)) => (false, icc),
+        Err(_) => (false, None),
+    };
 
     let mut image_ptr = ptr::null_mut();
     let options = unsafe { lh::heif_decoding_options_alloc() };
@@ -200,8 +204,13 @@ pub fn read_heic_file_to_image(heif_data: &[u8]) -> RsResult<ImageAndProfile> {
     let image_buf = RgbImage::from_raw(width as u32, height as u32, buffer)
         .ok_or_else(|| RsError::Error("Failed to create image buffer".to_string()))?;
 
+    let image = DynamicImage::from(image_buf);
     Ok(ImageAndProfile {
-        image: DynamicImage::from(image_buf),
+        image: if nclx_p3 {
+            color::p3_to_srgb(image)
+        } else {
+            image
+        },
         profile,
     })
 }
