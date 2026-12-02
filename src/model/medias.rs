@@ -1169,8 +1169,14 @@ impl ModelController {
     ) -> RsResult<()> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
-        let converted =
-            resize_image_reader(reader, 512, image::ImageFormat::Avif, Some(50), false).await?;
+        let converted = resize_image_reader(
+            reader,
+            512,
+            crate::tools::image_tools::STORED_IMAGE_FORMAT,
+            Some(crate::tools::image_tools::THUMB_QUALITY),
+            false,
+        )
+        .await?;
         let reader = Cursor::new(converted);
         self.update_library_image(
             library_id,
@@ -2776,9 +2782,14 @@ impl ModelController {
                 } else {
                     reader.stream
                 };
-                let image =
-                    resize_image_reader(stream, 512, image::ImageFormat::Avif, Some(50), false)
-                        .await?;
+                let image = resize_image_reader(
+                    stream,
+                    512,
+                    crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                    Some(crate::tools::image_tools::THUMB_QUALITY),
+                    false,
+                )
+                .await?;
                 Ok(image)
             }
             FileType::Album => {
@@ -2808,8 +2819,8 @@ impl ModelController {
                 let image = resize_image_reader(
                     reader.stream,
                     512,
-                    image::ImageFormat::Avif,
-                    Some(50),
+                    crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                    Some(crate::tools::image_tools::THUMB_QUALITY),
                     false,
                 )
                 .await?;
@@ -2821,8 +2832,8 @@ impl ModelController {
                         library_id,
                         media_id,
                         VideoTime::Percent(5),
-                        image::ImageFormat::Avif,
-                        Some(50),
+                        crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                        Some(crate::tools::image_tools::THUMB_QUALITY),
                         requesting_user,
                     )
                     .await?;
@@ -2861,8 +2872,8 @@ impl ModelController {
                 let image = resize_image_reader(
                     image_reader,
                     512,
-                    image::ImageFormat::Avif,
-                    Some(50),
+                    crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                    Some(crate::tools::image_tools::THUMB_QUALITY),
                     false,
                 )
                 .await?;

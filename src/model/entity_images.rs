@@ -5,14 +5,16 @@ use tokio::io::AsyncWriteExt;
 
 use crate::{
     error::RsResult,
-    plugins::sources::{AsyncReadPinBox, FileStreamResult, Source, SourceRead},
+    plugins::sources::{
+        error::SourcesError, AsyncReadPinBox, FileStreamResult, Source, SourceRead,
+    },
     tools::{
-        image_tools::{resize_image_reader, ImageSize},
+        image_tools::{resize_image_reader, with_sniffed_image_mime, ImageSize},
         log::{log_error, log_info, LogServiceType},
     },
 };
 
-use super::{error::Error, users::ConnectedUser, ModelController};
+use super::{error::Error, image_files, users::ConnectedUser, ModelController};
 
 /// Configuration for entity image operations.
 /// Each entity type (movie, serie, book, person) constructs one of these.
@@ -113,14 +115,20 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> crate::Result<FileStreamResult<AsyncReadPinBox>> {
         let local_provider = self.library_source_for_library(library_id).await?;
-        let image_path = format!(
-            "cache/{}-{}-{}.avif",
+        let cache_id = format!(
+            "{}-{}-{}",
             config.cache_prefix,
             external_id.replace(':', "-"),
             kind,
         );
+        let read_paths = image_files::image_read_paths("cache", &cache_id, &None, &None);
+        let image_path = read_paths[1].clone();
 
-        if !local_provider.exists(&image_path).await {
+        let mut cached = false;
+        for path in &read_paths {
+            cached = cached || local_provider.exists(path).await;
+        }
+        if !cached {
             let image_request = self
                 .get_entity_image_url(
                     lookup_query,
@@ -145,11 +153,12 @@ impl ModelController {
             let resized = resize_image_reader(
                 image_reader.stream,
                 ImageSize::Large.to_size(),
-                image::ImageFormat::Avif,
-                Some(70),
+                crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                Some(crate::tools::image_tools::PORTRAIT_QUALITY),
                 false,
             )
             .await?;
+            let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
             let (_, writer) = local_provider.get_file_write_stream(&image_path).await?;
             let write_result: crate::error::RsResult<()> = async {
                 if let Some(key) = self.get_library_encryption_key(library_id).await {
@@ -172,9 +181,13 @@ impl ModelController {
             }
         }
 
-        let source = local_provider
-            .get_file(&image_path, None)
-            .await?
+        let source = match local_provider.get_file(&read_paths[0], None).await {
+            Err(crate::Error::Source(SourcesError::NotFound(_))) => {
+                local_provider.get_file(&image_path, None).await?
+            }
+            result => result?,
+        };
+        let source = source
             .into_reader(
                 Some(library_id),
                 None,
@@ -184,7 +197,7 @@ impl ModelController {
             )
             .await?;
         let key = self.get_library_encryption_key(library_id).await;
-        Ok(Self::decrypt_stream_if_needed(source, &key))
+        with_sniffed_image_mime(Self::decrypt_stream_if_needed(source, &key)).await
     }
 
     /// Serve a local entity image (non-external-ID path).

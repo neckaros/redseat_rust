@@ -440,8 +440,13 @@ impl ModelController {
     ) -> RsResult<()> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
-        let converted =
-            convert_image_reader(reader, image::ImageFormat::Avif, Some(60), false).await?;
+        let converted = convert_image_reader(
+            reader,
+            crate::tools::image_tools::STORED_IMAGE_FORMAT,
+            Some(crate::tools::image_tools::POSTER_QUALITY),
+            false,
+        )
+        .await?;
         let converted_reader = Cursor::new(converted);
 
         self.update_library_image(

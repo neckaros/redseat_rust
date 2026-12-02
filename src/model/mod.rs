@@ -18,6 +18,7 @@ pub mod entity_search;
 pub mod entity_tags;
 pub mod episodes;
 pub mod history;
+pub mod image_files;
 pub mod media_progresses;
 pub mod media_ratings;
 pub mod medias;
@@ -44,7 +45,7 @@ use crate::{
     tools::{
         clock::SECONDS_IN_HOUR,
         encryption::{derive_key, CtrDecryptReader, CtrEncryptWriter, CTR_NONCE_SIZE},
-        image_tools::{resize_image_reader, ImageSize},
+        image_tools::{self, resize_image_reader, with_sniffed_image_mime, ImageSize},
         log::log_info,
         scheduler::{
             self, embedding::EmbeddingTask, face_recognition::FaceRecognitionTask,
@@ -78,7 +79,7 @@ use self::{
 use error::{Error, Result};
 use tokio::{
     fs::{self, remove_file, File},
-    io::{copy, AsyncRead, BufReader},
+    io::{copy, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{broadcast, RwLock},
 };
 
@@ -253,6 +254,19 @@ impl ModelController {
                 RsTaskType::Embedding,
                 scheduler::RsSchedulerWhen::Every(EMBEDDING_TASK_INTERVAL),
                 EmbeddingTask::new(),
+            )
+            .await?;
+        // Converts the AVIF images stored before the move to WebP; a pass with
+        // nothing left to convert only lists the image folders.
+        scheduler
+            .add(
+                RsTaskType::WebpImages,
+                scheduler::RsSchedulerWhen::At(
+                    crate::tools::get_time()
+                        .as_secs()
+                        .saturating_add(scheduler::webp_images::WEBP_IMAGES_START_DELAY),
+                ),
+                scheduler::webp_images::WebpImagesTask::default(),
             )
             .await?;
         mc.initialize_backup_schedules().await?;
@@ -502,6 +516,37 @@ impl ModelController {
         reader
     }
 
+    /// Opens the stored file of an image slot: its `.avif` while it has one, else its
+    /// `.webp`, see [`image_files`]. `NotFound` when it has neither.
+    async fn open_library_image_file(
+        m: &PathProvider,
+        folder: &str,
+        id: &str,
+        kind: &Option<ImageType>,
+        size: &Option<ImageSize>,
+    ) -> RsResult<(String, SourceRead)> {
+        let [legacy, current] = image_files::image_read_paths(folder, id, kind, size);
+        match m.get_file(&legacy, None).await {
+            Err(RsError::Source(SourcesError::NotFound(_))) => {
+                let reader = m.get_file(&current, None).await?;
+                Ok((current, reader))
+            }
+            result => Ok((legacy, result?)),
+        }
+    }
+
+    /// The image of a slot, decrypted, with the media type of its bytes.
+    async fn library_image_stream(
+        reader: SourceRead,
+        encryption_key: &Option<[u8; 32]>,
+    ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
+        if let SourceRead::Stream(reader) = reader {
+            with_sniffed_image_mime(Self::decrypt_stream_if_needed(reader, encryption_key)).await
+        } else {
+            Err(SourcesError::NotFound(Some("library_image - not a stream".to_string())).into())
+        }
+    }
+
     pub async fn library_image(
         &self,
         library_id: &str,
@@ -516,27 +561,22 @@ impl ModelController {
 
         let encryption_key = self.get_library_encryption_key(library_id).await;
 
-        let m = self.library_source_for_library(&library_id).await?;
-        let mut source_filepath = format!(
-            "{}/{}{}{}.avif",
-            folder,
-            id,
-            ImageType::optional_to_filename_element(&kind),
-            ImageSize::optional_to_filename_element(&size)
-        );
-        let reader_response = m.get_file(&source_filepath, None).await;
+        let m = self.library_source_for_library(library_id).await?;
+        let reader_response = Self::open_library_image_file(&m, folder, id, &kind, &size).await;
 
         if let Some(int_size) = size.clone() {
             if let Err(error) = &reader_response {
                 if matches!(error, RsError::Source(SourcesError::NotFound(_))) {
-                    let mut original_filepath = format!(
-                        "{}/{}{}.avif",
-                        folder,
-                        id,
-                        ImageType::optional_to_filename_element(&kind)
-                    );
-                    let exist = m.exists(&original_filepath).await;
-                    if exist {
+                    if let Ok((original_filepath, reader)) =
+                        Self::open_library_image_file(&m, folder, id, &kind, &None).await
+                    {
+                        let source_filepath = image_files::image_path(
+                            folder,
+                            id,
+                            &kind,
+                            &size,
+                            image_files::IMAGE_EXTENSION,
+                        );
                         log_info(
                             crate::tools::log::LogServiceType::Other,
                             format!(
@@ -550,13 +590,12 @@ impl ModelController {
                             ),
                         );
 
-                        let reader = m.get_file(&original_filepath, None).await?;
-                        let mut reader = reader
+                        let reader = reader
                             .into_reader(
                                 Some(library_id),
                                 None,
                                 None,
-                                Some((self.clone(), &requesting_user)),
+                                Some((self.clone(), requesting_user)),
                                 None,
                             )
                             .await?;
@@ -571,13 +610,13 @@ impl ModelController {
                         let image = resize_image_reader(
                             stream,
                             512,
-                            image::ImageFormat::Avif,
-                            Some(50),
+                            image_tools::STORED_IMAGE_FORMAT,
+                            Some(image_tools::THUMB_QUALITY),
                             false,
                         )
                         .await?;
                         self.update_library_image_files(
-                            &library_id,
+                            library_id,
                             folder,
                             id,
                             &kind,
@@ -597,33 +636,17 @@ impl ModelController {
                             ),
                         );
                         let reader = m.get_file(&source_filepath, None).await?;
-
-                        if let SourceRead::Stream(reader) = reader {
-                            return Ok(Self::decrypt_stream_if_needed(reader, &encryption_key));
-                        } else {
-                            return Err(SourcesError::NotFound(Some(format!(
-                                "library_image - File Not Found - {}",
-                                source_filepath
-                            )))
-                            .into());
-                        }
+                        return Self::library_image_stream(reader, &encryption_key).await;
                     }
                 }
             }
         }
-        let reader = reader_response?;
+        let (source_filepath, reader) = reader_response?;
         if reader.size().unwrap_or(200) == 0 {
             m.remove(&source_filepath).await?;
             return Err(RsError::CorruptedImage);
         }
-        if let SourceRead::Stream(reader) = reader {
-            return Ok(Self::decrypt_stream_if_needed(reader, &encryption_key));
-        } else {
-            return Err(crate::Error::ImageNotFound(
-                format!("id:{} kind:{:?}", id, kind),
-                "library_image".to_string(),
-            ));
-        }
+        Self::library_image_stream(reader, &encryption_key).await
     }
     pub async fn has_library_image(
         &self,
@@ -635,15 +658,13 @@ impl ModelController {
     ) -> Result<bool> {
         requesting_user.check_library_role(library_id, LibraryRole::Read)?;
 
-        let m = self.library_source_for_library(&library_id).await?;
-        let source_filepath = format!(
-            "{}/{}{}.avif",
-            folder,
-            id,
-            ImageType::optional_to_filename_element(&kind)
-        );
-        let exist = m.exists(&source_filepath).await;
-        Ok(exist)
+        let m = self.library_source_for_library(library_id).await?;
+        for path in image_files::image_read_paths(folder, id, &kind, &None) {
+            if m.exists(&path).await {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
     pub async fn update_library_image<T: AsyncRead>(
         &self,
@@ -672,31 +693,31 @@ impl ModelController {
         size: &Option<ImageSize>,
         reader: T,
     ) -> Result<()> {
-        self.remove_library_image_files(library_id, folder, id, kind, size)
-            .await?;
+        // Read before taking the lock: the reader may be a download.
+        let mut data = Vec::new();
+        tokio::pin!(reader);
+        reader.read_to_end(&mut data).await?;
 
         let m = self
-            .library_source_for_library_unchecked(&library_id)
+            .library_source_for_library_unchecked(library_id)
             .await?;
+        let key = self.get_library_encryption_key(library_id).await;
 
-        let source_filepath = format!(
-            "{}/{}{}{}.avif",
-            folder,
-            id,
-            ImageType::optional_to_filename_element(&kind),
-            ImageSize::optional_to_filename_element(&size)
-        );
+        let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
+        Self::remove_image_slot_files(&m, folder, id, kind, size).await;
 
+        let source_filepath =
+            image_files::image_path(folder, id, kind, size, image_files::IMAGE_EXTENSION);
         let (_, writer) = m.get_file_write_stream(&source_filepath).await?;
-        tokio::pin!(reader);
-        if let Some(key) = self.get_library_encryption_key(library_id).await {
+        if let Some(key) = key {
             let mut enc_writer =
                 CtrEncryptWriter::new(writer, &key).map_err(|e| Error::Other(e.to_string()))?;
-            copy(&mut reader, &mut enc_writer).await?;
-            tokio::io::AsyncWriteExt::shutdown(&mut enc_writer).await?;
+            enc_writer.write_all(&data).await?;
+            enc_writer.shutdown().await?;
         } else {
-            tokio::pin!(writer);
-            copy(&mut reader, &mut writer).await?;
+            let mut writer = writer;
+            writer.write_all(&data).await?;
+            writer.shutdown().await?;
         }
 
         Ok(())
@@ -729,36 +750,29 @@ impl ModelController {
         size: &Option<ImageSize>,
     ) -> Result<()> {
         let m = self
-            .library_source_for_library_unchecked(&library_id)
+            .library_source_for_library_unchecked(library_id)
             .await?;
+        let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
+        Self::remove_image_slot_files(&m, folder, id, kind, size).await;
+        Ok(())
+    }
 
-        let source_filepath = format!(
-            "{}/{}{}{}.avif",
-            folder,
-            id,
-            ImageType::optional_to_filename_element(&kind),
-            ImageSize::optional_to_filename_element(&size)
-        );
-        let r = m.remove(&source_filepath).await;
-        if r.is_ok() {
-            log_info(
-                crate::tools::log::LogServiceType::Other,
-                format!("Deleted image {}", source_filepath),
-            );
-        }
-
+    /// Removes the files of an image slot, `.avif` and `.webp`, and of all its sizes
+    /// when `size` is `None`. Called with [`image_files::IMAGE_FILES_LOCK`] held.
+    async fn remove_image_slot_files(
+        m: &PathProvider,
+        folder: &str,
+        id: &str,
+        kind: &Option<ImageType>,
+        size: &Option<ImageSize>,
+    ) {
+        let mut sizes = vec![size.clone()];
         if size.is_none() {
-            //remove all sizes
-            for size in ImageSize::iter() {
-                let source_filepath = format!(
-                    "{}/{}{}{}.avif",
-                    folder,
-                    id,
-                    ImageType::optional_to_filename_element(&kind),
-                    size.to_filename_element()
-                );
-                let r = m.remove(&source_filepath).await;
-                if r.is_ok() {
+            sizes.extend(ImageSize::iter().map(Some));
+        }
+        for size in sizes {
+            for source_filepath in image_files::image_read_paths(folder, id, kind, &size) {
+                if m.remove(&source_filepath).await.is_ok() {
                     log_info(
                         crate::tools::log::LogServiceType::Other,
                         format!("Deleted image {}", source_filepath),
@@ -766,7 +780,6 @@ impl ModelController {
                 }
             }
         }
-        Ok(())
     }
 }
 

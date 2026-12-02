@@ -18,3 +18,23 @@ Ranges let a player stream and seek encrypted data. CBC decrypts any block on it
 ## Password-encrypted libraries (CTR)
 
 Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates.
+
+## Stored images
+
+The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.
+
+They live in the library's local folder (`dataPath`, `.redseat` of a path library, or `libraries/<id>` in the server folder), one file per slot: `{folder}/{id}{.kind}{.size}.webp`, with `folder` one of `.thumbs`, `.portraits`, `.faces`, `.movies`, `.series` (episode stills in `.series/<serieId>/`), `.books`, `.channels`, and `cache/{prefix}-{externalId}-{kind}.webp` for the cache. Downloaded episode stills and uploaded portraits are stored as they come (often JPEG) under the same name. In a password-encrypted library each file is CTR-encrypted like media files.
+
+- **Serving**: the `Content-Type` is read from the image's first bytes (`image_tools::with_sniffed_image_mime`), never from the file name, and the `Content-Disposition` name gets the matching extension. Clients get WebP, AVIF (a slot not converted yet) or JPEG/PNG (stored as they came).
+- **Reading a slot** (`model/image_files.rs`): its `.avif` file first, then its `.webp`. Since the move to WebP nothing writes AVIF, and every write of a slot removes its `.avif` and `.webp` (and every size, for the original), so an `.avif` that exists is the newest image of its slot. Servers before AVIF wrote `.webp` files that the AVIF servers ignored: a stale one beside an `.avif` is never read, and the conversion replaces it; a slot that only has such a `.webp` is served from it again, as those servers did.
+- **Writing a slot**: under `image_files::IMAGE_FILES_LOCK`, remove its files, write the `.webp`.
+
+### Conversion of the AVIF images
+
+`WebpImagesTask` (`tools/scheduler/webp_images.rs`) starts two minutes after each start of the server. It goes through the libraries one at a time and converts every `.avif` file of their image folders, one at a time, resting after each file as long as it took (about half of one core at most). An AVIF image is decoded and encoded again as WebP at the quality of its folder; another format stored under the `.avif` name is moved to the `.webp` name as it is. The image versions (`thumbv`...) do not change: clients that cached an AVIF keep it.
+
+Each file: read and decrypt the `.avif`, encode, write `<slot>.webp.converting`, sync it, read it back and decode it, then, under the lock and only if the `.avif` is unchanged since it was read (otherwise a newer image took the slot), rename the staged file over the `.webp` and remove the `.avif`. A file that fails (unreadable, not an image, empty) stays as it is and is still served; it is tried again at the next start.
+
+- **Resuming**: the `.avif` files left are what remains to do. A start removes the `.converting` files a stopped pass left. Stopped between the rename and the removal, a slot has both files; the next pass converts its `.avif` again. A pass with nothing to convert only lists the image folders.
+- **Encryption**: libraries the clients encrypt (`crypt`) are skipped: the server has no key. Password-encrypted libraries are converted with the server's key, each file holding the library's encryption gate like any image write; a library whose encryption change is running is left and the task runs again an hour later.
+- **Progress**: the log (`Scheduler`): the number of AVIF images found in a library, a line a minute, then the totals (converted, moved, replaced meanwhile, failed, bytes before and after). A library is done when a pass logs nothing for it, or when no `.avif` file is left in its image folders.
