@@ -47,8 +47,14 @@ pub const IMAGE_FOLDERS: &[&str] = &[
     ".channels",
     "cache",
 ];
-/// Suffix of the file a conversion writes before it takes the slot's place.
-const CONVERTING_SUFFIX: &str = ".converting";
+/// Suffix of the file a conversion writes before it takes the slot's place. The
+/// library encryption job leaves these files out: they are never read, and a pass
+/// removes the ones an interrupted pass left.
+pub(crate) const CONVERTING_SUFFIX: &str = ".converting";
+
+/// Largest image a slot takes: an upload or a download past it is refused rather than
+/// held in memory.
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Held while a slot's files are replaced or removed, by the server's writes and by
 /// the conversion, so that the conversion never puts an old image over a new one.
@@ -166,7 +172,8 @@ async fn files_below(root: PathBuf) -> RsResult<Vec<PathBuf>> {
 }
 
 /// Removes what a conversion stopped in the middle of a file left behind. Nothing
-/// else reads or writes these files.
+/// else reads or writes these files. Called with the library's access held, as a
+/// conversion is: an encryption change never runs while they are removed.
 async fn remove_unfinished_conversions(root: &Path) -> RsResult<()> {
     for folder in IMAGE_FOLDERS {
         for path in files_below(root.join(folder)).await? {
@@ -198,7 +205,15 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = RsResult<Option<(G, Option<[u8; 32]>)>>>,
 {
-    remove_unfinished_conversions(root).await?;
+    {
+        let Some(_access) = access().await? else {
+            return Ok(ImageConversionTotals {
+                stopped: true,
+                ..Default::default()
+            });
+        };
+        remove_unfinished_conversions(root).await?;
+    }
     let files = legacy_image_files(root).await?;
     let mut totals = ImageConversionTotals {
         found: files.len() as u64,
@@ -525,8 +540,8 @@ mod tests {
             .await
             .unwrap();
 
-        // Stopped after two files.
-        let mut allowed = 2;
+        // Stopped after two files (one access for the cleanup, one per file).
+        let mut allowed = 3;
         let totals = convert_library_images(
             root,
             || {
@@ -554,6 +569,30 @@ mod tests {
                 .unwrap();
             image::load_from_memory_with_format(&webp, ImageFormat::WebP).unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn leftovers_stay_while_the_library_is_not_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(&root.join(".thumbs/a.avif"), &avif(16, 16), None).await;
+        let staged = root.join(format!(".thumbs/a.webp{CONVERTING_SUFFIX}"));
+        fs::write(&staged, b"half").await.unwrap();
+
+        // An encryption change holds the library: nothing is touched, not even the
+        // leftovers of an interrupted pass.
+        let totals = convert_library_images(
+            root,
+            || async { Ok(None::<((), Option<[u8; 32]>)>) },
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert!(totals.stopped);
+        assert_eq!(totals.found, 0);
+        assert!(staged.exists());
+        assert!(root.join(".thumbs/a.avif").exists());
     }
 
     #[tokio::test]

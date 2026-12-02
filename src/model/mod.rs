@@ -693,10 +693,20 @@ impl ModelController {
         size: &Option<ImageSize>,
         reader: T,
     ) -> Result<()> {
-        // Read before taking the lock: the reader may be a download.
+        // Read before taking the lock: the reader may be a download. Bounded, since
+        // nothing else limits an upload's or a download's size.
         let mut data = Vec::new();
         tokio::pin!(reader);
-        reader.read_to_end(&mut data).await?;
+        reader
+            .take(image_files::MAX_IMAGE_BYTES + 1)
+            .read_to_end(&mut data)
+            .await?;
+        if data.len() as u64 > image_files::MAX_IMAGE_BYTES {
+            return Err(Error::Other(format!(
+                "An image larger than {} MiB is refused",
+                image_files::MAX_IMAGE_BYTES / (1024 * 1024)
+            )));
+        }
 
         let m = self
             .library_source_for_library_unchecked(library_id)
