@@ -14,7 +14,7 @@ use axum::{
     body::Body,
     extract::{FromRequestParts, Query},
     http::{
-        header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH},
+        header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH, VARY},
         request::Parts,
         HeaderMap, HeaderValue, StatusCode,
     },
@@ -27,13 +27,21 @@ use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::{
-    model::{users::ConnectedUser, ModelController},
+    model::{image_files, users::ConnectedUser, ModelController},
     plugins::sources::{AsyncReadPinBox, FileStreamResult},
     Error, Result,
 };
 
 pub const IMMUTABLE: &str = "private, max-age=31536000, immutable";
 pub const REVALIDATE: &str = "private, no-cache";
+/// The request headers that carry who asks (`mw_auth`): a browser never reuses one
+/// user's cached image for another signed in with other headers.
+const VARY_CREDENTIALS: &str = "authorization, sharetoken";
+
+/// Adds [`VARY_CREDENTIALS`] beside any `Vary` already there.
+fn vary_by_credentials(headers: &mut HeaderMap) {
+    headers.append(VARY, HeaderValue::from_static(VARY_CREDENTIALS));
+}
 
 /// An image that has a version, and so can be cached as immutable under it.
 pub enum VersionedImage<'a> {
@@ -147,17 +155,42 @@ impl ImageCache {
     /// (`None`: no version, or not looked up).
     pub async fn respond(
         &self,
+        image: FileStreamResult<AsyncReadPinBox>,
+        current_version: Option<String>,
+    ) -> Result<Response> {
+        self.respond_within(image, current_version, image_files::MAX_IMAGE_BYTES)
+            .await
+    }
+
+    /// [`Self::respond`], reading at most `limit` bytes in memory to hash them: a
+    /// larger image is sent as it streams, revalidated with no `ETag`. The declared
+    /// size is not trusted (a client-encrypted library's thumbnail size is the
+    /// uploader's).
+    async fn respond_within(
+        &self,
         mut image: FileStreamResult<AsyncReadPinBox>,
         current_version: Option<String>,
+        limit: u64,
     ) -> Result<Response> {
         let mut headers = image.hearders().map_err(|_| Error::GenericRedseatError)?;
         if self.is_current(current_version.as_deref()) {
             headers.insert(CACHE_CONTROL, HeaderValue::from_static(IMMUTABLE));
+            vary_by_credentials(&mut headers);
             let body = Body::from_stream(ReaderStream::new(image.stream));
             return Ok((headers, body).into_response());
         }
-        let mut bytes = Vec::with_capacity(image.size.unwrap_or(0) as usize);
-        image.stream.read_to_end(&mut bytes).await?;
+        let hint = image.size.unwrap_or(0).min(limit).min(1024 * 1024) as usize;
+        let mut bytes = Vec::with_capacity(hint);
+        (&mut image.stream)
+            .take(limit + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() as u64 > limit {
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
+            vary_by_credentials(&mut headers);
+            let rest = std::io::Cursor::new(bytes).chain(image.stream);
+            return Ok((headers, Body::from_stream(ReaderStream::new(rest))).into_response());
+        }
         Ok(self.respond_bytes(headers, bytes))
     }
 
@@ -165,6 +198,7 @@ impl ImageCache {
     pub fn respond_bytes(&self, mut headers: HeaderMap, bytes: Vec<u8>) -> Response {
         let etag = image_etag(&bytes);
         headers.insert(CACHE_CONTROL, HeaderValue::from_static(REVALIDATE));
+        vary_by_credentials(&mut headers);
         if let Ok(value) = HeaderValue::from_str(&etag) {
             headers.insert(ETAG, value);
         }
@@ -175,6 +209,7 @@ impl ImageCache {
                     not_modified.insert(name, value);
                 }
             }
+            vary_by_credentials(&mut not_modified);
             return (StatusCode::NOT_MODIFIED, not_modified).into_response();
         }
         headers.insert(CONTENT_LENGTH, HeaderValue::from(bytes.len()));
@@ -258,6 +293,51 @@ mod tests {
             Some("image/webp")
         );
         assert_eq!(body(response).await, b"poster");
+    }
+
+    #[tokio::test]
+    async fn responses_vary_with_the_credentials() {
+        for response in [
+            cache(Some("3"), None)
+                .respond(image(b"poster"), Some("3".to_string()))
+                .await
+                .unwrap(),
+            cache(None, None)
+                .respond(image(b"poster"), None)
+                .await
+                .unwrap(),
+        ] {
+            let vary: Vec<String> = response
+                .headers()
+                .get_all(VARY)
+                .iter()
+                .map(|value| value.to_str().unwrap().to_string())
+                .collect();
+            assert!(vary.iter().any(|v| v == VARY_CREDENTIALS), "{vary:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lying_size_or_a_large_image_is_streamed_without_an_etag() {
+        // A declared size far beyond the bytes is not allocated.
+        let mut lying = image(b"thumb");
+        lying.size = Some(u64::MAX);
+        let response = cache(None, None).respond(lying, None).await.unwrap();
+        assert!(header(&response, ETAG).is_some());
+        assert_eq!(body(response).await, b"thumb");
+
+        // Past the limit: sent whole as it streams, revalidated, no ETag to compute.
+        let response = cache(None, None)
+            .respond_within(image(b"a large poster"), None, 4)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            header(&response, CACHE_CONTROL).as_deref(),
+            Some(REVALIDATE)
+        );
+        assert!(header(&response, ETAG).is_none());
+        assert_eq!(body(response).await, b"a large poster");
     }
 
     #[tokio::test]
