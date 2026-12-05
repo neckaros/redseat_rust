@@ -641,10 +641,9 @@ async fn handler_multi_delete(
                 format!("Media id {} not delete (not found)", media_id),
             );
         } else if let Err(error) = removed_media {
-            log_error(
-                crate::tools::log::LogServiceType::Other,
-                format!("Media id {} not delete (error: {:?})", id, error),
-            );
+            // Refused (rights, storage): told, not taken for a deletion. Those removed
+            // before were told by `remove_media`.
+            return Err(error);
         } else if let Ok(media) = removed_media {
             removed.push(media);
         }
@@ -676,18 +675,27 @@ async fn handler_multi_patch(
     requesting_user: ConnectedUser,
     Json(updates): Json<MediasUpdateRequest>,
 ) -> Result<Json<Value>> {
+    // A missing media is skipped, as by the delete of several medias: the answer lists
+    // those updated.
     let mut updated = vec![];
     for id in updates.ids {
-        updated.push(
-            mc.update_media(
+        let result = mc
+            .update_media(
                 &library_id,
                 id,
                 updates.update.clone(),
                 true,
                 &requesting_user,
             )
-            .await?,
-        );
+            .await;
+        match result {
+            Ok(media) => updated.push(media),
+            Err(RsError::Model(model::error::Error::MediaNotFound(media_id))) => log_info(
+                crate::tools::log::LogServiceType::Other,
+                format!("Media id {} not updated (not found)", media_id),
+            ),
+            Err(error) => return Err(error),
+        }
     }
     mc.send_media(MediasMessage {
         library: library_id.to_string(),
