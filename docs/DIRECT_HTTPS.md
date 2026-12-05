@@ -12,8 +12,11 @@ reference is `docs/direct-https.md` in the SvelteKit repo.
 - `<label>` is a random per-server label assigned by the cloud (not the server id).
 - `<ip-encoded>` is `a-b-c-d` for IPv4 and the RFC 5952 IPv6 form with `-` for `:`. The server never
   parses it: one wildcard certificate `*.<label>.servers.redseat.cloud` covers every address.
-- The cloud runs ACME (Let's Encrypt, DNS-01). The server generates its ECDSA P-256 key locally and
-  only sends a CSR. The private key never leaves the server.
+- The cloud runs ACME (Let's Encrypt, DNS-01). The server generates its ECDSA P-384 key locally and
+  only sends a CSR. The private key never leaves the server. Certificates issued for the P-256 keys
+  of older versions are replaced at their next renewal.
+- TLS uses the rustls aws-lc-rs provider and prefers the post-quantum hybrid key exchange
+  X25519MLKEM768 (classic X25519 and P-256 stay available for older clients).
 
 Code: `src/direct/` (`mod.rs` background loop, `cloud.rs` API client, `addresses.rs` discovery and
 UPnP, `tls.rs` SNI resolver and CSR).

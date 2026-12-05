@@ -1,17 +1,21 @@
+use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Validation};
+use jsonwebtoken::{
+    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Validation,
+};
+use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
 use rsa::pkcs8::der::zeroize::Zeroizing;
-use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
+use tokio::sync::OnceCell;
 
 use crate::error::Error;
 use crate::error::Result;
 use crate::model::users::UserRole;
-use crate::server::{get_server_file_string, has_server_file, write_server_file};
+use crate::server::{get_server_file_path, get_server_file_string, write_server_file};
+use crate::tools::log::{log_error, LogServiceType};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
@@ -46,93 +50,139 @@ impl ClaimsLocal {
     }
 }
 
+/// Cloud keys trusted for user tokens, each pinned to its algorithm: the algorithm a token
+/// declares only selects a key, it never changes how that key is used.
+/// - `pubkey.pem`: the RSA key the cloud signs with today (RS256).
+/// - `cloud_es384.pem`: its ECDSA P-384 replacement (ES384). The RSA key goes once the cloud
+///   signs every token with it.
+static CLOUD_KEYS: LazyLock<Vec<(Algorithm, DecodingKey)>> = LazyLock::new(|| {
+    vec![
+        (
+            Algorithm::RS256,
+            DecodingKey::from_rsa_pem(include_bytes!("pubkey.pem"))
+                .expect("Invalid embedded cloud RSA key"),
+        ),
+        (
+            Algorithm::ES384,
+            DecodingKey::from_ec_pem(include_bytes!("cloud_es384.pem"))
+                .expect("Invalid embedded cloud P-384 key"),
+        ),
+    ]
+});
+
+/// Verifies a user token issued by the cloud for `server`.
 pub fn verify(token: &str, server: &str) -> Result<Claims> {
-    let public_key = DecodingKey::from_rsa_pem(include_bytes!("pubkey.pem"))
-        .expect("Unable to find publickey.pem");
-    let mut validation = Validation::new(Algorithm::RS256);
+    verify_with_keys(token, server, &CLOUD_KEYS)
+}
+
+fn verify_with_keys(
+    token: &str,
+    server: &str,
+    keys: &[(Algorithm, DecodingKey)],
+) -> Result<Claims> {
+    let header = decode_header(token).map_err(|_| Error::AuthFailTokenWrongFormat)?;
+    let (algorithm, key) = keys
+        .iter()
+        .find(|(algorithm, _)| *algorithm == header.alg)
+        .ok_or(Error::AuthFailInvalidToken)?;
+    let mut validation = Validation::new(*algorithm);
     validation.set_audience(&[server]);
-    let token_data = match decode::<Claims>(&token, &public_key, &validation) {
-        Ok(token) => token,
-        Err(e) => match e.kind() {
-            ErrorKind::InvalidToken => return Err(Error::AuthFailTokenWrongFormat),
-            ErrorKind::InvalidSignature => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::MissingRequiredClaim(_) => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::ExpiredSignature => return Err(Error::AuthFailExpiredToken),
-            ErrorKind::InvalidIssuer => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::InvalidAudience => return Err(Error::AuthFailNotForThisServer),
-            ErrorKind::InvalidSubject => return Err(Error::AuthFailInvalidToken),
-            _ => return Err(Error::AuthFailInvalidToken),
-        },
+    decode::<Claims>(token, key, &validation)
+        .map(|data| data.claims)
+        .map_err(token_error)
+}
+
+fn token_error(error: jsonwebtoken::errors::Error) -> Error {
+    match error.kind() {
+        ErrorKind::InvalidToken => Error::AuthFailTokenWrongFormat,
+        ErrorKind::ExpiredSignature => Error::AuthFailExpiredToken,
+        ErrorKind::InvalidAudience => Error::AuthFailNotForThisServer,
+        _ => Error::AuthFailInvalidToken,
+    }
+}
+
+/// Private key of the tokens this server signs for itself (share links, internal requests),
+/// ECDSA P-384 in PKCS#8 PEM. Generated on first start.
+const LOCAL_KEY_FILE: &str = "jwt-es384.pem";
+/// The RSA-2048 key pair of older versions, deleted once the P-384 key exists. Tokens it
+/// signed live 6 hours at most, so they are simply no longer accepted.
+const LEGACY_LOCAL_KEY_FILES: [&str; 2] = ["private.pem", "pubkey.pem"];
+const LOCAL_ALGORITHM: Algorithm = Algorithm::ES384;
+
+struct LocalKeys {
+    encoding: EncodingKey,
+    decoding: DecodingKey,
+}
+
+static LOCAL_KEYS: OnceCell<LocalKeys> = OnceCell::const_new();
+
+async fn local_keys() -> Result<&'static LocalKeys> {
+    LOCAL_KEYS.get_or_try_init(load_or_create_local_keys).await
+}
+
+/// Loads the local signing key, creating it on first start. Called at startup so a
+/// problem shows in the log right away.
+pub async fn init_local_keys() -> Result<()> {
+    local_keys().await.map(|_| ())
+}
+
+async fn load_or_create_local_keys() -> Result<LocalKeys> {
+    let pem = match get_server_file_string(LOCAL_KEY_FILE).await? {
+        Some(pem) => Zeroizing::new(pem),
+        None => {
+            let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384)
+                .map_err(|e| Error::Error(format!("Unable to create the signing key: {e}")))?;
+            let pem = Zeroizing::new(key_pair.serialize_pem());
+            write_server_file(LOCAL_KEY_FILE, pem.as_bytes()).await?;
+            remove_legacy_local_keys().await;
+            pem
+        }
     };
-    Ok(token_data.claims)
+    local_keys_from_pem(&pem)
+}
+
+fn local_keys_from_pem(pem: &str) -> Result<LocalKeys> {
+    let key_pair = KeyPair::from_pem(pem)
+        .map_err(|e| Error::Error(format!("Invalid signing key {LOCAL_KEY_FILE}: {e}")))?;
+    Ok(LocalKeys {
+        encoding: EncodingKey::from_ec_pem(pem.as_bytes()).or(Err(Error::InvalidPublicKey))?,
+        decoding: DecodingKey::from_ec_pem(key_pair.public_key_pem().as_bytes())
+            .or(Err(Error::InvalidPublicKey))?,
+    })
+}
+
+async fn remove_legacy_local_keys() {
+    for name in LEGACY_LOCAL_KEY_FILES {
+        let Ok(path) = get_server_file_path(name).await else {
+            continue;
+        };
+        if let Err(error) = tokio::fs::remove_file(&path).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                log_error(
+                    LogServiceType::Other,
+                    format!("Unable to delete the old signing key {name}: {error}"),
+                );
+            }
+        }
+    }
 }
 
 pub async fn verify_local(token: &str) -> Result<ClaimsLocal> {
-    let (public, _) = get_or_init_keys().await?;
-    let public_key = DecodingKey::from_rsa_pem(public.as_bytes()).or(Err(Error::AuthFail))?;
-    verify_with_key(token, public_key)
+    verify_local_with_key(token, &local_keys().await?.decoding)
 }
-fn verify_with_key(token: &str, public_key: DecodingKey) -> Result<ClaimsLocal> {
-    let validation = Validation::new(Algorithm::RS256);
-    let token_data = match decode::<ClaimsLocal>(&token, &public_key, &validation) {
-        Ok(token) => token,
-        Err(e) => match e.kind() {
-            ErrorKind::InvalidToken => return Err(Error::AuthFailTokenWrongFormat),
-            ErrorKind::InvalidSignature => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::MissingRequiredClaim(_) => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::ExpiredSignature => return Err(Error::AuthFailExpiredToken),
-            ErrorKind::InvalidIssuer => return Err(Error::AuthFailInvalidToken),
-            ErrorKind::InvalidAudience => return Err(Error::AuthFailNotForThisServer),
-            ErrorKind::InvalidSubject => return Err(Error::AuthFailInvalidToken),
-            _ => return Err(Error::AuthFailInvalidToken),
-        },
-    };
-    Ok(token_data.claims)
+
+fn verify_local_with_key(token: &str, key: &DecodingKey) -> Result<ClaimsLocal> {
+    decode::<ClaimsLocal>(token, key, &Validation::new(LOCAL_ALGORITHM))
+        .map(|data| data.claims)
+        .map_err(token_error)
 }
 
 pub async fn sign_local(claims: ClaimsLocal) -> Result<String> {
-    let (_, prv) = get_or_init_keys().await?;
-
-    let encoding_key: EncodingKey =
-        EncodingKey::from_rsa_pem(prv.as_bytes()).or(Err(Error::AuthFail))?;
-
-    let header = jsonwebtoken::Header::new(Algorithm::RS256);
-
-    let key = encode(&header, &claims, &encoding_key).or(Err(Error::AuthFail))?;
-
-    Ok(key)
+    sign_local_with_key(&claims, &local_keys().await?.encoding)
 }
 
-pub async fn get_or_init_keys() -> Result<(String, Zeroizing<String>)> {
-    if has_server_file("pubkey.pem").await && has_server_file("private.pem").await {
-        let pubkeystring = get_server_file_string("pubkey.pem")
-            .await?
-            .ok_or(Error::InvalidPublicKey)?;
-        let prvkeystring = Zeroizing::new(
-            get_server_file_string("private.pem")
-                .await?
-                .ok_or(Error::InvalidPublicKey)?,
-        );
-        return Ok((pubkeystring, prvkeystring));
-    }
-
-    let (pubkeystring, prvkeystring) = {
-        let mut rng = rand::thread_rng();
-        let bits = 2048;
-        let priv_key = RsaPrivateKey::new(&mut rng, bits).expect("failed to generate a key");
-        let pub_key = RsaPublicKey::from(&priv_key);
-
-        let pubkeystring = pub_key
-            .to_public_key_pem(rsa::pkcs8::LineEnding::CRLF)
-            .unwrap();
-
-        let prvkeystring = priv_key.to_pkcs8_pem(rsa::pkcs8::LineEnding::CRLF).unwrap();
-        (pubkeystring, prvkeystring)
-    };
-    write_server_file("pubkey.pem", pubkeystring.as_bytes()).await?;
-    write_server_file("private.pem", prvkeystring.as_bytes()).await?;
-
-    Ok((pubkeystring, prvkeystring))
+fn sign_local_with_key(claims: &ClaimsLocal, key: &EncodingKey) -> Result<String> {
+    encode(&jsonwebtoken::Header::new(LOCAL_ALGORITHM), claims, key).or(Err(Error::AuthFail))
 }
 
 #[cfg(test)]
@@ -160,5 +210,88 @@ mod tests {
         .unwrap_err();
 
         //assert_eq!(error, Error::AuthFailNotForThisServer);
+    }
+
+    fn p384_keys() -> (EncodingKey, DecodingKey) {
+        let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384).unwrap();
+        (
+            EncodingKey::from_ec_pem(key_pair.serialize_pem().as_bytes()).unwrap(),
+            DecodingKey::from_ec_pem(key_pair.public_key_pem().as_bytes()).unwrap(),
+        )
+    }
+
+    fn cloud_claims(aud: &str) -> Claims {
+        Claims {
+            sub: "TESTUSER".to_string(),
+            name: "tester".to_string(),
+            aud: aud.to_string(),
+            exp: ClaimsLocal::generate_seconds(60),
+        }
+    }
+
+    #[test]
+    fn embedded_cloud_keys_load() {
+        assert_eq!(CLOUD_KEYS.len(), 2);
+    }
+
+    /// Signed by the cloud (Node `jsonwebtoken`) with the real P-384 key, audience
+    /// `FORTESTONLY`, never expires.
+    #[test]
+    fn es384_cloud_token_from_the_cloud_key() {
+        let claims = verify("eyJhbGciOiJFUzM4NCIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJURVNUVVNFUiIsIm5hbWUiOiJuZWNrYXJvcyIsImF1ZCI6IkZPUlRFU1RPTkxZIiwiZXhwIjo5NzA2NTYwNjMyfQ.1ClgQUWDX2bhxkbkqDgNlvEulXJQmUWCvymOLpaP6m4_rpRDHXL96EjIJre4A_hJneQqn6Wky1tnSlvMWhQbf9N8p6NIVKcaSxO8Nh93zmcUEtUrh-m2zFlLQiwi5-lP", "FORTESTONLY").unwrap();
+        assert_eq!(claims.sub, "TESTUSER");
+        assert_eq!(claims.name, "neckaros");
+    }
+
+    #[test]
+    fn es384_cloud_token() {
+        let (encoding, decoding) = p384_keys();
+        let keys = vec![(Algorithm::ES384, decoding)];
+        let header = jsonwebtoken::Header::new(Algorithm::ES384);
+        let token = encode(&header, &cloud_claims("SERVER"), &encoding).unwrap();
+        assert_eq!(
+            verify_with_keys(&token, "SERVER", &keys).unwrap().sub,
+            "TESTUSER"
+        );
+        assert!(matches!(
+            verify_with_keys(&token, "OTHER", &keys),
+            Err(Error::AuthFailNotForThisServer)
+        ));
+    }
+
+    #[test]
+    fn token_algorithm_must_match_a_trusted_key() {
+        let (_, decoding) = p384_keys();
+        let keys = vec![(Algorithm::ES384, decoding)];
+        // HS256 with the public key as the secret (algorithm confusion) is refused.
+        let public = include_bytes!("cloud_es384.pem");
+        let token = encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &cloud_claims("SERVER"),
+            &EncodingKey::from_secret(public),
+        )
+        .unwrap();
+        assert!(verify_with_keys(&token, "SERVER", &keys).is_err());
+        assert!(verify(&token, "SERVER").is_err());
+    }
+
+    #[test]
+    fn local_token_round_trip() {
+        let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let keys = local_keys_from_pem(&key_pair.serialize_pem()).unwrap();
+        let claims = ClaimsLocal {
+            cr: "test".to_string(),
+            kind: ClaimsLocalType::Admin,
+            exp: ClaimsLocal::generate_seconds(60),
+        };
+        let token = sign_local_with_key(&claims, &keys.encoding).unwrap();
+        assert_eq!(decode_header(&token).unwrap().alg, Algorithm::ES384);
+        assert_eq!(
+            verify_local_with_key(&token, &keys.decoding).unwrap(),
+            claims
+        );
+
+        let (_, other) = p384_keys();
+        assert!(verify_local_with_key(&token, &other).is_err());
     }
 }
