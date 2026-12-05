@@ -2,7 +2,9 @@ use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
-use jsonwebtoken::{decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Validation};
+use jsonwebtoken::{
+    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Validation,
+};
 use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
 use rsa::pkcs8::der::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
@@ -247,7 +249,10 @@ mod tests {
         let keys = vec![(Algorithm::ES384, decoding)];
         let header = jsonwebtoken::Header::new(Algorithm::ES384);
         let token = encode(&header, &cloud_claims("SERVER"), &encoding).unwrap();
-        assert_eq!(verify_with_keys(&token, "SERVER", &keys).unwrap().sub, "TESTUSER");
+        assert_eq!(
+            verify_with_keys(&token, "SERVER", &keys).unwrap().sub,
+            "TESTUSER"
+        );
         assert!(matches!(
             verify_with_keys(&token, "OTHER", &keys),
             Err(Error::AuthFailNotForThisServer)
@@ -281,7 +286,10 @@ mod tests {
         };
         let token = sign_local_with_key(&claims, &keys.encoding).unwrap();
         assert_eq!(decode_header(&token).unwrap().alg, Algorithm::ES384);
-        assert_eq!(verify_local_with_key(&token, &keys.decoding).unwrap(), claims);
+        assert_eq!(
+            verify_local_with_key(&token, &keys.decoding).unwrap(),
+            claims
+        );
 
         let (_, other) = p384_keys();
         assert!(verify_local_with_key(&token, &other).is_err());

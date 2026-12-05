@@ -176,9 +176,17 @@ impl ResolvesServerCert for SniResolver {
     }
 }
 
+/// The aws-lc-rs provider, set explicitly rather than taken from the process default: it
+/// offers (and prefers) the post-quantum hybrid key exchange X25519MLKEM768.
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 /// Rustls server config using `resolver`, advertising HTTP/2 and HTTP/1.1.
 pub fn server_config(resolver: Arc<SniResolver>) -> rustls::ServerConfig {
-    let mut config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("aws-lc-rs supports the default TLS versions")
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
@@ -322,7 +330,6 @@ mod tests {
     }
     #[test]
     fn handshake_uses_post_quantum_key_exchange() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let host = "1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud";
         let (chain, key) = self_signed(vec![NAME.to_string()]);
         let resolver = Arc::new(SniResolver::default());
@@ -331,7 +338,9 @@ mod tests {
         for certificate in CertificateDer::pem_slice_iter(chain.as_bytes()) {
             roots.add(certificate.unwrap()).unwrap();
         }
-        let client_config = rustls::ClientConfig::builder()
+        let client_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_root_certificates(roots)
             .with_no_client_auth();
         let mut client = rustls::ClientConnection::new(

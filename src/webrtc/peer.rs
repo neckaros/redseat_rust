@@ -906,7 +906,7 @@ mod tests {
         session_id: &str,
         ice_servers: Vec<IceServer>,
     ) -> (PeerSession, Arc<RTCPeerConnection>) {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (candidate_tx, _) = tokio::sync::mpsc::channel(32);
         let (lifecycle_tx, _) = tokio::sync::mpsc::unbounded_channel();
         let session = PeerSession::new(
@@ -991,7 +991,7 @@ mod tests {
 
     #[tokio::test]
     async fn browser_compatible_data_channel_reaches_handoff() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (candidate_tx, mut candidate_rx) = tokio::sync::mpsc::channel(32);
         let (lifecycle_tx, mut lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
         let answerer = PeerSession::new(
@@ -1110,7 +1110,7 @@ mod tests {
 
     #[tokio::test]
     async fn disconnected_peer_is_removed_only_after_a_resettable_grace_period() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let peer_connection = Arc::new(
             APIBuilder::new()
                 .build()
@@ -1230,7 +1230,7 @@ mod tests {
 
     #[tokio::test]
     async fn established_peer_quotas_are_atomic_per_server_and_user() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let registry = PeerRegistry::with_limits(2, 1);
         let first = unopened_peer("session-a1", "user-a").await;
         let first_pc = Arc::clone(&first.peer_connection);
@@ -1269,7 +1269,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_with_a_full_candidate_queue_does_not_deadlock_or_retain_peer() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (candidate_tx, _candidate_rx) = tokio::sync::mpsc::channel(1);
         candidate_tx
             .try_send(PeerEvent::LocalCandidate {
@@ -1304,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn relay_candidate_in_offer_is_rejected_before_installation() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (candidate_tx, _candidate_rx) = tokio::sync::mpsc::channel(1);
         let (lifecycle_tx, _lifecycle_rx) = tokio::sync::mpsc::unbounded_channel();
         let session = PeerSession::new(

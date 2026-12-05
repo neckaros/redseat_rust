@@ -2936,7 +2936,7 @@ mod tests {
 
     #[tokio::test]
     async fn real_peer_routes_an_early_api_request_and_returns_json() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let router = Router::new().route(
             "/api",
             get(|| async { Json(json!({"transport": "webrtc"})) }),
@@ -3147,7 +3147,7 @@ mod tests {
 
     /// Connects an in-process offerer to a dispatcher serving `router`.
     async fn connect_real_peer(router: Router) -> RealPeer {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let registry = Arc::new(PeerRegistry::new());
         let sink = DispatcherSink::new(router, Arc::clone(&registry));
         let (candidate_tx, mut candidate_rx) = mpsc::channel(32);
