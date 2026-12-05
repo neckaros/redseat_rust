@@ -693,6 +693,15 @@ impl ModelController {
     ) -> RsResult<Media> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
+        // A missing media is a 404 (a client replaying queued changes drops them),
+        // checked before anything is written for it (its rating, its progress).
+        if store
+            .get_media(&media_id, requesting_user.user_id().ok())
+            .await?
+            .is_none()
+        {
+            return Err(Error::MediaNotFound(media_id).into());
+        }
         if let Some(origin) = &update.origin_url {
             update.origin = Some(
                 self.exec_parse(
