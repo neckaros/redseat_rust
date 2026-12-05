@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use rcgen::{Certificate, CertificateParams, DistinguishedName, PKCS_ECDSA_P256_SHA256};
+use rcgen::{Certificate, CertificateParams, DistinguishedName, PKCS_ECDSA_P384_SHA384};
 use rustls::{
     pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
     server::{ClientHello, ResolvesServerCert},
@@ -32,7 +32,7 @@ impl SniCertificate {
         let names = dns_names(leaf)?;
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
             .map_err(|e| RsError::Error(format!("Invalid private key: {e}")))?;
-        let signer = rustls::crypto::ring::sign::any_supported_type(&key)
+        let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
             .map_err(|e| RsError::Error(format!("Unsupported private key: {e}")))?;
         let certified = CertifiedKey::new(chain, signer);
         certified
@@ -190,10 +190,11 @@ pub struct CertificateRequest {
     pub key_pem: String,
 }
 
-/// A fresh ECDSA P-256 key and a CSR for exactly `name`: one DNS subjectAltName, empty subject.
+/// A fresh ECDSA P-384 key and a CSR for exactly `name`: one DNS subjectAltName, empty subject.
+/// Certificates issued for older P-256 keys are replaced at their next renewal.
 pub fn create_csr(name: &str) -> RsResult<CertificateRequest> {
     let mut params = CertificateParams::new(vec![name.to_string()]);
-    params.alg = &PKCS_ECDSA_P256_SHA256;
+    params.alg = &PKCS_ECDSA_P384_SHA384;
     params.distinguished_name = DistinguishedName::new();
     let certificate = Certificate::from_params(params)
         .map_err(|e| RsError::Error(format!("Unable to create key pair: {e}")))?;
@@ -215,7 +216,7 @@ mod tests {
 
     fn self_signed(names: Vec<String>) -> (String, String) {
         let mut params = CertificateParams::new(names);
-        params.alg = &PKCS_ECDSA_P256_SHA256;
+        params.alg = &PKCS_ECDSA_P384_SHA384;
         let certificate = Certificate::from_params(params).unwrap();
         (
             certificate.serialize_pem().unwrap(),
@@ -256,6 +257,15 @@ mod tests {
             x509_parser::certification_request::X509CertificationRequest::from_der(&pem.contents)
                 .unwrap();
         assert_eq!(csr.certification_request_info.subject.iter().count(), 0);
+        let curve = csr
+            .certification_request_info
+            .subject_pki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|parameters| parameters.as_oid().ok())
+            .map(|oid| oid.to_id_string());
+        assert_eq!(curve.as_deref(), Some("1.3.132.0.34"), "P-384 key");
         let names: Vec<String> = csr
             .requested_extensions()
             .into_iter()
@@ -309,5 +319,38 @@ mod tests {
         let (chain, _) = self_signed(vec![NAME.to_string()]);
         let (_, other_key) = self_signed(vec![NAME.to_string()]);
         assert!(SniCertificate::from_pem(&chain, &other_key).is_err());
+    }
+    #[test]
+    fn handshake_uses_post_quantum_key_exchange() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let host = "1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud";
+        let (chain, key) = self_signed(vec![NAME.to_string()]);
+        let resolver = Arc::new(SniResolver::default());
+        resolver.set_direct(SniCertificate::from_pem(&chain, &key).unwrap());
+        let mut roots = rustls::RootCertStore::empty();
+        for certificate in CertificateDer::pem_slice_iter(chain.as_bytes()) {
+            roots.add(certificate.unwrap()).unwrap();
+        }
+        let client_config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let mut client = rustls::ClientConnection::new(
+            Arc::new(client_config),
+            host.to_string().try_into().unwrap(),
+        )
+        .unwrap();
+        let mut server = rustls::ServerConnection::new(Arc::new(server_config(resolver))).unwrap();
+        while client.is_handshaking() || server.is_handshaking() {
+            let mut buffer = Vec::new();
+            client.write_tls(&mut buffer).unwrap();
+            server.read_tls(&mut buffer.as_slice()).unwrap();
+            server.process_new_packets().unwrap();
+            buffer.clear();
+            server.write_tls(&mut buffer).unwrap();
+            client.read_tls(&mut buffer.as_slice()).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        let group = server.negotiated_key_exchange_group().unwrap().name();
+        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
     }
 }

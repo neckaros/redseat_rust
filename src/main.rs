@@ -30,7 +30,7 @@ pub use self::error::{Error, Result};
 use crate::{
     server::get_config,
     tools::{
-        auth::{get_or_init_keys, verify_local, ClaimsLocal},
+        auth::{init_local_keys, verify_local, ClaimsLocal},
         log::log_info,
     },
 };
@@ -68,8 +68,9 @@ const OPEN_FILES_LIMIT: u64 = 65_536;
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> Result<()> {
     // Rustls 0.23+ requires an explicit crypto provider when both aws-lc-rs and ring are available.
-    // Ring is used here for cross-platform compatibility (aws-lc-rs has build issues on Windows).
-    rustls::crypto::ring::default_provider()
+    // aws-lc-rs offers the post-quantum hybrid key exchange X25519MLKEM768 (preferred, see the
+    // `prefer-post-quantum` feature), for direct HTTPS and outgoing requests alike.
+    rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Failed to install rustls crypto provider");
 
@@ -400,7 +401,12 @@ async fn register() -> Result<()> {
             format!("Server ID: {}", id),
         );
     }
-    let _ = get_or_init_keys().await;
+    if let Err(error) = init_local_keys().await {
+        log_error(
+            tools::log::LogServiceType::Register,
+            format!("Unable to load the token signing key: {error:?}"),
+        );
+    }
 
     if config.id.is_some() && config.token.is_some() {
         server::spawn_domain_reporter();
