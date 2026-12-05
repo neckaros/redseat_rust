@@ -1184,7 +1184,7 @@ impl ModelController {
             if progress.status == RsProcessingStatus::Finished {
                 // Get the final request - either from progress response or original
                 let final_request = if let Some(req) = progress.request {
-                    *req
+                    with_original_target(*req, processing.original_request.as_ref())
                 } else if let Some(req) = processing.original_request.clone() {
                     req
                 } else {
@@ -1278,5 +1278,248 @@ impl ModelController {
         }
 
         Ok(count)
+    }
+}
+
+fn fill_if_empty_string(target: &mut Option<String>, fallback: &Option<String>) {
+    if target.as_deref().map_or(true, |s| s.trim().is_empty()) {
+        if let Some(value) = fallback.as_ref().filter(|s| !s.trim().is_empty()) {
+            *target = Some(value.clone());
+        }
+    }
+}
+
+fn fill_if_empty_vec(target: &mut Option<Vec<String>>, fallback: &Option<Vec<String>>) {
+    if target.as_ref().map_or(true, Vec::is_empty) {
+        if let Some(values) = fallback.as_ref().filter(|v| !v.is_empty()) {
+            *target = Some(values.clone());
+        }
+    }
+}
+
+/// Preserves client-supplied target and metadata fields from the original request
+/// when a plugin's finished request leaves them unset or empty. Fields set by the
+/// plugin always win.
+fn with_original_target(mut finished: RsRequest, original: Option<&RsRequest>) -> RsRequest {
+    let Some(original) = original else {
+        return finished;
+    };
+
+    fill_if_empty_string(&mut finished.movie, &original.movie);
+    fill_if_empty_vec(&mut finished.albums, &original.albums);
+    finished.season = finished.season.or(original.season);
+    finished.episode = finished.episode.or(original.episode);
+    finished.book = finished.book.or_else(|| original.book.clone());
+
+    fill_if_empty_vec(&mut finished.tags, &original.tags);
+    fill_if_empty_vec(&mut finished.people, &original.people);
+    fill_if_empty_string(&mut finished.description, &original.description);
+    fill_if_empty_vec(&mut finished.tags_lookup, &original.tags_lookup);
+    fill_if_empty_vec(&mut finished.people_lookup, &original.people_lookup);
+    fill_if_empty_vec(&mut finished.albums_lookup, &original.albums_lookup);
+
+    finished
+}
+
+#[cfg(test)]
+mod prepared_request_target_tests {
+    use super::with_original_target;
+    use crate::domain::media::FileEpisode;
+    use rs_plugin_common_interfaces::request::RsRequest;
+
+    #[test]
+    fn fills_missing_movie_from_original() {
+        let original = RsRequest {
+            url: "magnet:?xt=urn:btih:movie".to_string(),
+            movie: Some("movie-123".to_string()),
+            ..Default::default()
+        };
+        let finished = RsRequest {
+            url: "https://cdn.example/movie.mkv".to_string(),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished, Some(&original));
+        assert_eq!(merged.url, "https://cdn.example/movie.mkv");
+        assert_eq!(merged.movie.as_deref(), Some("movie-123"));
+
+        let empty_movie = RsRequest {
+            url: "https://cdn.example/movie.mkv".to_string(),
+            movie: Some("   ".to_string()),
+            ..Default::default()
+        };
+        let merged_empty = with_original_target(empty_movie, Some(&original));
+        assert_eq!(merged_empty.movie.as_deref(), Some("movie-123"));
+    }
+
+    #[test]
+    fn fills_missing_episode_target_from_original() {
+        let original = RsRequest {
+            url: "magnet:?xt=urn:btih:episode".to_string(),
+            albums: Some(vec!["serie-1".to_string(), "album-2".to_string()]),
+            season: Some(2),
+            episode: Some(7),
+            ..Default::default()
+        };
+        let finished = RsRequest {
+            url: "https://cdn.example/s02e07.mkv".to_string(),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished, Some(&original));
+        assert_eq!(
+            merged.albums,
+            Some(vec!["serie-1".to_string(), "album-2".to_string()])
+        );
+        assert_eq!(merged.season, Some(2));
+        assert_eq!(merged.episode, Some(7));
+
+        let empty_albums = RsRequest {
+            url: "https://cdn.example/s02e07.mkv".to_string(),
+            albums: Some(vec![]),
+            ..Default::default()
+        };
+        let merged_empty = with_original_target(empty_albums, Some(&original));
+        assert_eq!(
+            merged_empty.albums,
+            Some(vec!["serie-1".to_string(), "album-2".to_string()])
+        );
+    }
+
+    #[test]
+    fn fills_missing_book_metadata_and_lookups_from_original() {
+        let book = FileEpisode {
+            id: "book-1".to_string(),
+            season: Some(1),
+            episode: Some(3),
+            episode_to: None,
+        };
+        let original = RsRequest {
+            url: "magnet:?xt=urn:btih:book".to_string(),
+            book: Some(book.clone()),
+            tags: Some(vec!["tag-1".to_string()]),
+            people: Some(vec!["person-1".to_string()]),
+            description: Some("Original description".to_string()),
+            tags_lookup: Some(vec!["sci-fi".to_string()]),
+            people_lookup: Some(vec!["Author Name".to_string()]),
+            albums_lookup: Some(vec!["Series Name".to_string()]),
+            ..Default::default()
+        };
+        let finished = RsRequest {
+            url: "https://cdn.example/book.epub".to_string(),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished, Some(&original));
+        assert_eq!(merged.book, Some(book));
+        assert_eq!(merged.tags, Some(vec!["tag-1".to_string()]));
+        assert_eq!(merged.people, Some(vec!["person-1".to_string()]));
+        assert_eq!(merged.description.as_deref(), Some("Original description"));
+        assert_eq!(merged.tags_lookup, Some(vec!["sci-fi".to_string()]));
+        assert_eq!(merged.people_lookup, Some(vec!["Author Name".to_string()]));
+        assert_eq!(merged.albums_lookup, Some(vec!["Series Name".to_string()]));
+    }
+
+    #[test]
+    fn keeps_fields_set_by_plugin() {
+        let original_book = FileEpisode {
+            id: "orig-book".to_string(),
+            season: Some(1),
+            episode: Some(1),
+            episode_to: None,
+        };
+        let plugin_book = FileEpisode {
+            id: "plugin-book".to_string(),
+            season: Some(2),
+            episode: Some(4),
+            episode_to: Some(5),
+        };
+        let original = RsRequest {
+            url: "magnet:?xt=urn:btih:orig".to_string(),
+            movie: Some("orig-movie".to_string()),
+            albums: Some(vec!["orig-serie".to_string()]),
+            season: Some(1),
+            episode: Some(2),
+            book: Some(original_book),
+            tags: Some(vec!["orig-tag".to_string()]),
+            people: Some(vec!["orig-person".to_string()]),
+            description: Some("Original description".to_string()),
+            tags_lookup: Some(vec!["orig-tag-lookup".to_string()]),
+            people_lookup: Some(vec!["orig-person-lookup".to_string()]),
+            albums_lookup: Some(vec!["orig-album-lookup".to_string()]),
+            ..Default::default()
+        };
+        let finished = RsRequest {
+            url: "https://cdn.example/final.mkv".to_string(),
+            movie: Some("plugin-movie".to_string()),
+            albums: Some(vec!["plugin-serie".to_string()]),
+            season: Some(3),
+            episode: Some(9),
+            book: Some(plugin_book.clone()),
+            tags: Some(vec!["plugin-tag".to_string()]),
+            people: Some(vec!["plugin-person".to_string()]),
+            description: Some("Plugin description".to_string()),
+            tags_lookup: Some(vec!["plugin-tag-lookup".to_string()]),
+            people_lookup: Some(vec!["plugin-person-lookup".to_string()]),
+            albums_lookup: Some(vec!["plugin-album-lookup".to_string()]),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished, Some(&original));
+        assert_eq!(merged.movie.as_deref(), Some("plugin-movie"));
+        assert_eq!(merged.albums, Some(vec!["plugin-serie".to_string()]));
+        assert_eq!(merged.season, Some(3));
+        assert_eq!(merged.episode, Some(9));
+        assert_eq!(merged.book, Some(plugin_book));
+        assert_eq!(merged.tags, Some(vec!["plugin-tag".to_string()]));
+        assert_eq!(merged.people, Some(vec!["plugin-person".to_string()]));
+        assert_eq!(merged.description.as_deref(), Some("Plugin description"));
+        assert_eq!(
+            merged.tags_lookup,
+            Some(vec!["plugin-tag-lookup".to_string()])
+        );
+        assert_eq!(
+            merged.people_lookup,
+            Some(vec!["plugin-person-lookup".to_string()])
+        );
+        assert_eq!(
+            merged.albums_lookup,
+            Some(vec!["plugin-album-lookup".to_string()])
+        );
+    }
+
+    #[test]
+    fn merges_partial_plugin_fields_with_original() {
+        let original = RsRequest {
+            url: "magnet:?xt=urn:btih:partial".to_string(),
+            albums: Some(vec!["orig-serie".to_string()]),
+            season: Some(1),
+            episode: Some(2),
+            description: Some("Original description".to_string()),
+            ..Default::default()
+        };
+        let finished = RsRequest {
+            url: "https://cdn.example/s01e05.mkv".to_string(),
+            episode: Some(5),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished, Some(&original));
+        assert_eq!(merged.albums, Some(vec!["orig-serie".to_string()]));
+        assert_eq!(merged.season, Some(1));
+        assert_eq!(merged.episode, Some(5));
+        assert_eq!(merged.description.as_deref(), Some("Original description"));
+    }
+
+    #[test]
+    fn returns_finished_unchanged_without_original() {
+        let finished = RsRequest {
+            url: "https://cdn.example/file.mkv".to_string(),
+            movie: Some("plugin-movie".to_string()),
+            ..Default::default()
+        };
+
+        let merged = with_original_target(finished.clone(), None);
+        assert_eq!(merged, finished);
     }
 }
