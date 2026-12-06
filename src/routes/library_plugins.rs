@@ -16,7 +16,7 @@ use axum::{
     Json, Router,
 };
 use rs_plugin_common_interfaces::{
-    request::RsRequest, url::RsLink, video::RsVideoCapabilities, PluginType,
+    request::RsRequest, url::RsLink, video::VideoConvertPlugin, PluginType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -206,13 +206,6 @@ async fn handler_request_permanent(
     Ok(body)
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-struct VideoConvertPlugin {
-    pub id: String,
-    pub name: String,
-    pub credential: Option<String>,
-    pub capabilities: Option<RsVideoCapabilities>,
-}
 async fn handler_list_video_convert(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,

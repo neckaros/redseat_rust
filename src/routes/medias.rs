@@ -74,6 +74,7 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/sharetoken", get(handler_sharetoken))
         .route("/:id/predict", get(handler_predict))
         .route("/:id/similar", get(handler_similar))
+        .route("/convert/:convert_id", delete(handler_cancel_convert))
         .route("/:id/convert", post(handler_convert))
         .route(
             "/:id/convert/plugin/:plugin_id",
@@ -411,6 +412,15 @@ async fn handler_convert(
 
     Ok(Json(json!(query)))
 }
+async fn handler_cancel_convert(
+    Path((library_id, convert_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    mc.cancel_convert(&library_id, &convert_id, &user).await?;
+    Ok(Json(json!({"canceled": true})))
+}
+
 async fn handler_convert_plugin(
     Path((library_id, media_id, plugin_id)): Path<(String, String, String)>,
     State(mc): State<ModelController>,

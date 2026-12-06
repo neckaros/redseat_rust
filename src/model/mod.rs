@@ -82,6 +82,7 @@ use tokio::{
     io::{copy, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     sync::{broadcast, RwLock},
 };
+use tokio_util::sync::CancellationToken;
 
 use crate::routes::sse::SseEvent;
 
@@ -140,10 +141,13 @@ pub struct ModelController {
     pub convert_queue: Arc<RwLock<VecDeque<VideoConvertQueueElement>>>,
     pub convert_current: Arc<RwLock<bool>>,
     pub convert_current_process: Arc<RwLock<Option<JoinHandle<()>>>>,
+    /// The server's conversion under way (library, id) and what cancels it.
+    pub convert_running: Arc<RwLock<Option<(String, String, CancellationToken)>>>,
     pub plugin_convert_scheduler_running: Arc<RwLock<bool>>,
     pub plugin_convert_concurrency_limits:
         Arc<RwLock<HashMap<String, (Option<usize>, std::time::Instant)>>>,
-    pub plugin_convert_status_failures: Arc<RwLock<HashMap<String, usize>>>,
+    /// Plugin jobs whose status could not be read: failures in a row, since when.
+    pub plugin_convert_status_failures: Arc<RwLock<HashMap<String, (usize, std::time::Instant)>>>,
 
     pub backup_processes: Arc<RwLock<Vec<BackupProcessStatus>>>,
 
@@ -195,6 +199,7 @@ impl ModelController {
             convert_queue: Arc::new(RwLock::new(VecDeque::new())),
             convert_current: Arc::new(RwLock::new(false)),
             convert_current_process: Arc::new(RwLock::new(None)),
+            convert_running: Arc::new(RwLock::new(None)),
             plugin_convert_scheduler_running: Arc::new(RwLock::new(false)),
             plugin_convert_concurrency_limits: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_status_failures: Arc::new(RwLock::new(HashMap::new())),
