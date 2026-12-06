@@ -27,50 +27,9 @@ use crate::{
 /// A provider that does not answer in time is left out of the stats.
 const STORAGE_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryStats {
-    pub medias: LibraryMediaStats,
-    /// Left out for virtual libraries and when the provider cannot tell.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub storage: Option<LibraryStorage>,
-    pub entities: LibraryEntityCounts,
-    pub duplicates: LibraryDuplicates,
-    pub processing: LibraryProcessing,
-    /// Left out until a backup of the library has completed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_backup: Option<LibraryLastBackup>,
-    pub server: LibraryServerFootprint,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryProcessing {
-    pub faces: LibraryFaceCounts,
-    pub embeddings: MediaEmbeddingCounts,
-    pub encryption: LibraryEncryptionStatus,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryLastBackup {
-    pub id: String,
-    pub name: String,
-    /// When it last completed (ms).
-    pub date: i64,
-    /// Bytes the backup holds at its destination, every kept version included.
-    pub size: u64,
-}
-
-/// What Redseat itself stores for the library, in bytes.
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryServerFootprint {
-    /// Library database, write-ahead log included.
-    pub database_size: u64,
-    /// Data folder: thumbnails, portraits, faces and caches.
-    pub data_size: u64,
-}
+pub use crate::domain::library_stats::{
+    LibraryLastBackup, LibraryProcessing, LibraryServerFootprint, LibraryStats,
+};
 
 impl ModelController {
     pub async fn get_library_stats(

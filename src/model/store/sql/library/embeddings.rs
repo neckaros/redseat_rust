@@ -21,17 +21,7 @@ fn pending_filter() -> String {
     )
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaEmbeddingCounts {
-    /// Photos and videos in the library.
-    pub total: u64,
-    pub embedded: u64,
-    /// Still to embed, including failed medias that will be tried again.
-    pub pending: u64,
-    /// Gave up after too many failures.
-    pub failed: u64,
-}
+pub use crate::domain::embedding::MediaEmbeddingCounts;
 
 impl SqliteLibraryStore {
     /// Stores the vector of a media for an embedder and forgets its earlier failures.

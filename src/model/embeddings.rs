@@ -79,34 +79,7 @@ pub struct EmbeddingService {
     indexes: Mutex<HashMap<String, IndexSlot>>,
 }
 
-#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub enum EmbeddingModelState {
-    /// In memory, ready to embed.
-    Loaded,
-    /// On disk, loaded on first use.
-    Available,
-    Downloading,
-    /// Downloaded on first use.
-    Missing,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-#[serde(rename_all = "camelCase")]
-pub struct MediaEmbeddingStatus {
-    pub embedder: String,
-    pub dimension: usize,
-    pub search_dimension: usize,
-    /// Library setting `embeddings`: new and existing medias are embedded in the background.
-    pub enabled: bool,
-    /// Library setting `embeddingsPaused`: nothing is embedded until it is resumed.
-    pub paused: bool,
-    pub model: EmbeddingModelState,
-    /// A backfill is running on this server (any library).
-    pub running: bool,
-    #[serde(flatten)]
-    pub counts: MediaEmbeddingCounts,
-}
+pub use crate::domain::embedding::{EmbeddingModelState, MediaEmbeddingStatus};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "camelCase")]

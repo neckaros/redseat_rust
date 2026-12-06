@@ -3,6 +3,9 @@
 `PATCH /libraries/:id` changes a library. It needs the Admin role on the library
 and returns the library as it is after the change. Fields left out of the body
 (`name`, `source`, `root`, `credentials`, `plugin`, `settings`) are not changed.
+The body is `ServerLibraryForUpdate`, and the encryption calls take and give
+`LibraryEncryptionRequest` and `LibraryEncryptionStatus`: all in `domain::library` of
+the shared crate `rs-plugin-common-interfaces`, with `ServerLibraryForAdd`.
 
 ## Settings
 

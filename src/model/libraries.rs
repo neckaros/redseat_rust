@@ -35,6 +35,10 @@ use super::{
     ModelController,
 };
 
+pub use crate::domain::library::{
+    LibraryEncryptionRequest, LibraryEncryptionStatus, ServerLibraryForAdd, ServerLibraryForUpdate,
+};
+
 // region:    --- Library Role
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -44,53 +48,6 @@ pub struct ServerLibraryInvitation {
     pub library: String,
     pub roles: Vec<LibraryRole>,
     pub limits: LibraryLimits,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ServerLibraryForUpdate {
-    pub name: Option<String>,
-    pub source: Option<String>,
-    pub root: Option<String>,
-    /// Merged into the stored settings: the settings it does not name are kept.
-    pub settings: Option<ServerLibrarySettingsPatch>,
-    pub credentials: Option<String>,
-    pub plugin: Option<String>,
-    #[serde(
-        rename = "password",
-        default,
-        skip_serializing,
-        deserialize_with = "reject_password_update"
-    )]
-    _password: Option<()>,
-}
-
-fn reject_password_update<'de, D>(deserializer: D) -> std::result::Result<Option<()>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let _ = serde::de::IgnoredAny::deserialize(deserializer)?;
-    Err(<D::Error as serde::de::Error>::custom(
-        "password changes must use the library encryption endpoint",
-    ))
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryEncryptionRequest {
-    pub password: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryEncryptionStatus {
-    pub phase: String,
-    pub processed_items: u64,
-    pub total_items: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-    pub password_protected: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub target_password_protected: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,20 +83,6 @@ pub struct LibraryEncryptionItem {
     pub source: String,
     pub staged_source: Option<String>,
     pub state: String,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct ServerLibraryForAdd {
-    pub name: String,
-    pub source: String,
-    pub root: Option<String>,
-    pub settings: ServerLibrarySettings,
-    #[serde(rename = "type")]
-    pub kind: LibraryType,
-    pub crypt: Option<bool>,
-    pub credentials: Option<String>,
-    pub plugin: Option<String>,
-    pub password: Option<String>,
 }
 
 pub(super) fn map_library_for_user(
@@ -435,7 +378,7 @@ impl ModelController {
                 settings: Some(settings),
                 credentials: None,
                 plugin: None,
-                _password: None,
+                password: None,
             },
             requesting_user,
         )

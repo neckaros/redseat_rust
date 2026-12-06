@@ -7,6 +7,7 @@ use super::{
 };
 use crate::{
     domain::{
+        embedding::{MediaEmbeddingProcessResult, MediaEmbeddingProcessStatus},
         library::LibraryType,
         media::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
@@ -354,17 +355,17 @@ async fn handler_embeddings_process(
     let started = mc
         .start_media_embedding_task(&library_id, query.retry_failed, &user)
         .await?;
-    Ok(Json(if started {
-        json!({
-            "status": "started",
-            "message": "Media embedding task has been queued to start immediately"
-        })
+    Ok(Json(json!(if started {
+        MediaEmbeddingProcessResult {
+            status: MediaEmbeddingProcessStatus::Started,
+            message: "Media embedding task has been queued to start immediately".into(),
+        }
     } else {
-        json!({
-            "status": "alreadyRunning",
-            "message": "A media embedding pass is already running, this library is handled by it or by the next one"
-        })
-    }))
+        MediaEmbeddingProcessResult {
+            status: MediaEmbeddingProcessStatus::AlreadyRunning,
+            message: "A media embedding pass is already running, this library is handled by it or by the next one".into(),
+        }
+    })))
 }
 
 async fn handler_embeddings_pause(
