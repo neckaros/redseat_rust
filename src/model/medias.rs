@@ -120,7 +120,7 @@ use super::{
     plugins::PluginQuery,
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
-    ModelController, VideoConvertQueueElement,
+    ModelController, RunningConvert, VideoConvertQueueElement,
 };
 use crate::routes::sse::SseEvent;
 
@@ -3448,35 +3448,49 @@ impl ModelController {
             let mc = self.clone();
             tokio::spawn(async move {
                 loop {
-                    // The flag drops with the queue held: a request queued meanwhile
-                    // finds it down and starts another loop.
+                    // With the queue held: the flag drops (a request queued meanwhile
+                    // finds it down and starts another loop), and the element leaves
+                    // the queue and becomes the one running at once (`cancel_convert`
+                    // always finds it in one or the other).
+                    let cancel = CancellationToken::new();
                     let element = {
                         let mut queue = mc.convert_queue.write().await;
                         let element = queue.pop_front();
-                        if element.is_none() {
-                            *mc.convert_current.write().await = false;
+                        match &element {
+                            None => *mc.convert_current.write().await = false,
+                            Some(element) => {
+                                *mc.convert_running.write().await = Some(RunningConvert {
+                                    library: element.library.clone(),
+                                    id: element.id.clone(),
+                                    media: element.media.clone(),
+                                    cancel: cancel.clone(),
+                                })
+                            }
                         }
                         element
                     };
                     let Some(element) = element else {
                         break;
                     };
-                    let cancel = CancellationToken::new();
-                    *mc.convert_running.write().await =
-                        Some((element.library.clone(), element.id.clone(), cancel.clone()));
                     let result = mc.convert_element(element.clone(), cancel.clone()).await;
-                    *mc.convert_running.write().await = None;
+                    let encryption_unavailable = matches!(
+                        result,
+                        Err(crate::Error::Model(
+                            crate::model::error::Error::LibraryEncryptionUnavailable(_)
+                        ))
+                    );
+                    {
+                        // Back in the queue as it stops running, unless cancelled.
+                        let mut queue = mc.convert_queue.write().await;
+                        *mc.convert_running.write().await = None;
+                        if encryption_unavailable && !cancel.is_cancelled() {
+                            queue.push_front(element.clone());
+                        }
+                    }
                     let Err(error) = result else {
                         continue;
                     };
-                    if matches!(
-                        error,
-                        crate::Error::Model(
-                            crate::model::error::Error::LibraryEncryptionUnavailable(_)
-                        )
-                    ) && !cancel.is_cancelled()
-                    {
-                        mc.convert_queue.write().await.push_front(element);
+                    if encryption_unavailable && !cancel.is_cancelled() {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         continue;
                     }
@@ -3515,28 +3529,43 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> crate::Result<()> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
-        let queued = {
+        {
+            // Queue held: the loop moves a conversion from the queue to running, and
+            // back, with it held too.
             let mut queue = self.convert_queue.write().await;
             let position = queue
                 .iter()
                 .position(|e| e.id == id && e.library == library_id);
-            position.and_then(|position| queue.remove(position))
-        };
-        if let Some(element) = queued {
-            self.send_convert_progress(ConvertMessage {
-                library: element.library.clone(),
-                progress: ConvertProgress {
-                    done: true,
-                    status: RsVideoTranscodeStatus::Canceled,
-                    ..element.status.clone()
-                },
-            });
-            return Ok(());
-        }
-        if let Some((library, running, cancel)) = &*self.convert_running.read().await {
-            if library == library_id && running == id {
-                cancel.cancel();
+            if let Some(position) = position {
+                // The right to convert that file, as to start it.
+                requesting_user.check_file_role(
+                    library_id,
+                    &queue[position].media,
+                    LibraryRole::Write,
+                )?;
+                if let Some(element) = queue.remove(position) {
+                    drop(queue);
+                    self.send_convert_progress(ConvertMessage {
+                        library: element.library.clone(),
+                        progress: ConvertProgress {
+                            done: true,
+                            status: RsVideoTranscodeStatus::Canceled,
+                            ..element.status.clone()
+                        },
+                    });
+                }
                 return Ok(());
+            }
+            if let Some(running) = &*self.convert_running.read().await {
+                if running.library == library_id && running.id == id {
+                    requesting_user.check_file_role(
+                        library_id,
+                        &running.media,
+                        LibraryRole::Write,
+                    )?;
+                    running.cancel.cancel();
+                    return Ok(());
+                }
             }
         }
         self.remove_plugin_convert_job(library_id, id, requesting_user)
@@ -3597,6 +3626,8 @@ impl ModelController {
         if item.library_id != library_id {
             return Err(Error::NotFound(format!("Plugin convert job {} not found", id)).into());
         }
+        // The right to convert that file, as to start it.
+        requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
 
         if let Some(job_id) = &item.plugin_job_id {
             if item.status.is_active() {

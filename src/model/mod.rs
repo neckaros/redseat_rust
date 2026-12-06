@@ -100,6 +100,16 @@ pub struct VideoConvertQueueElement {
     status: ConvertProgress,
 }
 
+/// The server's conversion under way, and what stops it.
+#[derive(Debug, Clone)]
+pub struct RunningConvert {
+    pub library: String,
+    pub id: String,
+    /// The media converted: a file-scoped share token may only cancel its own.
+    pub media: String,
+    pub cancel: CancellationToken,
+}
+
 impl VideoConvertQueueElement {
     pub fn new(
         library: String,
@@ -141,8 +151,9 @@ pub struct ModelController {
     pub convert_queue: Arc<RwLock<VecDeque<VideoConvertQueueElement>>>,
     pub convert_current: Arc<RwLock<bool>>,
     pub convert_current_process: Arc<RwLock<Option<JoinHandle<()>>>>,
-    /// The server's conversion under way (library, id) and what cancels it.
-    pub convert_running: Arc<RwLock<Option<(String, String, CancellationToken)>>>,
+    /// The server's conversion under way. Set and cleared with `convert_queue` held, so
+    /// a conversion is always in one or the other for `cancel_convert`.
+    pub convert_running: Arc<RwLock<Option<RunningConvert>>>,
     pub plugin_convert_scheduler_running: Arc<RwLock<bool>>,
     pub plugin_convert_concurrency_limits:
         Arc<RwLock<HashMap<String, (Option<usize>, std::time::Instant)>>>,
