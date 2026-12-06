@@ -84,6 +84,8 @@ pub struct VideoCommandBuilder {
     cuda_support: bool,
     probe: Option<FfprobeResult>,
     cleanup_files: Vec<String>,
+    /// Stops ffmpeg when cancelled ([`Self::run_file`]).
+    cancel: Option<tokio_util::sync::CancellationToken>,
 }
 
 impl VideoCommandBuilder {
@@ -160,6 +162,7 @@ impl VideoCommandBuilder {
             cuda_support,
             probe: None,
             cleanup_files: vec![],
+            cancel: None,
         }
     }
 
@@ -186,6 +189,7 @@ impl VideoCommandBuilder {
             cuda_support: false,
             probe: None,
             cleanup_files: vec![],
+            cancel: None,
         }
     }
 
@@ -447,6 +451,11 @@ impl VideoCommandBuilder {
         tokio::fs::remove_dir_all(root_folder.path()).await;
 
         Ok(())
+    }
+
+    /// `run_file` kills ffmpeg and fails once `token` is cancelled.
+    pub fn set_cancel(&mut self, token: tokio_util::sync::CancellationToken) {
+        self.cancel = Some(token);
     }
 
     pub fn set_progress(&mut self, sender: Sender<f64>) {
@@ -1093,8 +1102,16 @@ impl VideoCommandBuilder {
         let mut merged = StreamExt::merge(stdout, stderr);
 
         let mut lines: Vec<String> = vec![];
+        let cancel = self.cancel.clone().unwrap_or_default();
         // Iterate through the stream line-by-line.
-        while let Some(line) = merged.next().await {
+        loop {
+            let line = tokio::select! {
+                line = merged.next() => line,
+                _ = cancel.cancelled() => None,
+            };
+            let Some(line) = line else {
+                break;
+            };
             let line = line?;
 
             if line.contains("error") {
@@ -1124,6 +1141,11 @@ impl VideoCommandBuilder {
                 }
             }
             lines.push(line);
+        }
+        if cancel.is_cancelled() {
+            let _ = child.kill().await;
+            self.clean().await?;
+            return Err(Error::Error("Conversion canceled".to_string()));
         }
         let status = child.wait().await?;
         self.clean().await?;
@@ -1452,6 +1474,65 @@ mod tests {
     #[tokio::test]
     async fn convert() {
         //convert_to_pipe("C:/Users/arnau/Downloads/IMG_5020.mov", None).await;
+    }
+
+    /// A conversion whose token is cancelled stops ffmpeg at once and fails.
+    /// Downloads FFmpeg beside the test binary when missing.
+    /// Run with `cargo test --bin redseat-rust a_cancelled_conversion_stops -- --ignored`.
+    #[tokio::test]
+    #[ignore = "needs FFmpeg"]
+    async fn a_cancelled_conversion_stops() {
+        if VideoCommandBuilder::version().await.unwrap().is_none() {
+            VideoCommandBuilder::download().await.unwrap();
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let video = directory.path().join("long.mp4");
+        let made = Command::new(VideoCommandBuilder::get_ffmpeg_path())
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=duration=120:size=1280x720:rate=30",
+            ])
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&video)
+            .output()
+            .await
+            .unwrap();
+        assert!(made.status.success());
+
+        let mut builder = VideoCommandBuilder::new(video.to_string_lossy().to_string()).await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        builder.set_cancel(cancel.clone());
+        builder
+            .set_request(VideoConvertRequest {
+                codec: Some(RsVideoCodec::H265),
+                crf: Some(20),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let output = directory.path().join("out.mp4");
+        let result = builder.run_file(&output.to_string_lossy()).await;
+        assert!(result.is_err(), "a cancelled conversion fails");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "it stopped instead of converting two minutes of video: {:?}",
+            started.elapsed()
+        );
     }
 
     /// A frame scaled by FFmpeg must be the frame read the usual way, at the size

@@ -51,6 +51,7 @@ use tokio_stream::StreamExt;
 use tokio_util::{
     compat::{FuturesAsyncReadCompatExt, TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt},
     io::{ReaderStream, StreamReader, SyncIoBridge},
+    sync::CancellationToken,
 };
 
 use crate::{
@@ -119,13 +120,17 @@ use super::{
     plugins::PluginQuery,
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
-    ModelController, VideoConvertQueueElement,
+    ModelController, RunningConvert, VideoConvertQueueElement,
 };
 use crate::routes::sse::SseEvent;
 
 pub const CRYPTO_HEADER_SIZE: u64 = 16 + 4 + 4 + 32 + 256;
 const PLUGIN_CONVERT_CONCURRENCY_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// A plugin job fails once its status could not be read this many times in a row...
 const PLUGIN_CONVERT_STATUS_MAX_FAILURES: usize = 3;
+/// ...over this long at least: a converter starting cold (a serverless one) answers
+/// errors, or nothing, for a while.
+const PLUGIN_CONVERT_STATUS_FAILURE_GRACE: Duration = Duration::from_secs(3 * 60);
 const PLUGIN_CONVERT_STATUS_ERROR: &str = "Unable to retrieve conversion status";
 const PLUGIN_CONVERT_FINALIZATION_ERROR: &str = "Unable to save converted video";
 const PLUGIN_CONVERT_SUBMISSION_ERROR: &str = "Unable to start conversion";
@@ -3435,43 +3440,136 @@ impl ModelController {
         };
         self.send_convert_progress(message);
 
-        let converting = self.convert_current.read().await;
-        let mut queue = self.convert_queue.write().await;
-        queue.push_back(queue_element);
-        drop(queue);
-        if !converting.to_owned() {
+        self.convert_queue.write().await.push_back(queue_element);
+        let mut converting = self.convert_current.write().await;
+        if !*converting {
+            *converting = true;
             drop(converting);
             let mc = self.clone();
             tokio::spawn(async move {
-                let mut converting = mc.convert_current.write().await;
-                *converting = true;
                 loop {
-                    let mut queue = mc.convert_queue.write().await;
-                    let element = queue.pop_front();
-                    drop(queue);
-
-                    if let Some(element) = element {
-                        if let Err(error) = mc.convert_element(element.clone()).await {
-                            if matches!(
-                                error,
-                                crate::Error::Model(
-                                    crate::model::error::Error::LibraryEncryptionUnavailable(_)
-                                )
-                            ) {
-                                mc.convert_queue.write().await.push_front(element);
-                                tokio::time::sleep(Duration::from_secs(60)).await;
+                    // With the queue held: the flag drops (a request queued meanwhile
+                    // finds it down and starts another loop), and the element leaves
+                    // the queue and becomes the one running at once (`cancel_convert`
+                    // always finds it in one or the other).
+                    let cancel = CancellationToken::new();
+                    let element = {
+                        let mut queue = mc.convert_queue.write().await;
+                        let element = queue.pop_front();
+                        match &element {
+                            None => *mc.convert_current.write().await = false,
+                            Some(element) => {
+                                *mc.convert_running.write().await = Some(RunningConvert {
+                                    library: element.library.clone(),
+                                    id: element.id.clone(),
+                                    media: element.media.clone(),
+                                    cancel: cancel.clone(),
+                                })
                             }
                         }
-                    } else {
+                        element
+                    };
+                    let Some(element) = element else {
                         break;
+                    };
+                    let result = mc.convert_element(element.clone(), cancel.clone()).await;
+                    let encryption_unavailable = matches!(
+                        result,
+                        Err(crate::Error::Model(
+                            crate::model::error::Error::LibraryEncryptionUnavailable(_)
+                        ))
+                    );
+                    {
+                        // Back in the queue as it stops running, unless cancelled.
+                        let mut queue = mc.convert_queue.write().await;
+                        *mc.convert_running.write().await = None;
+                        if encryption_unavailable && !cancel.is_cancelled() {
+                            queue.push_front(element.clone());
+                        }
                     }
+                    let Err(error) = result else {
+                        continue;
+                    };
+                    if encryption_unavailable && !cancel.is_cancelled() {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                        continue;
+                    }
+                    let status = if cancel.is_cancelled() {
+                        RsVideoTranscodeStatus::Canceled
+                    } else {
+                        log_error(
+                            LogServiceType::Other,
+                            format!("Convert {} failed: {:?}", element.id, error),
+                        );
+                        RsVideoTranscodeStatus::Failed
+                    };
+                    mc.send_convert_progress(ConvertMessage {
+                        library: element.library.clone(),
+                        progress: ConvertProgress {
+                            done: true,
+                            status,
+                            remaining_secondes: None,
+                            ..element.status.clone()
+                        },
+                    });
                 }
-                *converting = false;
-                println!("Finished transcoding");
             });
         }
 
         Ok(())
+    }
+
+    /// Cancels a conversion: one waiting in the server's queue leaves it, the one under
+    /// way stops ffmpeg (its `convert_progress` says `canceled` once stopped; one past
+    /// ffmpeg ends anyway), a plugin's job is removed ([`Self::remove_plugin_convert_job`]).
+    pub async fn cancel_convert(
+        &self,
+        library_id: &str,
+        id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> crate::Result<()> {
+        requesting_user.check_library_role(library_id, LibraryRole::Write)?;
+        {
+            // Queue held: the loop moves a conversion from the queue to running, and
+            // back, with it held too.
+            let mut queue = self.convert_queue.write().await;
+            let position = queue
+                .iter()
+                .position(|e| e.id == id && e.library == library_id);
+            if let Some(position) = position {
+                // The right to convert that file, as to start it.
+                requesting_user.check_file_role(
+                    library_id,
+                    &queue[position].media,
+                    LibraryRole::Write,
+                )?;
+                if let Some(element) = queue.remove(position) {
+                    drop(queue);
+                    self.send_convert_progress(ConvertMessage {
+                        library: element.library.clone(),
+                        progress: ConvertProgress {
+                            done: true,
+                            status: RsVideoTranscodeStatus::Canceled,
+                            ..element.status.clone()
+                        },
+                    });
+                }
+                return Ok(());
+            }
+            if let Some(running) = &*self.convert_running.read().await {
+                if running.library == library_id && running.id == id {
+                    requesting_user.check_file_role(
+                        library_id,
+                        &running.media,
+                        LibraryRole::Write,
+                    )?;
+                    running.cancel.cancel();
+                    return Ok(());
+                }
+            }
+        }
+        self.remove_plugin_convert_job(library_id, id, requesting_user)
+            .await
     }
 
     pub fn start_plugin_convert_scheduler(&self) {
@@ -3528,11 +3626,26 @@ impl ModelController {
         if item.library_id != library_id {
             return Err(Error::NotFound(format!("Plugin convert job {} not found", id)).into());
         }
+        // The right to convert that file, as to start it.
+        requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
 
         if let Some(job_id) = &item.plugin_job_id {
             if item.status.is_active() {
-                self.convert_cancel(RsRequest::default(), job_id, &item.plugin_id)
-                    .await?;
+                // A plugin that cannot cancel (no `convert_cancel`, or its service has no
+                // cancel) still has its job removed here: its remote job runs to its end,
+                // unread.
+                if let Err(error) = self
+                    .convert_cancel(RsRequest::default(), job_id, &item.plugin_id)
+                    .await
+                {
+                    log_error(
+                        LogServiceType::Source,
+                        format!(
+                            "Could not cancel plugin convert job {}, removed anyway: {:?}",
+                            item.id, error
+                        ),
+                    );
+                }
             }
         }
 
@@ -3614,11 +3727,13 @@ impl ModelController {
                     LogServiceType::Source,
                     format!("Failed to submit plugin convert job {}: {:#}", item.id, e),
                 );
-                self.fail_plugin_convert_queue_item(
-                    &item,
-                    PLUGIN_CONVERT_SUBMISSION_ERROR.to_string(),
-                )
-                .await?;
+                // A job the plugin refused (400: settings its service cannot apply)
+                // says why.
+                let reason = match &e {
+                    crate::Error::PluginError(400, reason) => reason.clone(),
+                    _ => PLUGIN_CONVERT_SUBMISSION_ERROR.to_string(),
+                };
+                self.fail_plugin_convert_queue_item(&item, reason).await?;
             }
         }
 
@@ -3691,7 +3806,7 @@ impl ModelController {
                 done: false,
                 percent: progress,
                 status: status.status,
-                remaining_secondes: None,
+                remaining_secondes: status.remaining,
                 request: Some(item.request.clone()),
             },
         });
@@ -3719,16 +3834,22 @@ impl ModelController {
         let current_status = match self.convert_status(&job_id, &item.plugin_id).await {
             Ok(status) => status,
             Err(e) => {
-                let failures = self.record_plugin_convert_status_failure(&item.id).await;
+                let (failures, failing_for) =
+                    self.record_plugin_convert_status_failure(&item.id).await;
                 log_error(
                     LogServiceType::Source,
                     format!(
-                        "Got convert status error for {} (attempt {}/{}): {:?}",
-                        item.id, failures, PLUGIN_CONVERT_STATUS_MAX_FAILURES, e
+                        "Got convert status error for {} (attempt {}, failing for {}s): {:?}",
+                        item.id,
+                        failures,
+                        failing_for.as_secs(),
+                        e
                     ),
                 );
 
-                if failures >= PLUGIN_CONVERT_STATUS_MAX_FAILURES {
+                if failures >= PLUGIN_CONVERT_STATUS_MAX_FAILURES
+                    && failing_for >= PLUGIN_CONVERT_STATUS_FAILURE_GRACE
+                {
                     if let Err(cancel_error) = self
                         .convert_cancel(RsRequest::default(), &job_id, &item.plugin_id)
                         .await
@@ -3825,7 +3946,7 @@ impl ModelController {
                         done: false,
                         percent: progress,
                         status: current_status.status,
-                        remaining_secondes: None,
+                        remaining_secondes: current_status.remaining,
                         request: Some(item.request.clone()),
                     },
                 });
@@ -3835,11 +3956,14 @@ impl ModelController {
         Ok(())
     }
 
-    async fn record_plugin_convert_status_failure(&self, item_id: &str) -> usize {
+    /// Counts a failed status read: how many in a row, and since when the first one.
+    async fn record_plugin_convert_status_failure(&self, item_id: &str) -> (usize, Duration) {
         let mut failures = self.plugin_convert_status_failures.write().await;
-        let count = failures.entry(item_id.to_string()).or_default();
+        let (count, since) = failures
+            .entry(item_id.to_string())
+            .or_insert_with(|| (0, std::time::Instant::now()));
         *count += 1;
-        *count
+        (*count, since.elapsed())
     }
 
     async fn clear_plugin_convert_status_failures(&self, item_id: &str) {
@@ -4056,6 +4180,7 @@ impl ModelController {
     pub async fn convert_element(
         &self,
         mut element: VideoConvertQueueElement,
+        cancel: CancellationToken,
     ) -> crate::Result<Media> {
         element
             .user
@@ -4142,6 +4267,7 @@ impl ModelController {
 
         let mut video_builder = VideoCommandBuilder::new(path).await;
         video_builder.set_progress(tx_progress);
+        video_builder.set_cancel(cancel);
 
         if let Some(overlay) = &mut element.request.overlay {
             match overlay.kind {
@@ -4165,7 +4291,11 @@ impl ModelController {
         }
         let progress_id = element.request.id.clone();
         video_builder.set_request(element.request.clone()).await?;
-        video_builder.run_file(dest.to_str().unwrap()).await?;
+        if let Err(error) = video_builder.run_file(dest.to_str().unwrap()).await {
+            // What ffmpeg wrote so far.
+            let _ = local.remove(&dest_source).await;
+            return Err(error.into());
+        }
         let message = ConvertMessage {
             library: element.library.to_string(),
             progress: ConvertProgress {
