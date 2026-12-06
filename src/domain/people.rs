@@ -1,4 +1,6 @@
-pub use rs_plugin_common_interfaces::domain::media::{FaceBBox, FaceEmbedding};
+pub use rs_plugin_common_interfaces::domain::media::{
+    DetectedFaceResult, FaceAssign, FaceBBox, FaceEmbedding, FaceUnassign,
+};
 pub use rs_plugin_common_interfaces::domain::person::{
     PeopleMessage, PeopleQuery, Person, PersonForAdd, PersonForUpdate, PersonType,
     PersonWithAction, PersonWithRoles, UnassignedFace,

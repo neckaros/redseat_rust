@@ -1,6 +1,7 @@
 use std::{convert::Infallible, time::Duration};
 
 use crate::{
+    domain::people::{FaceAssign, FaceUnassign},
     error::RsError,
     model::{
         people::{PeopleQuery, PersonForAdd, PersonForUpdate},
@@ -446,19 +447,6 @@ async fn handler_merge_people(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct AssignFaceRequest {
-    face_ids: Vec<String>,
-    person_id: String,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct UnassignFaceRequest {
-    face_ids: Vec<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct UnassignedFacesQuery {
     limit: Option<usize>,
     created_before: Option<i64>,
@@ -468,7 +456,7 @@ async fn handler_assign_face_to_person(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
-    Json(payload): Json<AssignFaceRequest>,
+    Json(payload): Json<FaceAssign>,
 ) -> Result<Json<Value>> {
     // First unassign any faces that are already assigned to a person
     let unassigned_count = mc
@@ -498,7 +486,7 @@ async fn handler_unassign_face_from_person(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
-    Json(payload): Json<UnassignFaceRequest>,
+    Json(payload): Json<FaceUnassign>,
 ) -> Result<Json<Value>> {
     let unassigned_count = mc
         .unassign_faces_from_person(&library_id, &payload.face_ids, &user)

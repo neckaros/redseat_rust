@@ -1,5 +1,7 @@
 use crate::domain::deleted::RsDeletedExt;
-pub use crate::domain::people::{PeopleQuery, PersonForAdd, PersonForUpdate, PersonForUpdateExt};
+pub use crate::domain::people::{
+    DetectedFaceResult, PeopleQuery, PersonForAdd, PersonForUpdate, PersonForUpdateExt,
+};
 use std::{
     collections::HashMap,
     io::Cursor,
@@ -68,14 +70,6 @@ pub struct PersonForInsert {
 lazy_static! {
     static ref FACE_RECOGNITION_SERVICE: Mutex<Option<Arc<FaceRecognitionService>>> =
         Mutex::new(None);
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DetectedFaceResult {
-    pub face_id: Option<String>,
-    pub confidence: f32,
-    pub bbox: FaceBBox,
 }
 
 // Temporary structure to hold face data before deduplication
@@ -341,6 +335,7 @@ impl ModelController {
         size: Option<ImageSize>,
         requesting_user: &ConnectedUser,
     ) -> crate::Result<FileStreamResult<AsyncReadPinBox>> {
+        let kind = portrait_kind(&kind);
         let target_kind = kind.clone().unwrap_or(ImageType::Poster);
         let config = EntityImageConfig {
             folder: ".portraits",
@@ -523,6 +518,7 @@ impl ModelController {
         reader: T,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Person> {
+        let kind = &portrait_kind(kind);
         if RsIds::is_id(&person_id) {
             return Err(Error::InvalidIdForAction(
                 "udpate person image".to_string(),
@@ -1822,4 +1818,10 @@ pub fn chinese_whispers_clustering(
     );
 
     clusters
+}
+
+/// A person has one portrait, stored without a kind: asked or sent as a poster, it is
+/// that one. (A `.Poster` file would shadow a portrait set without a kind.)
+fn portrait_kind(kind: &Option<ImageType>) -> Option<ImageType> {
+    kind.clone().filter(|kind| *kind != ImageType::Poster)
 }

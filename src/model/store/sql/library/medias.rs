@@ -1216,6 +1216,17 @@ impl SqliteLibraryStore {
             where_query.add_update(&update.origin, "origin");
             where_query.add_update(&update.movie, "movie");
             where_query.add_update(&update.book, "book");
+            // A removal applies to the media's own movie or book, and a new one wins.
+            let relations = existing.relations.as_ref();
+            let has = |ids: Option<&Vec<String>>, id: &Option<String>| {
+                id.as_ref().is_some_and(|id| ids.is_some_and(|ids| ids.contains(id)))
+            };
+            if update.movie.is_none() && has(relations.and_then(|r| r.movies.as_ref()), &update.remove_movie) {
+                where_query.add_nullify("movie");
+            }
+            if update.book.is_none() && has(relations.and_then(|r| r.books.as_ref()), &update.remove_book) {
+                where_query.add_nullify("book");
+            }
 
             where_query.add_update(&update.lang, "lang");
 
@@ -1563,6 +1574,64 @@ mod tests {
             .unwrap();
         assert_eq!(by_book.len(), 1);
         assert_eq!(by_book[0].item.id, media_id);
+    }
+
+    #[tokio::test]
+    async fn an_update_removes_the_media_s_movie_or_book() {
+        use crate::domain::media::MediaForUpdate;
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let id = "media-remove-links".to_string();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "film.mkv".to_string(),
+                    movie: Some("film-1".to_string()),
+                    book: Some("book-1".to_string()),
+                    ..Default::default()
+                }
+                .into_insert_with_id(id.clone()),
+            )
+            .await
+            .unwrap();
+        async fn links(store: &SqliteLibraryStore, id: &str) -> (Option<String>, Option<String>) {
+            let media = store.get_media(id, None).await.unwrap().unwrap();
+            let relations = media.relations.unwrap_or_default();
+            let first = |ids: Option<Vec<String>>| ids.and_then(|ids| ids.into_iter().next());
+            (first(relations.movies), first(relations.books))
+        }
+        let update = |update: MediaForUpdate| store.update_media(&id, update, None);
+
+        // Another movie or book than the media's: nothing changes.
+        update(MediaForUpdate {
+            remove_movie: Some("film-2".to_string()),
+            remove_book: Some("book-2".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let both = (Some("film-1".into()), Some("book-1".into()));
+        assert_eq!(links(&store, &id).await, both);
+
+        // A new book wins over the removal.
+        update(MediaForUpdate {
+            remove_movie: Some("film-1".to_string()),
+            book: Some("book-3".to_string()),
+            remove_book: Some("book-1".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(links(&store, &id).await, (None, Some("book-3".into())));
+
+        update(MediaForUpdate {
+            remove_book: Some("book-3".to_string()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(links(&store, &id).await, (None, None));
     }
 
     #[tokio::test]
