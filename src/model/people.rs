@@ -405,6 +405,9 @@ impl ModelController {
                 .await
             }
         } else {
+            let kind = self
+                .portrait_slot(library_id, person_id, kind, requesting_user)
+                .await?;
             if !self
                 .has_library_image(
                     library_id,
@@ -536,6 +539,18 @@ impl ModelController {
             requesting_user,
         )
         .await?;
+        if kind.is_none() {
+            // The portrait an older server kept as a poster ([`portrait_kind`]) is
+            // replaced too.
+            self.remove_library_image_files(
+                library_id,
+                ".portraits",
+                person_id,
+                &Some(ImageType::Poster),
+                &None,
+            )
+            .await?;
+        }
 
         let store = self.store.get_library_store(library_id)?;
         store.update_person_portrait(person_id.to_string()).await?;
@@ -551,6 +566,27 @@ impl ModelController {
             }],
         });
         Ok(person)
+    }
+
+    /// The slot a person's portrait is read from, for `kind` ([`portrait_kind`]): the
+    /// one without a kind, or, while it is empty, the poster an older server kept.
+    async fn portrait_slot(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        kind: Option<ImageType>,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Option<ImageType>> {
+        if kind.is_some() {
+            return Ok(kind);
+        }
+        let has = |kind| {
+            self.has_library_image(library_id, ".portraits", person_id, kind, requesting_user)
+        };
+        if !has(None).await? && has(Some(ImageType::Poster)).await? {
+            return Ok(Some(ImageType::Poster));
+        }
+        Ok(None)
     }
 
     pub async fn get_person_images(
@@ -1821,7 +1857,9 @@ pub fn chinese_whispers_clustering(
 }
 
 /// A person has one portrait, stored without a kind: asked or sent as a poster, it is
-/// that one. (A `.Poster` file would shadow a portrait set without a kind.)
+/// that one. (A `.Poster` file would shadow a portrait set without a kind.) One an
+/// older server kept as a poster is still read while there is none without a kind
+/// ([`ModelController::portrait_slot`]); a new portrait replaces it.
 fn portrait_kind(kind: &Option<ImageType>) -> Option<ImageType> {
     kind.clone().filter(|kind| *kind != ImageType::Poster)
 }
