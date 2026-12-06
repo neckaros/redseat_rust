@@ -816,7 +816,9 @@ async fn handler_post_image(
             .get_media(&library_id, media_id.clone(), &user)
             .await?
             .ok_or(model::error::Error::MediaNotFound(media_id.clone()))?;
-        if media.item.kind != FileType::Video {
+        // A video's faces and tags are read again from it: not in a library its clients
+        // encrypt, which the server cannot read.
+        if media.item.kind != FileType::Video || mc.cache_get_library_crypt(&library_id).await {
             return Ok(Json(json!({"data": "ok"})));
         }
 

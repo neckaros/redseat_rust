@@ -887,6 +887,31 @@ impl ModelController {
         }
     }
 
+    /// The thumbnail uploaded for a media of a library its clients encrypt, as it was
+    /// sent (encrypted by the client): `None` when none was, the one its file embeds
+    /// then being the media's.
+    async fn uploaded_crypt_thumb(
+        &self,
+        library_id: &str,
+        media_id: &str,
+    ) -> RsResult<Option<FileStreamResult<AsyncReadPinBox>>> {
+        let m = self.library_source_for_library(library_id).await?;
+        let reader =
+            match Self::open_library_image_file(&m, ".thumbs", media_id, &None, &None).await {
+                Ok((_, SourceRead::Stream(reader))) => reader,
+                Ok(_) | Err(crate::Error::Source(SourcesError::NotFound(_))) => return Ok(None),
+                Err(error) => return Err(error),
+            };
+        if reader.size == Some(0) {
+            return Ok(None);
+        }
+        let key = self.get_library_encryption_key(library_id).await;
+        let mut reader = Self::decrypt_stream_if_needed(reader, &key);
+        // Encrypted bytes: the client decrypts them with the media's IV.
+        reader.mime = Some("application/octet-stream".to_string());
+        Ok(Some(reader))
+    }
+
     pub async fn media_image(
         &self,
         library_id: &str,
@@ -895,6 +920,10 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
         if self.cache_get_library_crypt(library_id).await {
+            requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+            if let Some(uploaded) = self.uploaded_crypt_thumb(library_id, media_id).await? {
+                return Ok(uploaded);
+            }
             let store = self.store.get_library_store(library_id)?;
             let media_source =
                 store
@@ -1178,14 +1207,22 @@ impl ModelController {
     ) -> RsResult<()> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
-        let converted = resize_image_reader(
-            reader,
-            512,
-            crate::tools::image_tools::STORED_IMAGE_FORMAT,
-            Some(crate::tools::image_tools::THUMB_QUALITY),
-            false,
-        )
-        .await?;
+        // A library its clients encrypt: the image comes encrypted like the thumbnail
+        // its file embeds, and is kept as sent (`media_image` serves it first).
+        let converted = if self.cache_get_library_crypt(library_id).await {
+            let mut data = Vec::new();
+            reader.read_to_end(&mut data).await?;
+            data
+        } else {
+            resize_image_reader(
+                reader,
+                512,
+                crate::tools::image_tools::STORED_IMAGE_FORMAT,
+                Some(crate::tools::image_tools::THUMB_QUALITY),
+                false,
+            )
+            .await?
+        };
         let reader = Cursor::new(converted);
         self.update_library_image(
             library_id,
