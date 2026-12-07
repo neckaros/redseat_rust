@@ -34,7 +34,7 @@ use tokio_util::io::ReaderStream;
 use tools::text_tools::{Printable, ToHms};
 
 use super::file_tools::executable_dir;
-use super::log::{log_error, LogServiceType};
+use super::log::{log_error, log_warn, LogServiceType};
 
 pub mod ytdl;
 use lazy_static::lazy_static;
@@ -1237,20 +1237,32 @@ pub async fn probe_video(uri: &str) -> Result<FfprobeResult, Error> {
         .output()
         .await
         .map_err(|_| Error::Error("unable to probe video".to_owned()))?;
-    if let Ok(val) = str::from_utf8(&output.stderr) {
-        if val != "" {
-            return Err(Error::Error(val.to_string()));
-        }
-    }
-    if let Ok(val) = str::from_utf8(&output.stdout) {
-        let mut output_string = val.to_string();
-        let len = output_string.trim_end_matches(&['\r', '\n', ' '][..]).len();
-        output_string.truncate(len);
-
-        let probe: FfprobeResult = serde_json::from_str(&output_string)?;
-        Ok(probe)
+    // FFprobe also writes decoder complaints on stderr, like "SPS 0 does not exist"
+    // for an HEVC stream that does not start with its parameter sets, and still
+    // gives a good result: only a failed run or an unreadable result is an error.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim();
+    let probe = if output.status.success() {
+        str::from_utf8(&output.stdout)
+            .ok()
+            .and_then(|stdout| serde_json::from_str::<FfprobeResult>(stdout.trim_end()).ok())
     } else {
-        Err(Error::GenericRedseatError)
+        None
+    };
+    match probe {
+        Some(probe) => {
+            if !stderr.is_empty() {
+                // The URL carries a temporary token in its query.
+                let file = uri.split('?').next().unwrap_or(uri);
+                log_warn(
+                    LogServiceType::Other,
+                    format!("ffprobe warnings for {}: {}", file, stderr),
+                );
+            }
+            Ok(probe)
+        }
+        None if !stderr.is_empty() => Err(Error::Error(stderr.to_string())),
+        None => Err(Error::Error("unable to probe video".to_owned())),
     }
 }
 
