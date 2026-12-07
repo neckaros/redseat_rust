@@ -14,6 +14,7 @@ refused, whatever it shares.
 | Storage of a provider | `storage` of the `Source` trait, `src/plugins/sources/` |
 | Plugin call `storage_info` | `provider_storage` in `src/plugins/provider.rs` |
 | Route | `src/routes/libraries.rs` |
+| Response types (`LibraryStats` and its parts) | `domain::library_stats` of the shared crate `rs-plugin-common-interfaces`, shared with the Rust client |
 
 ## Response
 

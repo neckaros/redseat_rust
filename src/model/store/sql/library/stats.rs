@@ -4,68 +4,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{Result, SqliteLibraryStore};
 
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryMediaTypeStats {
-    pub count: u64,
-    /// Bytes.
-    pub size: u64,
-    /// Seconds. Left out when no media of the type has a duration.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub duration: Option<u64>,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryMediaStats {
-    pub count: u64,
-    pub size: u64,
-    /// Keyed by media type (`photo`, `video`...): only the types the library holds.
-    pub by_type: BTreeMap<String, LibraryMediaTypeStats>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub first_created: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_created: Option<i64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_added: Option<i64>,
-}
-
-/// Rows of each entity table.
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryEntityCounts {
-    pub movies: u64,
-    pub series: u64,
-    /// Episodes known from metadata, with a file or not.
-    pub episodes: u64,
-    pub people: u64,
-    pub tags: u64,
-    pub books: u64,
-    pub channels: u64,
-}
-
-/// Medias with the same content hash.
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryDuplicates {
-    /// Contents stored as more than one media.
-    pub groups: u64,
-    /// Medias beyond the first of each group.
-    pub extra_medias: u64,
-    /// Bytes those extra medias take.
-    pub extra_size: u64,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default, PartialEq)]
-#[serde(rename_all = "camelCase")]
-pub struct LibraryFaceCounts {
-    /// Medias the face scan has still to process.
-    pub pending: u64,
-    /// Medias the face scan failed on: it does not try them again.
-    pub failed: u64,
-    /// Faces found but not attached to a person yet.
-    pub unassigned: u64,
-}
+pub use crate::domain::library_stats::{
+    LibraryDuplicates, LibraryEntityCounts, LibraryFaceCounts, LibraryMediaStats,
+    LibraryMediaTypeStats,
+};
 
 /// What the library database knows about its content.
 #[derive(Debug, Clone, Default, PartialEq)]

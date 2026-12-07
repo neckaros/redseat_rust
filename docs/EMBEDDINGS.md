@@ -21,6 +21,7 @@ tags. The two do not share code or data.
 | Text search in the media listing | `search_medias_hybrid` in `src/model/embeddings.rs`, called by `get_medias` in `src/model/medias.rs` |
 | Background task | `src/tools/scheduler/embedding.rs` |
 | Routes | `src/routes/medias.rs` |
+| API types (`MediaEmbeddingStatus`, `MediaEmbeddingCounts`, `MediaEmbeddingProcessResult`) | `domain::embedding` of the shared crate `rs-plugin-common-interfaces` |
 
 `src/tools/embedding/` is self-contained on purpose: it imports nothing from
 `crate::model`, the routes or the store, and has its own error type. There is no

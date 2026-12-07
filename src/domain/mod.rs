@@ -36,6 +36,7 @@ pub mod episode;
 pub mod ffmpeg;
 pub mod image;
 pub mod library;
+pub mod library_stats;
 pub mod media;
 pub mod media_progress;
 pub mod media_rating;
