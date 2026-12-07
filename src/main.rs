@@ -45,6 +45,10 @@ use tools::{
 };
 use tower::ServiceBuilder;
 use tower_http::{
+    compression::{
+        predicate::{Predicate, SizeAbove},
+        CompressionLayer,
+    },
     cors::{AllowHeaders, Any, CorsLayer},
     trace::TraceLayer,
 };
@@ -370,6 +374,7 @@ async fn app() -> Result<(Router, ModelController)> {
         .route("/socket.io/", axum::routing::any(socket_io_fallback))
         .fallback(fallback)
         .layer(middleware::from_fn(mw_range::mw_range))
+        .layer(json_compression())
         //.layer(middleware::map_response(main_response_mapper))
         .layer(middleware::from_fn_with_state(
             mc.clone(),
@@ -380,6 +385,20 @@ async fn app() -> Result<(Router, ModelController)> {
         .layer(TraceLayer::new_for_http());
     Ok((router, mc))
 }
+/// Compresses JSON answers of 1 KB or more with zstd or gzip, as the client's
+/// `Accept-Encoding` picks. Only `application/json`: media files, images, subtitles, SSE
+/// and range answers go out as they are.
+fn json_compression() -> CompressionLayer<impl Predicate> {
+    CompressionLayer::new().compress_when(SizeAbove::new(1024).and(
+        |_, _, headers: &http::HeaderMap, _: &_| {
+            headers
+                .get(CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.starts_with("application/json"))
+        },
+    ))
+}
+
 async fn fallback(uri: Uri) -> (StatusCode, &'static str) {
     log_info(LogServiceType::Other, format!("Route not found: {}", uri));
     (StatusCode::NOT_FOUND, "Not Found")
@@ -485,6 +504,117 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// A router with the server's range and compression layers and one answer of each kind.
+    fn compression_router() -> Router {
+        use axum::response::sse::{Event, Sse};
+        use axum::routing::get;
+        let medias: Vec<Value> = (0..200)
+            .map(|i| json!({ "id": format!("media-{i}"), "name": format!("IMG_{i:04}.jpg"), "mimetype": "image/jpeg" }))
+            .collect();
+        let listing = json!(medias);
+        Router::new()
+            .route(
+                "/listing",
+                get(move || async move { axum::Json(listing.clone()) }),
+            )
+            .route(
+                "/small",
+                get(|| async { axum::Json(json!({ "result": { "success": true } })) }),
+            )
+            .route(
+                "/file",
+                get(|| async { ([(CONTENT_TYPE, "video/mp4")], vec![0u8; 64 * 1024]) }),
+            )
+            .route(
+                "/range",
+                get(|range: mw_range::RangeDefinition| async move {
+                    let (start, end) = range.resolve(1_000_000).unwrap();
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [
+                            (CONTENT_TYPE, "application/octet-stream".to_owned()),
+                            (CONTENT_RANGE, format!("bytes {start}-{end}/1000000")),
+                        ],
+                        vec![0u8; (end - start + 1) as usize],
+                    )
+                }),
+            )
+            .route(
+                "/sse",
+                get(|| async {
+                    let event = Event::default().event("medias").data("x".repeat(4096));
+                    Sse::new(futures::stream::iter([Ok::<_, std::convert::Infallible>(
+                        event,
+                    )]))
+                }),
+            )
+            .layer(middleware::from_fn(mw_range::mw_range))
+            .layer(json_compression())
+    }
+
+    async fn fetch(uri: &str, encoding: &str, range: Option<&str>) -> axum::response::Response {
+        let mut request = Request::builder()
+            .uri(uri)
+            .header(header::ACCEPT_ENCODING, encoding);
+        if let Some(range) = range {
+            request = request.header(header::RANGE, range);
+        }
+        compression_router()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn compresses_json_listings_with_zstd_or_gzip() {
+        let plain = fetch("/listing", "identity", None).await;
+        assert!(plain.headers().get(header::CONTENT_ENCODING).is_none());
+        let plain = plain.into_body().collect().await.unwrap().to_bytes();
+
+        let zstd = fetch("/listing", "zstd", None).await;
+        assert_eq!(zstd.headers()[header::CONTENT_ENCODING], "zstd");
+        assert_eq!(zstd.headers()[header::VARY], "accept-encoding");
+        let zstd = zstd.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            zstd.len() * 5 < plain.len(),
+            "{} vs {}",
+            zstd.len(),
+            plain.len()
+        );
+        assert_eq!(zstd::decode_all(&zstd[..]).unwrap(), plain);
+
+        let gzip = fetch("/listing", "gzip", None).await;
+        assert_eq!(gzip.headers()[header::CONTENT_ENCODING], "gzip");
+        let gzip = gzip.into_body().collect().await.unwrap().to_bytes();
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gzip[..]), &mut decoded)
+            .unwrap();
+        assert_eq!(decoded, plain);
+    }
+
+    #[tokio::test]
+    async fn leaves_small_json_files_ranges_and_sse_as_they_are() {
+        for (uri, range) in [
+            ("/small", None),
+            ("/file", None),
+            ("/range", Some("bytes=0-65535")),
+            ("/sse", None),
+        ] {
+            let response = fetch(uri, "zstd, gzip", range).await;
+            assert!(response.status().is_success(), "{uri}");
+            assert!(
+                response.headers().get(header::CONTENT_ENCODING).is_none(),
+                "{uri} was compressed"
+            );
+        }
+        let range = fetch("/range", "gzip", Some("bytes=0-65535")).await;
+        assert_eq!(range.headers()[CONTENT_RANGE], "bytes 0-65535/1000000");
+        assert_eq!(
+            range.into_body().collect().await.unwrap().to_bytes().len(),
+            65536
+        );
     }
 
     #[tokio::test]

@@ -8,6 +8,7 @@ This document describes the SSE endpoint for receiving real-time events from the
 - **Authentication**: Requires valid authentication (same as other API endpoints)
 - **Protocol**: Standard SSE (EventSource API)
 - **Direction**: Server-to-client only (one-way)
+- **Compression**: none. The server compresses only `application/json` answers, so events are never held back in a compressor's buffer
 
 Both SSE and Socket.IO broadcast the same events. Choose SSE when you need:
 - Simpler client implementation
