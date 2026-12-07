@@ -90,6 +90,7 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 - RESTful with nested routes: `/libraries/:libraryid/medias/:id`
 - Auth via `Authorization: Bearer`, `SHARETOKEN` header, or `token` query param
 - Range requests supported for streaming
+- JSON answers of 1 KB or more are compressed, zstd or gzip as `Accept-Encoding` picks (`json_compression` in `src/main.rs`); every other content type (files, images, SSE) never is
 
 ## ANTI-PATTERNS (DO NOT)
 

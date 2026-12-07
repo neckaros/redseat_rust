@@ -6,6 +6,8 @@
 
 `Range: bytes=start-end`, `bytes=start-` and `bytes=-count` (the last bytes) are answered `206` with `Content-Range` and the length of the part. A range outside the file is `416`. Without `Range`, the whole file is `200`. The path provider resolves ranges with `RangeDefinition::resolve`.
 
+Files and ranges are never compressed: the server compresses only `application/json` answers (`json_compression` in `main.rs`), so `Content-Length` and `Content-Range` stay the file's bytes.
+
 ## Client-encrypted libraries (`crypt`)
 
 Files are stored as `[312-byte header][encrypted thumbnail][encrypted data]` (redseat-crypto, AES-256-CBC with the media's IV). `media.size` is the size of the encrypted data.

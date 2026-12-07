@@ -27,7 +27,7 @@ axum = {version = "0.7", features = ["query", "macros", "multipart"]}
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.5.0", features = ["cors","trace", "normalize-path", "fs"] }
+tower-http = { version = "0.5.0", features = ["cors","trace", "normalize-path", "fs", "compression-gzip", "compression-zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
@@ -126,6 +126,7 @@ fs4 = "1"
 tower = { version = "0.4", features = ["util"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "client-legacy"] }
 serial_test = "*"
+zstd = "0.13"
 
 [build-dependencies]
 pkg-config = "0.3"
