@@ -280,6 +280,7 @@ impl SqliteLibraryStore {
 
                 faces: None,
                 backups: None,
+                embedding: None,
 
                 f_number: row.get(46)?,
                 icc: row.get(47)?,

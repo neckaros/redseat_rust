@@ -1,4 +1,6 @@
 use crate::domain::media::MediaForAddExt;
+use std::collections::HashMap;
+
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
@@ -116,6 +118,38 @@ impl SqliteLibraryStore {
                     }
                 }
                 Ok((ids, data))
+            })
+            .await?;
+        Ok(res)
+    }
+
+    /// The first `prefix` bytes of the vectors of these medias for an embedder, by
+    /// media id. Medias with no vector, or a shorter one, are left out.
+    pub async fn get_media_embedding_prefixes_of(
+        &self,
+        embedder: String,
+        media_ids: Vec<String>,
+        prefix: usize,
+    ) -> Result<HashMap<String, Vec<u8>>> {
+        if media_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let media_ids = serde_json::json!(media_ids);
+        let prefix = prefix as i64;
+        let res = self
+            .connection
+            .call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT e.media_ref, substr(e.embedding, 1, ?3)
+                     FROM json_each(?2) requested
+                     JOIN media_embeddings e
+                       ON e.media_ref = requested.value AND e.embedder = ?1
+                     WHERE length(e.embedding) >= ?3",
+                )?;
+                let rows = stmt.query_map(params![embedder, media_ids, prefix], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
             })
             .await?;
         Ok(res)
@@ -429,6 +463,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ids, vec!["video-1"]);
+    }
+
+    #[tokio::test]
+    async fn prefixes_of_the_requested_medias() {
+        let store = store_with_medias().await;
+        for (id, embedder, vector) in [
+            ("photo-1", EMBEDDER, vec![1, 2, 3]),
+            ("photo-2", EMBEDDER, vec![4]),
+            ("video-1", EMBEDDER, vec![255, 6, 7]),
+            ("video-1", "other/v1", vec![9, 9, 9]),
+        ] {
+            store
+                .add_media_embedding(id.into(), embedder.into(), vector)
+                .await
+                .unwrap();
+        }
+        let ids = ["photo-1", "photo-2", "video-1", "archive-1", "missing"]
+            .map(String::from)
+            .to_vec();
+        let vectors = store
+            .get_media_embedding_prefixes_of(EMBEDDER.into(), ids, 2)
+            .await
+            .unwrap();
+        // photo-2 is too short, archive-1 and missing have none, other/v1 is not asked.
+        assert_eq!(
+            vectors,
+            HashMap::from([
+                ("photo-1".to_string(), vec![1, 2]),
+                ("video-1".to_string(), vec![255, 6]),
+            ])
+        );
+        let none = store
+            .get_media_embedding_prefixes_of(EMBEDDER.into(), vec![], 2)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn storing_or_removing_a_vector_moves_the_media_forward() {
+        async fn modified(store: &SqliteLibraryStore, id: &str) -> i64 {
+            store
+                .get_media(id, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .item
+                .modified
+                .unwrap()
+        }
+        let store = store_with_medias().await;
+        let added = modified(&store, "photo-1").await;
+        let untouched = modified(&store, "photo-2").await;
+
+        store
+            .add_media_embedding("photo-1".into(), EMBEDDER.into(), vec![1, 2])
+            .await
+            .unwrap();
+        let stored = modified(&store, "photo-1").await;
+        assert!(stored > added);
+
+        // Replaced.
+        store
+            .add_media_embedding("photo-1".into(), EMBEDDER.into(), vec![3, 4])
+            .await
+            .unwrap();
+        let replaced = modified(&store, "photo-1").await;
+        assert!(replaced > stored);
+
+        store
+            .remove_media_embedding("photo-1".into(), EMBEDDER.into())
+            .await
+            .unwrap();
+        assert!(modified(&store, "photo-1").await > replaced);
+        assert_eq!(modified(&store, "photo-2").await, untouched);
     }
 
     #[tokio::test]
