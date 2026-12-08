@@ -427,9 +427,16 @@ impl SqliteLibraryStore {
                 where_query.add_update(&update.name, "name");
                 let kind = update.kind.clone().map(String::from);
                 where_query.add_update(&kind, "type");
-                where_query.add_update(&update.serie_ref, "serie_ref");
-                where_query.add_update(&update.volume, "volume");
-                where_query.add_update(&update.chapter, "chapter");
+                // An empty series takes the book out of its series, with its place in it.
+                if update.serie_ref.as_deref() == Some("") {
+                    where_query.add_nullify("serie_ref");
+                    where_query.add_nullify("volume");
+                    where_query.add_nullify("chapter");
+                } else {
+                    where_query.add_update(&update.serie_ref, "serie_ref");
+                    where_query.add_update(&update.volume, "volume");
+                    where_query.add_update(&update.chapter, "chapter");
+                }
                 where_query.add_update(&update.year, "year");
                 where_query.add_update(&update.airdate, "airdate");
                 where_query.add_update(&update.overview, "overview");
@@ -587,6 +594,56 @@ mod tests {
             .unwrap();
         let updated = store.get_book("book-h").await.unwrap().unwrap();
         assert_eq!(updated.item.isbn13.as_deref(), Some("9783161484100"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_series_takes_a_book_out_of_its_series() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        store
+            .add_book(Book {
+                id: "book-s".to_string(),
+                name: "Volume 3 Chapter 20".to_string(),
+                serie_ref: Some("serie-1".to_string()),
+                volume: Some(3.0),
+                chapter: Some(20.0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Another series and volume: set, the chapter kept.
+        store
+            .update_book(
+                "book-s",
+                BookForUpdate {
+                    serie_ref: Some("serie-2".to_string()),
+                    volume: Some(4.0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let moved = store.get_book("book-s").await.unwrap().unwrap().item;
+        assert_eq!(moved.serie_ref.as_deref(), Some("serie-2"));
+        assert_eq!((moved.volume, moved.chapter), (Some(4.0), Some(20.0)));
+
+        // An empty one: out of any series, without a volume or chapter.
+        store
+            .update_book(
+                "book-s",
+                BookForUpdate {
+                    serie_ref: Some(String::new()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let alone = store.get_book("book-s").await.unwrap().unwrap();
+        assert_eq!(alone.item.serie_ref, None);
+        assert_eq!((alone.item.volume, alone.item.chapter), (None, None));
+        let series = alone.relations.and_then(|relations| relations.series);
+        assert!(series.unwrap_or_default().is_empty());
     }
 
     #[tokio::test]
