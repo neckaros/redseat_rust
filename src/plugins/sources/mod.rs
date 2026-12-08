@@ -249,6 +249,16 @@ impl SourceRead {
             SourceRead::Guarded(source, _) => source.mimetype(),
         }
     }
+
+    /// The request to read, through a maintenance guard (`GuardedSource` wraps every
+    /// request of the model's sources): keep `self` while using it, the guard with it.
+    pub fn request(&self) -> Option<&RsRequest> {
+        match self {
+            SourceRead::Stream(_) => None,
+            SourceRead::Request(request) => Some(request),
+            SourceRead::Guarded(source, _) => source.request(),
+        }
+    }
 }
 
 impl Debug for FileStreamResult<AsyncReadPinBox> {

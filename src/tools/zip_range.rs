@@ -19,11 +19,11 @@ use std::{
 use flate2::read::DeflateDecoder;
 use futures::TryStreamExt;
 use redseat_crypto::{CtrCipher, Nonce};
-use rs_plugin_common_interfaces::request::RsRequest;
+use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
 
 use crate::{
     error::{Error, RsResult},
-    plugins::sources::RsRequestHeader,
+    plugins::sources::{RsRequestHeader, SourceRead},
     routes::mw_range::RangeDefinition,
     tools::{encryption::CTR_NONCE_SIZE, rar::is_image_name},
 };
@@ -481,6 +481,19 @@ pub async fn count_zip_pages_from_request(request: &RsRequest, file_size: u64) -
     Ok(count_pages(&entries))
 }
 
+/// The link to read by ranges in what a source gave: `None` for a stream or a request
+/// still to resolve. Keep `read` until done: it holds the source's maintenance guard.
+pub fn ranged_link(read: &SourceRead) -> Option<RsRequest> {
+    read.request()
+        .filter(|request| {
+            matches!(
+                request.status,
+                RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+            )
+        })
+        .cloned()
+}
+
 /// Extract a 1-based album page using HTTP ranges rather than downloading the full ZIP.
 /// Supports ZIP32 and ZIP64 central directories and verifies page size and CRC.
 ///
@@ -678,7 +691,22 @@ mod tests {
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
 
-    use super::{extract_zip_page_from_request, locate_eocd, parse_zip64_values};
+    use std::future::Future;
+    use std::path::PathBuf;
+    use std::pin::Pin;
+
+    use axum::async_trait;
+    use tokio::io::AsyncWrite;
+
+    use super::{extract_zip_page_from_request, locate_eocd, parse_zip64_values, ranged_link};
+    use crate::domain::backup::Backup;
+    use crate::domain::library::{LibraryStorage, ServerLibrary};
+    use crate::domain::media::MediaForUpdate;
+    use crate::error::RsResult;
+    use crate::model::ModelController;
+    use crate::plugins::sources::error::SourcesResult;
+    use crate::plugins::sources::{AsyncSeekableWrite, GuardedSource, Source, SourceRead};
+    use crate::routes::mw_range::RangeDefinition;
 
     const KEY: [u8; 32] = [7; 32];
 
@@ -815,6 +843,92 @@ mod tests {
             assert_eq!(data, vec![page; 3000 + page as usize]);
             assert_eq!(server.requests(), 1, "page {page}");
         }
+    }
+
+    /// A plugin source (pCloud...): its files are links, here to a [`RangeServer`].
+    struct LinkSource {
+        url: String,
+    }
+
+    #[async_trait]
+    impl Source for LinkSource {
+        async fn new(_: ServerLibrary, _: ModelController) -> RsResult<Self> {
+            unreachable!()
+        }
+        async fn new_from_backup(_: Backup, _: ModelController) -> RsResult<Self> {
+            unreachable!()
+        }
+        async fn init(&self) -> SourcesResult<()> {
+            Ok(())
+        }
+        async fn exists(&self, _: &str) -> bool {
+            true
+        }
+        async fn remove(&self, _: &str) -> RsResult<()> {
+            unreachable!()
+        }
+        async fn fill_infos(&self, _: &str, _: &mut MediaForUpdate) -> RsResult<()> {
+            Ok(())
+        }
+        fn local_path(&self, _: &str) -> Option<PathBuf> {
+            None
+        }
+        async fn get_file(&self, _: &str, _: Option<RangeDefinition>) -> RsResult<SourceRead> {
+            Ok(SourceRead::Request(RsRequest {
+                url: self.url.clone(),
+                status: RsRequestStatus::FinalPrivate,
+                ..Default::default()
+            }))
+        }
+        #[allow(clippy::type_complexity)]
+        async fn writer(
+            &self,
+            _: &str,
+            _: Option<u64>,
+            _: Option<String>,
+        ) -> RsResult<(
+            Pin<Box<dyn Future<Output = RsResult<RsResult<String>>> + Send>>,
+            Pin<Box<dyn AsyncWrite + Send>>,
+        )> {
+            unreachable!()
+        }
+        async fn writerseek(
+            &self,
+            _: &str,
+        ) -> RsResult<(String, Pin<Box<dyn AsyncSeekableWrite + Send>>)> {
+            unreachable!()
+        }
+        async fn clean(&self, _: Vec<String>) -> RsResult<Vec<(String, u64)>> {
+            unreachable!()
+        }
+        async fn storage(&self) -> RsResult<Option<LibraryStorage>> {
+            Ok(None)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_page_of_a_guarded_plugin_link_is_read_by_ranges_under_the_guard() {
+        let server = RangeServer::start(encrypted(&album(3))).await;
+        // As the model gives sources: guarded against a library's maintenance.
+        let maintenance = Arc::new(tokio::sync::RwLock::new(()));
+        let source = GuardedSource::new(
+            Box::new(LinkSource {
+                url: server.url.clone(),
+            }),
+            maintenance.clone().read_owned().await,
+        );
+        let read = source.get_file("album.zip", None).await.unwrap();
+        assert!(matches!(read, SourceRead::Guarded(..)));
+        let request = ranged_link(&read).expect("the link inside the guard");
+        let (data, _) = extract_zip_page_from_request(&request, 2, None, Some(&KEY), "guarded")
+            .await
+            .unwrap();
+        assert_eq!(data, vec![2; 3002]);
+        // The guard holds while the read and its source do.
+        drop(source);
+        assert!(maintenance.try_write().is_err());
+        drop(read);
+        assert!(maintenance.try_write().is_ok());
     }
 
     #[tokio::test]
