@@ -21,7 +21,7 @@ tags. The two do not share code or data.
 | Text search in the media listing | `search_medias_hybrid` in `src/model/embeddings.rs`, called by `get_medias` in `src/model/medias.rs` |
 | Background task | `src/tools/scheduler/embedding.rs` |
 | Routes | `src/routes/medias.rs` |
-| API types (`MediaEmbeddingStatus`, `MediaEmbeddingCounts`, `MediaEmbeddingProcessResult`) | `domain::embedding` of the shared crate `rs-plugin-common-interfaces` |
+| API types (`MediaEmbedding`, `MediaEmbeddingStatus`, `MediaEmbeddingCounts`, `MediaEmbeddingProcessResult`) | `domain::embedding` of the shared crate `rs-plugin-common-interfaces` |
 
 `src/tools/embedding/` is self-contained on purpose: it imports nothing from
 `crate::model`, the routes or the store, and has its own error type. There is no
@@ -244,7 +244,9 @@ CREATE TABLE media_embedding_errors (
 ```
 
 A vector is 768 signed bytes (two's complement), about 82 MB of database per
-100 000 medias. A trigger on `medias` deletes both kinds of rows with the media.
+100 000 medias. A trigger on `medias` deletes both kinds of rows with the media. Storing or
+removing a vector moves the media's `modified` forward, see
+[`embedding=true`](#embeddingtrue-the-vectors-with-the-medias).
 
 ### int8 conversion
 
@@ -496,6 +498,36 @@ the order of `sort`, when:
 
 A text search costs one text embedding, two queries for ids and one similarity per
 media the criteria allow, whatever the page.
+
+### `embedding=true`: the vectors with the medias
+
+`GET /?embedding=true` (the media listing, with any other criteria) and
+`GET /{mediaId}/metadata?embedding=true` add to each media its vector, so a client
+can search a copy of the library itself:
+
+```json
+{
+  "id": "...",
+  "name": "beach.jpg",
+  "embedding": { "embedder": "embeddinggemma-2/q4/t140", "values": "AAH/f4E=..." }
+}
+```
+
+- `values` is the first `searchDimension` (512) values of the stored vector, the ones
+  search uses, as int8: their bytes (two's complement) in standard base64, 684
+  characters. The type is `MediaEmbedding` in the shared crate.
+- Only vectors of the active embedder are sent. A media with none has no `embedding`.
+- Nothing else changes: the same medias, in the same order, under the same access
+  rules. Without the parameter nothing is added.
+
+Storing or removing a vector moves the media's `modified` forward (triggers of
+migration 064, like `modified_medias`), so a client syncing by modified date (`after`)
+gets the vector with the media, and an embedding pass sends each media again. No
+media event is sent for it: a client that wants the vectors while a pass runs syncs
+again on `embedding_progress` (see [Progress events](#progress-events)). So `sort`
+by modified also orders by when the vector was stored. Medias embedded before
+migration 064 keep their `modified`: a client that starts asking for vectors has to
+read the listing again from the start once.
 
 ### `GET /{mediaId}/similar?limit=50&offset=0&minScore=...`
 

@@ -250,12 +250,28 @@ async fn handler_split(
     Ok(body)
 }
 
+/// Query of `GET /:id/metadata`.
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MediaGetQuery {
+    /// Adds the media's search vector, when it has one (`Media::embedding`).
+    #[serde(default)]
+    embedding: bool,
+}
+
 async fn handler_get(
     Path((library_id, media_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
+    Query(query): Query<MediaGetQuery>,
 ) -> Result<Json<Value>> {
     let mut library = mc.get_media(&library_id, media_id.clone(), &user).await?;
+    if query.embedding {
+        if let Some(media) = library.as_mut() {
+            mc.add_media_embeddings(&library_id, std::slice::from_mut(media))
+                .await?;
+        }
+    }
     if let Some(ref mut media) = library {
         let faces = mc.get_media_faces(&library_id, &media_id, &user).await?;
         media.item.faces = Some(faces);

@@ -25,6 +25,7 @@ use super::{
 };
 use crate::{
     domain::{
+        embedding::MediaEmbedding,
         library::{LibraryLimits, LibraryRole, ServerLibrarySettingsPatch},
         media::{FileType, Media},
     },
@@ -673,6 +674,24 @@ impl ModelController {
         Ok(index.downgrade())
     }
 
+    /// Adds to each media its search vector for the active embedder, when it has one
+    /// (`embedding=true` on a media listing or a media). The medias must already be
+    /// ones the user may see: this only reads vectors.
+    pub async fn add_media_embeddings(
+        &self,
+        library_id: &str,
+        medias: &mut [ItemWithRelations<Media>],
+    ) -> RsResult<()> {
+        let spec = self.embedder_spec();
+        let store = self.store.get_library_store(library_id)?;
+        let ids = medias.iter().map(|media| media.item.id.clone()).collect();
+        let vectors = store
+            .get_media_embedding_prefixes_of(spec.id.to_string(), ids, spec.search_dimension)
+            .await?;
+        set_media_embeddings(medias, spec.id, vectors);
+        Ok(())
+    }
+
     /// Forgets a media in the loaded index. Its rows go with the media in the database.
     pub async fn remove_media_from_embedding_index(&self, library_id: &str, media_id: &str) {
         let slot = {
@@ -1118,6 +1137,22 @@ pub fn embedding_pass_start() -> i64 {
     get_time().as_millis() as i64
 }
 
+/// Sets `embedding` on the medias that have a vector in `vectors`, by media id.
+fn set_media_embeddings(
+    medias: &mut [ItemWithRelations<Media>],
+    embedder: &str,
+    mut vectors: HashMap<String, Vec<u8>>,
+) {
+    for media in medias {
+        if let Some(vector) = vectors.remove(&media.item.id) {
+            media.item.embedding = Some(MediaEmbedding {
+                embedder: embedder.to_string(),
+                values: vector.into_iter().map(|byte| byte as i8).collect(),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{io::Cursor, path::Path};
@@ -1343,6 +1378,32 @@ mod tests {
 
     /// The ranking of a text search on a real store: the criteria and the limits of
     /// the user still decide what is returned, pages follow the last media.
+    #[test]
+    fn media_embeddings_are_set_by_id_as_int8() {
+        let mut medias: Vec<ItemWithRelations<Media>> = ["a", "b"]
+            .map(|id| ItemWithRelations {
+                item: Media {
+                    id: id.to_string(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .to_vec();
+        set_media_embeddings(
+            &mut medias,
+            "test/v1",
+            HashMap::from([("b".to_string(), vec![0, 127, 129, 255])]),
+        );
+        assert_eq!(medias[0].item.embedding, None);
+        assert_eq!(
+            medias[1].item.embedding,
+            Some(MediaEmbedding {
+                embedder: "test/v1".to_string(),
+                values: vec![0, 127, -127, -1],
+            })
+        );
+    }
+
     #[tokio::test]
     async fn hybrid_listing_keeps_the_criteria_and_pages_by_last_media() {
         async fn listed(

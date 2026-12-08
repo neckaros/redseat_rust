@@ -460,8 +460,13 @@ mod tests {
     use serde_json::{json, Value};
     use tower::ServiceExt; // for `call`, `oneshot`, and `ready`
 
+    /// The tests that start the app share the tests' configuration directory, and
+    /// its databases: one at a time.
+    static APP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     #[tokio::test]
     async fn routes() {
+        let _app = APP.lock().await;
         let (router, _) = app().await.unwrap();
 
         // Test ping returns success JSON with CORS
@@ -619,6 +624,7 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_allows_private_network_and_range() {
+        let _app = APP.lock().await;
         let (router, _) = app().await.unwrap();
 
         let response = router

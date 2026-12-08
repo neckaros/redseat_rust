@@ -249,6 +249,9 @@ Background media embedding (see `docs/EMBEDDINGS.md`) does not use
   on) or `failed` (it could not run, for example the model cannot be loaded; the
   reason is in the server log).
 - Nothing is sent for a library with no pending media.
+- A stored vector sends no `medias` event, though it moves the media's `modified`
+  forward. A client keeping the vectors (`embedding=true` on the media listing, see
+  `docs/EMBEDDINGS.md`) syncs by modified date again on these events.
 
 ## TypeScript Client Examples
 
