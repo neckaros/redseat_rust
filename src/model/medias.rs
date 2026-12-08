@@ -174,6 +174,38 @@ fn video_processing_times(duration_seconds: f64) -> Vec<f64> {
         .collect()
 }
 
+/// What a downloaded request gives its new media: its book too (a file found for a
+/// book joins it).
+fn request_infos(request: &RsRequest) -> MediaForUpdate {
+    let mut infos: MediaForUpdate = request.clone().into();
+    if infos.book.is_none() {
+        infos.book = request.book.as_ref().map(|book| book.id.clone());
+    }
+    infos
+}
+
+#[cfg(test)]
+mod request_infos_tests {
+    use super::*;
+    use rs_plugin_common_interfaces::domain::media::FileEpisode;
+
+    #[test]
+    fn a_file_found_for_a_book_joins_it() {
+        let request = RsRequest {
+            url: "https://example.com/book.epub".to_owned(),
+            book: Some(FileEpisode {
+                id: "book".to_owned(),
+                season: None,
+                episode: None,
+                episode_to: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(request_infos(&request).book.as_deref(), Some("book"));
+        assert_eq!(request_infos(&RsRequest::default()).book, None);
+    }
+}
+
 #[cfg(test)]
 mod video_processing_times_tests {
     use super::video_processing_times;
@@ -2096,7 +2128,7 @@ impl ModelController {
                 SourceRead::Request(request.clone())
             };
 
-            let infos: MediaForUpdate = request.clone().into();
+            let infos = request_infos(&request);
             let final_infos: MediaForUpdate = (&processed_request).into();
 
             let mimetype = final_infos
@@ -2508,7 +2540,7 @@ impl ModelController {
         let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
         self.plugin_manager.fill_infos(&mut request).await;
 
-        let mut infos: MediaForUpdate = request.clone().into();
+        let mut infos = request_infos(&request);
         infos.origin = origin.or_else(|| {
             Some(RsLink {
                 platform: "link".to_owned(),
