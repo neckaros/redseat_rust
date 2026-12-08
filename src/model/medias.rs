@@ -110,7 +110,7 @@ use crate::{
         prediction::{predict_net, preload_model, PredictionTagResult},
         rar::{count_rar_pages, is_image_name, read_rar_page},
         video_tools::{self, concat_videos, probe_video, VideoTime},
-        zip_range::{count_zip_pages_from_request, extract_zip_page_from_request},
+        zip_range::{count_zip_pages_from_request, extract_zip_page_from_request, ranged_link},
     },
 };
 use rs_plugin_common_interfaces::domain::ItemWithRelations;
@@ -361,6 +361,21 @@ impl ModelController {
             cleanup: cleanup
                 .map(|path| Box::new(TempArchiveCleanup { _path: path }) as Box<dyn Cleanup>),
         }))
+    }
+
+    /// A page read from an archive, as the media's file.
+    fn archive_page_read(data: Vec<u8>, name: Option<String>) -> SourceRead {
+        let size = data.len() as u64;
+        let async_reader: AsyncReadPinBox = Box::pin(std::io::Cursor::new(data));
+        SourceRead::Stream(FileStreamResult {
+            stream: async_reader,
+            size: Some(size),
+            accept_range: false,
+            range: None,
+            mime: None,
+            name,
+            cleanup: None,
+        })
     }
 
     async fn extract_rar_page(path: PathBuf, page: usize) -> RsResult<SourceRead> {
@@ -1327,12 +1342,46 @@ impl ModelController {
         let is_rar = Self::is_rar_archive(&existing.name, &existing.mime);
         let archive_page =
             (existing.kind == FileType::Album || is_rar) && !query.raw && query.page.is_some();
+        // Names the archive for its page list kept between pages (`zip_range`).
+        let archive_key = format!(
+            "{library_id}/{media_id}/{}/{:?}",
+            existing.source, existing.size
+        );
         if archive_page {
             let page = query.page.unwrap_or(1) as usize;
 
-            // Password-encrypted archives must be decrypted from the beginning before their
-            // directory can be read. A temporary file keeps memory bounded and gives ZIP a
-            // seekable reader and UnRAR the filesystem path it requires.
+            // A password-encrypted ZIP from a source answering ranges: its page list
+            // and the page only, decrypted where they are (CTR).
+            if let Some(ref key) = encryption_key {
+                if !is_rar {
+                    // `read` holds the source's maintenance guard while the ranges are read.
+                    let read = m.get_file(&existing.source, None).await?;
+                    if let Some(request) = ranged_link(&read) {
+                        match extract_zip_page_from_request(
+                            &request,
+                            page,
+                            None,
+                            Some(key),
+                            &archive_key,
+                        )
+                        .await
+                        {
+                            Ok((data, name)) => return Ok(Self::archive_page_read(data, name)),
+                            Err(error) => log_error(
+                                LogServiceType::Source,
+                                format!(
+                                    "Ranged encrypted ZIP page failed, reading it all: {error}"
+                                ),
+                            ),
+                        }
+                    }
+                    drop(read);
+                }
+            }
+
+            // Otherwise password-encrypted archives must be decrypted from the beginning
+            // before their directory can be read. A temporary file keeps memory bounded
+            // and gives ZIP a seekable reader and UnRAR the filesystem path it requires.
             if let Some(ref key) = encryption_key {
                 let full_read = m.get_file(&existing.source, None).await?;
                 let full_read = full_read
@@ -1383,29 +1432,12 @@ impl ModelController {
                 let temp_path = Self::spool_to_temp(reader.stream, ".rar").await?;
                 return Self::extract_rar_page(temp_path.to_path_buf(), page).await;
             }
-            if let SourceRead::Request(ref request) = reader_response {
-                if matches!(
-                    request.status,
-                    RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
-                ) {
-                    if let Some(file_size) = existing.size {
-                        if let Ok((data, name)) =
-                            extract_zip_page_from_request(request, page, file_size).await
-                        {
-                            let size = data.len() as u64;
-                            let async_reader: AsyncReadPinBox =
-                                Box::pin(std::io::Cursor::new(data));
-                            return Ok(SourceRead::Stream(FileStreamResult {
-                                stream: async_reader,
-                                size: Some(size),
-                                accept_range: false,
-                                range: None,
-                                mime: None,
-                                name,
-                                cleanup: None,
-                            }));
-                        }
-                    }
+            if let Some(request) = ranged_link(&reader_response) {
+                if let Ok((data, name)) =
+                    extract_zip_page_from_request(&request, page, existing.size, None, &archive_key)
+                        .await
+                {
+                    return Ok(Self::archive_page_read(data, name));
                 }
             }
             let reader = reader_response
@@ -4824,13 +4856,10 @@ impl ModelController {
         let local_path = m.local_path(&source);
         let encryption_key = self.get_library_encryption_key(library_id).await;
         let remote_zip_pages = if !is_rar && encryption_key.is_none() && local_path.is_none() {
-            match (m.get_file(&source, None).await?, existing.size) {
-                (SourceRead::Request(request), Some(file_size))
-                    if matches!(
-                        request.status,
-                        RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
-                    ) =>
-                {
+            // `read` holds the source's maintenance guard while the ranges are read.
+            let read = m.get_file(&source, None).await?;
+            match (ranged_link(&read), existing.size) {
+                (Some(request), Some(file_size)) => {
                     count_zip_pages_from_request(&request, file_size).await.ok()
                 }
                 _ => None,
