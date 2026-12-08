@@ -7,7 +7,7 @@ use rs_plugin_common_interfaces::domain::{
 use rusqlite::{params, params_from_iter, OptionalExtension, Row, ToSql};
 
 use crate::{
-    domain::book::Book,
+    domain::book::{Book, BookType},
     model::{
         books::BookQuery,
         store::{
@@ -83,7 +83,8 @@ impl SqliteLibraryStore {
             item: Book {
                 id: row.get(0)?,
                 name: row.get(1)?,
-                kind: row.get(2)?,
+                // Stored as text: `BookType` reads any value.
+                kind: row.get::<_, Option<String>>(2)?.map(BookType::from),
                 serie_ref,
                 volume,
                 chapter,
@@ -319,7 +320,7 @@ impl SqliteLibraryStore {
                     params![
                         book.id,
                         book.name,
-                        book.kind,
+                        book.kind.map(String::from),
                         book.serie_ref,
                         book.volume,
                         book.chapter,
@@ -424,7 +425,8 @@ impl SqliteLibraryStore {
             .call(move |conn| {
                 let mut where_query = QueryBuilder::new();
                 where_query.add_update(&update.name, "name");
-                where_query.add_update(&update.kind, "type");
+                let kind = update.kind.clone().map(String::from);
+                where_query.add_update(&kind, "type");
                 where_query.add_update(&update.serie_ref, "serie_ref");
                 where_query.add_update(&update.volume, "volume");
                 where_query.add_update(&update.chapter, "chapter");
