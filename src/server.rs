@@ -173,6 +173,10 @@ pub async fn get_server_local_path() -> Result<PathBuf> {
         PathBuf::from(&val)
     } else if args.docker {
         PathBuf::from("/config")
+    } else if cfg!(test) {
+        // Tests never open the configuration of the user, which a server running on
+        // the same machine is using: by default they get their own directory.
+        env::temp_dir().join("redseat-tests")
     } else {
         let Some(mut dir_path) = dirs::config_local_dir() else {
             return Err(Error::ServerUnableToAccessServerLocalFolder);
