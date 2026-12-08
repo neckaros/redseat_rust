@@ -1,14 +1,31 @@
-use std::{io::Read, path::Path};
+//! Album pages of a ZIP read by HTTP byte ranges, without downloading the archive:
+//! its end, its central directory (the page list), then the one page.
+//!
+//! The file may be a password-protected library's (`[nonce][AES-256-CTR
+//! ciphertext]`): plaintext byte `n` is stored at `n + 16` and decrypts alone, so
+//! the ranges are read shifted and decrypted where they are.
+//!
+//! An album's pages are read one after another: its page list (and nonce) is kept
+//! in memory ([`DIRECTORIES_KEPT`] archives, for [`DIRECTORY_TTL`]), so a page
+//! after the first is one request.
+
+use std::{
+    io::Read,
+    path::Path,
+    sync::{Arc, LazyLock, Mutex, PoisonError},
+    time::{Duration, Instant},
+};
 
 use flate2::read::DeflateDecoder;
 use futures::TryStreamExt;
+use redseat_crypto::{CtrCipher, Nonce};
 use rs_plugin_common_interfaces::request::RsRequest;
 
 use crate::{
     error::{Error, RsResult},
     plugins::sources::RsRequestHeader,
     routes::mw_range::RangeDefinition,
-    tools::rar::is_image_name,
+    tools::{encryption::CTR_NONCE_SIZE, rar::is_image_name},
 };
 
 const EOCD_MIN_SIZE: u64 = 22;
@@ -17,8 +34,14 @@ const MAX_CENTRAL_DIRECTORY_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: u64 = 65_536;
 const MAX_PAGE_SIZE: u64 = 512 * 1024 * 1024;
 const MAX_COMPRESSED_PAGE_SIZE: u64 = 512 * 1024 * 1024;
+/// Read past a page's local header in the same request as its data, for a local
+/// extra field longer than the central directory's.
+const LOCAL_HEADER_SLACK: u64 = 1024;
+/// Page lists kept, and for how long.
+const DIRECTORIES_KEPT: usize = 16;
+const DIRECTORY_TTL: Duration = Duration::from_secs(30 * 60);
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct CentralDirectoryEntry {
     local_header_offset: u64,
     compressed_size: u64,
@@ -27,18 +50,97 @@ struct CentralDirectoryEntry {
     compression: u16,
     flags: u16,
     filename: String,
+    /// The lengths of its name and extra field: those of its local header, usually.
+    name_and_extra: u64,
+}
+
+/// One client for every range: pages reuse the source's connection.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
+
+/// Where a ZIP's ranges come from: a source answering byte ranges, its file encrypted
+/// (key and nonce) or not.
+struct Ranges<'a> {
+    request: &'a RsRequest,
+    crypt: Option<(&'a [u8; 32], Nonce)>,
+}
+
+impl Ranges<'_> {
+    /// Plaintext bytes `start..=end`.
+    async fn fetch(&self, start: u64, end: u64) -> RsResult<Vec<u8>> {
+        let Some((key, nonce)) = &self.crypt else {
+            return Ok(fetch_range(&CLIENT, self.request, start, end).await?.0);
+        };
+        let shift = |n: u64| {
+            n.checked_add(CTR_NONCE_SIZE)
+                .ok_or_else(|| invalid_zip("ZIP byte range overflow"))
+        };
+        let (mut bytes, _) = fetch_range(&CLIENT, self.request, shift(start)?, shift(end)?).await?;
+        CtrCipher::new_at_offset(key, nonce, start)
+            .map_err(|error| invalid_zip(format!("Unable to decrypt ZIP range: {error}")))?
+            .apply_keystream(&mut bytes);
+        Ok(bytes)
+    }
+}
+
+/// What reading a page needs of its archive, kept between pages.
+#[derive(Clone)]
+struct Directory {
+    entries: Arc<Vec<CentralDirectoryEntry>>,
+    nonce: Option<Nonce>,
+    /// The plaintext size.
+    size: u64,
+}
+
+static DIRECTORIES: LazyLock<Mutex<Vec<(String, Instant, Directory)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn directories() -> std::sync::MutexGuard<'static, Vec<(String, Instant, Directory)>> {
+    DIRECTORIES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn cached_directory(key: &str) -> Option<Directory> {
+    let mut kept = directories();
+    kept.retain(|(_, at, _)| at.elapsed() < DIRECTORY_TTL);
+    let (_, at, directory) = kept.iter_mut().find(|(k, _, _)| k == key)?;
+    *at = Instant::now();
+    Some(directory.clone())
+}
+
+fn keep_directory(key: &str, directory: Directory) {
+    let mut kept = directories();
+    kept.retain(|(k, at, _)| k != key && at.elapsed() < DIRECTORY_TTL);
+    if kept.len() >= DIRECTORIES_KEPT {
+        // The one read least recently goes.
+        if let Some(oldest) = (kept.iter().enumerate())
+            .min_by_key(|(_, (_, at, _))| *at)
+            .map(|(index, _)| index)
+        {
+            kept.remove(oldest);
+        }
+    }
+    kept.push((key.to_owned(), Instant::now(), directory));
+}
+
+fn forget_directory(key: &str) {
+    directories().retain(|(k, _, _)| k != key);
 }
 
 fn invalid_zip(message: impl Into<String>) -> Error {
     Error::Error(message.into())
 }
 
+/// A range request that failed, without its URL (a source's link may be signed).
+fn request_failed(error: reqwest::Error) -> Error {
+    invalid_zip(format!("ZIP range request failed: {}", error.without_url()))
+}
+
+/// Bytes `start..=end` of the source, and the size of its file (`Content-Range`).
 async fn fetch_range(
     client: &reqwest::Client,
     request: &RsRequest,
     start: u64,
     end: u64,
-) -> RsResult<Vec<u8>> {
+) -> RsResult<(Vec<u8>, Option<u64>)> {
     if start > end {
         return Err(invalid_zip(format!("Invalid ZIP byte range {start}-{end}")));
     }
@@ -51,7 +153,8 @@ async fn fetch_range(
         .add_request_headers(request, &range)?
         .header(reqwest::header::ACCEPT_ENCODING, "identity")
         .send()
-        .await?;
+        .await
+        .map_err(request_failed)?;
 
     if response.status() != reqwest::StatusCode::PARTIAL_CONTENT {
         return Err(invalid_zip(format!(
@@ -66,11 +169,13 @@ async fn fetch_range(
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok());
-    if !content_range.is_some_and(|value| value.starts_with(&expected_content_range)) {
+    let Some(total) = content_range.and_then(|value| value.strip_prefix(&expected_content_range))
+    else {
         return Err(invalid_zip(format!(
             "ZIP source returned an invalid Content-Range for {start}-{end}"
         )));
-    }
+    };
+    let total = total.parse::<u64>().ok();
     if response
         .content_length()
         .is_some_and(|content_length| content_length != expected)
@@ -82,7 +187,7 @@ async fn fetch_range(
 
     let mut bytes = Vec::with_capacity(expected.min(16 * 1024 * 1024) as usize);
     let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.try_next().await? {
+    while let Some(chunk) = stream.try_next().await.map_err(request_failed)? {
         if bytes.len() as u64 + chunk.len() as u64 > expected {
             return Err(invalid_zip(format!(
                 "ZIP range {start}-{end} returned more than {expected} bytes"
@@ -96,7 +201,7 @@ async fn fetch_range(
             bytes.len()
         )));
     }
-    Ok(bytes)
+    Ok((bytes, total))
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> RsResult<u16> {
@@ -236,6 +341,7 @@ fn parse_central_directory(
             compression: read_u16_le(data, position + 10)?,
             flags: read_u16_le(data, position + 8)?,
             filename: String::from_utf8_lossy(&data[filename_start..filename_end]).into_owned(),
+            name_and_extra: (filename_length + extra_length) as u64,
         });
         if entries.len() as u64 > MAX_ARCHIVE_ENTRIES {
             return Err(invalid_zip("ZIP contains too many entries"));
@@ -252,12 +358,9 @@ fn parse_central_directory(
     Ok(entries)
 }
 
-fn select_page(
-    entries: Vec<CentralDirectoryEntry>,
-    page: usize,
-) -> RsResult<CentralDirectoryEntry> {
+fn select_page(entries: &[CentralDirectoryEntry], page: usize) -> RsResult<CentralDirectoryEntry> {
     let files = entries
-        .into_iter()
+        .iter()
         .filter(|entry| !entry.filename.ends_with('/'))
         .collect::<Vec<_>>();
     let contains_images = files
@@ -271,7 +374,7 @@ fn select_page(
         .checked_sub(1)
         .ok_or_else(|| invalid_zip("Page index must be >= 1"))?;
     let page_count = pages.len();
-    pages.into_iter().nth(index).ok_or_else(|| {
+    pages.into_iter().nth(index).cloned().ok_or_else(|| {
         invalid_zip(format!(
             "Unable to get ZIP page {page}. Pages in archive: {page_count}"
         ))
@@ -292,8 +395,7 @@ fn count_pages(entries: &[CentralDirectoryEntry]) -> usize {
 }
 
 async fn read_central_directory(
-    client: &reqwest::Client,
-    request: &RsRequest,
+    ranges: &Ranges<'_>,
     file_size: u64,
 ) -> RsResult<Vec<CentralDirectoryEntry>> {
     if file_size < EOCD_MIN_SIZE {
@@ -301,7 +403,7 @@ async fn read_central_directory(
     }
 
     let tail_start = file_size.saturating_sub(EOCD_MAX_SIZE);
-    let tail = fetch_range(client, request, tail_start, file_size - 1).await?;
+    let tail = ranges.fetch(tail_start, file_size - 1).await?;
     let eocd_position = locate_eocd(&tail)?;
     let eocd = &tail[eocd_position..];
     if read_u16_le(eocd, 4)? != 0
@@ -320,7 +422,7 @@ async fn read_central_directory(
         if eocd_absolute < 20 {
             return Err(invalid_zip("ZIP64 locator is missing"));
         }
-        let locator = fetch_range(client, request, eocd_absolute - 20, eocd_absolute - 1).await?;
+        let locator = ranges.fetch(eocd_absolute - 20, eocd_absolute - 1).await?;
         if read_u32_le(&locator, 0)? != 0x0706_4b50 {
             return Err(invalid_zip("Invalid ZIP64 locator signature"));
         }
@@ -332,7 +434,7 @@ async fn read_central_directory(
             .checked_add(55)
             .filter(|end| *end < file_size)
             .ok_or_else(|| invalid_zip("ZIP64 end record is outside the file"))?;
-        let zip64 = fetch_range(client, request, zip64_offset, zip64_end).await?;
+        let zip64 = ranges.fetch(zip64_offset, zip64_end).await?;
         if read_u32_le(&zip64, 0)? != 0x0606_4b50 {
             return Err(invalid_zip("Invalid ZIP64 end record signature"));
         }
@@ -364,30 +466,92 @@ async fn read_central_directory(
     let central_directory = if cd_size == 0 {
         Vec::new()
     } else {
-        fetch_range(client, request, cd_offset, cd_end - 1).await?
+        ranges.fetch(cd_offset, cd_end - 1).await?
     };
     parse_central_directory(&central_directory, declared_entries)
 }
 
 /// Count album pages using only the ZIP central directory and HTTP byte ranges.
 pub async fn count_zip_pages_from_request(request: &RsRequest, file_size: u64) -> RsResult<usize> {
-    let client = reqwest::Client::new();
-    let entries = read_central_directory(&client, request, file_size).await?;
+    let ranges = Ranges {
+        request,
+        crypt: None,
+    };
+    let entries = read_central_directory(&ranges, file_size).await?;
     Ok(count_pages(&entries))
 }
 
 /// Extract a 1-based album page using HTTP ranges rather than downloading the full ZIP.
 /// Supports ZIP32 and ZIP64 central directories and verifies page size and CRC.
+///
+/// - `file_size`: the ZIP's size; needed for a plain file (an encrypted one gives its
+///   own with its nonce).
+/// - `key`: a password-protected library's key, its file encrypted.
+/// - `cache_key`: names this file (its library, media and size): its page list is kept
+///   for the next pages.
 pub async fn extract_zip_page_from_request(
     request: &RsRequest,
     page: usize,
-    file_size: u64,
+    file_size: Option<u64>,
+    key: Option<&[u8; 32]>,
+    cache_key: &str,
 ) -> RsResult<(Vec<u8>, Option<String>)> {
-    let client = reqwest::Client::new();
-    let entry = select_page(
-        read_central_directory(&client, request, file_size).await?,
-        page,
-    )?;
+    if let Some(directory) = cached_directory(cache_key) {
+        match read_page(request, page, key, &directory).await {
+            Ok(found) => return Ok(found),
+            // Changed since, or the request failed: read again from the start.
+            Err(_) => forget_directory(cache_key),
+        }
+    }
+    let directory = open_directory(request, file_size, key).await?;
+    keep_directory(cache_key, directory.clone());
+    read_page(request, page, key, &directory).await
+}
+
+/// Reads a ZIP's page list (and an encrypted file's nonce and size).
+async fn open_directory(
+    request: &RsRequest,
+    file_size: Option<u64>,
+    key: Option<&[u8; 32]>,
+) -> RsResult<Directory> {
+    let (nonce, size) = match key {
+        Some(_) => {
+            let (nonce, stored) = fetch_range(&CLIENT, request, 0, CTR_NONCE_SIZE - 1).await?;
+            let nonce: Nonce = (nonce.as_slice().try_into())
+                .map_err(|_| invalid_zip("Invalid encrypted ZIP nonce"))?;
+            let size = (stored.and_then(|stored| stored.checked_sub(CTR_NONCE_SIZE)))
+                .ok_or_else(|| invalid_zip("Encrypted ZIP source did not give its size"))?;
+            (Some(nonce), size)
+        }
+        None => (
+            None,
+            file_size.ok_or_else(|| invalid_zip("ZIP size is unknown"))?,
+        ),
+    };
+    let ranges = Ranges {
+        request,
+        crypt: key.zip(nonce),
+    };
+    let entries = read_central_directory(&ranges, size).await?;
+    Ok(Directory {
+        entries: Arc::new(entries),
+        nonce,
+        size,
+    })
+}
+
+async fn read_page(
+    request: &RsRequest,
+    page: usize,
+    key: Option<&[u8; 32]>,
+    directory: &Directory,
+) -> RsResult<(Vec<u8>, Option<String>)> {
+    let ranges = Ranges {
+        request,
+        crypt: key.zip(directory.nonce),
+    };
+    let file_size = directory.size;
+    let entry = select_page(&directory.entries, page)?;
 
     if entry.flags & 1 != 0 {
         return Err(invalid_zip("Encrypted ZIP entries are not supported"));
@@ -405,31 +569,34 @@ pub async fn extract_zip_page_from_request(
         )));
     }
 
-    let local_header_end = entry
+    entry
         .local_header_offset
         .checked_add(29)
         .filter(|end| *end < file_size)
         .ok_or_else(|| invalid_zip("ZIP local header is outside the file"))?;
-    let local_header = fetch_range(
-        &client,
-        request,
-        entry.local_header_offset,
-        local_header_end,
-    )
-    .await?;
-    if read_u32_le(&local_header, 0)? != 0x0403_4b50 {
+    // The local header and the data in one request: the header's name and extra field
+    // are usually the central directory's.
+    let guessed_end = (entry.local_header_offset)
+        .saturating_add(30 + entry.name_and_extra + LOCAL_HEADER_SLACK)
+        .saturating_add(entry.compressed_size)
+        .min(file_size);
+    let mut read = ranges
+        .fetch(entry.local_header_offset, guessed_end - 1)
+        .await?;
+    let local_header = &read[..30];
+    if read_u32_le(local_header, 0)? != 0x0403_4b50 {
         return Err(invalid_zip("Invalid ZIP local-header signature"));
     }
-    if read_u16_le(&local_header, 8)? != entry.compression {
+    if read_u16_le(local_header, 8)? != entry.compression {
         return Err(invalid_zip(
             "ZIP compression method differs between headers",
         ));
     }
-    if read_u16_le(&local_header, 6)? != entry.flags {
+    if read_u16_le(local_header, 6)? != entry.flags {
         return Err(invalid_zip("ZIP flags differ between headers"));
     }
-    let filename_length = read_u16_le(&local_header, 26)? as u64;
-    let extra_length = read_u16_le(&local_header, 28)? as u64;
+    let filename_length = read_u16_le(local_header, 26)? as u64;
+    let extra_length = read_u16_le(local_header, 28)? as u64;
     let data_start = entry
         .local_header_offset
         .checked_add(30)
@@ -442,8 +609,19 @@ pub async fn extract_zip_page_from_request(
         .ok_or_else(|| invalid_zip("ZIP page data is outside the file"))?;
     let compressed = if entry.compressed_size == 0 {
         Vec::new()
+    } else if data_end <= guessed_end {
+        let from = (data_start - entry.local_header_offset) as usize;
+        let to = (data_end - entry.local_header_offset) as usize;
+        read.truncate(to);
+        read.split_off(from)
     } else {
-        fetch_range(&client, request, data_start, data_end - 1).await?
+        // A longer local extra field: the rest of the data.
+        let have = read.len() as u64;
+        let from = (data_start - entry.local_header_offset).min(have) as usize;
+        let mut compressed = read.split_off(from);
+        let next = entry.local_header_offset + have.max(data_start - entry.local_header_offset);
+        compressed.extend(ranges.fetch(next, data_end - 1).await?);
+        compressed
     };
 
     let expected_size = entry.uncompressed_size;
@@ -489,7 +667,170 @@ pub async fn extract_zip_page_from_request(
 
 #[cfg(test)]
 mod tests {
-    use super::{locate_eocd, parse_zip64_values};
+    use std::io::{Cursor, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::response::IntoResponse;
+    use redseat_crypto::CtrCipher;
+    use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
+    use zip::write::SimpleFileOptions;
+    use zip::{CompressionMethod, ZipWriter};
+
+    use super::{extract_zip_page_from_request, locate_eocd, parse_zip64_values};
+
+    const KEY: [u8; 32] = [7; 32];
+
+    /// A ZIP of `pages` pages: `NNN.jpg`, stored and deflated in turn, page `n` made
+    /// of `n` repeated.
+    fn album(pages: u8) -> Vec<u8> {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for page in 1..=pages {
+            let method = if page % 2 == 0 {
+                CompressionMethod::Deflated
+            } else {
+                CompressionMethod::Stored
+            };
+            let options = SimpleFileOptions::default().compression_method(method);
+            zip.start_file(format!("{page:03}.jpg"), options).unwrap();
+            zip.write_all(&vec![page; 3000 + page as usize]).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// As a password-protected library stores it: nonce, then AES-256-CTR.
+    fn encrypted(plain: &[u8]) -> Vec<u8> {
+        let nonce = [3u8; 16];
+        let mut data = plain.to_vec();
+        CtrCipher::new(&KEY, &nonce).apply_keystream(&mut data);
+        let mut file = nonce.to_vec();
+        file.extend(data);
+        file
+    }
+
+    /// A source answering byte ranges of the file it holds; counts its requests.
+    struct RangeServer {
+        url: String,
+        file: Arc<Mutex<Vec<u8>>>,
+        requests: Arc<AtomicUsize>,
+    }
+
+    impl RangeServer {
+        async fn start(file: Vec<u8>) -> RangeServer {
+            let file = Arc::new(Mutex::new(file));
+            let requests = Arc::new(AtomicUsize::new(0));
+            let (served, counted) = (file.clone(), requests.clone());
+            let router = axum::Router::new().route(
+                "/file",
+                axum::routing::get(move |headers: HeaderMap| {
+                    let (file, requests) = (served.clone(), counted.clone());
+                    async move {
+                        requests.fetch_add(1, Ordering::SeqCst);
+                        let file = file.lock().unwrap().clone();
+                        let range = headers[header::RANGE].to_str().unwrap();
+                        let (start, end) = range
+                            .strip_prefix("bytes=")
+                            .and_then(|r| r.split_once('-'))
+                            .unwrap();
+                        let start: usize = start.parse().unwrap();
+                        let end = end.parse::<usize>().unwrap().min(file.len() - 1);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(
+                                header::CONTENT_RANGE,
+                                format!("bytes {start}-{end}/{}", file.len()),
+                            )],
+                            file[start..=end].to_vec(),
+                        )
+                            .into_response()
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/file", listener.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(listener, router).await });
+            RangeServer {
+                url,
+                file,
+                requests,
+            }
+        }
+
+        fn request(&self) -> RsRequest {
+            RsRequest {
+                url: self.url.clone(),
+                status: RsRequestStatus::FinalPublic,
+                ..Default::default()
+            }
+        }
+
+        fn requests(&self) -> usize {
+            self.requests.swap(0, Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_a_page_of_a_plain_zip_by_ranges() {
+        let zip = album(4);
+        let size = zip.len() as u64;
+        let server = RangeServer::start(zip).await;
+        for page in 1..=4u8 {
+            let (data, name) = extract_zip_page_from_request(
+                &server.request(),
+                page as usize,
+                Some(size),
+                None,
+                "plain",
+            )
+            .await
+            .unwrap();
+            assert_eq!(data, vec![page; 3000 + page as usize]);
+            assert_eq!(name.as_deref(), Some(format!("{page:03}.jpg").as_str()));
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_a_page_of_an_encrypted_zip_decrypting_its_ranges_only() {
+        let server = RangeServer::start(encrypted(&album(6))).await;
+        let request = server.request();
+        let (data, _) = extract_zip_page_from_request(&request, 3, None, Some(&KEY), "encrypted")
+            .await
+            .unwrap();
+        assert_eq!(data, vec![3; 3003]);
+        // The nonce, the end of the ZIP, its directory, the page.
+        assert_eq!(server.requests(), 4);
+
+        // The next pages: the page list is kept, one request each.
+        for page in [4u8, 6, 1] {
+            let (data, _) = extract_zip_page_from_request(
+                &request,
+                page as usize,
+                None,
+                Some(&KEY),
+                "encrypted",
+            )
+            .await
+            .unwrap();
+            assert_eq!(data, vec![page; 3000 + page as usize]);
+            assert_eq!(server.requests(), 1, "page {page}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_kept_page_list_of_a_file_changed_since_is_read_again() {
+        let server = RangeServer::start(encrypted(&album(2))).await;
+        let request = server.request();
+        extract_zip_page_from_request(&request, 1, None, Some(&KEY), "changed")
+            .await
+            .unwrap();
+        // Replaced by an album of other pages, under the same name.
+        *server.file.lock().unwrap() = encrypted(&album(5));
+        let (data, _) = extract_zip_page_from_request(&request, 5, None, Some(&KEY), "changed")
+            .await
+            .unwrap();
+        assert_eq!(data, vec![5; 3005]);
+    }
 
     #[test]
     fn finds_eocd_before_a_comment_that_contains_a_signature() {

@@ -23,6 +23,13 @@ Ranges let a player stream and seek encrypted data. CBC decrypts any block on it
 
 Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates.
 
+## Album pages (`page`)
+
+`?page=N` (1-based) on an album or a RAR answers that page's image, the archive's image files in their stored order.
+
+- **ZIP on a source that answers ranges** (a plugin's link: pCloud...): `tools/zip_range.rs` reads the ZIP's end, its central directory, then the one page (its local header and data in one request), never the whole archive. In a password-encrypted library the ranges are shifted past the nonce and decrypted where they are (CTR); the nonce and the stored size come from a first `bytes=0-15`. The page list (and nonce) is kept in memory per archive (16 archives, 30 minutes, keyed by library, media, source and size), so a page after the first is one request; a kept list that fails (the file changed) is read again.
+- **Otherwise**: a plain local file is read in place. An encrypted one, a RAR from a remote source, a source without ranges, or a ranged read that failed: the archive is read from its start (decrypted in a password-encrypted library) to a temporary file, and the page is taken from it.
+
 ## Stored images
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.
