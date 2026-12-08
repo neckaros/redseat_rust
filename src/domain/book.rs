@@ -1,5 +1,5 @@
 pub use rs_plugin_common_interfaces::domain::book::{
-    Book, BookForUpdate, BookQuery, BookWithAction, BooksMessage, RsBookSort,
+    Book, BookForUpdate, BookQuery, BookType, BookWithAction, BooksMessage, RsBookSort,
 };
 #[cfg(test)]
 use rs_plugin_common_interfaces::domain::other_ids::OtherIds;
@@ -15,7 +15,10 @@ pub fn book_metadata_update(book: &Book, incoming: &Book) -> BookForUpdate {
     if !incoming.name.trim().is_empty() && book.name != incoming.name {
         updates.name = Some(incoming.name.clone());
     }
-    if book.kind != incoming.kind {
+    // A provider that knows only "a book" (openlibrary, libgen) leaves a more precise
+    // type (a manga, a comic) as it is.
+    let generic = incoming.kind == Some(BookType::Book) && book.kind.is_some();
+    if book.kind != incoming.kind && !generic {
         updates.kind = incoming.kind.clone();
     }
     if book.serie_ref != incoming.serie_ref && incoming.serie_ref.is_some() {
@@ -131,6 +134,23 @@ pub fn book_enrichment_update(book: &Book, matched: Book) -> BookForUpdate {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn metadata_refresh_keeps_a_precise_type_over_a_generic_book() {
+        let book = |kind: Option<BookType>| Book {
+            name: "Vol. 1".into(),
+            kind,
+            ..Default::default()
+        };
+        let manga = book(Some(BookType::Manga));
+        // openlibrary or libgen: only "a book".
+        let update = book_metadata_update(&manga, &book(Some(BookType::Book)));
+        assert!(update.kind.is_none());
+        // A provider that knows better changes it, and a book without type takes any.
+        let update = book_metadata_update(&book(Some(BookType::Book)), &manga);
+        assert_eq!(update.kind, Some(BookType::Manga));
+        let update = book_metadata_update(&book(None), &book(Some(BookType::Book)));
+        assert_eq!(update.kind, Some(BookType::Book));
+    }
     #[test]
     fn metadata_refresh_book_enrichment_preserves_existing_data() {
         let stored = Book {
