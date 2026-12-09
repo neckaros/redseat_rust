@@ -1,4 +1,5 @@
 use crate::domain::backup::BackupErrorExt;
+use crate::domain::backup::BackupForUpdate;
 use crate::domain::backup::BackupProcessStatusExt;
 use crate::domain::backup::{
     Backup, BackupError, BackupFile, BackupFileProgress, BackupProcessStatus,
@@ -7,7 +8,6 @@ use crate::domain::deleted;
 use crate::domain::movie::Movie;
 use crate::domain::serie::{Serie, SerieStatus};
 use crate::error::RsError;
-use crate::domain::backup::BackupForUpdate;
 use crate::model::backups::backup_source_matches;
 use crate::model::deleted::DeletedQuery;
 use crate::model::episodes::{EpisodeForUpdate, EpisodeQuery};
