@@ -1,7 +1,7 @@
 use crate::{
-    domain::backup::{BackupFile, BackupWithStatus},
+    domain::backup::{BackupFile, BackupForAdd, BackupForUpdate, BackupWithStatus},
     model::{
-        backups::{sqlite_backup_reader, BackupForAdd, BackupForUpdate},
+        backups::sqlite_backup_reader,
         users::ConnectedUser,
         ModelController,
     },
