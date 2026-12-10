@@ -23,8 +23,8 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use crate::{
     domain::{
         backup::{
-            self, Backup, BackupError, BackupFile, BackupFileProgress, BackupMessage,
-            BackupProcessStatus, BackupStatus, BackupWithStatus,
+            self, Backup, BackupError, BackupFile, BackupFileProgress, BackupForAdd,
+            BackupForUpdate, BackupMessage, BackupProcessStatus, BackupStatus, BackupWithStatus,
         },
         library::{LibraryRole, ServerLibrary},
         media::{self, Media, MediaForUpdate, DEFAULT_MIME},
@@ -98,57 +98,6 @@ pub(crate) async fn sqlite_backup_reader(
     reader.range = None;
     reader.accept_range = false;
     Ok(reader)
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone)]
-pub struct BackupForAdd {
-    pub name: String,
-    pub source: String,
-    pub credentials: Option<String>,
-    pub plugin: Option<String>,
-    pub library: Option<String>,
-    pub path: String,
-    /// Standard five-field cron expression evaluated in UTC.
-    pub schedule: Option<String>,
-    pub filter: Option<MediaQuery>,
-    pub last: Option<i64>,
-    pub password: Option<String>,
-    #[serde(default = "default_backup_max_versions", rename = "maxVersions")]
-    pub max_versions: u32,
-    #[serde(
-        default = "default_backup_max_database_versions",
-        rename = "maxDatabaseVersions"
-    )]
-    pub max_database_versions: u32,
-}
-
-#[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct BackupForUpdate {
-    pub source: Option<String>,
-    pub credentials: Option<String>,
-    pub plugin: Option<String>,
-    pub library: Option<String>,
-    pub path: Option<String>,
-    /// Omitted leaves the schedule unchanged; null disables it.
-    #[serde(default, with = "serde_with::rust::double_option")]
-    pub schedule: Option<Option<String>>,
-    pub filter: Option<MediaQuery>,
-    pub last: Option<i64>,
-    pub password: Option<String>,
-    pub size: Option<u64>,
-    pub name: Option<String>,
-    #[serde(rename = "maxVersions")]
-    pub max_versions: Option<u32>,
-    #[serde(rename = "maxDatabaseVersions")]
-    pub max_database_versions: Option<u32>,
-}
-
-const fn default_backup_max_versions() -> u32 {
-    1
-}
-
-const fn default_backup_max_database_versions() -> u32 {
-    3
 }
 
 fn backup_media_version_key(md5: Option<String>, backup_file_id: &str) -> String {

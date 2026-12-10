@@ -3,9 +3,9 @@ use rusqlite::{params, params_from_iter, OptionalExtension, Row, ToSql};
 
 use super::Result;
 use crate::{
-    domain::backup::{Backup, BackupError, BackupFile},
+    domain::backup::{Backup, BackupError, BackupFile, BackupForUpdate},
     error::RsError,
-    model::{backups::BackupForUpdate, store::SqliteStore},
+    model::store::SqliteStore,
 };
 
 pub struct BackupInfos {

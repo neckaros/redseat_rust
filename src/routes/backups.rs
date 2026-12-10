@@ -1,10 +1,6 @@
 use crate::{
-    domain::backup::{BackupFile, BackupWithStatus},
-    model::{
-        backups::{sqlite_backup_reader, BackupForAdd, BackupForUpdate},
-        users::ConnectedUser,
-        ModelController,
-    },
+    domain::backup::{BackupFile, BackupForAdd, BackupForUpdate, BackupWithStatus},
+    model::{backups::sqlite_backup_reader, users::ConnectedUser, ModelController},
     plugins::sources::{error::SourcesError, SourceRead},
     tools::scheduler::{backup::BackupTask, RsSchedulerWhen, RsTaskType},
     Result,
