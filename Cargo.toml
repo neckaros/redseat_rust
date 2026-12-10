@@ -141,3 +141,11 @@ rev = "04a9d8e5212d01ee1dd9478eadd9caade4f8b0d4"
 x86_64-pc-windows-msvc = { triplet = "x64-windows-static-md", dependencies = ["libheif[aom,hevc]"] }
 
 aarch64-pc-windows-msvc = { triplet = "arm64-windows-static-md", dependencies = ["libheif[aom,hevc]"] }
+
+# Debug builds keep file:line in backtraces, not full variable info, and dependencies
+# carry none: each build kept in target/ is several times smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
