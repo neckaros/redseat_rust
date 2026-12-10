@@ -135,6 +135,16 @@ fn map_provider_error(error: RsError, fallback: SourcesError) -> RsError {
     }
 }
 
+/// Plugins answer 404 when the file to remove is already gone.
+fn plugin_remove_error(source: &str, error: RsError) -> RsError {
+    match error {
+        Error::PluginError(404, message) => {
+            SourcesError::NotFound(Some(format!("{source}: {message}"))).into()
+        }
+        error => error,
+    }
+}
+
 struct StagedUploadCleanup(PathBuf);
 
 impl Drop for StagedUploadCleanup {
@@ -246,6 +256,7 @@ impl Source for PluginProvider {
                 &self.plugin,
             )
             .await
+            .map_err(|error| plugin_remove_error(source, error))
     }
 
     fn local_path(&self, _source: &str) -> Option<PathBuf> {
@@ -487,11 +498,31 @@ impl<'a, R: AsyncRead + Unpin> Stream for RsReaderStream<'a, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_provider_error, wait_for_upload_with_idle_timeout, StagedUploadCleanup};
+    use super::{
+        map_provider_error, plugin_remove_error, wait_for_upload_with_idle_timeout,
+        StagedUploadCleanup,
+    };
     use crate::plugins::sources::error::SourcesError;
+    use crate::plugins::sources::is_missing_file_error;
     use crate::Error;
     use std::time::Duration;
     use tokio::sync::watch;
+
+    #[test]
+    fn removing_a_file_already_gone_is_a_missing_file_error() {
+        let gone = plugin_remove_error(
+            "123",
+            Error::PluginError(404, "Error deleting file: File not found.".to_string()),
+        );
+        assert!(is_missing_file_error(&gone));
+
+        let failed = plugin_remove_error("123", Error::PluginError(500, "Upstream".to_string()));
+        assert!(matches!(failed, Error::PluginError(500, _)));
+        assert!(!is_missing_file_error(&failed));
+
+        let local = Error::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
+        assert!(is_missing_file_error(&local));
+    }
 
     #[test]
     fn provider_upload_preserves_plugin_timeouts() {

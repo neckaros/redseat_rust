@@ -33,8 +33,8 @@ use crate::{
     error::{RsError, RsResult},
     model::libraries::ServerLibraryForAdd,
     plugins::sources::{
-        async_reader_progress::ProgressReader, error::SourcesError, AsyncReadPinBox,
-        FileStreamResult, SourceRead,
+        async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
+        AsyncReadPinBox, FileStreamResult, SourceRead,
     },
     routes::mw_range::RangeDefinition,
     tools::{
@@ -1074,7 +1074,18 @@ impl ModelController {
             .provider_for_backup(backup_info.clone(), self.clone())
             .await?;
 
-        source.remove(&backup_file.path).await?;
+        match source.remove(&backup_file.path).await {
+            Ok(()) => {}
+            // Already gone from the storage: only the entry is left to remove.
+            Err(error) if is_missing_file_error(&error) => log_info(
+                crate::tools::log::LogServiceType::Scheduler,
+                format!(
+                    "Backup file {} of {} was already missing from storage: {}",
+                    backup_file.id, backup_file.file, error
+                ),
+            ),
+            Err(error) => return Err(error),
+        }
         self.store
             .remove_backup_file(backup_file.id.to_owned())
             .await?;
@@ -1123,11 +1134,11 @@ impl ModelController {
                 .await;
             match r {
                 Ok(_) => total_deleted += 1,
-                Err(_) => log_error(
+                Err(error) => log_error(
                     crate::tools::log::LogServiceType::Scheduler,
                     format!(
-                        "Could not delete backup {} of file {}",
-                        backup_file.id, backup_file.file
+                        "Could not delete backup {} of file {}: {}",
+                        backup_file.id, backup_file.file, error
                     ),
                 ),
             }
@@ -1136,6 +1147,9 @@ impl ModelController {
     }
 
     /// Keep only the newest configured number of distinct content versions for each file.
+    ///
+    /// A version that can't be removed is logged and kept for the next run; it never fails
+    /// the backup.
     ///
     /// UNPROTECTED INTERNAL USAGE ONLY
     pub async fn prune_backup_versions(&self, backup: &Backup) -> RsResult<usize> {
@@ -1147,9 +1161,19 @@ impl ModelController {
         );
         let mut removed = 0;
         for backup_file in obsolete {
-            self.remove_backup_file(&backup_file.id, &ConnectedUser::ServerAdmin)
-                .await?;
-            removed += 1;
+            match self
+                .remove_backup_file(&backup_file.id, &ConnectedUser::ServerAdmin)
+                .await
+            {
+                Ok(()) => removed += 1,
+                Err(error) => log_error(
+                    crate::tools::log::LogServiceType::Scheduler,
+                    format!(
+                        "Could not remove obsolete backup {} of file {}: {}",
+                        backup_file.id, backup_file.file, error
+                    ),
+                ),
+            }
         }
         Ok(removed)
     }

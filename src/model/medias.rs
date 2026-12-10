@@ -95,8 +95,8 @@ use crate::{
     plugins::{
         get_plugin_fodler,
         sources::{
-            async_reader_progress::ProgressReader, error::SourcesError, AsyncReadPinBox, Cleanup,
-            FileStreamResult, SourceRead,
+            async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
+            AsyncReadPinBox, Cleanup, FileStreamResult, SourceRead,
         },
     },
     routes::mw_range::RangeDefinition,
@@ -4989,9 +4989,7 @@ impl ModelController {
                 // retain the entry on failure so deletion can be retried.
                 match m.remove(&existing.source).await {
                     Ok(()) => {}
-                    Err(crate::Error::Io(error))
-                        if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(crate::Error::Source(SourcesError::NotFound(_))) => {}
+                    Err(error) if is_missing_file_error(&error) => {}
                     Err(error) => return Err(error),
                 }
                 log_info(

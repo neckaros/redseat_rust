@@ -19,8 +19,8 @@ use crate::{
     },
     error::RsResult,
     plugins::sources::{
-        error::SourcesError, path_provider::PathProvider, AsyncReadPinBox, FileStreamResult,
-        Source, SourceRead,
+        error::SourcesError, is_missing_file_error, path_provider::PathProvider, AsyncReadPinBox,
+        FileStreamResult, Source, SourceRead,
     },
     server::get_server_file_path_array,
     tools::{
@@ -776,7 +776,7 @@ impl ModelController {
             }
             match source_provider.remove(source).await {
                 Ok(_) => {}
-                Err(crate::Error::Source(SourcesError::NotFound(_))) => {}
+                Err(error) if is_missing_file_error(&error) => {}
                 Err(error) => {
                     return Err(Error::ServiceError(
                         "Unable to delete tracked media file while removing library".to_string(),
