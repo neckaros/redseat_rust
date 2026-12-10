@@ -150,6 +150,7 @@ impl ModelController {
                 RsLookupQuery::Person(RsLookupPerson {
                     name: None,
                     ids: Some(ids.clone()),
+                    socials: None,
                     page_key: None,
                 }),
                 Some(library_id.to_string()),

@@ -98,6 +98,14 @@ The following entity-scoped endpoints stream source lookup results as SSE:
 - `GET /libraries/{libraryId}/movies/{movieId}/searchstream`
 - `GET /libraries/{libraryId}/series/{serieId}/seasons/{season}/searchstream`
 - `GET /libraries/{libraryId}/series/{serieId}/seasons/{season}/episodes/{number}/searchstream`
+- `GET /libraries/{libraryId}/people/{personId}/searchstream`: media of the
+  person (photos they posted, ...). Plugins get a person query with the
+  person's name, ids and `socials` links; every result is tagged with the
+  person. `POST /libraries/{libraryId}/people/{personId}/search` with one
+  result's request adds it to the library, tagged with the person. When the
+  result holds several files (an Instagram carousel), it answers
+  `{"needFileSelection": true, "request": ...}` with the files in
+  `request.files`: resend the request with `selectedFile` set to one name.
 
 All entity lookup endpoints, including their non-streaming `/search` variants,
 accept these optional query parameters:
