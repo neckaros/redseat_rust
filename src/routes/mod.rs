@@ -191,7 +191,11 @@ pub fn bind_downloads_to_person(downloads: &mut [RsGroupDownload], person_id: &s
         for request in &mut download.requests {
             add(&mut request.people, person_id);
         }
-        let group_people = download.infos.get_or_insert_default().add_people.get_or_insert_default();
+        let group_people = download
+            .infos
+            .get_or_insert_default()
+            .add_people
+            .get_or_insert_default();
         if !group_people.iter().any(|p| p.id == person_id) {
             group_people.push(MediaItemReference {
                 id: person_id.to_owned(),
@@ -262,8 +266,15 @@ mod tests {
             group.requests[0].people,
             Some(vec!["other".to_string(), "person-id".to_string()])
         );
-        assert_eq!(group.requests[1].people, Some(vec!["person-id".to_string()]));
-        let group_people = group.infos.as_ref().and_then(|i| i.add_people.clone()).unwrap();
+        assert_eq!(
+            group.requests[1].people,
+            Some(vec!["person-id".to_string()])
+        );
+        let group_people = group
+            .infos
+            .as_ref()
+            .and_then(|i| i.add_people.clone())
+            .unwrap();
         assert_eq!(group_people.len(), 1);
         assert_eq!(group_people[0].id, "person-id");
     }

@@ -636,7 +636,9 @@ async fn handler_lookup_add(
         Ok(added) => added,
         // A post holding several files: the client resends the request with `selectedFile`.
         Err(crate::Error::Model(crate::model::error::Error::NeedFileSelection(request))) => {
-            return Ok(Json(json!({ "needFileSelection": true, "request": request })));
+            return Ok(Json(
+                json!({ "needFileSelection": true, "request": request }),
+            ));
         }
         Err(e) => return Err(e),
     };
