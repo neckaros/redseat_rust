@@ -16,3 +16,14 @@ and does not support byte ranges or change the stored backup.
 
 Use the `.rslibrary` package when importing a library back into Redseat; the SQLite
 download does not include the library settings required by that importer.
+
+# Version retention
+
+After each run, a backup keeps the newest `maxVersions` content versions of each
+media and `maxDatabaseVersions` of the `db` and `config` files, and removes the
+older ones from the storage and from the database.
+
+A version whose file is already gone from the storage (deleted by hand, or a
+provider plugin answering 404) is dropped from the database like any other. A
+version that can't be removed for another reason is logged and kept, so the next
+run retries it; it never fails the backup.

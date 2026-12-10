@@ -52,6 +52,15 @@ pub mod virtual_provider;
 
 pub type AsyncReadPinBox = Pin<Box<dyn AsyncRead + Send + Sync>>;
 
+/// True when [`Source::remove`] failed only because the file is already gone.
+pub fn is_missing_file_error(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::Io(error) => error.kind() == std::io::ErrorKind::NotFound,
+        crate::Error::Source(SourcesError::NotFound(_)) => true,
+        _ => false,
+    }
+}
+
 const STREAM_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 // This is an idle timeout, not a limit on the total duration of a large transfer.
 pub(super) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -675,6 +684,7 @@ pub trait Source: Send + Sync {
     async fn init(&self) -> SourcesResult<()>;
 
     async fn exists(&self, name: &str) -> bool;
+    /// Fails with an error that [`is_missing_file_error`] accepts when the file is already gone.
     async fn remove(&self, name: &str) -> RsResult<()>;
     async fn fill_infos(&self, source: &str, infos: &mut MediaForUpdate) -> RsResult<()>;
     fn local_path(&self, source: &str) -> Option<PathBuf>;
