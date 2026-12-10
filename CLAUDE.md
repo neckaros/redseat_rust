@@ -34,7 +34,7 @@ redseat-rust/
 | Modify media processing | `src/model/medias.rs` | 1609 lines, spawns background tasks |
 | Face recognition logic | `src/model/people.rs` + `src/tools/recognition.rs` | ONNX inference, clustering |
 | Database schema | `src/model/store/sql/library/*.sql` | Numbered migrations, triggers |
-| Plugin development | `src/plugins/` | WASM via Extism, `Source` trait |
+| Plugin development | `src/plugins/` | WASM via Extism, `Source` trait. See `docs/PLUGINS.md` (instances, `rs_cache_*` host functions, provider errors), keep it updated |
 | External tool wrappers | `src/tools/video_tools.rs` | FFmpeg builder pattern |
 | Config/env variables | `src/server.rs` | `REDSEAT_*` env vars |
 | Encryption | `redseat-crypto` crate (`../redseat-interfaces/redseat-crypto`) | Shared with clients; `src/tools/encryption.rs` only re-exports it. Change the format there, never here |

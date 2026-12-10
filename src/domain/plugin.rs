@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use extism::Plugin as ExtismPlugin;
+use crate::plugins::instances::PluginInstances;
 use rs_plugin_common_interfaces::PluginInformation;
 use serde::Serialize;
 
@@ -12,7 +12,7 @@ pub struct PluginWasm {
     pub path: PathBuf,
     pub infos: PluginInformation,
     #[serde(skip_serializing)]
-    pub plugin: Arc<tokio::sync::Mutex<ExtismPlugin>>,
+    pub plugin: Arc<PluginInstances>,
 }
 
 impl From<&PluginWasm> for Plugin {

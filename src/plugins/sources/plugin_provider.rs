@@ -54,24 +54,14 @@ use super::{
     Source, SourceRead,
 };
 
-fn stream_with_idle_timeout<R>(
-    mut stream: ReaderStream<R>,
-    progress: Option<watch::Sender<()>>,
-) -> impl Stream<Item = io::Result<Bytes>>
+fn stream_with_idle_timeout<R>(mut stream: ReaderStream<R>) -> impl Stream<Item = io::Result<Bytes>>
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     async_stream::stream! {
         loop {
             match tokio::time::timeout(TRANSFER_IDLE_TIMEOUT, stream.next()).await {
-                Ok(Some(chunk)) => {
-                    if chunk.is_ok() {
-                        if let Some(progress) = &progress {
-                            progress.send_replace(());
-                        }
-                    }
-                    yield chunk;
-                }
+                Ok(Some(chunk)) => yield chunk,
                 Ok(None) => break,
                 Err(_) => {
                     yield Err(io::Error::new(
@@ -128,21 +118,72 @@ async fn send_upload_with_idle_timeout(
     .await
 }
 
-fn map_provider_error(error: RsError, fallback: SourcesError) -> RsError {
-    match error {
-        timeout @ Error::PluginTimeout(_, _) => timeout,
-        _ => fallback.into(),
-    }
+/// The plugin and credential configured for a library or backup; `owner` names it in errors.
+async fn plugin_with_credential(
+    controller: &ModelController,
+    plugin_id: Option<String>,
+    credential_id: Option<String>,
+    owner: &str,
+) -> RsResult<PluginWithCredential> {
+    let plugin_id =
+        plugin_id.ok_or_else(|| SourcesError::Other(format!("{owner} has no plugin")))?;
+    let plugin = controller
+        .get_plugin(plugin_id.clone(), &ConnectedUser::ServerAdmin)
+        .await
+        .map_err(|error| {
+            SourcesError::Other(format!(
+                "{owner}: unable to get plugin {plugin_id}: {error}"
+            ))
+        })?;
+    let credential = match credential_id {
+        Some(credential_id) => controller
+            .get_credential(credential_id.clone(), &ConnectedUser::ServerAdmin)
+            .await
+            .map_err(|error| {
+                SourcesError::Other(format!(
+                    "{owner}: unable to get credential {credential_id}: {error}"
+                ))
+            })?,
+        None => None,
+    };
+    Ok(PluginWithCredential { plugin, credential })
 }
 
-/// Plugins answer 404 when the file to remove is already gone.
-fn plugin_remove_error(source: &str, error: RsError) -> RsError {
-    match error {
-        Error::PluginError(404, message) => {
-            SourcesError::NotFound(Some(format!("{source}: {message}"))).into()
+/// Sends `body` (`length` bytes) to the storage as the plugin's upload request asks, and
+/// returns the source of the stored file.
+async fn upload_to_provider<S>(
+    plugin_manager: &PluginManager,
+    plugin: &PluginWithCredential,
+    request: &RsRequest,
+    body: S,
+    length: u64,
+    mime: &str,
+) -> RsResult<String>
+where
+    S: Stream<Item = io::Result<Bytes>> + Send + 'static,
+{
+    let (progress_tx, progress_rx) = watch::channel(());
+    let body = reqwest::Body::wrap_stream(async_stream::stream! {
+        tokio::pin!(body);
+        while let Some(chunk) = body.next().await {
+            if chunk.is_ok() {
+                progress_tx.send_replace(());
+            }
+            yield chunk;
         }
-        error => error,
-    }
+    });
+    let upload = streaming_http_client()?
+        .post(request.url.clone())
+        .add_request_headers(request, &None)?
+        .header("Content-Length", length)
+        .header("Content-Type", mime)
+        .body(body);
+    let response = send_upload_with_idle_timeout(upload, progress_rx).await?;
+    let text = response.text().await?;
+    let entry = plugin_manager
+        .provider_upload_parse_response(text, plugin)
+        .await?;
+    Ok(entry.source)
 }
 
 struct StagedUploadCleanup(PathBuf);
@@ -164,67 +205,37 @@ pub struct PluginProvider {
 #[async_trait]
 impl Source for PluginProvider {
     async fn new(library: ServerLibrary, controller: ModelController) -> RsResult<Self> {
-        let plugin_id = library.plugin.clone().ok_or(SourcesError::Other(format!(
-            "Plugin library need a plugin: {:?}",
-            library
-        )))?;
-        let credential_id = library.credentials.clone();
-        let plugin = controller
-            .get_plugin(plugin_id, &ConnectedUser::ServerAdmin)
-            .await
-            .map_err(|_| {
-                SourcesError::Other(format!("Plugin library need a plugin: {:?}", library))
-            })?;
-        let credential = if let Some(credential_id) = credential_id {
-            controller
-                .get_credential(credential_id, &ConnectedUser::ServerAdmin)
-                .await
-                .map_err(|_| {
-                    SourcesError::Other(format!("Unable to get credential: {:?}", library))
-                })?
-        } else {
-            None
-        };
-        let plugin_with_credentials = PluginWithCredential { plugin, credential };
-
+        let owner = format!("library {} ({})", library.name, library.id);
+        let plugin = plugin_with_credential(
+            &controller,
+            library.plugin.clone(),
+            library.credentials.clone(),
+            &owner,
+        )
+        .await?;
         Ok(Self {
             id: library.id.clone(),
             root: library.root.clone().unwrap_or("/".to_string()),
             data_path: library.settings.data_path.clone(),
-            plugin: plugin_with_credentials,
+            plugin,
             plugin_manager: controller.plugin_manager.clone(),
         })
     }
 
     async fn new_from_backup(backup: Backup, controller: ModelController) -> RsResult<Self> {
-        let plugin_id = backup.plugin.clone().ok_or(SourcesError::Other(format!(
-            "Plugin backup need a plugin: {:?}",
-            backup
-        )))?;
-        let credential_id = backup.credentials.clone();
-        let plugin = controller
-            .get_plugin(plugin_id, &ConnectedUser::ServerAdmin)
-            .await
-            .map_err(|_| {
-                SourcesError::Other(format!("Plugin backup need a plugin: {:?}", backup))
-            })?;
-        let credential = if let Some(credential_id) = credential_id {
-            controller
-                .get_credential(credential_id, &ConnectedUser::ServerAdmin)
-                .await
-                .map_err(|_| {
-                    SourcesError::Other(format!("Unable to get credential: {:?}", backup))
-                })?
-        } else {
-            None
-        };
-        let plugin_with_credentials = PluginWithCredential { plugin, credential };
-
+        let owner = format!("backup {} ({})", backup.name, backup.id);
+        let plugin = plugin_with_credential(
+            &controller,
+            backup.plugin.clone(),
+            backup.credentials.clone(),
+            &owner,
+        )
+        .await?;
         Ok(PluginProvider {
             id: backup.id.clone(),
             root: backup.path,
             data_path: None,
-            plugin: plugin_with_credentials,
+            plugin,
             plugin_manager: controller.plugin_manager.clone(),
         })
     }
@@ -243,8 +254,17 @@ impl Source for PluginProvider {
         Ok(())
     }
 
-    async fn exists(&self, _source: &str) -> bool {
-        true
+    async fn exists(&self, source: &str) -> bool {
+        self.plugin_manager
+            .provider_info_file(
+                RsProviderPath {
+                    root: Some(self.root.clone()),
+                    source: source.to_string(),
+                },
+                &self.plugin,
+            )
+            .await
+            .is_ok()
     }
     async fn remove(&self, source: &str) -> RsResult<()> {
         self.plugin_manager
@@ -256,7 +276,6 @@ impl Source for PluginProvider {
                 &self.plugin,
             )
             .await
-            .map_err(|error| plugin_remove_error(source, error))
     }
 
     fn local_path(&self, _source: &str) -> Option<PathBuf> {
@@ -327,7 +346,7 @@ impl Source for PluginProvider {
         mime: Option<String>,
     ) -> RsResult<(BoxedStringFuture, Pin<Box<dyn AsyncWrite + Send>>)> {
         let (asyncwriter, asyncreader) = tokio::io::duplex(256 * 1024);
-        let mut streamreader = tokio_util::io::ReaderStream::new(asyncreader);
+        let streamreader = tokio_util::io::ReaderStream::new(asyncreader);
 
         let request = self
             .plugin_manager
@@ -339,15 +358,10 @@ impl Source for PluginProvider {
                 },
                 &self.plugin,
             )
-            .await
-            .map_err(|error| {
-                map_provider_error(error, SourcesError::NotFound(Some(name.to_string())))
-            })?;
+            .await?
+            .request;
 
-        let content_length = length.clone();
-        let mime = mime
-            .unwrap_or("application/octet-stream".to_string())
-            .to_string();
+        let mime = mime.unwrap_or("application/octet-stream".to_string());
         let plugin = self.plugin.clone();
         let local = local_provider(
             &self.id,
@@ -359,87 +373,32 @@ impl Source for PluginProvider {
         let filename = name.to_string();
         let plugin_manager = self.plugin_manager.clone();
         let source = tokio::spawn(async move {
-            if let Some(length) = content_length {
-                let (progress_tx, progress_rx) = watch::channel(());
-                let body = reqwest::Body::wrap_stream(stream_with_idle_timeout(
-                    streamreader,
-                    Some(progress_tx),
-                ));
-                let client = streaming_http_client()?;
-                //println!("sending to stream (size: {}) {}", length, request.request.url);
-                let upload = client
-                    .post(request.request.url.clone())
-                    .add_request_headers(&request.request, &None)?
-                    .header("Content-Length", length)
-                    .header("Content-Type", mime)
-                    .body(body);
-                let response = send_upload_with_idle_timeout(upload, progress_rx).await?;
-                //println!("response: {}", response.status());
-                let text = response.text().await?;
-                let request = plugin_manager
-                    .provider_upload_parse_response(text, &plugin)
-                    .await
-                    .map_err(|error| {
-                        map_provider_error(
-                            error,
-                            SourcesError::Other("Unable to parse upload response".to_string()),
-                        )
-                    })?;
-
-                Ok::<String, RsError>(request.source)
-            } else {
-                //download in temp directory if size is not available as it is necessary for upload
-                let dest_source = format!(".cache/{}", format!("{}-{}", nanoid!(), filename));
-                let dest = local.get_full_path(&dest_source);
-                let _cleanup = StagedUploadCleanup(dest.clone());
-                //println!("dest: {:?}", dest);
-                PathProvider::ensure_filepath(&dest).await?;
-
-                let mut file = File::create(&dest).await?;
-
-                let mut writer = BufWriter::new(file);
-                // Read and write chunks from the stream
-                let streamreader = stream_with_idle_timeout(streamreader, None);
-                tokio::pin!(streamreader);
-                while let Some(chunk) = streamreader.next().await {
-                    let chunk = chunk?; // Handle potential read errors
-                    writer.write_all(&chunk).await?;
-                }
-                // Flush to ensure all data is written
-                writer.flush().await?;
-                writer.shutdown().await?;
-
-                let file = File::open(&dest).await?;
-                let file_size = file.metadata().await?.len();
-                let stream = ReaderStream::new(file);
-                let (progress_tx, progress_rx) = watch::channel(());
-                let body =
-                    reqwest::Body::wrap_stream(stream_with_idle_timeout(stream, Some(progress_tx)));
-                let client = streaming_http_client()?;
-                //println!("sending file to stream (size: {}) {}", file_size, request.request.url);
-                let upload = client
-                    .post(request.request.url.clone())
-                    .add_request_headers(&request.request, &None)?
-                    .header("Content-Length", file_size)
-                    .header("Content-Type", mime)
-                    .body(body);
-                let response = send_upload_with_idle_timeout(upload, progress_rx).await?;
-                //println!("response: {}", response.status());
-                let text = response.text().await?;
-                let request = plugin_manager
-                    .provider_upload_parse_response(text, &plugin)
-                    .await
-                    .map_err(|error| {
-                        map_provider_error(
-                            error,
-                            SourcesError::Other("Unable to parse upload response".to_string()),
-                        )
-                    })?;
-
-                Ok::<String, RsError>(request.source)
+            if let Some(length) = length {
+                let body = stream_with_idle_timeout(streamreader);
+                return upload_to_provider(&plugin_manager, &plugin, &request, body, length, &mime)
+                    .await;
             }
+            // The upload needs the size: stage the file locally first.
+            let dest_source = format!(".cache/{}-{}", nanoid!(), filename);
+            let dest = local.get_full_path(&dest_source);
+            let _cleanup = StagedUploadCleanup(dest.clone());
+            PathProvider::ensure_filepath(&dest).await?;
+
+            let mut writer = BufWriter::new(File::create(&dest).await?);
+            let streamreader = stream_with_idle_timeout(streamreader);
+            tokio::pin!(streamreader);
+            while let Some(chunk) = streamreader.next().await {
+                writer.write_all(&chunk?).await?;
+            }
+            writer.flush().await?;
+            writer.shutdown().await?;
+
+            let file = File::open(&dest).await?;
+            let file_size = file.metadata().await?.len();
+            let body = stream_with_idle_timeout(ReaderStream::new(file));
+            upload_to_provider(&plugin_manager, &plugin, &request, body, file_size, &mime).await
         })
-        .map_err(|r| Error::Error("Unable to get plugin writer".to_string()));
+        .map_err(|error| Error::Error(format!("Plugin upload stopped unexpectedly: {error}")));
 
         Ok((Box::pin(source), Box::pin(asyncwriter)))
     }
@@ -498,53 +457,10 @@ impl<'a, R: AsyncRead + Unpin> Stream for RsReaderStream<'a, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        map_provider_error, plugin_remove_error, wait_for_upload_with_idle_timeout,
-        StagedUploadCleanup,
-    };
-    use crate::plugins::sources::error::SourcesError;
-    use crate::plugins::sources::is_missing_file_error;
+    use super::{wait_for_upload_with_idle_timeout, StagedUploadCleanup};
     use crate::Error;
     use std::time::Duration;
     use tokio::sync::watch;
-
-    #[test]
-    fn removing_a_file_already_gone_is_a_missing_file_error() {
-        let gone = plugin_remove_error(
-            "123",
-            Error::PluginError(404, "Error deleting file: File not found.".to_string()),
-        );
-        assert!(is_missing_file_error(&gone));
-
-        let failed = plugin_remove_error("123", Error::PluginError(500, "Upstream".to_string()));
-        assert!(matches!(failed, Error::PluginError(500, _)));
-        assert!(!is_missing_file_error(&failed));
-
-        let local = Error::Io(std::io::Error::from(std::io::ErrorKind::NotFound));
-        assert!(is_missing_file_error(&local));
-    }
-
-    #[test]
-    fn provider_upload_preserves_plugin_timeouts() {
-        for (function, fallback) in [
-            (
-                "upload_request",
-                SourcesError::NotFound(Some("large-file.zip".to_string())),
-            ),
-            (
-                "upload_response",
-                SourcesError::Other("Unable to parse upload response".to_string()),
-            ),
-        ] {
-            let error = Error::PluginTimeout("pCloud".to_string(), function.to_string());
-
-            assert!(matches!(
-                map_provider_error(error, fallback),
-                Error::PluginTimeout(plugin, timed_out_function)
-                    if plugin == "pCloud" && timed_out_function == function
-            ));
-        }
-    }
 
     #[test]
     fn staged_upload_cleanup_removes_partial_file() {
