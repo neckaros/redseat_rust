@@ -6,9 +6,13 @@ Plugins are Extism wasm modules in the server's `plugins` folder, loaded by
 ## Instances
 
 A wasm instance runs one call at a time. Each plugin is compiled once and the server
-makes up to 4 instances from it on demand (`src/plugins/instances.rs`), so calls to the
-same plugin run side by side. A call waits at most 30 s for a free instance, then fails
-as a timeout (504).
+makes instances from it on demand (`src/plugins/instances.rs`), so calls to the same
+plugin run side by side. A call waits at most 30 s for a free instance, then fails as a
+timeout (504).
+
+A plugin chooses how many instances it allows with `max_instances` in the
+`PluginInformation` its `infos` export returns: from 1 (calls one at a time, for a
+service allowing a single session) to 16. Without it, a plugin gets 4.
 
 Instances share nothing: a value a plugin keeps with `var::set` is only seen by the
 instance that set it. State that must outlive a call or be seen by every call belongs in

@@ -1,7 +1,8 @@
 //! Instances of one wasm plugin, so calls to the same plugin run side by side.
 //!
-//! A wasm instance runs one call at a time. The plugin is compiled once and up to
-//! [`PLUGIN_MAX_INSTANCES`] instances are made from it on demand, then kept for later calls.
+//! A wasm instance runs one call at a time. The plugin is compiled once and instances are made
+//! from it on demand, then kept for later calls: as many as the plugin allows
+//! (`PluginInformation::max_instances`, see [`plugin_instance_limit`]).
 //! Instances share nothing but the host functions: state a plugin must share between calls
 //! belongs in the server cache (`rs_cache_*`), not in instance variables.
 
@@ -14,7 +15,18 @@ use std::{
 use extism::{CompiledPlugin, Plugin as ExtismPlugin};
 use tokio::sync::Semaphore;
 
-pub const PLUGIN_MAX_INSTANCES: usize = 4;
+/// Instances of a plugin that doesn't say how many it allows.
+pub const PLUGIN_DEFAULT_INSTANCES: usize = 4;
+/// Most instances any plugin gets, whatever it asks for.
+pub const PLUGIN_MAX_INSTANCES: usize = 16;
+
+/// Instances to run for a plugin asking for `requested` (`PluginInformation::max_instances`).
+pub fn plugin_instance_limit(requested: Option<u16>) -> usize {
+    requested
+        .map(usize::from)
+        .unwrap_or(PLUGIN_DEFAULT_INSTANCES)
+        .clamp(1, PLUGIN_MAX_INSTANCES)
+}
 
 /// A compiled plugin, shared by the threads that make instances from it.
 struct SharedCompiledPlugin(CompiledPlugin);
@@ -29,6 +41,7 @@ unsafe impl Sync for SharedCompiledPlugin {}
 
 pub struct PluginInstances {
     compiled: SharedCompiledPlugin,
+    max_instances: usize,
     idle: Mutex<Vec<ExtismPlugin>>,
     slots: Arc<Semaphore>,
     exported: Mutex<HashMap<String, bool>>,
@@ -44,7 +57,7 @@ pub enum PluginInstanceError {
 impl std::fmt::Debug for PluginInstances {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PluginInstances")
-            .field("max", &PLUGIN_MAX_INSTANCES)
+            .field("max", &self.max_instances)
             .finish()
     }
 }
@@ -54,6 +67,7 @@ impl PluginInstances {
     pub fn new(compiled: CompiledPlugin, first: ExtismPlugin, max_instances: usize) -> Self {
         Self {
             compiled: SharedCompiledPlugin(compiled),
+            max_instances: max_instances.max(1),
             idle: Mutex::new(vec![first]),
             slots: Arc::new(Semaphore::new(max_instances.max(1))),
             exported: Mutex::new(HashMap::new()),
@@ -123,5 +137,19 @@ impl PluginInstances {
         self.exported
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugins_choose_their_instances_within_bounds() {
+        assert_eq!(PLUGIN_DEFAULT_INSTANCES, plugin_instance_limit(None));
+        assert_eq!(1, plugin_instance_limit(Some(1)));
+        assert_eq!(8, plugin_instance_limit(Some(8)));
+        assert_eq!(1, plugin_instance_limit(Some(0)));
+        assert_eq!(PLUGIN_MAX_INSTANCES, plugin_instance_limit(Some(100)));
     }
 }

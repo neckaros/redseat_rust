@@ -30,7 +30,7 @@ use crate::{
     Error, Result,
 };
 
-use self::instances::{PluginInstanceError, PluginInstances, PLUGIN_MAX_INSTANCES};
+use self::instances::{plugin_instance_limit, PluginInstanceError, PluginInstances};
 
 use self::sources::{
     error::SourcesResult, path_provider::PathProvider, virtual_provider::VirtualProvider, Source,
@@ -156,11 +156,12 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<PluginWasm> {
     )?;
     let mut plugin = ExtismPlugin::new_from_compiled(&compiled)?;
     let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
+    let max_instances = plugin_instance_limit(infos.max_instances);
     Ok(PluginWasm {
         filename,
         path,
         infos,
-        plugin: Arc::new(PluginInstances::new(compiled, plugin, PLUGIN_MAX_INSTANCES)),
+        plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
     })
 }
 
@@ -353,7 +354,11 @@ mod tests {
             filename: "slow-test-plugin.wasm".to_string(),
             path: PathBuf::from("slow-test-plugin.wasm"),
             infos,
-            plugin: Arc::new(PluginInstances::new(compiled, plugin, PLUGIN_MAX_INSTANCES)),
+            plugin: Arc::new(PluginInstances::new(
+                compiled,
+                plugin,
+                instances::PLUGIN_DEFAULT_INSTANCES,
+            )),
         };
 
         let second_plugin = plugin.clone();
