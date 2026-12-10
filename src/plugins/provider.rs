@@ -1,132 +1,101 @@
-use std::{collections::HashMap, time::Duration};
-
-use async_recursion::async_recursion;
-use extism::convert::Json;
-use futures::future::ok;
-use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use extism::{convert::Json, FromBytesOwned};
 use rs_plugin_common_interfaces::{
-    lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
     provider::{RsProviderAddRequest, RsProviderAddResponse, RsProviderEntry, RsProviderPath},
-    request::{RsRequest, RsRequestPluginRequest, RsRequestStatus},
-    url::RsLink,
-    PluginCredential, PluginType, RsPluginRequest,
+    request::RsRequest,
+    PluginType, RsPluginRequest,
 };
-use serde_json::json;
+use serde::Serialize;
 
 use crate::{
-    domain::{library::LibraryStorage, plugin::PluginWithCredential, progress::RsProgressCallback},
-    error::RsResult,
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult},
-    tools::{
-        array_tools::AddOrSetArray,
-        file_tools::{filename_from_path, get_mime_from_filename},
-        http_tools::{extract_header, guess_filename, parse_content_disposition},
-        log::log_error,
-        video_tools::ytdl::YydlContext,
+    domain::{
+        library::LibraryStorage,
+        plugin::{PluginWasm, PluginWithCredential},
     },
+    error::RsResult,
+    plugins::sources::error::SourcesError,
     Error,
 };
 
-use super::{
-    plugin_call_error,
-    sources::{RsRequestHeader, SourceRead},
-    PluginManager,
-};
+use super::{plugin_call_error, PluginManager};
+
+/// A provider plugin's error. Plugins answer 404 when the file is not on the storage.
+fn provider_call_error(plugin: &str, function: &str, error: (extism::Error, i32)) -> Error {
+    match error {
+        (message, 404) => {
+            SourcesError::NotFound(Some(format!("{plugin} {function}: {message}"))).into()
+        }
+        error => plugin_call_error(plugin, function, error),
+    }
+}
 
 impl PluginManager {
+    /// The loaded plugin behind `plugin_with_creds`, when it is a provider.
+    async fn provider_plugin(
+        &self,
+        plugin_with_creds: &PluginWithCredential,
+    ) -> RsResult<PluginWasm> {
+        let plugin = self
+            .plugin_by_filename(&plugin_with_creds.plugin.path)
+            .await
+            .ok_or_else(|| {
+                Error::ModelNotFound(format!(
+                    "provider plugin {} ({})",
+                    plugin_with_creds.plugin.name, plugin_with_creds.plugin.path
+                ))
+            })?;
+        if !plugin.infos.capabilities.contains(&PluginType::Provider) {
+            return Err(Error::ModelNotFound(format!(
+                "provider plugin {}",
+                plugin.filename
+            )));
+        }
+        Ok(plugin)
+    }
+
+    /// Calls the provider export `function` with `request`, the plugin's settings and its
+    /// credential.
+    async fn call_provider<R, O>(
+        &self,
+        function: &'static str,
+        request: R,
+        plugin_with_creds: &PluginWithCredential,
+    ) -> RsResult<O>
+    where
+        R: Serialize + Send + 'static,
+        O: FromBytesOwned + Send + 'static,
+    {
+        let plugin = self.provider_plugin(plugin_with_creds).await?;
+        let call_object = RsPluginRequest {
+            request,
+            plugin_settings: serde_json::to_value(&plugin_with_creds.plugin.settings)?,
+            credential: plugin_with_creds.credential.clone().map(|c| c.into()),
+        };
+        plugin
+            .call_get_error_code::<Json<RsPluginRequest<R>>, O>(function, Json(call_object))
+            .await
+            .map_err(|error| provider_call_error(&plugin.infos.name, function, error))
+    }
+
     pub async fn provider_get_file(
         &self,
         path: RsProviderPath,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<RsRequest> {
-        if let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
-            .await
-        {
-            if plugin.infos.capabilities.contains(&PluginType::Provider) {
-                let call_object: RsPluginRequest<RsProviderPath> = RsPluginRequest {
-                    request: path.clone(),
-                    plugin_settings: plugin_with_creds
-                        .credential
-                        .as_ref()
-                        .map(|c| c.settings.clone())
-                        .unwrap_or(json!({})),
-                    credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-                };
-                let res = plugin
-                    .call_get_error_code::<Json<RsPluginRequest<RsProviderPath>>, Json<RsRequest>>(
-                        "download_request",
-                        Json(call_object),
-                    )
-                    .await;
-                match res {
-                    Ok(Json(res)) => Ok(res),
-                    Err((_, code)) if code == 404 => {
-                        Err(Error::Error(format!("Provider plugin error: {}", code)))
-                    }
-                    Err(error) => Err(plugin_call_error(
-                        &plugin.infos.name,
-                        "download_request",
-                        error,
-                    )),
-                }
-            } else {
-                Err(Error::ModelNotFound(format!(
-                    "provider plugin {}",
-                    plugin.filename
-                )))
-            }
-        } else {
-            Err(Error::ModelNotFound(format!(
-                "Unable to find plugin provider plugin {}: path:{}; list: {:?}",
-                plugin_with_creds.plugin.name,
-                plugin_with_creds.plugin.path,
-                self.plugins.read().await
-            )))
-        }
+        let Json(request) = self
+            .call_provider("download_request", path, plugin_with_creds)
+            .await?;
+        Ok(request)
     }
 
     pub async fn provider_upload_file_request(
         &self,
-        path: RsProviderAddRequest,
+        request: RsProviderAddRequest,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<RsProviderAddResponse> {
-        if let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
-            .await
-        {
-            if plugin.infos.capabilities.contains(&PluginType::Provider) {
-                let call_object: RsPluginRequest<RsProviderAddRequest> = RsPluginRequest {
-                    request: path,
-                    plugin_settings: serde_json::to_value(
-                        plugin_with_creds.plugin.settings.clone(),
-                    )?,
-                    credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-                };
-                let res = plugin.call_get_error_code::<Json<RsPluginRequest<RsProviderAddRequest>>, Json<RsProviderAddResponse>>("upload_request", Json(call_object)).await;
-                match res {
-                    Ok(Json(res)) => Ok(res),
-                    Err((_, code)) if code == 404 => {
-                        Err(Error::Error(format!("Provider plugin error: {}", code)))
-                    }
-                    Err(error) => Err(plugin_call_error(
-                        &plugin.infos.name,
-                        "upload_request",
-                        error,
-                    )),
-                }
-            } else {
-                Err(Error::ModelNotFound(format!(
-                    "provider plugin {}",
-                    plugin.filename
-                )))
-            }
-        } else {
-            Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin_with_creds.plugin.name
-            )))
-        }
+        let Json(response) = self
+            .call_provider("upload_request", request, plugin_with_creds)
+            .await?;
+        Ok(response)
     }
 
     pub async fn provider_upload_parse_response(
@@ -134,94 +103,20 @@ impl PluginManager {
         response: String,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<RsProviderEntry> {
-        if let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
-            .await
-        {
-            if plugin.infos.capabilities.contains(&PluginType::Provider) {
-                let call_object: RsPluginRequest<String> = RsPluginRequest {
-                    request: response,
-                    plugin_settings: serde_json::to_value(
-                        plugin_with_creds.plugin.settings.clone(),
-                    )?,
-                    credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-                };
-                let res = plugin
-                    .call_get_error_code::<Json<RsPluginRequest<String>>, Json<RsProviderEntry>>(
-                        "upload_response",
-                        Json(call_object),
-                    )
-                    .await;
-                match res {
-                    Ok(Json(res)) => Ok(res),
-                    Err((_, code)) if code == 404 => {
-                        Err(Error::Error(format!("Provider plugin error: {}", code)))
-                    }
-                    Err(error) => Err(plugin_call_error(
-                        &plugin.infos.name,
-                        "upload_response",
-                        error,
-                    )),
-                }
-            } else {
-                Err(Error::ModelNotFound(format!(
-                    "provider plugin {}",
-                    plugin.filename
-                )))
-            }
-        } else {
-            Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin_with_creds.plugin.name
-            )))
-        }
+        let Json(entry) = self
+            .call_provider("upload_response", response, plugin_with_creds)
+            .await?;
+        Ok(entry)
     }
 
+    /// Fails with `SourcesError::NotFound` when the file is already gone.
     pub async fn provider_remove_file(
         &self,
         path: RsProviderPath,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<()> {
-        let source = path.source.clone();
-        if let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
+        self.call_provider("remove_file", path, plugin_with_creds)
             .await
-        {
-            if plugin.infos.capabilities.contains(&PluginType::Provider) {
-                let call_object: RsPluginRequest<RsProviderPath> = RsPluginRequest {
-                    request: path,
-                    plugin_settings: plugin_with_creds
-                        .credential
-                        .as_ref()
-                        .map(|c| c.settings.clone())
-                        .unwrap_or(json!({})),
-                    credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-                };
-                let res = plugin
-                    .call_get_error_code::<Json<RsPluginRequest<RsProviderPath>>, ()>(
-                        "remove_file",
-                        Json(call_object),
-                    )
-                    .await;
-                match res {
-                    Ok(()) => Ok(()),
-                    Err((_, code)) if code == 404 => {
-                        Err(SourcesError::NotFound(Some(source)).into())
-                    }
-                    Err(error) => Err(plugin_call_error(&plugin.infos.name, "remove_file", error)),
-                }
-            } else {
-                Err(Error::ModelNotFound(format!(
-                    "provider plugin {}",
-                    plugin.filename
-                )))
-            }
-        } else {
-            Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin_with_creds.plugin.name
-            )))
-        }
     }
 
     /// Space of the storage behind a provider plugin, from its optional `storage_info`
@@ -231,41 +126,18 @@ impl PluginManager {
         path: RsProviderPath,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<Option<LibraryStorage>> {
-        let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
+        let plugin = self.provider_plugin(plugin_with_creds).await?;
+        if !plugin
+            .plugin
+            .function_exists("storage_info", super::PLUGIN_CALL_TIMEOUT)
             .await
-        else {
-            return Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin_with_creds.plugin.name
-            )));
-        };
-        if !plugin.infos.capabilities.contains(&PluginType::Provider) {
-            return Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin.filename
-            )));
-        }
-        if !plugin.plugin.lock().await.function_exists("storage_info") {
+        {
             return Ok(None);
         }
-        let call_object: RsPluginRequest<RsProviderPath> = RsPluginRequest {
-            request: path,
-            plugin_settings: plugin_with_creds
-                .credential
-                .as_ref()
-                .map(|c| c.settings.clone())
-                .unwrap_or(json!({})),
-            credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-        };
-        plugin
-            .call_get_error_code::<Json<RsPluginRequest<RsProviderPath>>, Json<LibraryStorage>>(
-                "storage_info",
-                Json(call_object),
-            )
-            .await
-            .map(|Json(storage)| Some(storage))
-            .map_err(|error| plugin_call_error(&plugin.infos.name, "storage_info", error))
+        let Json(storage) = self
+            .call_provider("storage_info", path, plugin_with_creds)
+            .await?;
+        Ok(Some(storage))
     }
 
     pub async fn provider_info_file(
@@ -273,39 +145,43 @@ impl PluginManager {
         path: RsProviderPath,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<RsProviderEntry> {
-        if let Some(plugin) = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
-            .await
-        {
-            if plugin.infos.capabilities.contains(&PluginType::Provider) {
-                let call_object: RsPluginRequest<RsProviderPath> = RsPluginRequest {
-                    request: path,
-                    plugin_settings: plugin_with_creds
-                        .credential
-                        .as_ref()
-                        .map(|c| c.settings.clone())
-                        .unwrap_or(json!({})),
-                    credential: plugin_with_creds.credential.clone().map(|c| c.into()),
-                };
-                let res = plugin.call_get_error_code::<Json<RsPluginRequest<RsProviderPath>>, Json<RsProviderEntry>>("file_info", Json(call_object)).await;
-                match res {
-                    Ok(Json(p)) => Ok(p),
-                    Err((_, code)) if code == 404 => {
-                        Err(Error::Error(format!("Provider plugin error: {}", code)))
-                    }
-                    Err(error) => Err(plugin_call_error(&plugin.infos.name, "file_info", error)),
-                }
-            } else {
-                Err(Error::ModelNotFound(format!(
-                    "provider plugin {}",
-                    plugin.filename
-                )))
-            }
-        } else {
-            Err(Error::ModelNotFound(format!(
-                "provider plugin {}",
-                plugin_with_creds.plugin.name
-            )))
-        }
+        let Json(entry) = self
+            .call_provider("file_info", path, plugin_with_creds)
+            .await?;
+        Ok(entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::provider_call_error;
+    use crate::plugins::sources::{error::SourcesError, is_missing_file_error};
+    use crate::Error;
+
+    #[test]
+    fn provider_errors_keep_not_found_and_timeouts() {
+        let missing = provider_call_error(
+            "pcloud",
+            "remove_file",
+            (
+                extism::Error::msg("Error deleting file: File not found."),
+                404,
+            ),
+        );
+        assert!(matches!(
+            &missing,
+            Error::Source(SourcesError::NotFound(Some(message)))
+                if message == "pcloud remove_file: Error deleting file: File not found."
+        ));
+        assert!(is_missing_file_error(&missing));
+
+        assert!(matches!(
+            provider_call_error("pcloud", "file_info", (extism::Error::msg("timeout"), 504)),
+            Error::PluginTimeout(_, _)
+        ));
+        assert!(matches!(
+            provider_call_error("pcloud", "upload_request", (extism::Error::msg("Over quota"), 507)),
+            Error::PluginError(507, message) if message == "Over quota"
+        ));
     }
 }

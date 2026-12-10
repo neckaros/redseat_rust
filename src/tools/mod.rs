@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub mod array_tools;
 pub mod auth;
+pub mod cache;
 pub mod convert;
 pub mod encryption;
 pub mod file_tools;

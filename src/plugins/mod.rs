@@ -5,16 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use extism::{convert::Json, FromBytesOwned, Manifest, PluginBuilder, ToBytes, Wasm};
+use extism::{
+    convert::Json, CompiledPlugin, FromBytesOwned, Manifest, PluginBuilder, ToBytes, Wasm,
+};
 use rs_plugin_common_interfaces::{PluginInformation, PluginType, RsRequest};
 
 use extism::Plugin as ExtismPlugin;
 use sources::plugin_provider::PluginProvider;
-use tokio::{
-    fs::File,
-    io::AsyncReadExt,
-    sync::{Mutex, RwLock},
-};
+use tokio::{fs::File, io::AsyncReadExt, sync::RwLock};
 
 use crate::{
     domain::{
@@ -25,15 +23,22 @@ use crate::{
     error::RsResult,
     model::ModelController,
     server::get_server_folder_path_array,
-    tools::log::{log_error, log_info, LogServiceType},
+    tools::{
+        cache::MemoryCache,
+        log::{log_error, log_info, LogServiceType},
+    },
     Error, Result,
 };
+
+use self::instances::{plugin_instance_limit, PluginInstanceError, PluginInstances};
 
 use self::sources::{
     error::SourcesResult, path_provider::PathProvider, virtual_provider::VirtualProvider, Source,
 };
 
 pub mod error;
+pub mod host;
+pub mod instances;
 pub mod medias;
 pub mod sources;
 pub mod token;
@@ -54,13 +59,18 @@ impl PluginWasm {
         I: for<'a> ToBytes<'a> + Send + 'static,
         O: FromBytesOwned + Send + 'static,
     {
-        let plugin = self.plugin.clone();
         let plugin_name = self.infos.name.clone();
         let queued_at = Instant::now();
-        let mut plugin = match tokio::time::timeout(PLUGIN_CALL_TIMEOUT, plugin.lock_owned()).await
-        {
-            Ok(plugin) => plugin,
-            Err(_) => {
+        let result = self
+            .plugin
+            .run(PLUGIN_CALL_TIMEOUT, move |plugin| {
+                let started = Instant::now();
+                (plugin.call_get_error_code::<I, O>(function, input), started)
+            })
+            .await;
+        let (result, started) = match result {
+            Ok(result) => result,
+            Err(PluginInstanceError::Busy) => {
                 log_error(
                     LogServiceType::Plugin,
                     format!(
@@ -69,14 +79,15 @@ impl PluginWasm {
                 );
                 return Err((extism::Error::msg("timeout"), 504));
             }
+            Err(PluginInstanceError::Failed(error)) => {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Plugin {plugin_name} call {function} could not run: {error:?}"),
+                );
+                return Err((error, 500));
+            }
         };
-        let queued_for = queued_at.elapsed();
-        let started = Instant::now();
-        let result = tokio::task::spawn_blocking(move || {
-            plugin.call_get_error_code::<I, O>(function, input)
-        })
-        .await
-        .unwrap_or_else(|error| Err((extism::Error::msg(error.to_string()), 500)));
+        let queued_for = started.duration_since(queued_at);
         let elapsed = started.elapsed();
         if let Err((error, _)) = &result {
             log_error(
@@ -119,13 +130,42 @@ pub fn plugin_call_error(plugin: &str, function: &str, error: (extism::Error, i3
 
 pub struct PluginManager {
     pub plugins: RwLock<Vec<PluginWasm>>,
+    /// Server cache plugins reach through the `rs_cache_*` host functions.
+    pub cache: Arc<MemoryCache>,
 }
 
 pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
     get_server_folder_path_array(vec!["plugins"]).await
 }
 
-pub async fn list_plugins() -> crate::Result<Vec<PluginWasm>> {
+/// Compiles the plugin at `path` with the server's host functions and reads its infos.
+fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<PluginWasm> {
+    let filename = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::Error(format!("Invalid plugin file name: {:?}", path)))?
+        .to_string();
+    let manifest = Manifest::new([path.clone()])
+        .with_allowed_host("*")
+        .with_timeout(PLUGIN_CALL_TIMEOUT);
+    let compiled = CompiledPlugin::new(
+        PluginBuilder::new(manifest)
+            .with_wasi(true)
+            .with_http_response_headers(true)
+            .with_functions(host::plugin_host_functions(cache, &filename)),
+    )?;
+    let mut plugin = ExtismPlugin::new_from_compiled(&compiled)?;
+    let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
+    let max_instances = plugin_instance_limit(infos.max_instances);
+    Ok(PluginWasm {
+        filename,
+        path,
+        infos,
+        plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+    })
+}
+
+pub async fn list_plugins(cache: Arc<MemoryCache>) -> crate::Result<Vec<PluginWasm>> {
     let folder = get_plugin_fodler().await?;
     log_info(
         crate::tools::log::LogServiceType::Plugin,
@@ -136,59 +176,23 @@ pub async fn list_plugins() -> crate::Result<Vec<PluginWasm>> {
             .filter_map(|res| res.ok())
             .map(|dir_entry| dir_entry.path())
             .filter(|path| path.extension().map_or(false, |ext| ext == "wasm"))
-            .filter_map(|path| {
-                let manifest = Manifest::new([path.clone()])
-                    .with_allowed_host("*")
-                    .with_timeout(PLUGIN_CALL_TIMEOUT);
-                let plugin = PluginBuilder::new(manifest)
-                    .with_wasi(true)
-                    .with_http_response_headers(true)
-                    .build();
-
-                match plugin {
-                    Ok(mut plugin) => {
-                        let infos = plugin.call::<&str, Json<PluginInformation>>("infos", "");
-                        if let Ok(Json(res)) = infos {
-                            if let Some(filename) = path.file_name() {
-                                log_info(
-                                    crate::tools::log::LogServiceType::Plugin,
-                                    format!(
-                                        "Loaded plugin {} ({:?}) -> {:?}",
-                                        res.name, res.capabilities, path
-                                    ),
-                                );
-                                Some(PluginWasm {
-                                    filename: filename.to_str().unwrap().to_string(),
-                                    path,
-                                    infos: res,
-                                    plugin: Arc::new(Mutex::new(plugin)),
-                                })
-                            } else {
-                                log_error(
-                                    crate::tools::log::LogServiceType::Other,
-                                    format!("Error getting plugin informations: {:?}", &path),
-                                );
-                                None
-                            }
-                        } else {
-                            log_error(
-                                crate::tools::log::LogServiceType::Other,
-                                format!(
-                                    "Error getting plugin informations: {:?} {:?}",
-                                    &path,
-                                    infos.err()
-                                ),
-                            );
-                            None
-                        }
-                    }
-                    Err(err) => {
-                        log_error(
-                            crate::tools::log::LogServiceType::Other,
-                            format!("Error loading plugin: {:?} {:?}", &path, err),
-                        );
-                        None
-                    }
+            .filter_map(|path| match build_plugin(path.clone(), cache.clone()) {
+                Ok(plugin) => {
+                    log_info(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!(
+                            "Loaded plugin {} ({:?}) -> {:?}",
+                            plugin.infos.name, plugin.infos.capabilities, path
+                        ),
+                    );
+                    Some(plugin)
+                }
+                Err(error) => {
+                    log_error(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!("Error loading plugin {:?}: {:?}", path, error),
+                    );
+                    None
                 }
             })
             .collect())
@@ -240,6 +244,7 @@ impl PluginManager {
     pub async fn new() -> Result<Self> {
         Ok(PluginManager {
             plugins: RwLock::new(vec![]),
+            cache: Arc::new(host::plugin_cache()),
         })
     }
 
@@ -253,7 +258,7 @@ impl PluginManager {
     }
 
     pub async fn reload(&self) -> Result<()> {
-        let mut plugins = list_plugins().await?;
+        let mut plugins = list_plugins(self.cache.clone()).await?;
         log_info(
             LogServiceType::Plugin,
             format!("Reloaded {} plugins", plugins.len()),
@@ -275,34 +280,16 @@ impl PluginManager {
         if let Some(existing) = existing {
             self.plugins.write().await.swap_remove(existing);
         }
-        let plugin_path = folder.clone();
-        let (plugin, infos) = tokio::task::spawn_blocking(move || {
-            let manifest = Manifest::new([plugin_path])
-                .with_allowed_host("*")
-                .with_timeout(PLUGIN_CALL_TIMEOUT);
-            let mut plugin = PluginBuilder::new(manifest)
-                .with_wasi(true)
-                .with_http_response_headers(true)
-                .build()?;
-            let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
-            Ok::<_, Error>((plugin, infos))
-        })
-        .await??;
-
-        let filename = folder.file_name().unwrap().to_str().unwrap();
+        let cache = self.cache.clone();
+        let p = tokio::task::spawn_blocking(move || build_plugin(folder, cache)).await??;
+        let infos = p.infos.clone();
         log_info(
             crate::tools::log::LogServiceType::Plugin,
             format!(
                 "Loaded wasm plugin {} ({:?}) -> {:?}",
-                infos.name, infos.capabilities, folder
+                infos.name, infos.capabilities, p.path
             ),
         );
-        let p = PluginWasm {
-            filename: filename.to_string(),
-            path: folder,
-            infos: infos.clone(),
-            plugin: Arc::new(Mutex::new(plugin)),
-        };
         self.plugins.write().await.push(p);
         Ok(infos)
     }
@@ -359,14 +346,19 @@ mod tests {
     async fn blocking_plugin_call_does_not_starve_async_tasks() {
         let manifest =
             Manifest::new([Wasm::data(SPIN_WASM)]).with_timeout(Duration::from_millis(100));
-        let plugin = PluginBuilder::new(manifest).build().unwrap();
+        let compiled = CompiledPlugin::new(PluginBuilder::new(manifest)).unwrap();
+        let plugin = ExtismPlugin::new_from_compiled(&compiled).unwrap();
         let mut infos = PluginInformation::default();
         infos.name = "slow-test-plugin".to_string();
         let plugin = PluginWasm {
             filename: "slow-test-plugin.wasm".to_string(),
             path: PathBuf::from("slow-test-plugin.wasm"),
             infos,
-            plugin: Arc::new(Mutex::new(plugin)),
+            plugin: Arc::new(PluginInstances::new(
+                compiled,
+                plugin,
+                instances::PLUGIN_DEFAULT_INSTANCES,
+            )),
         };
 
         let second_plugin = plugin.clone();
@@ -384,6 +376,39 @@ mod tests {
             let error = call.await.unwrap().unwrap_err();
             assert_eq!(error.root_cause().to_string(), "timeout");
         }
+    }
+
+    fn spin_plugin(max_instances: usize, timeout: Duration) -> PluginWasm {
+        let manifest = Manifest::new([Wasm::data(SPIN_WASM)]).with_timeout(timeout);
+        let compiled = CompiledPlugin::new(PluginBuilder::new(manifest)).unwrap();
+        let plugin = ExtismPlugin::new_from_compiled(&compiled).unwrap();
+        let mut infos = PluginInformation::default();
+        infos.name = "spin".to_string();
+        PluginWasm {
+            filename: "spin.wasm".to_string(),
+            path: PathBuf::from("spin.wasm"),
+            infos,
+            plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+        }
+    }
+
+    async fn two_spins(plugin: PluginWasm) -> Duration {
+        let started = Instant::now();
+        let second = plugin.clone();
+        let first = tokio::spawn(async move { plugin.call::<(), ()>("spin", ()).await });
+        let second = tokio::spawn(async move { second.call::<(), ()>("spin", ()).await });
+        assert!(first.await.unwrap().is_err());
+        assert!(second.await.unwrap().is_err());
+        started.elapsed()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn calls_to_one_plugin_run_side_by_side() {
+        // Each call spins until its 300 ms timeout: one instance runs them one after the
+        // other, two instances at the same time.
+        let timeout = Duration::from_millis(300);
+        assert!(two_spins(spin_plugin(1, timeout)).await >= Duration::from_millis(600));
+        assert!(two_spins(spin_plugin(2, timeout)).await < Duration::from_millis(550));
     }
 
     #[test]
