@@ -1,5 +1,5 @@
 use rs_plugin_common_interfaces::{
-    domain::media::FileEpisode,
+    domain::media::{FileEpisode, MediaItemReference},
     lookup::{
         RsLookupBook, RsLookupMovie, RsLookupPersonFilter, RsLookupSerieFilter, RsLookupTagFilter,
     },
@@ -179,6 +179,28 @@ pub fn bind_downloads_to_book(downloads: &mut [RsGroupDownload], book_id: &str) 
     }
 }
 
+/// Tags every request (and group) with the person, keeping people already set.
+pub fn bind_downloads_to_person(downloads: &mut [RsGroupDownload], person_id: &str) {
+    fn add(people: &mut Option<Vec<String>>, person_id: &str) {
+        let people = people.get_or_insert_default();
+        if !people.iter().any(|p| p == person_id) {
+            people.push(person_id.to_owned());
+        }
+    }
+    for download in downloads {
+        for request in &mut download.requests {
+            add(&mut request.people, person_id);
+        }
+        let group_people = download.infos.get_or_insert_default().add_people.get_or_insert_default();
+        if !group_people.iter().any(|p| p.id == person_id) {
+            group_people.push(MediaItemReference {
+                id: person_id.to_owned(),
+                conf: Some(100),
+            });
+        }
+    }
+}
+
 pub fn bind_downloads_to_series(
     downloads: &mut [RsGroupDownload],
     serie_id: &str,
@@ -215,9 +237,40 @@ pub fn bind_downloads_to_series(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn person_binding_tags_requests_and_groups_once() {
+        let mut downloads = vec![RsGroupDownload {
+            requests: vec![
+                RsRequest {
+                    url: "https://example.test/a.jpg".into(),
+                    people: Some(vec!["other".into()]),
+                    ..Default::default()
+                },
+                RsRequest {
+                    url: "https://example.test/b.jpg".into(),
+                    people: Some(vec!["person-id".into()]),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        bind_downloads_to_person(&mut downloads, "person-id");
+        bind_downloads_to_person(&mut downloads, "person-id");
+
+        let group = &downloads[0];
+        assert_eq!(
+            group.requests[0].people,
+            Some(vec!["other".to_string(), "person-id".to_string()])
+        );
+        assert_eq!(group.requests[1].people, Some(vec!["person-id".to_string()]));
+        let group_people = group.infos.as_ref().and_then(|i| i.add_people.clone()).unwrap();
+        assert_eq!(group_people.len(), 1);
+        assert_eq!(group_people[0].id, "person-id");
+    }
+
     use super::{
-        bind_downloads_to_movie, bind_downloads_to_series, parse_lookup_filters, LookupPagination,
-        SearchResultGroup, SseLookupSearchEvent,
+        bind_downloads_to_movie, bind_downloads_to_person, bind_downloads_to_series,
+        parse_lookup_filters, LookupPagination, SearchResultGroup, SseLookupSearchEvent,
     };
     use rs_plugin_common_interfaces::domain::movie::Movie;
     use rs_plugin_common_interfaces::domain::person::PersonType;

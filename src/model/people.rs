@@ -360,6 +360,7 @@ impl ModelController {
                 let raw_lookup_query = RsLookupQuery::Person(RsLookupPerson {
                     name: Some(String::new()),
                     ids: Some(person_ids.clone()),
+                    socials: None,
                     page_key: None,
                 });
                 let raw_result = self
@@ -392,6 +393,7 @@ impl ModelController {
                 let lookup_query = RsLookupQuery::Person(RsLookupPerson {
                     name: Some(person.name.clone()),
                     ids: Some(person.into()),
+                    socials: None,
                     page_key: None,
                 });
                 self.serve_cached_entity_image(
@@ -609,6 +611,7 @@ impl ModelController {
         let lookup_query = RsLookupQuery::Person(RsLookupPerson {
             name: query.name,
             ids: query.ids,
+            socials: None,
             page_key: query.page_key,
         });
         self.search_entity(
@@ -632,6 +635,7 @@ impl ModelController {
         let lookup_query = RsLookupQuery::Person(RsLookupPerson {
             name: query.name,
             ids: query.ids,
+            socials: None,
             page_key: query.page_key,
         });
         self.search_entity_stream(
@@ -693,6 +697,7 @@ impl ModelController {
         let lookup_query = RsLookupPerson {
             name: Some(person.name.clone()),
             ids: Some(ids),
+            socials: None,
             page_key: None,
         };
         let target_kind = kind.as_ref().unwrap_or(&ImageType::Poster);

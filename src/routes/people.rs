@@ -24,17 +24,20 @@ use axum::{
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
-    domain::rs_ids::RsIds,
-    lookup::{RsLookupMovie, RsLookupPerson},
-    ElementType, ExternalImage, ImageType,
+    domain::{person::Person, rs_ids::RsIds},
+    lookup::{RsLookupMovie, RsLookupPerson, RsLookupQuery},
+    request::RsGroupDownload,
+    ElementType, ExternalImage, ImageType, RsRequest,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
+    bind_downloads_to_person,
     image_cache::{ImageCache, VersionedImage},
-    ImageRequestOptions, RatingUpdateBody, SearchQuery, SearchResultGroup,
+    ImageRequestOptions, LookupPagination, RatingUpdateBody, SearchQuery, SearchResultGroup,
+    SseLookupSearchEvent,
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -58,6 +61,9 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id", patch(handler_patch))
         .route("/:id", delete(handler_delete))
         .route("/:id/refresh", get(handler_refresh))
+        .route("/:id/search", get(handler_lookup))
+        .route("/:id/searchstream", get(handler_lookup_stream))
+        .route("/:id/search", post(handler_lookup_add))
         .route("/:id/image", get(handler_image))
         .route("/:id/image", post(handler_post_image))
         .route("/:id/image/search", get(handler_image_search))
@@ -237,6 +243,7 @@ async fn handler_image_search(
     let lookup_query = RsLookupPerson {
         name: Some(String::new()),
         ids: Some(ids),
+        socials: None,
         page_key: None,
     };
     let result = mc
@@ -519,4 +526,123 @@ async fn handler_start_face_recognition_task(
         "status": "started",
         "message": "Face recognition task has been queued to start immediately"
     })))
+}
+
+async fn found_person(
+    mc: &ModelController,
+    library_id: &str,
+    person_id: &str,
+    user: &ConnectedUser,
+    caller: &str,
+) -> Result<Person> {
+    Ok(mc
+        .get_person(library_id, person_id.to_string(), user)
+        .await?
+        .ok_or(SourcesError::UnableToFindPerson(
+            library_id.to_string(),
+            person_id.to_string(),
+            caller.to_string(),
+        ))?)
+}
+
+/// The query lookup plugins get for media of a person: its name, ids and links
+/// (an Instagram plugin reads the Instagram username from the links).
+fn person_media_query(
+    person: Person,
+    pagination: &LookupPagination,
+    page_key: Option<String>,
+) -> RsLookupQuery {
+    let name = pagination.name().unwrap_or_else(|| person.name.clone());
+    let socials = person.socials.clone();
+    let ids: RsIds = person.into();
+    RsLookupQuery::Person(RsLookupPerson {
+        name: Some(name),
+        ids: Some(ids),
+        socials,
+        page_key,
+    })
+}
+
+/// Media of the person found by lookup plugins (photos they posted, ...).
+async fn handler_lookup(
+    Path((library_id, person_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(pagination): Query<LookupPagination>,
+) -> Result<Json<Value>> {
+    let (page_key, sources) = pagination.resolve()?;
+    let person = found_person(&mc, &library_id, &person_id, &user, "handler_lookup").await?;
+    let query = person_media_query(person, &pagination, page_key);
+    let mut results = mc
+        .exec_lookup(query, Some(library_id), &user, None, sources.as_deref())
+        .await?;
+    for source in results.iter_mut() {
+        bind_downloads_to_person(&mut source.results, &person_id);
+    }
+    Ok(Json(json!(results)))
+}
+
+async fn handler_lookup_stream(
+    Path((library_id, person_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(pagination): Query<LookupPagination>,
+) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
+    let (page_key, sources) = pagination.resolve()?;
+    let person = found_person(&mc, &library_id, &person_id, &user, "handler_lookup_stream").await?;
+    let query = person_media_query(person, &pagination, page_key);
+    let mut rx = mc
+        .exec_lookup_stream_grouped(query, Some(library_id), &user, None, sources.as_deref())
+        .await?;
+
+    let stream = async_stream::stream! {
+        while let Some(mut batch) = rx.recv().await {
+            bind_downloads_to_person(&mut batch.results, &person_id);
+            let event = SseLookupSearchEvent::new(
+                batch.source_id,
+                batch.source_name,
+                batch.results,
+                batch.next_page_key,
+            );
+            if let Ok(data) = serde_json::to_string(&event) {
+                yield Ok(Event::default().event("results").data(data));
+            }
+        }
+    };
+
+    Ok(Sse::new(stream).keep_alive(
+        KeepAlive::new()
+            .interval(Duration::from_secs(30))
+            .text("ping"),
+    ))
+}
+
+/// Adds one found item to the library, tagged with the person.
+async fn handler_lookup_add(
+    Path((library_id, person_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(request): Json<RsRequest>,
+) -> Result<Json<Value>> {
+    found_person(&mc, &library_id, &person_id, &user, "handler_lookup_add").await?;
+    let mut groups = vec![RsGroupDownload {
+        requests: vec![request],
+        group: false,
+        ..Default::default()
+    }];
+    bind_downloads_to_person(&mut groups, &person_id);
+    let group = groups.remove(0);
+    let added = match mc.download_library_url(&library_id, group, &user).await {
+        Ok(added) => added,
+        // A post holding several files: the client resends the request with `selectedFile`.
+        Err(crate::Error::Model(crate::model::error::Error::NeedFileSelection(request))) => {
+            return Ok(Json(json!({ "needFileSelection": true, "request": request })));
+        }
+        Err(e) => return Err(e),
+    };
+    let added = added
+        .into_iter()
+        .next()
+        .ok_or(Error::Error("No media added".to_string()))?;
+    Ok(Json(json!(added)))
 }
