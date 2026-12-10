@@ -624,13 +624,21 @@ async fn handler_lookup_add(
     user: ConnectedUser,
     Json(request): Json<RsRequest>,
 ) -> Result<Json<Value>> {
-    found_person(&mc, &library_id, &person_id, &user, "handler_lookup_add").await?;
+    // Media can only be tagged with a person saved in the library: a person only
+    // known to metadata plugins (an external id) would be silently dropped.
+    let person = mc
+        .get_saved_person(&library_id, &person_id, &user)
+        .await?
+        .ok_or(Error::Error(format!(
+            "Save the person {} in the library before adding media to it",
+            person_id
+        )))?;
     let mut groups = vec![RsGroupDownload {
         requests: vec![request],
         group: false,
         ..Default::default()
     }];
-    bind_downloads_to_person(&mut groups, &person_id);
+    bind_downloads_to_person(&mut groups, &person.id);
     let group = groups.remove(0);
     let added = match mc.download_library_url(&library_id, group, &user).await {
         Ok(added) => added,

@@ -173,6 +173,28 @@ impl ModelController {
         }
     }
 
+    /// A person saved in the library, by its id or an external id; unlike
+    /// `get_person`, never one only known to metadata plugins.
+    pub async fn get_saved_person(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> Result<Option<Person>> {
+        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        let store = self.store.get_library_store_optional(library_id).ok_or(
+            Error::LibraryStoreNotFoundFor(library_id.to_string(), "get_saved_person".to_string()),
+        )?;
+        if RsIds::is_id(person_id) {
+            match RsIds::try_from(person_id.to_string()) {
+                Ok(ids) => Ok(store.get_person_by_external_id(ids).await?),
+                Err(_) => Ok(None),
+            }
+        } else {
+            Ok(store.get_person(person_id).await?)
+        }
+    }
+
     pub async fn update_person(
         &self,
         library_id: &str,
