@@ -1,13 +1,24 @@
-//! People followed on a lookup plugin: the person's media lookup (`/people/:id/search`)
-//! run once a day by the server, what is new added to the library tagged with them.
+//! People followed on a lookup plugin: the person's search run once a day by the
+//! server, what is new queued for the user to import or dismiss ("Follow", the import
+//! queue) or added to the library at once ("Auto import").
 //!
-//! A follow is a person and one lookup plugin (Instagram for their Instagram link). Its
-//! first check records what the plugin finds as seen and adds nothing: what the user
-//! saw when following is theirs to add by hand. Each later check reads the plugin's
-//! first page and adds every item it has not seen, oldest first, as the person's lookup
-//! add does (`download_library_url`, a post of several files adding them all). An item
-//! already in the library (added by hand: the same origin or the same file) is not an
-//! error. An item that fails to be added is not seen: the next check tries it again.
+//! A follow is a person and one plugin. In a library of photos, it is a lookup plugin
+//! and its media lookup of the person (`/people/:id/search`: Instagram for their
+//! Instagram link) finds posts. In a library of books, movies or shows, it is a
+//! metadata plugin and its search of the titles of the person (an author's books, an
+//! actor's movies) finds titles, as Found Online does.
+//!
+//! Its first check records what the plugin finds as seen and adds nothing: what the
+//! user saw when following is theirs to add by hand. Each later check reads the
+//! plugin's first page and takes every item it has not seen, oldest first. Queued, it
+//! is seen at once; dismissing it later keeps it seen. Imported (at once or from the
+//! queue), a post is added as the person's lookup add does (`download_library_url`, a
+//! post of several files adding them all, tagged with the person), a title as a
+//! metadata search's add does (with its people, series and tags), read whole from the
+//! plugin by its ids first and with the person among its people. An item already in
+//! the library (added by hand) is not an error. An auto import that fails is not
+//! seen: the next check tries it again; a queued item that fails stays queued, with
+//! why.
 //!
 //! So as not to be banned, checks are few and spread out: each follow once a day (plus
 //! up to an hour, so follows made together drift apart), one check per plugin each
@@ -23,14 +34,21 @@ use rand::Rng;
 use rs_plugin_common_interfaces::{
     PluginType, RsRequest,
     domain::{
-        ElementAction,
-        person::Person,
+        ElementAction, ItemWithRelations,
+        external_images::ImageType,
+        library::LibraryType,
+        person::{Person, PersonWithRoles},
         person_follow::{
-            PersonFollow, PersonFollowForAdd, PersonFollowWithAction, PersonFollowsMessage,
+            PersonFollow, PersonFollowForAdd, PersonFollowMode, PersonFollowWithAction,
+            PersonFollowsMessage, PersonQueueIds, PersonQueueMessage, PersonQueued,
+            PersonQueuedContent, PersonQueuedWithAction,
         },
         rs_ids::RsIds,
     },
-    lookup::{RsLookupPerson, RsLookupQuery},
+    lookup::{
+        RsLookupBook, RsLookupMetadataResult, RsLookupMetadataResultWrapper, RsLookupMovie,
+        RsLookupPerson, RsLookupPersonFilter, RsLookupQuery, RsLookupSerie,
+    },
     request::RsGroupDownload,
 };
 
@@ -65,33 +83,69 @@ pub const FOLLOWS_TASK_INTERVAL: u64 = 5 * 60;
 static PAUSED_PLUGINS: LazyLock<Mutex<HashMap<String, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+type Claims = LazyLock<Mutex<HashSet<String>>>;
+
 /// Follows being checked: a follow is checked once at a time.
-static CHECKING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+static CHECKING: Claims = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-/// A follow claimed for a check, released when dropped.
-struct Checking(String);
+/// Queued items being imported: an item is imported once at a time.
+static IMPORTING: Claims = LazyLock::new(|| Mutex::new(HashSet::new()));
 
-impl Checking {
-    /// None when the follow is being checked already.
-    fn claim(id: &str) -> Option<Self> {
-        let mut checking = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
-        checking
+/// A follow claimed for a check, or a queued item for an import, released when
+/// dropped.
+struct Claim(&'static Claims, String);
+
+impl Claim {
+    /// None when it is claimed already.
+    fn new(claims: &'static Claims, id: &str) -> Option<Self> {
+        let mut claimed = claims.lock().unwrap_or_else(|e| e.into_inner());
+        claimed
             .insert(id.to_string())
-            .then(|| Checking(id.to_string()))
+            .then(|| Claim(claims, id.to_string()))
     }
 }
 
-impl Drop for Checking {
+impl Drop for Claim {
     fn drop(&mut self) {
-        CHECKING
+        self.0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+            .remove(&self.1);
     }
+}
+
+/// The queued items `ids` claimed for an import or a dismissal, by id, but those
+/// claimed already.
+fn claim_queued(ids: &[String]) -> HashMap<String, Claim> {
+    ids.iter()
+        .filter_map(|id| Some((id.clone(), Claim::new(&IMPORTING, id)?)))
+        .collect()
+}
+
+fn claimed_ids(claims: &HashMap<String, Claim>) -> Vec<String> {
+    claims.keys().cloned().collect()
+}
+
+fn importing(id: &str) -> bool {
+    IMPORTING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains(id)
 }
 
 fn now() -> i64 {
     get_time().as_millis() as i64
+}
+
+/// Why an import failed, and the plugin's code (429: rate limited).
+type Failure = (String, i32);
+
+/// Leaves a plugin that answered 429 alone for [`RATE_LIMIT_PAUSE`].
+fn pause_plugin(plugin: &str) {
+    PAUSED_PLUGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(plugin.to_string(), now() + RATE_LIMIT_PAUSE);
 }
 
 /// The plugins rate limited at `now`.
@@ -134,22 +188,201 @@ pub fn person_media_query(
     })
 }
 
-/// An item a plugin found: a post, the requests of its group, seen by the link of the
-/// first.
+/// How a follow searches, by its library's type.
+#[derive(Debug, Clone, PartialEq)]
+enum FollowSearch {
+    /// A library of photos: the media lookup of the person (lookup plugins).
+    Media,
+    /// A library of books, movies or shows: the search of the person's titles
+    /// (metadata plugins).
+    Titles(LibraryType),
+}
+
+impl FollowSearch {
+    fn of(kind: LibraryType) -> Option<Self> {
+        match kind {
+            LibraryType::Photos => Some(Self::Media),
+            LibraryType::Books | LibraryType::Movies | LibraryType::Shows => {
+                Some(Self::Titles(kind))
+            }
+            LibraryType::Iptv | LibraryType::Other => None,
+        }
+    }
+
+    fn plugin_type(&self) -> PluginType {
+        match self {
+            Self::Media => PluginType::Lookup,
+            Self::Titles(_) => PluginType::LookupMetadata,
+        }
+    }
+}
+
+/// The query metadata plugins get for the titles of a person, as Found Online's: by
+/// name, the person as a filter (their ids in the sources).
+fn person_titles_query(kind: LibraryType, person: Person) -> Option<RsLookupQuery> {
+    let name = person.name.trim().to_string();
+    let mut ids: RsIds = person.into();
+    ids.remove("redseat");
+    let people = Some(vec![RsLookupPersonFilter {
+        name: Some(name.clone()),
+        ids: (!ids.is_empty()).then_some(ids),
+        role: None,
+    }]);
+    let name = Some(name);
+    match kind {
+        LibraryType::Books => Some(RsLookupQuery::Book(RsLookupBook {
+            name,
+            people,
+            ..Default::default()
+        })),
+        LibraryType::Movies => Some(RsLookupQuery::Movie(RsLookupMovie {
+            name,
+            people,
+            ..Default::default()
+        })),
+        LibraryType::Shows => Some(RsLookupQuery::Serie(RsLookupSerie {
+            name,
+            people,
+            ..Default::default()
+        })),
+        _ => None,
+    }
+}
+
+/// The source's search of a title found by its ids: its details, people included.
+fn title_ids_query(title: &RsLookupMetadataResult) -> Option<RsLookupQuery> {
+    let ids = title.extract_ids()?;
+    ids.as_best_external()?;
+    let ids = Some(ids);
+    match title {
+        RsLookupMetadataResult::Book(_) => Some(RsLookupQuery::Book(RsLookupBook {
+            ids,
+            ..Default::default()
+        })),
+        RsLookupMetadataResult::Movie(_) => Some(RsLookupQuery::Movie(RsLookupMovie {
+            ids,
+            ..Default::default()
+        })),
+        RsLookupMetadataResult::Serie(_) => Some(RsLookupQuery::Serie(RsLookupSerie {
+            ids,
+            ..Default::default()
+        })),
+        _ => None,
+    }
+}
+
+/// Whether two have an id of a source in common (not the library's own).
+fn share_external_id(a: &RsIds, b: &RsIds) -> bool {
+    let a: HashSet<String> = a.as_all_external_ids().into_iter().collect();
+    b.as_all_external_ids().iter().any(|id| a.contains(id))
+}
+
+/// The title to add: its details read by its ids (the one sharing an id with it), the
+/// search's people, tags, series and images where they lack them; with the person
+/// followed among its people, unless it has them already.
+fn title_to_import(
+    found: RsLookupMetadataResultWrapper,
+    details: Vec<RsLookupMetadataResultWrapper>,
+    person: Option<Person>,
+) -> RsLookupMetadataResultWrapper {
+    let ids = found.metadata.extract_ids().unwrap_or_default();
+    let whole = details.into_iter().find(|detail| {
+        std::mem::discriminant(&detail.metadata) == std::mem::discriminant(&found.metadata)
+            && (detail.metadata.extract_ids()).is_some_and(|other| share_external_id(&ids, &other))
+    });
+    let mut title = match whole {
+        Some(mut whole) => {
+            if let Some(searched) = found.relations {
+                let relations = whole.relations.get_or_insert_with(Default::default);
+                fn or_found<T>(field: &mut Option<Vec<T>>, found: Option<Vec<T>>) {
+                    if field.as_ref().is_none_or(Vec::is_empty) {
+                        *field = found;
+                    }
+                }
+                or_found(&mut relations.people_details, searched.people_details);
+                or_found(&mut relations.tags_details, searched.tags_details);
+                or_found(&mut relations.series_details, searched.series_details);
+                or_found(&mut relations.ext_images, searched.ext_images);
+            }
+            whole
+        }
+        None => found,
+    };
+    if let Some(person) = person {
+        let relations = title.relations.get_or_insert_with(Default::default);
+        let people = relations.people_details.get_or_insert_with(Vec::new);
+        let ids: RsIds = person.clone().into();
+        let credited = people.iter().any(|credit| {
+            credit.person.id == person.id
+                || share_external_id(&ids, &RsIds::from(credit.person.clone()))
+        });
+        if !credited {
+            people.push(PersonWithRoles {
+                person,
+                ..Default::default()
+            });
+        }
+    }
+    title
+}
+
+/// An item a plugin found, seen by `key`: a post (the requests of its group, seen by
+/// the link of the first) or a title (seen by its best id in the source).
 #[derive(Debug)]
 struct Item {
     key: String,
-    requests: Vec<RsRequest>,
+    name: Option<String>,
+    thumbnail: Option<String>,
+    date: Option<i64>,
+    content: PersonQueuedContent,
 }
 
 fn items(groups: Vec<RsGroupDownload>) -> Vec<Item> {
     groups
         .into_iter()
         .filter_map(|group| {
-            let key = seen_key(group.requests.first()?);
+            let first = group.requests.first()?;
+            Some(Item {
+                key: seen_key(first),
+                name: first.title.clone().or_else(|| group.group_filename.clone()),
+                thumbnail: (group.group_thumbnail_url.clone())
+                    .or_else(|| first.thumbnail_url.clone()),
+                date: first.created,
+                content: PersonQueuedContent::Requests {
+                    requests: group.requests,
+                },
+            })
+        })
+        .collect()
+}
+
+fn title_items(results: Vec<RsLookupMetadataResultWrapper>) -> Vec<Item> {
+    results
+        .into_iter()
+        .filter_map(|result| {
+            let key = result.metadata.extract_ids()?.as_best_external()?;
+            let (name, date) = match &result.metadata {
+                RsLookupMetadataResult::Book(book) => (book.name.clone(), book.airdate),
+                RsLookupMetadataResult::Movie(movie) => (movie.name.clone(), movie.airdate),
+                RsLookupMetadataResult::Serie(serie) => (serie.name.clone(), None),
+                _ => return None,
+            };
+            let images = result
+                .relations
+                .as_ref()
+                .and_then(|relations| relations.ext_images.as_ref());
+            let thumbnail = images.and_then(|images| {
+                let poster = images
+                    .iter()
+                    .find(|image| image.kind == Some(ImageType::Poster));
+                Some(poster.or(images.first())?.url.url.clone())
+            });
             Some(Item {
                 key,
-                requests: group.requests,
+                name: Some(name),
+                thumbnail,
+                date,
+                content: PersonQueuedContent::Metadata { result },
             })
         })
         .collect()
@@ -204,22 +437,102 @@ impl ModelController {
         }));
     }
 
-    /// The lookup plugin `plugin` (its id or path) of the library.
+    pub(super) fn send_person_queue(
+        &self,
+        library: &str,
+        action: ElementAction,
+        items: Vec<PersonQueued>,
+    ) {
+        if items.is_empty() {
+            return;
+        }
+        self.broadcast_sse(SseEvent::PersonQueue(PersonQueueMessage {
+            library: library.to_string(),
+            items: items
+                .into_iter()
+                .map(|item| PersonQueuedWithAction {
+                    action: action.clone(),
+                    item,
+                })
+                .collect(),
+        }));
+    }
+
+    /// How follows of the library search.
+    async fn follow_search(&self, library_id: &str) -> RsResult<FollowSearch> {
+        let library = self
+            .get_library(library_id, &ConnectedUser::ServerAdmin)
+            .await?
+            .ok_or_else(|| Error::NotFound(format!("No library {library_id}")))?;
+        FollowSearch::of(library.kind).ok_or_else(|| {
+            Error::NotFound(format!("No one can be followed in library {library_id}")).into()
+        })
+    }
+
+    /// The plugin `plugin` (its id or path) of the library a follow searches with, and
+    /// its source id in the person's searches: its id for a media lookup, its path for
+    /// a metadata search.
     async fn follow_plugin(
         &self,
         library_id: &str,
+        search: &FollowSearch,
         plugin: &str,
-    ) -> RsResult<PluginWithCredential> {
-        self.get_plugins_with_credential(PluginQuery {
-            kind: Some(PluginType::Lookup),
-            library: Some(library_id.to_string()),
-            ..Default::default()
-        })
-        .await?
-        .find(|found| found.plugin.id == plugin || found.plugin.path == plugin)
-        .ok_or_else(|| {
-            Error::NotFound(format!("No lookup plugin {plugin} in library {library_id}")).into()
-        })
+    ) -> RsResult<(PluginWithCredential, String)> {
+        let found = self
+            .get_plugins_with_credential(PluginQuery {
+                kind: Some(search.plugin_type()),
+                library: Some(library_id.to_string()),
+                ..Default::default()
+            })
+            .await?
+            .find(|found| found.plugin.id == plugin || found.plugin.path == plugin)
+            .ok_or_else(|| {
+                Error::NotFound(format!("No plugin {plugin} in library {library_id}"))
+            })?;
+        let source = match search {
+            FollowSearch::Media => found.plugin.id.clone(),
+            FollowSearch::Titles(_) => found.plugin.path.clone(),
+        };
+        Ok((found, source))
+    }
+
+    /// What the plugin finds of the person, newest first; the plugin's error and its
+    /// code (429: rate limited).
+    async fn find_for_follow(
+        &self,
+        library_id: &str,
+        follow: &PersonFollow,
+        person: Person,
+    ) -> std::result::Result<Vec<Item>, (String, i32)> {
+        let search = self
+            .follow_search(library_id)
+            .await
+            .map_err(|error| (format!("{error:#}"), 404))?;
+        let (plugin, _) = self
+            .follow_plugin(library_id, &search, &follow.plugin)
+            .await
+            .map_err(|error| (format!("{error:#}"), 404))?;
+        match search {
+            FollowSearch::Media => {
+                let found = self
+                    .plugin_manager
+                    .lookup_one(person_media_query(person, None, None), plugin)
+                    .await?;
+                Ok(items(found.map(|found| found.results).unwrap_or_default()))
+            }
+            FollowSearch::Titles(kind) => {
+                let Some(query) = person_titles_query(kind, person) else {
+                    return Ok(vec![]);
+                };
+                let found = self
+                    .plugin_manager
+                    .lookup_metadata_one(query, plugin)
+                    .await?;
+                Ok(title_items(
+                    found.map(|found| found.results).unwrap_or_default(),
+                ))
+            }
+        }
     }
 
     async fn saved_person(
@@ -256,8 +569,8 @@ impl ModelController {
             .collect())
     }
 
-    /// Follows the person on a lookup plugin (the same follow when they already are),
-    /// and records at once what it finds as seen.
+    /// Follows the person on a plugin (the same follow, in the mode asked, when they
+    /// already are), and records at once what it finds as seen.
     pub async fn add_person_follow(
         &self,
         library_id: &str,
@@ -267,14 +580,16 @@ impl ModelController {
     ) -> RsResult<PersonFollow> {
         user.check_library_role(library_id, LibraryRole::Write)?;
         let person = self.saved_person(library_id, person_id, user).await?;
-        let plugin = self.follow_plugin(library_id, &add.plugin).await?;
+        let search = self.follow_search(library_id).await?;
+        let (_, source) = self.follow_plugin(library_id, &search, &add.plugin).await?;
         let store = self.store.get_library_store(library_id)?;
         let now = now();
         let new = StoredPersonFollow {
             follow: PersonFollow {
                 id: nanoid!(),
                 person: person.id,
-                plugin: plugin.plugin.id,
+                plugin: source,
+                mode: add.mode,
                 created: now,
                 ..Default::default()
             },
@@ -282,8 +597,15 @@ impl ModelController {
             started: false,
         };
         let (stored, added) = store.add_person_follow(new).await?;
-        let follow = stored.follow.clone();
+        let mut follow = stored.follow.clone();
         if !added {
+            if follow.mode != add.mode {
+                store
+                    .update_person_follow_mode(&follow.id, add.mode)
+                    .await?;
+                follow.mode = add.mode;
+                self.send_person_follow(library_id, ElementAction::Updated, follow.clone(), vec![]);
+            }
             return Ok(follow);
         }
         self.send_person_follow(library_id, ElementAction::Added, follow.clone(), vec![]);
@@ -352,11 +674,11 @@ impl ModelController {
         Ok(())
     }
 
-    /// Checks one follow: what its plugin finds that it has not seen is added (on its
-    /// first check, only seen). Only when it is due and not being checked already; a
-    /// follow of a plugin rate limited is left due.
+    /// Checks one follow: what its plugin finds that it has not seen is queued or added
+    /// (on its first check, only seen). Only when it is due and not being checked
+    /// already; a follow of a plugin rate limited is left due.
     pub async fn check_person_follow(&self, library_id: &str, id: &str) -> RsResult<()> {
-        let Some(_checking) = Checking::claim(id) else {
+        let Some(_checking) = Claim::new(&CHECKING, id) else {
             return Ok(());
         };
         let store = self.store.get_library_store(library_id)?;
@@ -374,22 +696,11 @@ impl ModelController {
             return Ok(());
         };
         let now = now();
-        let found = match self.follow_plugin(library_id, &follow.plugin).await {
-            Ok(plugin) => {
-                self.plugin_manager
-                    .lookup_one(person_media_query(person, None, None), plugin)
-                    .await
-            }
-            Err(error) => Err((format!("{error:#}"), 404)),
-        };
-        let found: Vec<Item> = match found {
-            Ok(found) => items(found.map(|found| found.results).unwrap_or_default()),
+        let found = match self.find_for_follow(library_id, &follow, person).await {
+            Ok(found) => found,
             Err((message, code)) => {
                 if code == 429 {
-                    PAUSED_PLUGINS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(follow.plugin.clone(), now + RATE_LIMIT_PAUSE);
+                    pause_plugin(&follow.plugin);
                 }
                 let failures = follow.failures + 1;
                 let check = PersonFollowCheck {
@@ -421,24 +732,99 @@ impl ModelController {
         }
 
         let seen = store.get_person_follow_seen(&follow.id, keys).await?;
+        let unseen = unseen(found, &seen);
+        let (count, added, last_error) = match follow.mode {
+            PersonFollowMode::Queue => {
+                let queued = self.queue_found(library_id, &follow, unseen, now).await?;
+                (queued, vec![], None)
+            }
+            PersonFollowMode::Import => {
+                let (added, last_error) = self.import_found(library_id, &follow, unseen).await?;
+                (added.len() as u32, added, last_error)
+            }
+        };
+        let check = PersonFollowCheck {
+            last_checked: now,
+            next_check: next_check(now, 0),
+            started: true,
+            added: count,
+            failures: 0,
+            last_error,
+        };
+        self.record_check(library_id, &follow.id, check, added)
+            .await
+    }
+
+    /// Puts the items in the import queue, seen at once: how many were queued.
+    async fn queue_found(
+        &self,
+        library_id: &str,
+        follow: &PersonFollow,
+        found: Vec<Item>,
+        now: i64,
+    ) -> RsResult<u32> {
+        let store = self.store.get_library_store(library_id)?;
+        let keys: Vec<String> = found.iter().map(|item| item.key.clone()).collect();
+        let items = found
+            .into_iter()
+            .map(|item| PersonQueued {
+                id: nanoid!(),
+                person: follow.person.clone(),
+                follow: follow.id.clone(),
+                plugin: follow.plugin.clone(),
+                key: item.key,
+                found: now,
+                name: item.name,
+                thumbnail: item.thumbnail,
+                date: item.date,
+                content: item.content,
+                importing: false,
+                last_error: None,
+            })
+            .collect();
+        let queued = store.add_person_queued(items).await?;
+        store.add_person_follow_seen(&follow.id, keys).await?;
+        let count = queued.len() as u32;
+        if count > 0 {
+            log_info(
+                LogServiceType::Scheduler,
+                format!("Queued {count} items of a person followed"),
+            );
+        }
+        self.send_person_queue(library_id, ElementAction::Added, queued);
+        Ok(count)
+    }
+
+    /// Adds the items to the library, each seen once added: the medias or titles
+    /// added, and why the last that failed did.
+    async fn import_found(
+        &self,
+        library_id: &str,
+        follow: &PersonFollow,
+        found: Vec<Item>,
+    ) -> RsResult<(Vec<String>, Option<String>)> {
+        let store = self.store.get_library_store(library_id)?;
         let mut added = vec![];
         let mut done = vec![];
         let mut last_error = None;
-        for item in unseen(found, &seen) {
-            let mut failed = None;
-            for request in item.requests {
-                let (ids, error) = self.add_followed(library_id, &follow.person, request).await;
-                added.extend(ids);
-                failed = error.or(failed);
-            }
+        for item in found {
+            let (ids, failed) = self
+                .import_content(library_id, &follow.person, &follow.plugin, item.content)
+                .await;
+            added.extend(ids);
             match failed {
                 None => done.push(item.key),
-                Some(error) => {
+                Some((error, code)) => {
                     log_error(
                         LogServiceType::Scheduler,
                         format!("Adding {} for a person followed failed: {error}", item.key),
                     );
                     last_error = Some(error);
+                    // Rate limited: the rest waits for the plugin's pause to end.
+                    if code == 429 {
+                        pause_plugin(&follow.plugin);
+                        break;
+                    }
                 }
             }
         }
@@ -446,19 +832,237 @@ impl ModelController {
         if !added.is_empty() {
             log_info(
                 LogServiceType::Scheduler,
-                format!("Added {} medias of a person followed", added.len()),
+                format!(
+                    "Added {} medias or titles of a person followed",
+                    added.len()
+                ),
             );
         }
-        let check = PersonFollowCheck {
-            last_checked: now,
-            next_check: next_check(now, 0),
-            started: true,
-            added: added.len() as u32,
-            failures: 0,
-            last_error,
+        Ok((added, last_error))
+    }
+
+    /// Adds what a follow found: the medias or titles added, and why it failed (in
+    /// part). Already in the library is not an error.
+    async fn import_content(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        plugin: &str,
+        content: PersonQueuedContent,
+    ) -> (Vec<String>, Option<Failure>) {
+        match content {
+            PersonQueuedContent::Requests { requests } => {
+                let (mut added, mut failed) = (vec![], None);
+                for request in requests {
+                    let (ids, error) = self.add_followed(library_id, person_id, request).await;
+                    added.extend(ids);
+                    failed = error.map(|error| (error, 500)).or(failed);
+                }
+                (added, failed)
+            }
+            PersonQueuedContent::Metadata { result } => {
+                let title = match self
+                    .found_title(library_id, person_id, plugin, result)
+                    .await
+                {
+                    Ok(title) => title,
+                    Err(failure) => return (vec![], Some(failure)),
+                };
+                match outcome(self.add_found_title(library_id, title).await) {
+                    Outcome::Added(ids) => (ids, None),
+                    Outcome::Failed(error) => (vec![], Some((error, 500))),
+                    Outcome::Files(_) => {
+                        (vec![], Some(("A title has no files to choose".into(), 500)))
+                    }
+                }
+            }
+        }
+    }
+
+    /// The title a metadata source found, read whole from it by its ids (a search's
+    /// result may lack its people), with the person followed among its people. The
+    /// plugin's error and its code (429: rate limited).
+    async fn found_title(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        plugin: &str,
+        found: RsLookupMetadataResultWrapper,
+    ) -> std::result::Result<RsLookupMetadataResultWrapper, Failure> {
+        let failed = |error: RsError| (format!("{error:#}"), 500);
+        let details = match title_ids_query(&found.metadata) {
+            Some(query) => {
+                let search = self.follow_search(library_id).await.map_err(failed)?;
+                let (plugin, _) =
+                    (self.follow_plugin(library_id, &search, plugin).await).map_err(failed)?;
+                let details = (self.plugin_manager.lookup_metadata_one(query, plugin).await)
+                    .map_err(|(error, code)| {
+                        (format!("The title's details ({code}): {error}"), code)
+                    })?;
+                details.map(|details| details.results).unwrap_or_default()
+            }
+            None => vec![],
         };
-        self.record_check(library_id, &follow.id, check, added)
-            .await
+        let store = self.store.get_library_store(library_id).map_err(failed)?;
+        let person = (store.get_person(person_id).await).map_err(|error| failed(error.into()))?;
+        Ok(title_to_import(found, details, person))
+    }
+
+    /// Adds a book, movie or show a metadata source found, with its people, series and
+    /// tags, as a metadata search's add does.
+    async fn add_found_title(
+        &self,
+        library_id: &str,
+        result: RsLookupMetadataResultWrapper,
+    ) -> RsResult<Vec<String>> {
+        let admin = &ConnectedUser::ServerAdmin;
+        let relations = result.relations;
+        let id = match result.metadata {
+            RsLookupMetadataResult::Book(item) => {
+                let book = ItemWithRelations { item, relations };
+                (self
+                    .add_book(library_id, book, true, true, true, admin)
+                    .await?)
+                    .item
+                    .id
+            }
+            RsLookupMetadataResult::Movie(item) => {
+                let movie = ItemWithRelations { item, relations };
+                (self
+                    .add_movie_with_relations(library_id, movie, admin)
+                    .await?)
+                    .item
+                    .id
+            }
+            RsLookupMetadataResult::Serie(item) => {
+                let serie = ItemWithRelations { item, relations };
+                (self
+                    .add_serie_with_relations(library_id, serie, admin)
+                    .await?)
+                    .item
+                    .id
+            }
+            _ => {
+                return Err(
+                    Error::NotFound("Found neither a book, a movie nor a show".into()).into(),
+                );
+            }
+        };
+        Ok(vec![id])
+    }
+
+    /// The library's import queue: what follows found, waiting for the user.
+    pub async fn get_person_queue(
+        &self,
+        library_id: &str,
+        user: &ConnectedUser,
+    ) -> RsResult<Vec<PersonQueued>> {
+        user.check_library_role(library_id, LibraryRole::Read)?;
+        let store = self.store.get_library_store(library_id)?;
+        let mut items = store.get_person_queue(None).await?;
+        for item in &mut items {
+            item.importing = importing(&item.id);
+        }
+        Ok(items)
+    }
+
+    /// Takes items out of the import queue, but those being imported: they stay seen,
+    /// so no check queues them again. The items dismissed.
+    pub async fn dismiss_person_queued(
+        &self,
+        library_id: &str,
+        ids: PersonQueueIds,
+        user: &ConnectedUser,
+    ) -> RsResult<Vec<PersonQueued>> {
+        user.check_library_role(library_id, LibraryRole::Write)?;
+        let store = self.store.get_library_store(library_id)?;
+        // Claimed as an import is, so an import and a dismissal never both proceed.
+        let claims = claim_queued(&ids.ids);
+        let items = store.get_person_queued(claimed_ids(&claims)).await?;
+        let ids = items.iter().map(|item| item.id.clone()).collect();
+        store.remove_person_queued(ids).await?;
+        drop(claims);
+        self.send_person_queue(library_id, ElementAction::Deleted, items.clone());
+        Ok(items)
+    }
+
+    /// Imports queued items, one after the other in the background, but those being
+    /// imported already. Each one is `Updated` (`importing`) at once, then `Deleted`
+    /// once imported, or `Updated` with why it failed, staying queued. The items
+    /// being imported.
+    pub async fn import_person_queued(
+        &self,
+        library_id: &str,
+        ids: PersonQueueIds,
+        user: &ConnectedUser,
+    ) -> RsResult<Vec<PersonQueued>> {
+        user.check_library_role(library_id, LibraryRole::Write)?;
+        let store = self.store.get_library_store(library_id)?;
+        // Claimed before they are read: one dismissed meanwhile is not imported.
+        let mut claims = claim_queued(&ids.ids);
+        let claimed: Vec<(PersonQueued, Claim)> =
+            (store.get_person_queued(claimed_ids(&claims)).await?)
+                .into_iter()
+                .filter_map(|mut item| {
+                    let claim = claims.remove(&item.id)?;
+                    item.importing = true;
+                    item.last_error = None;
+                    Some((item, claim))
+                })
+                .collect();
+        drop(claims);
+        let items: Vec<PersonQueued> = claimed.iter().map(|(item, _)| item.clone()).collect();
+        self.send_person_queue(library_id, ElementAction::Updated, items.clone());
+        let (mc, library_id) = (self.clone(), library_id.to_string());
+        tokio::spawn(async move {
+            for (item, claim) in claimed {
+                if let Err(error) = mc.import_queued(&library_id, item, claim).await {
+                    log_error(
+                        LogServiceType::Scheduler,
+                        format!("Import of a queued item failed: {error:#}"),
+                    );
+                }
+            }
+        });
+        Ok(items)
+    }
+
+    async fn import_queued(
+        &self,
+        library_id: &str,
+        mut item: PersonQueued,
+        claim: Claim,
+    ) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        let failed = if paused_plugins(now()).contains(&item.plugin) {
+            Some("The source is rate limited: try again later".to_string())
+        } else {
+            let (_, failed) = self
+                .import_content(library_id, &item.person, &item.plugin, item.content.clone())
+                .await;
+            if let Some((_, 429)) = failed {
+                pause_plugin(&item.plugin);
+            }
+            failed.map(|(error, _)| error)
+        };
+        match failed {
+            None => {
+                store.remove_person_queued(vec![item.id.clone()]).await?;
+                drop(claim);
+                item.importing = false;
+                self.send_person_queue(library_id, ElementAction::Deleted, vec![item]);
+            }
+            Some(error) => {
+                store
+                    .set_person_queued_error(&item.id, Some(error.clone()))
+                    .await?;
+                drop(claim);
+                item.importing = false;
+                item.last_error = Some(error);
+                self.send_person_queue(library_id, ElementAction::Updated, vec![item]);
+            }
+        }
+        Ok(())
     }
 
     async fn record_check(
@@ -577,7 +1181,10 @@ mod tests {
         ]);
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].key, seen_key(&post("A")));
-        assert_eq!(found[0].requests.len(), 2);
+        assert!(matches!(
+            &found[0].content,
+            PersonQueuedContent::Requests { requests } if requests.len() == 2
+        ));
     }
 
     #[test]
@@ -609,11 +1216,200 @@ mod tests {
 
     #[test]
     fn a_follow_is_checked_once_at_a_time() {
-        let first = Checking::claim("follow-a").unwrap();
-        assert!(Checking::claim("follow-a").is_none());
-        assert!(Checking::claim("follow-b").is_some());
+        let first = Claim::new(&CHECKING, "follow-a").unwrap();
+        assert!(Claim::new(&CHECKING, "follow-a").is_none());
+        assert!(Claim::new(&CHECKING, "follow-b").is_some());
+        // An import claims apart from a check.
+        assert!(Claim::new(&IMPORTING, "follow-a").is_some());
         drop(first);
-        assert!(Checking::claim("follow-a").is_some());
+        assert!(Claim::new(&CHECKING, "follow-a").is_some());
+    }
+
+    #[test]
+    fn a_title_imported_is_read_whole_with_the_person_followed() {
+        use rs_plugin_common_interfaces::domain::{
+            Relations, external_images::ExternalImage, movie::Movie,
+        };
+        let movie = |name: &str, imdb: &str| {
+            RsLookupMetadataResult::Movie(Movie {
+                name: name.into(),
+                imdb: Some(imdb.into()),
+                ..Default::default()
+            })
+        };
+        let credit = |id: &str, imdb: &str| PersonWithRoles {
+            person: Person {
+                id: id.into(),
+                imdb: Some(imdb.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let followed = Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            imdb: Some("nm1".into()),
+            ..Default::default()
+        };
+        let searched = RsLookupMetadataResultWrapper {
+            metadata: movie("Heat", "tt1"),
+            relations: Some(Relations {
+                ext_images: Some(vec![ExternalImage::default()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            title_ids_query(&searched.metadata),
+            Some(RsLookupQuery::Movie(RsLookupMovie {
+                ids: searched.metadata.extract_ids(),
+                ..Default::default()
+            }))
+        );
+
+        // Its details: the one with its id, its cast, the search's images where it has none.
+        let other = RsLookupMetadataResultWrapper {
+            metadata: movie("Other", "tt2"),
+            ..Default::default()
+        };
+        let whole = RsLookupMetadataResultWrapper {
+            metadata: movie("Heat (1995)", "tt1"),
+            relations: Some(Relations {
+                people_details: Some(vec![credit("source:pacino", "nm2")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let title = title_to_import(searched.clone(), vec![other, whole], Some(followed.clone()));
+        let RsLookupMetadataResult::Movie(item) = &title.metadata else {
+            panic!("a movie");
+        };
+        assert_eq!(item.name, "Heat (1995)");
+        let relations = title.relations.expect("relations");
+        let people: Vec<&str> = (relations.people_details.iter().flatten())
+            .map(|credit| credit.person.id.as_str())
+            .collect();
+        assert_eq!(people, ["source:pacino", "alice"]);
+        assert_eq!(relations.ext_images.map(|images| images.len()), Some(1));
+
+        // Credited already by one of their ids: not twice. No details: the search's.
+        let mut credited = searched;
+        credited.relations = Some(Relations {
+            people_details: Some(vec![credit("source:alice", "nm1")]),
+            ..Default::default()
+        });
+        let title = title_to_import(credited, vec![], Some(followed));
+        let people = title
+            .relations
+            .and_then(|relations| relations.people_details);
+        assert_eq!(people.map(|people| people.len()), Some(1));
+    }
+
+    #[test]
+    fn a_plugin_rate_limited_is_left_alone_for_a_while() {
+        pause_plugin("rate-limited-plugin");
+        assert!(paused_plugins(now()).contains("rate-limited-plugin"));
+        assert!(!paused_plugins(now() + RATE_LIMIT_PAUSE + 1).contains("rate-limited-plugin"));
+    }
+
+    #[test]
+    fn a_queued_item_is_claimed_by_one_import_or_dismissal_at_a_time() {
+        let ids = vec!["claim-a".to_string(), "claim-b".to_string()];
+        let first = claim_queued(&ids[..1]);
+        let second = claim_queued(&ids);
+        assert_eq!(claimed_ids(&second), ["claim-b"]);
+        drop(first);
+        assert_eq!(claimed_ids(&claim_queued(&ids)), ["claim-a"]);
+    }
+
+    #[test]
+    fn a_title_found_is_seen_by_its_best_id_with_its_poster() {
+        use rs_plugin_common_interfaces::domain::{
+            Relations, external_images::ExternalImage, movie::Movie,
+        };
+        let image = |kind, url: &str| ExternalImage {
+            kind: Some(kind),
+            url: RsRequest {
+                url: url.into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let movie = RsLookupMetadataResultWrapper {
+            metadata: RsLookupMetadataResult::Movie(Movie {
+                name: "Heat".into(),
+                imdb: Some("tt0113277".into()),
+                airdate: Some(5),
+                ..Default::default()
+            }),
+            relations: Some(Relations {
+                ext_images: Some(vec![
+                    image(ImageType::Background, "https://img/back.jpg"),
+                    image(ImageType::Poster, "https://img/poster.jpg"),
+                ]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        // Without an id in the source, it can't be told apart: left out.
+        let unknown = RsLookupMetadataResultWrapper {
+            metadata: RsLookupMetadataResult::Movie(Movie {
+                name: "?".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let found = title_items(vec![movie.clone(), unknown]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].key, "imdb:tt0113277");
+        assert_eq!(found[0].name.as_deref(), Some("Heat"));
+        assert_eq!(found[0].date, Some(5));
+        assert_eq!(
+            found[0].thumbnail.as_deref(),
+            Some("https://img/poster.jpg")
+        );
+        assert_eq!(
+            found[0].content,
+            PersonQueuedContent::Metadata { result: movie }
+        );
+    }
+
+    #[test]
+    fn titles_are_searched_by_the_person_as_found_online_does() {
+        let person = Person {
+            id: "local".into(),
+            name: " Michael Mann ".into(),
+            imdb: Some("nm0000520".into()),
+            ..Default::default()
+        };
+        let Some(RsLookupQuery::Movie(query)) =
+            person_titles_query(LibraryType::Movies, person.clone())
+        else {
+            panic!("a movie search");
+        };
+        assert_eq!(query.name.as_deref(), Some("Michael Mann"));
+        let filter = &query.people.unwrap()[0];
+        assert_eq!(filter.name.as_deref(), Some("Michael Mann"));
+        let ids = filter.ids.as_ref().unwrap();
+        assert_eq!(ids.get("imdb"), Some("nm0000520"));
+        assert!(!ids.has("redseat"));
+        assert!(matches!(
+            person_titles_query(LibraryType::Books, person.clone()),
+            Some(RsLookupQuery::Book(_))
+        ));
+        assert!(matches!(
+            person_titles_query(LibraryType::Shows, person.clone()),
+            Some(RsLookupQuery::Serie(_))
+        ));
+        assert_eq!(
+            FollowSearch::of(LibraryType::Photos),
+            Some(FollowSearch::Media)
+        );
+        assert_eq!(FollowSearch::of(LibraryType::Iptv), None);
+        assert_eq!(
+            FollowSearch::of(LibraryType::Books).map(|search| search.plugin_type()),
+            Some(PluginType::LookupMetadata)
+        );
     }
 
     #[test]
