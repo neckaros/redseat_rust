@@ -12,7 +12,7 @@ use std::{
 use axum::async_trait;
 use bytes::Bytes;
 use chrono::{Datelike, Utc};
-use futures::{ready, AsyncReadExt, Stream, TryFutureExt, TryStreamExt};
+use futures::{AsyncReadExt, Stream, TryFutureExt, TryStreamExt, ready};
 use nanoid::nanoid;
 use query_external_ip::SourceError;
 use rs_plugin_common_interfaces::{
@@ -20,7 +20,7 @@ use rs_plugin_common_interfaces::{
     request::RsRequest,
 };
 use tokio::{
-    fs::{create_dir_all, File},
+    fs::{File, create_dir_all},
     io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf},
     sync::watch,
 };
@@ -28,6 +28,7 @@ use tokio_stream::StreamExt;
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    Error,
     domain::{
         backup::Backup,
         library::{LibraryStorage, ServerLibrary},
@@ -35,23 +36,22 @@ use crate::{
         plugin::PluginWithCredential,
     },
     error::{RsError, RsResult},
-    model::{users::ConnectedUser, ModelController},
+    model::{ModelController, users::ConnectedUser},
     plugins::{
-        sources::{
-            path_provider::PathProvider, streaming_http_client, RsRequestHeader,
-            TRANSFER_IDLE_TIMEOUT,
-        },
         PluginManager,
+        sources::{
+            RsRequestHeader, TRANSFER_IDLE_TIMEOUT, path_provider::PathProvider,
+            streaming_http_client,
+        },
     },
     routes::mw_range::RangeDefinition,
     server::get_server_file_path_array,
-    Error,
 };
 
 use super::{
+    AsyncReadPinBox, AsyncSeekableWrite, BoxedStringFuture, FileStreamResult, Source, SourceRead,
     error::{SourcesError, SourcesResult},
-    local_provider, AsyncReadPinBox, AsyncSeekableWrite, BoxedStringFuture, FileStreamResult,
-    Source, SourceRead,
+    local_provider,
 };
 
 fn stream_with_idle_timeout<R>(mut stream: ReaderStream<R>) -> impl Stream<Item = io::Result<Bytes>>
@@ -457,7 +457,7 @@ impl<'a, R: AsyncRead + Unpin> Stream for RsReaderStream<'a, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{wait_for_upload_with_idle_timeout, StagedUploadCleanup};
+    use super::{StagedUploadCleanup, wait_for_upload_with_idle_timeout};
     use crate::Error;
     use std::time::Duration;
     use tokio::sync::watch;

@@ -1,43 +1,43 @@
 use std::{convert::Infallible, io::Cursor, time::Duration};
 
 use crate::{
+    Error, Result,
     domain::serie::Serie,
     error::RsError,
     model::{
+        ModelController,
         books::BookQuery,
         episodes::EpisodeQuery,
         series::{SerieForUpdate, SerieQuery},
         users::ConnectedUser,
-        ModelController,
     },
     plugins::sources::error::SourcesError,
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::{Multipart, Path, Query, State},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
-    domain::{rs_ids::RsIds, ItemWithRelations},
-    lookup::{RsLookupMovie, RsLookupQuery, RsLookupSerie},
     ElementType, ExternalImage, ImageType,
+    domain::{ItemWithRelations, rs_ids::RsIds},
+    lookup::{RsLookupMovie, RsLookupQuery, RsLookupSerie},
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
-    image_cache::{ImageCache, VersionedImage},
     ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody, SearchQuery,
     SearchResultGroup,
+    image_cache::{ImageCache, VersionedImage},
 };
 
 pub fn routes(mc: ModelController) -> Router {

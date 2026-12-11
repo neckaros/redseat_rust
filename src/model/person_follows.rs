@@ -21,25 +21,25 @@ use std::sync::{LazyLock, Mutex};
 use nanoid::nanoid;
 use rand::Rng;
 use rs_plugin_common_interfaces::{
+    PluginType, RsRequest,
     domain::{
+        ElementAction,
         person::Person,
         person_follow::{
             PersonFollow, PersonFollowForAdd, PersonFollowWithAction, PersonFollowsMessage,
         },
         rs_ids::RsIds,
-        ElementAction,
     },
     lookup::{RsLookupPerson, RsLookupQuery},
     request::RsGroupDownload,
-    PluginType, RsRequest,
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     plugins::PluginQuery,
     store::sql::library::person_follows::{PersonFollowCheck, StoredPersonFollow},
     users::ConnectedUser,
-    ModelController,
 };
 use crate::{
     domain::{library::LibraryRole, plugin::PluginWithCredential},
@@ -47,7 +47,7 @@ use crate::{
     routes::{bind_downloads_to_person, sse::SseEvent},
     tools::{
         get_time,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
 };
 

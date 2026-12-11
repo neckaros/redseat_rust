@@ -7,7 +7,7 @@ use crate::{
     },
 };
 use rs_plugin_common_interfaces::ElementType;
-use rusqlite::{params, Row};
+use rusqlite::{Row, params};
 
 impl SqliteLibraryStore {
     fn row_to_media_rating(row: &Row) -> rusqlite::Result<RsMediaRating> {

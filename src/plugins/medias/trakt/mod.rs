@@ -1,11 +1,11 @@
 use crate::{
+    Error, Result,
     domain::{episode::Episode, movie::Movie, people::Person, serie::Serie},
     plugins::medias::trakt::{trakt_episode::TraktSeasonWithEpisodes, trakt_show::TraktFullShow},
     tools::clock::{Clock, RsNaiveDate},
-    Error, Result,
 };
 use chrono::{DateTime, FixedOffset};
-use http::{header::USER_AGENT, HeaderMap, HeaderValue};
+use http::{HeaderMap, HeaderValue, header::USER_AGENT};
 use reqwest::{Client, Response, Url};
 use rs_plugin_common_interfaces::{
     domain::rs_ids::{RsIds, RsIdsError},

@@ -1,11 +1,10 @@
 use crate::{
-    model::{tags::TagQuery, ModelController},
-    tools::log::{log_info, LogServiceType},
+    model::{ModelController, tags::TagQuery},
+    tools::log::{LogServiceType, log_info},
 };
 use rusqlite::{
-    params,
+    ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    ToSql,
 };
 use std::path::PathBuf;
 use tokio_rusqlite::Connection;
@@ -651,11 +650,13 @@ mod tests {
         }).await.unwrap();
 
         store.remove_serie("show".to_string()).await.unwrap();
-        assert!(store
-            .get_media("episode-media", None)
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            store
+                .get_media("episode-media", None)
+                .await
+                .unwrap()
+                .is_some()
+        );
         store
             .connection
             .call(|conn| {

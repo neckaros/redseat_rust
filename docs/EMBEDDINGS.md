@@ -116,8 +116,8 @@ cargo build --release --features gpu
 ```
 
 - **Libraries.** The build links another ONNX Runtime, which needs its libraries
-  beside the binary to use the GPU. On Windows: `webgpu_dawn.dll`, `dxcompiler.dll`
-  and `dxil.dll`. Cargo puts them in `target/release`; a packaged release has to
+  beside the binary to use the GPU. On Windows: `webgpu_dawn.dll` and
+  `dxcompiler.dll`. Cargo puts them in `target/release`; a packaged release has to
   ship them. When one is missing the server still starts, says so in the log when a
   pass begins, and embeds on the CPU. For `webgpu_dawn.dll` that takes two things:
   `build.rs` has Windows load it on first use instead of at startup, and

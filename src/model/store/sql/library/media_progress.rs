@@ -4,13 +4,13 @@ use crate::{
     model::{
         media_progresses::MediaProgressesQuery,
         store::{
-            sql::{OrderBuilder, RsQueryBuilder, SqlWhereType},
             SqliteStore,
+            sql::{OrderBuilder, RsQueryBuilder, SqlWhereType},
         },
     },
 };
 use rs_plugin_common_interfaces::domain::element_type::element_type_rusqlite;
-use rusqlite::{params, Row};
+use rusqlite::{Row, params};
 
 impl SqliteLibraryStore {
     fn row_to_media_progress(row: &Row) -> rusqlite::Result<RsMediaProgress> {

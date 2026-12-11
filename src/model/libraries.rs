@@ -5,34 +5,34 @@ use nanoid::nanoid;
 use rs_plugin_common_interfaces::RsRequest;
 use serde::{Deserialize, Serialize};
 use tokio::{
-    fs::{create_dir_all, read_dir, remove_dir_all, remove_file, File},
+    fs::{File, create_dir_all, read_dir, remove_dir_all, remove_file},
     io::{AsyncReadExt, AsyncWriteExt},
 };
 
 use crate::{
     domain::{
+        ElementAction,
         library::{
             LibraryLimits, LibraryMessage, LibraryRole, LibraryStatusMessage, LibraryType,
             ServerLibrary, ServerLibrarySettings, ServerLibrarySettingsPatch, UserMapping,
         },
-        ElementAction,
     },
     error::RsResult,
     plugins::sources::{
-        error::SourcesError, is_missing_file_error, path_provider::PathProvider, AsyncReadPinBox,
-        FileStreamResult, Source, SourceRead,
+        AsyncReadPinBox, FileStreamResult, Source, SourceRead, error::SourcesError,
+        is_missing_file_error, path_provider::PathProvider,
     },
     server::get_server_file_path_array,
     tools::{
-        auth::{sign_local, ClaimsLocal, ClaimsLocalType},
-        log::{log_error, log_info, LogServiceType},
+        auth::{ClaimsLocal, ClaimsLocalType, sign_local},
+        log::{LogServiceType, log_error, log_info},
     },
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
-    ModelController,
 };
 
 pub use crate::domain::library::{
@@ -518,7 +518,7 @@ impl ModelController {
 
     async fn schedule_library_encryption_job(&self, job: &LibraryEncryptionJob) -> RsResult<()> {
         use crate::tools::scheduler::{
-            encrypt_library::EncryptLibraryTask, RsSchedulerWhen, RsTaskType,
+            RsSchedulerWhen, RsTaskType, encrypt_library::EncryptLibraryTask,
         };
         self.scheduler
             .add(

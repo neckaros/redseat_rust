@@ -6,9 +6,9 @@ use async_recursion::async_recursion;
 use nanoid::nanoid;
 use query_external_ip::SourceError;
 use rs_plugin_common_interfaces::{
+    ImageType, MediaType, PluginType,
     domain::rs_ids::{ApplyRsIds, RsIds},
     lookup::{RsLookupEpisode, RsLookupMetadataResult, RsLookupQuery},
-    ImageType, MediaType, PluginType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -16,31 +16,31 @@ use tokio::io::AsyncRead;
 
 use crate::{
     domain::{
+        ElementAction,
         deleted::RsDeleted,
         episode::{self, Episode, EpisodeExt, EpisodeWithAction, EpisodeWithShow, EpisodesMessage},
         library::LibraryRole,
         people::{PeopleMessage, Person},
         serie::{self, Serie, SeriesMessage},
-        ElementAction,
     },
     error::RsResult,
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult, error::SourcesError},
     tools::{
         array_tools::Dedup,
         clock::now,
         image_tools::ImageSize,
-        log::{log_error, LogServiceType},
+        log::{LogServiceType, log_error},
     },
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     history::{episode_history_id, episode_history_ids},
     medias::{RsSort, RsSortOrder},
     plugins::PluginQuery,
     store::sql::SqlOrder,
     users::{ConnectedUser, HistoryQuery},
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 

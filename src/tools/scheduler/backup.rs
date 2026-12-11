@@ -17,18 +17,18 @@ use crate::model::store::sql::backups::BackupMediaState;
 use crate::model::store::sql::library::medias::MediaBackup;
 use crate::plugins::sources::path_provider::PathProvider;
 use crate::server::get_server_file_path_array;
-use crate::tools::clock::{now, Clock};
+use crate::tools::clock::{Clock, now};
 use crate::{
     domain::library,
     error::RsResult,
-    model::{series::SerieQuery, users::ConnectedUser, ModelController},
+    model::{ModelController, series::SerieQuery, users::ConnectedUser},
     plugins::sources::Source,
     tools::{
         clock::UtcDate,
         log::{log_error, log_info},
     },
 };
-use axum::{async_trait, Error};
+use axum::{Error, async_trait};
 use chrono::DateTime;
 use futures::FutureExt;
 use human_bytes::human_bytes;

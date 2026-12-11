@@ -2,8 +2,8 @@ use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -18,8 +18,8 @@ use crate::{
     server::get_server_folder_path_array,
     tools::{
         get_time,
-        log::{log_error, log_info, LogServiceType},
-        video_tools::{probe_video, VideoCommandBuilder},
+        log::{LogServiceType, log_error, log_info},
+        video_tools::{VideoCommandBuilder, probe_video},
     },
 };
 

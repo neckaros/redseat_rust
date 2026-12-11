@@ -1,15 +1,15 @@
 use crate::error::{RsError, RsResult};
-use crate::tools::log::{log_info, LogServiceType};
+use crate::tools::log::{LogServiceType, log_info};
 use futures::StreamExt;
 use image::ImageBuffer;
 use image::{
-    imageops::FilterType, DynamicImage, GenericImage, GenericImageView, Rgb, RgbImage, Rgba,
+    DynamicImage, GenericImage, GenericImageView, Rgb, RgbImage, Rgba, imageops::FilterType,
 };
-use imageproc::geometric_transformations::{warp, Interpolation, Projection};
-use nalgebra::{Matrix2, Matrix3, Point2, Vector2, SVD};
+use imageproc::geometric_transformations::{Interpolation, Projection, warp};
+use nalgebra::{Matrix2, Matrix3, Point2, SVD, Vector2};
 use ndarray::{Array, Array4, ArrayD, Axis};
 use ort::{
-    session::{builder::GraphOptimizationLevel, Session, SessionInputs},
+    session::{Session, SessionInputs, builder::GraphOptimizationLevel},
     value::Tensor,
 };
 use std::path::Path;
@@ -20,15 +20,15 @@ use tokio::io::AsyncWriteExt;
 const MODELS: &[(&str, &str)] = &[
     (
         "det_10g.onnx",
-        "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx"
+        "https://huggingface.co/immich-app/buffalo_l/resolve/main/detection/model.onnx",
     ),
     (
         "2d106det.onnx",
-        "https://huggingface.co/fofr/comfyui/resolve/main/insightface/models/buffalo_l/2d106det.onnx"
+        "https://huggingface.co/fofr/comfyui/resolve/main/insightface/models/buffalo_l/2d106det.onnx",
     ),
     (
         "w600k_r50.onnx",
-        "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx"
+        "https://huggingface.co/immich-app/buffalo_l/resolve/main/recognition/model.onnx",
     ),
 ];
 
@@ -159,17 +159,17 @@ impl FaceRecognitionService {
 
     pub fn new(models_path: &str) -> RsResult<Self> {
         // CRITICAL: Set intra_threads(1) to prevent CPU thrashing
-        let detection_session = Session::builder()?
+        let detection_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/det_10g.onnx", models_path))?;
 
-        let alignment_session = Session::builder()?
+        let alignment_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/2d106det.onnx", models_path))?;
 
-        let recognition_session = Session::builder()?
+        let recognition_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/w600k_r50.onnx", models_path))?;
@@ -825,9 +825,9 @@ impl FaceRecognitionService {
             log_info(
                 LogServiceType::Other,
                 format!(
-                "Warning: Aligned face has unexpected dimensions {}x{}, expected 112x112, resizing",
-                w, h
-            ),
+                    "Warning: Aligned face has unexpected dimensions {}x{}, expected 112x112, resizing",
+                    w, h
+                ),
             );
         }
 

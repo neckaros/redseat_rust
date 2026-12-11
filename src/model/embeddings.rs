@@ -4,8 +4,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 
@@ -15,13 +15,13 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, RwLock, Semaphore};
 
 use super::{
+    ModelController,
     error::Error as ModelError,
     medias::MediaQuery,
     store::sql::library::{
-        embeddings::MediaEmbeddingCounts, medias::MEDIA_QUERY_DEFAULT_LIMIT, SqliteLibraryStore,
+        SqliteLibraryStore, embeddings::MediaEmbeddingCounts, medias::MEDIA_QUERY_DEFAULT_LIMIT,
     },
     users::ConnectedUser,
-    ModelController,
 };
 use crate::{
     domain::{
@@ -36,12 +36,12 @@ use crate::{
     tools::{
         auth::ClaimsLocalType,
         embedding::{
-            self, index::VectorIndex, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice,
+            self, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, index::VectorIndex,
         },
         get_time,
         image_tools::{self, decode_image_reader},
-        log::{log_error, log_info, LogServiceType},
-        scheduler::{embedding::EmbeddingTask, RsSchedulerWhen, RsTaskType},
+        log::{LogServiceType, log_error, log_info},
+        scheduler::{RsSchedulerWhen, RsTaskType, embedding::EmbeddingTask},
         video_tools::{self, VideoTime},
     },
 };
@@ -1120,7 +1120,7 @@ pub fn is_undecodable_media(error: &RsError) -> bool {
                 libheif_sys::heif_error_code_heif_error_Invalid_input,
                 libheif_sys::heif_error_code_heif_error_Unsupported_filetype,
             ]
-            .contains(&(*code as libheif_sys::heif_error_code))
+            .contains(&(*code as libheif_sys::heif_error_code));
         }
         _ => return false,
     };
@@ -1578,12 +1578,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let config_directory = directory.path().join("config");
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        std::env::set_var("REDSEAT_DIR", &config_directory);
-        std::env::set_var("REDSEAT_NOCERT", "1");
-        std::env::set_var(
-            "REDSEAT_PORT",
-            listener.local_addr().unwrap().port().to_string(),
-        );
+        let port = listener.local_addr().unwrap().port().to_string();
+        // SAFETY: this ignored test is run alone (see above), before the server it
+        // configures reads its environment.
+        unsafe {
+            std::env::set_var("REDSEAT_DIR", &config_directory);
+            std::env::set_var("REDSEAT_NOCERT", "1");
+            std::env::set_var("REDSEAT_PORT", port);
+        }
 
         // Reuse an already downloaded model instead of fetching it again.
         if let Ok(models) = std::env::var("REDSEAT_EMBEDDING_TEST_DIR") {
@@ -1685,10 +1687,11 @@ mod tests {
         };
         task.execute(mc.clone()).await.unwrap();
         assert_eq!(status(&mc, library_id).await.counts.embedded, 0);
-        assert!(mc
-            .start_media_embedding_task(library_id, false, admin)
-            .await
-            .is_err());
+        assert!(
+            mc.start_media_embedding_task(library_id, false, admin)
+                .await
+                .is_err()
+        );
         let nothing = mc
             .search_medias_by_text(library_id, text_query("cats"), admin)
             .await
@@ -1723,10 +1726,11 @@ mod tests {
         assert!(paused.paused && paused.enabled);
         task.execute(mc.clone()).await.unwrap();
         assert_eq!(status(&mc, library_id).await.counts.embedded, 0);
-        assert!(mc
-            .start_media_embedding_task(library_id, false, admin)
-            .await
-            .is_err());
+        assert!(
+            mc.start_media_embedding_task(library_id, false, admin)
+                .await
+                .is_err()
+        );
         let saved = mc
             .store
             .get_library(library_id)
@@ -1824,10 +1828,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(mc
-            .start_media_embedding_task(library_id, false, admin)
-            .await
-            .unwrap());
+        assert!(
+            mc.start_media_embedding_task(library_id, false, admin)
+                .await
+                .unwrap()
+        );
         let mut third_pass = Vec::new();
         loop {
             let message = next_progress(&mut events, library_id).await;
@@ -1911,10 +1916,12 @@ mod tests {
         assert_eq!(ranking.status, MediaEmbeddingSearchStatus::Ok);
         assert_eq!(ranking.results.len() as u64, total);
         assert_eq!(ranking.results[0].media.item.id, ids["cats.jpg"]);
-        assert!(ranking
-            .results
-            .windows(2)
-            .all(|pair| pair[0].score >= pair[1].score));
+        assert!(
+            ranking
+                .results
+                .windows(2)
+                .all(|pair| pair[0].score >= pair[1].score)
+        );
         println!("{}", serde_json::to_string(&ranking.results[0]).unwrap());
 
         let page = mc
@@ -1989,9 +1996,11 @@ mod tests {
             .await
             .unwrap();
         assert!(named.len() >= 3);
-        assert!(named[..3]
-            .iter()
-            .all(|media| media.item.name.ends_with(".jpg")));
+        assert!(
+            named[..3]
+                .iter()
+                .all(|media| media.item.name.ends_with(".jpg"))
+        );
         // The next page starts after the media the page key names.
         let next = mc
             .get_medias(
@@ -2036,29 +2045,34 @@ mod tests {
         }
         assert_eq!(similar.status, MediaEmbeddingSearchStatus::Ok);
         assert_eq!(similar.results.len() as u64, total - 1);
-        assert!(similar
-            .results
-            .iter()
-            .all(|hit| hit.media.item.id != ids["cats.jpg"]));
+        assert!(
+            similar
+                .results
+                .iter()
+                .all(|hit| hit.media.item.id != ids["cats.jpg"])
+        );
 
         // No library access, no results.
-        assert!(mc
-            .search_medias_by_text(library_id, text_query("cats"), &ConnectedUser::Anonymous)
-            .await
-            .is_err());
-        assert!(mc
-            .search_similar_medias(
+        assert!(
+            mc.search_medias_by_text(library_id, text_query("cats"), &ConnectedUser::Anonymous)
+                .await
+                .is_err()
+        );
+        assert!(
+            mc.search_similar_medias(
                 library_id,
                 &ids["cats.jpg"],
                 Default::default(),
                 &ConnectedUser::Anonymous
             )
             .await
-            .is_err());
-        assert!(mc
-            .get_media_embeddings_status(library_id, &ConnectedUser::Anonymous)
-            .await
-            .is_err());
+            .is_err()
+        );
+        assert!(
+            mc.get_media_embeddings_status(library_id, &ConnectedUser::Anonymous)
+                .await
+                .is_err()
+        );
 
         // A share token for one file reaches nothing beyond that file: not the
         // search, not medias similar to it or to another one, not the status.
@@ -2067,20 +2081,23 @@ mod tests {
             kind: ClaimsLocalType::File(library_id.to_string(), ids["cats.jpg"].clone()),
             exp: ClaimsLocal::generate_seconds(60),
         });
-        assert!(mc
-            .search_medias_by_text(library_id, text_query("cats"), share)
-            .await
-            .is_err());
-        for reference in ["cats.jpg", "image.jpg"] {
-            assert!(mc
-                .search_similar_medias(library_id, &ids[reference], Default::default(), share)
+        assert!(
+            mc.search_medias_by_text(library_id, text_query("cats"), share)
                 .await
-                .is_err());
+                .is_err()
+        );
+        for reference in ["cats.jpg", "image.jpg"] {
+            assert!(
+                mc.search_similar_medias(library_id, &ids[reference], Default::default(), share)
+                    .await
+                    .is_err()
+            );
         }
-        assert!(mc
-            .get_media_embeddings_status(library_id, share)
-            .await
-            .is_err());
+        assert!(
+            mc.get_media_embeddings_status(library_id, share)
+                .await
+                .is_err()
+        );
 
         // A local admin credential is a share claim too, and is not refused: it
         // reads the status and gets it back from a pause and a resume.
@@ -2089,10 +2106,11 @@ mod tests {
             kind: ClaimsLocalType::Admin,
             exp: ClaimsLocal::generate_seconds(60),
         });
-        assert!(mc
-            .get_media_embeddings_status(library_id, local_admin)
-            .await
-            .is_ok());
+        assert!(
+            mc.get_media_embeddings_status(library_id, local_admin)
+                .await
+                .is_ok()
+        );
         let paused = mc
             .set_media_embeddings_paused(library_id, true, local_admin)
             .await
@@ -2112,14 +2130,16 @@ mod tests {
                 offset: Some(offset),
                 ..Default::default()
             };
-            assert!(mc
-                .search_medias_by_text(library_id, too_deep.clone(), admin)
-                .await
-                .is_err());
-            assert!(mc
-                .search_similar_medias(library_id, &ids["cats.jpg"], too_deep, admin)
-                .await
-                .is_err());
+            assert!(
+                mc.search_medias_by_text(library_id, too_deep.clone(), admin)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                mc.search_similar_medias(library_id, &ids["cats.jpg"], too_deep, admin)
+                    .await
+                    .is_err()
+            );
         }
 
         // A user whose grant hides recent medias (everything here) finds nothing,
@@ -2145,10 +2165,11 @@ mod tests {
             .await
             .unwrap();
         assert!(hidden.results.is_empty());
-        assert!(mc
-            .search_similar_medias(library_id, &ids["cats.jpg"], Default::default(), delayed)
-            .await
-            .is_err());
+        assert!(
+            mc.search_similar_medias(library_id, &ids["cats.jpg"], Default::default(), delayed)
+                .await
+                .is_err()
+        );
 
         // A deleted media leaves the index and the table.
         mc.remove_media(library_id, &ids["cats.jpg"], admin)
@@ -2159,15 +2180,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.results.len() as u64, total - 1);
-        assert!(found
-            .results
-            .iter()
-            .all(|hit| hit.media.item.id != ids["cats.jpg"]));
-        assert!(store
-            .get_media_embedding(ids["cats.jpg"].clone(), after.embedder.clone())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            found
+                .results
+                .iter()
+                .all(|hit| hit.media.item.id != ids["cats.jpg"])
+        );
+        assert!(
+            store
+                .get_media_embedding(ids["cats.jpg"].clone(), after.embedder.clone())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(status(&mc, library_id).await.counts.total, total - 1);
     }
 }

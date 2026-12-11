@@ -2,7 +2,7 @@
 use std::future::Future;
 
 use rs_plugin_common_interfaces::{
-    domain::{rs_ids::RsIds, Relations},
+    domain::{Relations, rs_ids::RsIds},
     lookup::{RsLookupMetadataResult, RsLookupPerson, RsLookupQuery},
 };
 
@@ -21,15 +21,15 @@ pub(crate) fn ensure_title_relation_fields(
     }
 }
 
-use super::{store::sql::library::SqliteLibraryStore, users::ConnectedUser, ModelController};
+use super::{ModelController, store::sql::library::SqliteLibraryStore, users::ConnectedUser};
 use crate::{
     domain::{
+        ElementAction,
         library::LibraryRole,
         people::{PeopleMessage, Person, PersonWithAction, PersonWithRoles},
-        ElementAction,
     },
     error::RsResult,
-    tools::log::{log_warn, LogServiceType},
+    tools::log::{LogServiceType, log_warn},
 };
 
 #[derive(Clone, Copy)]

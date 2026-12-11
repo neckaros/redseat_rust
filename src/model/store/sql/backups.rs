@@ -1,5 +1,5 @@
 use nanoid::nanoid;
-use rusqlite::{params, params_from_iter, OptionalExtension, Row, ToSql};
+use rusqlite::{OptionalExtension, Row, ToSql, params, params_from_iter};
 
 use super::Result;
 use crate::{

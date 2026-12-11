@@ -1,12 +1,12 @@
 use nanoid::nanoid;
 use serde::{Deserialize, Serialize};
 
-pub use rs_plugin_common_interfaces::domain::media::{
-    ConvertMessage, ConvertProgress, FileEpisode, FileType, Media, MediaForAdd, MediaForUpdate,
-    MediaItemReference, MediaWithAction, MediasMessage, RsGpsPosition, UploadProgressMessage,
-    VideoMergeItem, VideoMergeRequest, DEFAULT_MIME,
-};
 pub use rs_plugin_common_interfaces::domain::ItemWithRelations;
+pub use rs_plugin_common_interfaces::domain::media::{
+    ConvertMessage, ConvertProgress, DEFAULT_MIME, FileEpisode, FileType, Media, MediaForAdd,
+    MediaForUpdate, MediaItemReference, MediaWithAction, MediasMessage, RsGpsPosition,
+    UploadProgressMessage, VideoMergeItem, VideoMergeRequest,
+};
 
 use crate::plugins::sources::SourceRead;
 

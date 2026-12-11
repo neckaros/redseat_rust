@@ -1,14 +1,14 @@
 use crate::{
     error::{RsError, RsResult},
     model::{
+        ModelController,
         embeddings::{
-            embedding_pass_start, is_undecodable_media, EmbeddingPassState,
-            EmbeddingProgressMessage,
+            EmbeddingPassState, EmbeddingProgressMessage, embedding_pass_start,
+            is_undecodable_media,
         },
         users::ConnectedUser,
-        ModelController,
     },
-    tools::log::{log_error, log_info, LogServiceType},
+    tools::log::{LogServiceType, log_error, log_info},
 };
 use axum::async_trait;
 use futures::StreamExt;

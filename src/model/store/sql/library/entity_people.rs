@@ -7,8 +7,8 @@ use rusqlite::{params, params_from_iter};
 use super::{Result, SqliteLibraryStore};
 use crate::{
     domain::{
-        people::{Person, PersonType, PersonWithRoles},
         ElementAction,
+        people::{Person, PersonType, PersonWithRoles},
     },
     model::{entity_people::PeopleEntity, store::to_pipe_separated_optional},
 };
@@ -298,7 +298,9 @@ impl SqliteLibraryStore {
         let cast = if matches!(entity, PeopleEntity::Book) {
             String::new()
         } else {
-            format!("CASE WHEN ({rank} IS NOT NULL AND {roles} IS NULL) OR EXISTS (SELECT 1 FROM json_each({roles}) role WHERE role.value = 'Actor') THEN 0 ELSE 1 END, ")
+            format!(
+                "CASE WHEN ({rank} IS NOT NULL AND {roles} IS NULL) OR EXISTS (SELECT 1 FROM json_each({roles}) role WHERE role.value = 'Actor') THEN 0 ELSE 1 END, "
+            )
         };
         format!("{cast}{rank} IS NULL, {rank}")
     }
@@ -650,20 +652,24 @@ mod tests {
             ..Default::default()
         };
 
-        assert!(store
-            .replace_movie_title_relations("failed-movie", &duplicate_tags)
-            .await
-            .is_err());
+        assert!(
+            store
+                .replace_movie_title_relations("failed-movie", &duplicate_tags)
+                .await
+                .is_err()
+        );
         store
             .rollback_created_title(PeopleEntity::Movie, "failed-movie")
             .await
             .unwrap();
         assert!(store.get_movie("failed-movie").await.unwrap().is_none());
 
-        assert!(store
-            .replace_serie_title_relations("failed-show", &duplicate_tags)
-            .await
-            .is_err());
+        assert!(
+            store
+                .replace_serie_title_relations("failed-show", &duplicate_tags)
+                .await
+                .is_err()
+        );
         store
             .rollback_created_title(PeopleEntity::Serie, "failed-show")
             .await
@@ -673,7 +679,7 @@ mod tests {
 
     #[tokio::test]
     async fn title_relation_links_roundtrip_independently_from_media() {
-        use rs_plugin_common_interfaces::domain::{media::FileEpisode, Relations};
+        use rs_plugin_common_interfaces::domain::{Relations, media::FileEpisode};
 
         let store = store().await;
         store.connection.call(|conn| {
@@ -774,10 +780,12 @@ mod tests {
             ]),
             ..Default::default()
         };
-        assert!(store
-            .replace_movie_title_relations("movie", &duplicate_tags)
-            .await
-            .is_err());
+        assert!(
+            store
+                .replace_movie_title_relations("movie", &duplicate_tags)
+                .await
+                .is_err()
+        );
         let movie = store
             .get_people_relations_batch(PeopleEntity::Movie, vec!["movie".into()])
             .await
@@ -907,17 +915,19 @@ mod tests {
                 ("tie-a", Some(2), PersonType::Actor),
                 ("lead", Some(0), PersonType::Actor),
             ] {
-                assert!(store
-                    .upsert_entity_person_ranked_credit(
-                        entity,
-                        "title",
-                        person,
-                        Some(vec![role]),
-                        None,
-                        rank
-                    )
-                    .await
-                    .unwrap());
+                assert!(
+                    store
+                        .upsert_entity_person_ranked_credit(
+                            entity,
+                            "title",
+                            person,
+                            Some(vec![role]),
+                            None,
+                            rank
+                        )
+                        .await
+                        .unwrap()
+                );
             }
             if matches!(entity, PeopleEntity::Book) {
                 store.connection.call(|conn| {
@@ -942,10 +952,12 @@ mod tests {
                 vec!["lead", "tie-a", "tie-b", "unknown", "crew"]
             );
             assert_eq!(credits[0].rank, Some(0));
-            assert!(serde_json::to_value(&credits[3])
-                .unwrap()
-                .get("rank")
-                .is_none());
+            assert!(
+                serde_json::to_value(&credits[3])
+                    .unwrap()
+                    .get("rank")
+                    .is_none()
+            );
             let snapshots = store
                 .get_people_relations_batch(entity, vec!["title".into()])
                 .await
@@ -962,14 +974,25 @@ mod tests {
                 vec!["lead", "tie-a", "tie-b", "unknown", "crew"]
             );
             assert_eq!(snapshot.people_details.as_ref().unwrap(), &credits);
-            assert!(!store
-                .upsert_entity_person_ranked_credit(entity, "title", "lead", None, None, None)
-                .await
-                .unwrap());
-            assert!(!store
-                .upsert_entity_person_ranked_credit(entity, "title", "lead", None, None, Some(0))
-                .await
-                .unwrap());
+            assert!(
+                !store
+                    .upsert_entity_person_ranked_credit(entity, "title", "lead", None, None, None)
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .upsert_entity_person_ranked_credit(
+                        entity,
+                        "title",
+                        "lead",
+                        None,
+                        None,
+                        Some(0)
+                    )
+                    .await
+                    .unwrap()
+            );
             let parent = entity.tables().0;
             let before: i64 = store
                 .connection
@@ -982,10 +1005,19 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(store
-                .upsert_entity_person_ranked_credit(entity, "title", "lead", None, None, Some(9))
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .upsert_entity_person_ranked_credit(
+                        entity,
+                        "title",
+                        "lead",
+                        None,
+                        None,
+                        Some(9)
+                    )
+                    .await
+                    .unwrap()
+            );
             store
                 .connection
                 .call(move |conn| {
@@ -1371,15 +1403,17 @@ mod tests {
                 .await
                 .unwrap();
         }
-        assert!(store
-            .get_movies(MovieQuery {
-                person: Some("local-person".into()),
-                role: Some(PersonType::Director),
-                ..Default::default()
-            })
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_movies(MovieQuery {
+                    person: Some("local-person".into()),
+                    role: Some(PersonType::Director),
+                    ..Default::default()
+                })
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(
             store
                 .get_movies(MovieQuery {
@@ -1577,27 +1611,35 @@ mod tests {
                 .add_entity_person(entity, id, "local-person")
                 .await
                 .unwrap();
-            assert!(store.get_entity_people(entity, id).await.unwrap()[0]
-                .roles
-                .is_none());
+            assert!(
+                store.get_entity_people(entity, id).await.unwrap()[0]
+                    .roles
+                    .is_none()
+            );
             let roles = vec![
                 PersonType::Director,
                 PersonType::Actor,
                 PersonType::Actor,
                 PersonType::Custom("custom name".into()),
             ];
-            assert!(store
-                .upsert_entity_person_roles(entity, id, "local-person", Some(roles.clone()))
-                .await
-                .unwrap());
-            assert!(!store
-                .upsert_entity_person_roles(entity, id, "local-person", Some(roles))
-                .await
-                .unwrap());
-            assert!(!store
-                .add_entity_person(entity, id, "local-person")
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .upsert_entity_person_roles(entity, id, "local-person", Some(roles.clone()))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .upsert_entity_person_roles(entity, id, "local-person", Some(roles))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .add_entity_person(entity, id, "local-person")
+                    .await
+                    .unwrap()
+            );
             let credit = store.get_entity_people(entity, id).await.unwrap().remove(0);
             assert_eq!(
                 credit.roles.unwrap(),
@@ -1639,10 +1681,12 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            assert!(store
-                .upsert_entity_person_roles(entity, id, "local-person", Some(vec![]))
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .upsert_entity_person_roles(entity, id, "local-person", Some(vec![]))
+                    .await
+                    .unwrap()
+            );
             assert_eq!(
                 store.get_entity_people(entity, id).await.unwrap()[0].roles,
                 Some(vec![])
@@ -1783,10 +1827,12 @@ mod tests {
                 .await
                 .unwrap();
             assert!(cursor > 4000000000000);
-            assert!(store
-                .add_entity_person(entity, id, "local-person")
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .add_entity_person(entity, id, "local-person")
+                    .await
+                    .unwrap()
+            );
             let linked = store
                 .connection
                 .call(move |conn| {
@@ -1799,10 +1845,12 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(linked, cursor + 1);
-            assert!(!store
-                .add_entity_person(entity, id, "local-person")
-                .await
-                .unwrap());
+            assert!(
+                !store
+                    .add_entity_person(entity, id, "local-person")
+                    .await
+                    .unwrap()
+            );
             let (_, mapping, reference) = entity.tables();
             store
                 .connection
@@ -2095,21 +2143,25 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert!(resolve_refresh_person(&store, summary(), |_| async {
-            Ok(Some(Person {
-                id: "tmdb:99".into(),
-                tmdb: Some(99),
-                ..Default::default()
-            }))
-        })
-        .await
-        .unwrap()
-        .is_none());
-        assert!(store
-            .get_people(PeopleQuery::default())
+        assert!(
+            resolve_refresh_person(&store, summary(), |_| async {
+                Ok(Some(Person {
+                    id: "tmdb:99".into(),
+                    tmdb: Some(99),
+                    ..Default::default()
+                }))
+            })
             .await
             .unwrap()
-            .is_empty());
+            .is_none()
+        );
+        assert!(
+            store
+                .get_people(PeopleQuery::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -2127,16 +2179,20 @@ mod tests {
             })
             .await
             .unwrap();
-        assert!(store
-            .get_person_by_external_id(RsIds::default())
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .get_person_by_external_id("custom:a%b".to_string().try_into().unwrap())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_person_by_external_id(RsIds::default())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            store
+                .get_person_by_external_id("custom:a%b".to_string().try_into().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             store
                 .get_person_by_external_id("imdb:nm0042".to_string().try_into().unwrap())
@@ -2200,35 +2256,45 @@ mod tests {
             (PeopleEntity::Movie, "movie"),
             (PeopleEntity::Serie, "serie"),
         ] {
-            assert!(store
-                .add_entity_person(kind, id, "local-person")
-                .await
-                .unwrap());
-            assert!(!store
-                .add_entity_person(kind, id, "local-person")
-                .await
-                .unwrap());
+            assert!(
+                store
+                    .add_entity_person(kind, id, "local-person")
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !store
+                    .add_entity_person(kind, id, "local-person")
+                    .await
+                    .unwrap()
+            );
             let people = store.get_entity_people(kind, id).await.unwrap();
             assert_eq!(people.len(), 1);
             assert_eq!(people[0].person.id, "local-person");
         }
-        assert!(!store
-            .add_entity_person(PeopleEntity::Movie, "missing", "local-person")
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .add_entity_person(PeopleEntity::Movie, "missing", "local-person")
+                .await
+                .unwrap()
+        );
         store.remove_movie("movie".into()).await.unwrap();
-        assert!(store
-            .get_entity_people(PeopleEntity::Movie, "movie")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_entity_people(PeopleEntity::Movie, "movie")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(store.get_person("local-person").await.unwrap().is_some());
         store.remove_person("local-person".into()).await.unwrap();
-        assert!(store
-            .get_entity_people(PeopleEntity::Serie, "serie")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_entity_people(PeopleEntity::Serie, "serie")
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
     #[tokio::test]
     async fn refresh_people_keeps_summary_ids_omitted_from_full_details() {
@@ -2293,16 +2359,20 @@ mod tests {
                 .name,
             "User's Name"
         );
-        assert!(store
-            .add_entity_person(PeopleEntity::Serie, "show", "local-person")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .add_entity_person(PeopleEntity::Serie, "show", "local-person")
+                .await
+                .unwrap()
+        );
         store.remove_serie("show".into()).await.unwrap();
-        assert!(store
-            .get_entity_people(PeopleEntity::Serie, "show")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_entity_people(PeopleEntity::Serie, "show")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         assert!(store.get_person("local-person").await.unwrap().is_some());
     }
 }

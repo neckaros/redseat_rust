@@ -6,7 +6,7 @@ use std::{
 };
 
 use extism::{
-    convert::Json, CompiledPlugin, FromBytesOwned, Manifest, PluginBuilder, ToBytes, Wasm,
+    CompiledPlugin, FromBytesOwned, Manifest, PluginBuilder, ToBytes, Wasm, convert::Json,
 };
 use rs_plugin_common_interfaces::{PluginInformation, PluginType, RsRequest};
 
@@ -15,6 +15,7 @@ use sources::plugin_provider::PluginProvider;
 use tokio::{fs::File, io::AsyncReadExt, sync::RwLock};
 
 use crate::{
+    Error, Result,
     domain::{
         backup::Backup,
         library::ServerLibrary,
@@ -25,15 +26,14 @@ use crate::{
     server::get_server_folder_path_array,
     tools::{
         cache::MemoryCache,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
-    Error, Result,
 };
 
-use self::instances::{plugin_instance_limit, PluginInstanceError, PluginInstances};
+use self::instances::{PluginInstanceError, PluginInstances, plugin_instance_limit};
 
 use self::sources::{
-    error::SourcesResult, path_provider::PathProvider, virtual_provider::VirtualProvider, Source,
+    Source, error::SourcesResult, path_provider::PathProvider, virtual_provider::VirtualProvider,
 };
 
 pub mod error;

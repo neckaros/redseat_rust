@@ -1,9 +1,8 @@
 use std::str::FromStr;
 
 use rusqlite::{
-    params, params_from_iter,
+    OptionalExtension, ToSql, params, params_from_iter,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    OptionalExtension, ToSql,
 };
 
 use super::Result;

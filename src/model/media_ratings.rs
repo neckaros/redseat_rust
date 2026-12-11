@@ -8,7 +8,7 @@ use crate::{
     routes::sse::SseEvent,
 };
 
-use super::{store::sql::SqlOrder, users::ConnectedUser, ModelController};
+use super::{ModelController, store::sql::SqlOrder, users::ConnectedUser};
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]

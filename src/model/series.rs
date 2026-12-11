@@ -5,36 +5,37 @@ use std::{collections::HashMap, io::Cursor};
 use async_recursion::async_recursion;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
+    ExternalImage, ImageType,
     domain::{
-        media::MediaItemReference, rs_ids::RsIds, serie::SerieStatus, ItemWithRelations, Relations,
+        ItemWithRelations, Relations, media::MediaItemReference, rs_ids::RsIds, serie::SerieStatus,
     },
     lookup::{
         RsLookupMetadataResult, RsLookupMetadataResultWrapper, RsLookupMetadataResults,
         RsLookupMovie, RsLookupQuery, RsLookupSerie,
     },
-    ExternalImage, ImageType,
 };
 use rusqlite::{
-    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
     ToSql,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::{
     domain::{
+        ElementAction, MediaElement,
         deleted::RsDeleted,
         episode::{Episode, EpisodeExt},
         library::{LibraryRole, LibraryType},
         serie::{Serie, SerieExt, SerieWithAction, SeriesMessage},
-        ElementAction, MediaElement,
     },
     error::RsResult,
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult},
-    tools::image_tools::{convert_image_reader, ImageSize},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult, error::SourcesError},
+    tools::image_tools::{ImageSize, convert_image_reader},
 };
 
 use super::{
+    ModelController,
     entity_images::EntityImageConfig,
     entity_search::merge_result_ids,
     episodes::{EpisodeForUpdate, EpisodeQuery},
@@ -42,7 +43,6 @@ use super::{
     medias::{MediaQuery, RsSort},
     store::sql::SqlOrder,
     users::ConnectedUser,
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 
@@ -1164,9 +1164,9 @@ impl ModelController {
 
 #[cfg(test)]
 mod tests {
-    use super::{episode_imdb_update, external_serie_image_fallback, ExternalSerieImageFallback};
+    use super::{ExternalSerieImageFallback, episode_imdb_update, external_serie_image_fallback};
     use crate::domain::{episode::Episode, serie::Serie};
-    use rs_plugin_common_interfaces::domain::{rs_ids::RsIds, ItemWithRelations};
+    use rs_plugin_common_interfaces::domain::{ItemWithRelations, rs_ids::RsIds};
 
     #[test]
     fn external_serie_image_fallback_returns_raw_error_when_resolution_fails() {

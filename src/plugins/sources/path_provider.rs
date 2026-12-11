@@ -15,10 +15,10 @@ use human_bytes::human_bytes;
 use query_external_ip::SourceError;
 use sha2::{Digest, Sha256};
 use tokio::{
-    fs::{create_dir_all, remove_file, File},
+    fs::{File, create_dir_all, remove_file},
     io::{
-        copy, AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader,
-        BufWriter,
+        AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter,
+        copy,
     },
     sync::OwnedRwLockReadGuard,
 };
@@ -35,14 +35,14 @@ use crate::{
     tools::{
         file_tools::get_mime_from_filename,
         image_tools::resize_image_reader,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
 };
 
 use super::{
-    error::{SourcesError, SourcesResult},
     AsyncReadPinBox, AsyncSeekableWrite, BoxedStringFuture, FileStreamResult, RangeResponse,
     Source, SourceRead,
+    error::{SourcesError, SourcesResult},
 };
 
 pub struct PathProvider {
@@ -676,11 +676,11 @@ mod tests {
     use super::*;
     use axum::{
         body::Body,
-        http::{self, header, Request, StatusCode},
+        http::{self, Request, StatusCode, header},
     };
     use http_body_util::BodyExt;
     // for `collect`
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tower::ServiceExt; // for `call`, `oneshot`, and `ready`
 
     #[test]

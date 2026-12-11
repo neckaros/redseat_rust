@@ -3,14 +3,14 @@ use crate::model::libraries::LibraryMessageExt;
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
+    Router,
     extract::{Query, State},
-    http::{header::CACHE_CONTROL, HeaderName, HeaderValue},
+    http::{HeaderName, HeaderValue, header::CACHE_CONTROL},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::get,
-    Router,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -18,6 +18,7 @@ use tokio::sync::broadcast;
 use rs_plugin_common_interfaces::domain::person_follow::PersonFollowsMessage;
 
 use crate::{
+    Result,
     domain::{
         backup::{BackupFileProgress, BackupMessage, BackupWithStatus},
         book::BooksMessage,
@@ -34,14 +35,13 @@ use crate::{
         watched::{Unwatched, Watched},
     },
     model::{
-        embeddings::{check_library_wide_access, EmbeddingProgressMessage},
+        ModelController,
+        embeddings::{EmbeddingProgressMessage, check_library_wide_access},
         libraries::LibrarySocketMessage,
         media_progresses::MediasProgressMessage,
         media_ratings::MediasRatingMessage,
         users::{ConnectedUser, UserRole},
-        ModelController,
     },
-    Result,
 };
 
 /// Unified SSE event that wraps all possible event types
@@ -385,17 +385,17 @@ fn event_matches_subscription(
 #[cfg(test)]
 mod tests {
     use super::{
-        backup_snapshot_events, coalesce_backup_snapshot_event, event_data_for_user, SseEvent,
+        SseEvent, backup_snapshot_events, coalesce_backup_snapshot_event, event_data_for_user,
     };
     use crate::domain::backup::BackupProcessStatusExt;
     use crate::domain::library::{LibraryRole, LibraryType};
     use crate::domain::{
+        ElementAction,
         backup::{Backup, BackupMessage, BackupProcessStatus, BackupStatus, BackupWithStatus},
         book::{Book, BookWithAction, BooksMessage},
         library::{LibraryMessage, ServerLibrary},
         view_progress::ViewProgress,
         watched::{Unwatched, Watched},
-        ElementAction,
     };
     use crate::model::embeddings::{EmbeddingPassState, EmbeddingProgressMessage};
     use crate::model::users::{ConnectedUser, ServerUser, ServerUserLibrariesRights, UserRole};

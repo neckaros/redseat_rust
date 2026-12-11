@@ -8,14 +8,14 @@ use crate::{
     plugins::sources::error::SourcesError,
     tools::{
         image_tools,
-        log::{log_error, LogServiceType},
+        log::{LogServiceType, log_error},
     },
 };
 use axum::{
+    Json,
     extract::multipart,
     http::StatusCode,
     response::{IntoResponse, Response},
-    Json,
 };
 use derive_more::From;
 use nanoid::nanoid;
@@ -23,7 +23,7 @@ use ndarray::ShapeError;
 use rs_plugin_common_interfaces::{CredentialType, ImageType};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use serde_with::{serde_as, DisplayFromStr};
+use serde_with::{DisplayFromStr, serde_as};
 use webp::WebPEncodingError;
 
 pub type Result<T> = core::result::Result<T, Error>;

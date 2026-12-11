@@ -5,7 +5,7 @@ use crate::{
     tools::clock::deserialize_optional_date_as_ms_timestamp,
 };
 use chrono::{DateTime, Utc};
-use rs_plugin_common_interfaces::{url::ToRsLinks, Gender, RsLink};
+use rs_plugin_common_interfaces::{Gender, RsLink, url::ToRsLinks};
 use serde::{Deserialize, Serialize};
 use strum_macros::{Display, EnumString};
 

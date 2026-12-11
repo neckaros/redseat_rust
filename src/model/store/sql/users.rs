@@ -1,8 +1,7 @@
 use rs_plugin_common_interfaces::domain::rs_ids::RsIds;
 use rusqlite::{
-    params,
+    OptionalExtension, Row, ToSql, params,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    OptionalExtension, Row, ToSql,
 };
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +14,7 @@ use crate::{
         watched::{Watched, WatchedForAdd},
     },
     model::{
-        store::{from_comma_separated, sql::library, SqliteStore},
+        store::{SqliteStore, from_comma_separated, sql::library},
         users::{
             HistoryQuery, ServerUser, ServerUserForUpdate, ServerUserLibrariesRights,
             ServerUserLibrariesRightsWithUser, ServerUserPreferences, UploadKey, UserRole,
@@ -27,8 +26,8 @@ use crate::{
 
 use super::Result;
 use super::{
-    super::Error, deserialize_from_row, OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder,
-    SqlOrder, SqlWhereType,
+    super::Error, OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder, SqlOrder,
+    SqlWhereType, deserialize_from_row,
 };
 
 #[derive(Debug, Clone)]
@@ -253,7 +252,7 @@ impl SqliteStore {
 mod tests {
     use std::{collections::HashMap, sync::RwLock};
 
-    use rs_plugin_common_interfaces::{domain::rs_ids::RsIds, MediaType};
+    use rs_plugin_common_interfaces::{MediaType, domain::rs_ids::RsIds};
     use tokio_rusqlite::Connection;
 
     use super::SqliteStore;

@@ -1,7 +1,7 @@
 [package]
 name = "redseat-rust"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 default-run = "redseat-rust"
 build = "build.rs"
 
@@ -75,8 +75,8 @@ tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"]
 webrtc = "0.14.0"
 
 ndarray = "0.17"
-ort = "=2.0.0-rc.12"
-ort-sys = "=2.0.0-rc.12"
+ort = "=2.0.0-rc.15"
+ort-sys = "=2.0.0-rc.15"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 nalgebra = "0.34"  # For matrix math (SVD/Least Squares)
 sha2 = "0.10"
@@ -115,7 +115,6 @@ xz2 = "0.1.7"
 imageproc = "0.25.0"
 urlencoding = "2.1.3"
 bytemuck = { version = "1.24.0", features = ["derive"] }
-ulid = "1.2.1"
 rlimit = "0.11.0"
 if-addrs = "0.15"
 igd-next = { version = "0.17", default-features = false, features = ["aio_tokio"] }
@@ -125,7 +124,6 @@ fs4 = "1"
 [dev-dependencies]
 tower = { version = "0.4", features = ["util"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "client-legacy"] }
-serial_test = "*"
 zstd = "0.13"
 
 [build-dependencies]

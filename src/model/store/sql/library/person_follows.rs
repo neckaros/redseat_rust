@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use rs_plugin_common_interfaces::domain::person_follow::PersonFollow;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Result, SqliteLibraryStore};
 
@@ -335,11 +335,13 @@ mod tests {
 
         store.remove_person_follow("f1").await.unwrap();
         assert!(store.get_person_follow("f1").await.unwrap().is_none());
-        assert!(store
-            .get_person_follow_seen("f1", vec!["a".into()])
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_person_follow_seen("f1", vec!["a".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -355,10 +357,12 @@ mod tests {
             .unwrap();
         store.remove_person("p1".into()).await.unwrap();
         assert!(store.get_person_follows(None).await.unwrap().is_empty());
-        assert!(store
-            .get_person_follow_seen("f1", vec!["a".into()])
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_person_follow_seen("f1", vec!["a".into()])
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

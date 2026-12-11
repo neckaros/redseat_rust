@@ -1,6 +1,6 @@
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::domain::other_ids::OtherIds;
-use rusqlite::{params, params_from_iter, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::Error;
@@ -9,7 +9,7 @@ use crate::{
     model::{
         store::{
             from_pipe_separated_optional,
-            sql::{pagination_clause, OrderBuilder, QueryBuilder, QueryWhereType, SqlOrder},
+            sql::{OrderBuilder, QueryBuilder, QueryWhereType, SqlOrder, pagination_clause},
             to_pipe_separated_optional,
         },
         tags::{TagForAdd, TagForInsert, TagQuery},

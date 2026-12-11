@@ -5,12 +5,12 @@ use std::{collections::HashMap, io::Cursor};
 use async_recursion::async_recursion;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
-    domain::{rs_ids::RsIds, Relations},
+    ExternalImage, ImageType, MediaType,
+    domain::{Relations, rs_ids::RsIds},
     lookup::{
         RsLookupMetadataResult, RsLookupMetadataResultWrapper, RsLookupMetadataResults,
         RsLookupMovie, RsLookupQuery,
     },
-    ExternalImage, ImageType, MediaType,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,24 +18,24 @@ use strum_macros::EnumString;
 
 use crate::{
     domain::{
+        ElementAction, MediaElement,
         deleted::RsDeleted,
         library::LibraryRole,
         movie::{Movie, MovieExt, MovieForUpdate, MovieWithAction, MoviesMessage},
-        ElementAction, MediaElement,
     },
     error::RsResult,
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult},
-    tools::image_tools::{convert_image_reader, ImageSize},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult, error::SourcesError},
+    tools::image_tools::{ImageSize, convert_image_reader},
 };
 
 use super::{
+    ModelController,
     entity_images::EntityImageConfig,
     entity_search::merge_result_ids,
     error::{Error, Result},
     history::{movie_history_id, movie_history_ids},
     store::sql::SqlOrder,
     users::{ConnectedUser, HistoryQuery},
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 

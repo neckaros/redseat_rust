@@ -3,6 +3,7 @@ use std::{path::PathBuf, time::Duration};
 use serde::{Deserialize, Serialize};
 
 use super::{
+    ModelController,
     embeddings::check_library_wide_access,
     error::Error,
     libraries::LibraryEncryptionStatus,
@@ -11,7 +12,6 @@ use super::{
         stats::{LibraryDuplicates, LibraryEntityCounts, LibraryFaceCounts, LibraryMediaStats},
     },
     users::ConnectedUser,
-    ModelController,
 };
 use crate::{
     domain::library::{LibraryRole, LibraryStorage, ServerLibrary},
@@ -20,7 +20,7 @@ use crate::{
     server::get_server_file_path_array,
     tools::{
         file_tools::folder_size,
-        log::{log_error, LogServiceType},
+        log::{LogServiceType, log_error},
     },
 };
 

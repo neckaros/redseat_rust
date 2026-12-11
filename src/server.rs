@@ -1,12 +1,12 @@
 use crate::{
+    Result,
     error::{Error, RsError, RsResult},
-    model::{users::ConnectedUser, ModelController},
+    model::{ModelController, users::ConnectedUser},
     plugins::url,
     tools::{
         image_tools::has_image_magick,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
-    Result,
 };
 use axum::serve::Serve;
 use clap::Parser;
@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    fs::{create_dir_all, metadata, read_to_string, File},
+    fs::{File, create_dir_all, metadata, read_to_string},
     io::AsyncWriteExt,
     sync::Mutex,
 };

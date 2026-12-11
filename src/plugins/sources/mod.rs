@@ -1,10 +1,10 @@
 use async_recursion::async_recursion;
 use axum::{async_trait, body::Body, extract::Request, response::IntoResponse};
 use bytes::Bytes;
-use futures::{future::BoxFuture, Future, Stream, StreamExt, TryStreamExt};
+use futures::{Future, Stream, StreamExt, TryStreamExt, future::BoxFuture};
 use http::HeaderValue;
-use hyper::{header, HeaderMap};
-use mime::{Mime, APPLICATION_OCTET_STREAM};
+use hyper::{HeaderMap, header};
+use mime::{APPLICATION_OCTET_STREAM, Mime};
 use nanoid::nanoid;
 use path_provider::PathProvider;
 use reqwest::RequestBuilder;
@@ -22,8 +22,8 @@ use std::{
 };
 use tokio::{
     fs::File,
-    io::{copy, AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, BufReader},
-    sync::{mpsc::Sender, Mutex, OwnedRwLockReadGuard},
+    io::{AsyncRead, AsyncSeek, AsyncWrite, AsyncWriteExt, BufReader, copy},
+    sync::{Mutex, OwnedRwLockReadGuard, mpsc::Sender},
     time::sleep,
 };
 
@@ -35,7 +35,7 @@ use crate::{
         progress::{RsProgress, RsProgressCallback},
     },
     error::RsResult,
-    model::{error::Error, users::ConnectedUser, ModelController},
+    model::{ModelController, error::Error, users::ConnectedUser},
     routes::mw_range::RangeDefinition,
     server::get_server_file_path_array,
     tools::{file_tools::get_mime_from_filename, video_tools::ytdl::ProgressStreamItem},

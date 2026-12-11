@@ -1,6 +1,6 @@
 use crate::domain::progress;
 use crate::error::{RsError, RsResult};
-use crate::{domain::ffmpeg::FfprobeResult, Error};
+use crate::{Error, domain::ffmpeg::FfprobeResult};
 use crate::{server::get_server_temp_file_path, tools};
 use nanoid::nanoid;
 use regex::Regex;
@@ -19,7 +19,7 @@ use std::{default, str};
 use std::{path::Path, process::Stdio};
 use strum_macros::EnumString;
 use time::Instant;
-use tokio::fs::{remove_file, File};
+use tokio::fs::{File, remove_file};
 use tokio::sync::mpsc::Sender;
 use tokio::sync::{OnceCell, RwLock};
 use tokio::time::timeout;
@@ -27,14 +27,14 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
 };
-use tokio_stream::wrappers::LinesStream;
 use tokio_stream::StreamExt;
+use tokio_stream::wrappers::LinesStream;
 use tokio_util::io::ReaderStream;
 
 use tools::text_tools::{Printable, ToHms};
 
 use super::file_tools::executable_dir;
-use super::log::{log_error, log_warn, LogServiceType};
+use super::log::{LogServiceType, log_error, log_warn};
 
 pub mod ytdl;
 use lazy_static::lazy_static;

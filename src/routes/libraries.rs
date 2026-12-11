@@ -1,32 +1,32 @@
 use std::io::Cursor;
 
 use crate::{
+    Error, Result,
     domain::library::{LibraryLimits, LibraryRole},
     model::{
+        ModelController,
         deleted::DeletedQuery,
         libraries::{LibraryEncryptionRequest, ServerLibraryForAdd, ServerLibraryForUpdate},
         media_progresses::MediaProgressesQuery,
         media_ratings::MediaRatingsQuery,
         users::ConnectedUser,
-        ModelController,
     },
     tools::{
         log::log_info,
-        scheduler::{backup::BackupTask, refresh::RefreshTask, RsSchedulerTask},
+        scheduler::{RsSchedulerTask, backup::BackupTask, refresh::RefreshTask},
     },
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     extract::{Multipart, Path, Query, State},
     middleware,
     response::Response,
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
 use futures::TryStreamExt;
 use hyper::StatusCode;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 

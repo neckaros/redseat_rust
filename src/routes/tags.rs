@@ -1,19 +1,19 @@
 use crate::domain::tag::TagForUpdate;
 use crate::{
+    Result,
     model::{
+        ModelController,
         tags::{TagForAdd, TagQuery},
         users::ConnectedUser,
-        ModelController,
     },
-    Result,
 };
 use axum::{
+    Json, Router,
     extract::{Path, Query, State},
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()

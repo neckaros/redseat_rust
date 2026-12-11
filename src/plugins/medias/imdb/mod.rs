@@ -1,11 +1,11 @@
 use crate::{
+    Error,
     error::RsResult,
     server::get_server_file_path_array,
     tools::{
         get_time,
-        log::{log_info, log_warn, LogServiceType},
+        log::{LogServiceType, log_info, log_warn},
     },
-    Error,
 };
 use async_compression::tokio::bufread::GzipDecoder;
 use futures::TryStreamExt;
@@ -303,7 +303,7 @@ fn parse_episode_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_episode_line, parse_ratings, ImdbContext};
+    use super::{ImdbContext, parse_episode_line, parse_ratings};
     use crate::tools::get_time;
     use std::collections::HashSet;
 

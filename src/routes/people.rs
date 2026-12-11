@@ -1,43 +1,42 @@
 use std::{convert::Infallible, time::Duration};
 
 use crate::{
+    Error, Result,
     domain::people::{FaceAssign, FaceUnassign},
     error::RsError,
     model::{
+        ModelController,
         people::{PeopleQuery, PersonForAdd, PersonForUpdate},
         users::ConnectedUser,
-        ModelController,
     },
     plugins::sources::error::SourcesError,
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::{Multipart, Path, Query, State},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
+    ElementType, ExternalImage, ImageType, RsRequest,
     domain::{person::Person, person_follow::PersonFollowForAdd, rs_ids::RsIds},
     lookup::{RsLookupMovie, RsLookupPerson, RsLookupQuery},
     request::RsGroupDownload,
-    ElementType, ExternalImage, ImageType, RsRequest,
 };
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
-    bind_downloads_to_person,
-    image_cache::{ImageCache, VersionedImage},
     ImageRequestOptions, LookupPagination, RatingUpdateBody, SearchQuery, SearchResultGroup,
-    SseLookupSearchEvent,
+    SseLookupSearchEvent, bind_downloads_to_person,
+    image_cache::{ImageCache, VersionedImage},
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -514,7 +513,7 @@ async fn handler_start_face_recognition_task(
     user: ConnectedUser,
 ) -> Result<Json<Value>> {
     use crate::tools::scheduler::{
-        face_recognition::FaceRecognitionTask, RsSchedulerWhen, RsTaskType,
+        RsSchedulerWhen, RsTaskType, face_recognition::FaceRecognitionTask,
     };
 
     let task = FaceRecognitionTask {

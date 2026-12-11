@@ -1,25 +1,25 @@
 use std::str::FromStr;
 
 use crate::{
+    ModelController, Result,
     domain::{
         library::LibraryRole,
         plugin::{PluginForAdd, PluginForInstall, PluginForUpdate},
         plugin_convert_queue::PluginConvertQueueStatus,
     },
     model::{plugins::PluginQuery, users::ConnectedUser},
-    ModelController, Result,
 };
 use axum::{
+    Json, Router,
     extract::{Path, Query, State},
     response::Response,
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use rs_plugin_common_interfaces::{
-    request::RsRequest, url::RsLink, video::VideoConvertPlugin, PluginType,
+    PluginType, request::RsRequest, url::RsLink, video::VideoConvertPlugin,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use super::mw_range::RangeDefinition;
 
@@ -116,7 +116,7 @@ async fn handler_request_url(
         crate::plugins::sources::SourceRead::Stream(_) => {
             return Err(crate::Error::Error(
                 "Request processing returned a stream instead of request info".to_string(),
-            ))
+            ));
         }
         crate::plugins::sources::SourceRead::Request(r) => Json(json!(r)),
         crate::plugins::sources::SourceRead::Guarded(_, _) => Json(json!({"stream": true})),
@@ -171,7 +171,7 @@ async fn handler_request_process(
         crate::plugins::sources::SourceRead::Stream(_) => {
             return Err(crate::Error::Error(
                 "Request processing returned a stream instead of request info".to_string(),
-            ))
+            ));
         }
         crate::plugins::sources::SourceRead::Request(r) => Json(json!(r)),
         crate::plugins::sources::SourceRead::Guarded(_, _) => Json(json!({"stream": true})),

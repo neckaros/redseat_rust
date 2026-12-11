@@ -1,11 +1,11 @@
 use core::fmt;
 use std::{
-    fs::{remove_file, File},
+    fs::{File, remove_file},
     io::{Cursor, Seek, Write},
     num::ParseIntError,
     path::PathBuf,
     process::Stdio,
-    str::{from_utf8, FromStr},
+    str::{FromStr, from_utf8},
 };
 
 use chrono::{TimeZone, Utc};
@@ -13,7 +13,7 @@ use exif::{In, Tag};
 use image::{ColorType, DynamicImage, ExtendedColorType, ImageDecoder, ImageEncoder, ImageFormat};
 use image_magick::Image;
 use serde::{Deserialize, Serialize};
-use serde_with::{serde_as, DisplayFromStr};
+use serde_with::{DisplayFromStr, serde_as};
 use strum_macros::{Display, EnumIter, EnumString};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -28,12 +28,12 @@ use which::which;
 use libheif_sys as lh;
 
 use crate::{
+    Error,
     domain::media::MediaForUpdate,
     error::{RsError, RsResult},
     plugins::sources::AsyncReadPinBox,
     server::get_config,
     tools::convert::jxl::{is_jxl, read_jxl_file_to_image},
-    Error,
 };
 
 use self::image_magick::ImageMagickInfo;

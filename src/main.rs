@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use axum::{extract::DefaultBodyLimit, http::Method, middleware, serve, Router};
+use axum::{Router, extract::DefaultBodyLimit, http::Method, middleware, serve};
 use axum_server::tls_rustls::RustlsConfig;
 
 use domain::ffmpeg;
@@ -19,10 +19,10 @@ use http::{StatusCode, Uri};
 use hyper::header::{
     ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
 };
-use model::{server::AuthMessage, store::SqliteStore, ModelController};
+use model::{ModelController, server::AuthMessage, store::SqliteStore};
 use plugins::{
-    medias::{imdb::ImdbContext, trakt::TraktContext},
     PluginManager,
+    medias::{imdb::ImdbContext, trakt::TraktContext},
 };
 use routes::{mw_auth, mw_range};
 
@@ -30,24 +30,24 @@ pub use self::error::{Error, Result};
 use crate::{
     server::get_config,
     tools::{
-        auth::{init_local_keys, verify_local, ClaimsLocal},
+        auth::{ClaimsLocal, init_local_keys, verify_local},
         log::log_info,
     },
 };
 use server::{get_home, get_server_id, get_server_port};
 use tokio::net::TcpListener;
 use tools::{
-    auth::{sign_local, Claims},
+    auth::{Claims, sign_local},
     image_tools::has_image_magick,
-    log::{log_error, LogServiceType},
+    log::{LogServiceType, log_error},
     prediction,
-    video_tools::{ytdl::YydlContext, VideoCommandBuilder},
+    video_tools::{VideoCommandBuilder, ytdl::YydlContext},
 };
 use tower::ServiceBuilder;
 use tower_http::{
     compression::{
-        predicate::{Predicate, SizeAbove},
         CompressionLayer,
+        predicate::{Predicate, SizeAbove},
     },
     cors::{AllowHeaders, Any, CorsLayer},
     trace::TraceLayer,
@@ -453,11 +453,11 @@ mod tests {
     use super::*;
     use axum::{
         body::Body,
-        http::{self, header, Request, StatusCode},
+        http::{self, Request, StatusCode, header},
     };
     use http_body_util::BodyExt;
     // for `collect`
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tower::ServiceExt; // for `call`, `oneshot`, and `ready`
 
     /// The tests that start the app share the tests' configuration directory, and

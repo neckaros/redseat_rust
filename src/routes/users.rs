@@ -1,23 +1,23 @@
 use crate::{
+    Result,
     domain::{
         view_progress::ViewProgressForAdd,
         watched::{Watched, WatchedForAdd, WatchedForDelete},
     },
     model::{
-        users::{ConnectedUser, HistoryQuery, InvitationRedeemer, UserRole, ViewProgressQuery},
         ModelController,
+        users::{ConnectedUser, HistoryQuery, InvitationRedeemer, UserRole, ViewProgressQuery},
     },
-    Result,
 };
 use axum::{
+    Json, Router,
     extract::{Path, State},
     middleware,
     routing::{delete, get, post},
-    Json, Router,
 };
 use axum_extra::extract::Query;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tower_http::trace::TraceLayer;
 
 use super::mw_auth;

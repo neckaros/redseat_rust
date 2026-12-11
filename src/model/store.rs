@@ -9,7 +9,7 @@ use tokio_rusqlite::Connection;
 use crate::error::{RsError, RsResult};
 use crate::model::store::sql::migrate_database;
 use crate::server::get_server_file_path_array;
-use crate::tools::log::{log_info, LogServiceType};
+use crate::tools::log::{LogServiceType, log_info};
 
 use self::sql::library::SqliteLibraryStore;
 

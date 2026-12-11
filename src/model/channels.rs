@@ -11,27 +11,27 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     domain::{
+        ElementAction,
         channel::{
             Channel, ChannelForUpdate, ChannelMessage, ChannelVariant, ChannelWithAction,
             M3uImportResult,
         },
         library::{LibraryRole, LibraryType},
-        ElementAction,
     },
     error::RsResult,
     plugins::sources::{AsyncReadPinBox, FileStreamResult},
     routes::sse::SseEvent,
     tools::{
-        image_tools::{convert_image_reader, ImageSize},
-        log::{log_error, log_info, LogServiceType},
+        image_tools::{ImageSize, convert_image_reader},
+        log::{LogServiceType, log_error, log_info},
         m3u_parser::{self, M3uContentType, M3uEntry, QUALITY_ORDER},
         stream_slots::ProxySlot,
     },
 };
 
 use super::{
-    entity_images::EntityImageConfig, store::sql::library::SqliteLibraryStore, tags::TagForAdd,
-    users::ConnectedUser, ModelController,
+    ModelController, entity_images::EntityImageConfig, store::sql::library::SqliteLibraryStore,
+    tags::TagForAdd, users::ConnectedUser,
 };
 
 #[derive(Debug, Deserialize, Default)]
@@ -1211,9 +1211,11 @@ http://host/user/pass/4"#;
 
         // Refused even for an empty library: the answer is not a playlist.
         let empty = library_store().await;
-        assert!(refresh(&empty, StatusCode::OK, "<html></html>")
-            .await
-            .is_err());
+        assert!(
+            refresh(&empty, StatusCode::OK, "<html></html>")
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

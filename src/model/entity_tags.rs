@@ -1,13 +1,13 @@
 use std::collections::HashMap;
 
 use rs_plugin_common_interfaces::domain::{
-    media::MediaItemReference, other_ids::OtherIds, Relations,
+    Relations, media::MediaItemReference, other_ids::OtherIds,
 };
 
 use super::{
+    ModelController,
     tags::{TagForAdd, TagQuery},
     users::ConnectedUser,
-    ModelController,
 };
 use crate::error::RsResult;
 

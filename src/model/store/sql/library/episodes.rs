@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{params, OptionalExtension, Row, ToSql};
+use rusqlite::{OptionalExtension, Row, ToSql, params};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::Error;
 use crate::{
     domain::{
-        episode::{self, Episode, EpisodeWithAction, EpisodeWithShow},
         ElementAction,
+        episode::{self, Episode, EpisodeWithAction, EpisodeWithShow},
     },
     model::{
         episodes::{EpisodeForUpdate, EpisodeQuery, EpisodeSyncResult},
         store::{
             from_pipe_separated_optional,
-            sql::{pagination_clause, OrderBuilder, QueryBuilder, QueryWhereType, SqlOrder},
+            sql::{OrderBuilder, QueryBuilder, QueryWhereType, SqlOrder, pagination_clause},
             to_pipe_separated_optional,
         },
     },
@@ -598,7 +598,7 @@ ORDER BY airdate ASC
 #[cfg(test)]
 mod tests {
     use super::SqliteLibraryStore;
-    use crate::{domain::episode::Episode, domain::ElementAction, model::episodes::EpisodeQuery};
+    use crate::{domain::ElementAction, domain::episode::Episode, model::episodes::EpisodeQuery};
 
     fn episode(number: u32, name: &str) -> Episode {
         Episode {
@@ -744,16 +744,20 @@ mod tests {
         assert_eq!(loaded.duration, Some(45));
         assert_eq!(loaded.imdb_rating, Some(8.0));
         assert_eq!(loaded.imdb_votes, Some(100));
-        assert!(loaded
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("offline", "keep"));
-        assert!(loaded
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("provider", "new"));
+        assert!(
+            loaded
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("offline", "keep")
+        );
+        assert!(
+            loaded
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("provider", "new")
+        );
         let unchanged = store
             .sync_serie_episodes("serie-1", vec![fresh])
             .await

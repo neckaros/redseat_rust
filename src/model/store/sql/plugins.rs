@@ -6,7 +6,7 @@ use crate::{
         error::Error,
         plugins::PluginQuery,
         store::{
-            from_comma_separated, to_comma_separated, to_comma_separated_optional, SqliteStore,
+            SqliteStore, from_comma_separated, to_comma_separated, to_comma_separated_optional,
         },
     },
     plugins::sources::error::SourcesError,
@@ -15,9 +15,8 @@ use crate::{
 
 use super::{QueryBuilder, QueryWhereType, Result};
 use rusqlite::{
-    params, params_from_iter,
+    OptionalExtension, Row, ToSql, params, params_from_iter,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    OptionalExtension, Row, ToSql,
 };
 
 use rs_plugin_common_interfaces::{CustomParam, CustomParamTypes, PluginType};

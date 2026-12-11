@@ -1,11 +1,11 @@
 use derive_more::From;
 use hyper::StatusCode;
-use rs_plugin_common_interfaces::{request::RsRequestStatus, RsRequest};
+use rs_plugin_common_interfaces::{RsRequest, request::RsRequestStatus};
 use serde::Serialize;
-use serde_with::{serde_as, DisplayFromStr};
+use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
-    domain::{library::LibraryRole, media::Media, MediaElement},
+    domain::{MediaElement, library::LibraryRole, media::Media},
     error::{ClientError, DuplicateClientError},
     plugins::sources::error::SourcesError,
     tools::image_tools::ImageError,

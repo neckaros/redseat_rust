@@ -10,13 +10,13 @@ use crate::{
     domain::library::ServerLibraryForRead,
     error::RsResult,
     model::{
-        image_files::{convert_library_images, ImageConversionTotals},
-        users::ConnectedUser,
         ModelController,
+        image_files::{ImageConversionTotals, convert_library_images},
+        users::ConnectedUser,
     },
     tools::{
         get_time,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
 };
 

@@ -3,7 +3,7 @@ use std::io::Read;
 use std::path::Path;
 
 use image::{DynamicImage, ImageBuffer, Rgb, RgbImage};
-use quickraw::{data, DemosaicingMethod, Export, Input, Output, OutputType};
+use quickraw::{DemosaicingMethod, Export, Input, Output, OutputType, data};
 
 use crate::error::{RsError, RsResult};
 

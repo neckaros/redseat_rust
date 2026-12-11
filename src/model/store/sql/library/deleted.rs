@@ -4,13 +4,13 @@ use crate::{
     model::{
         deleted::DeletedQuery,
         store::{
-            sql::{pagination_clause, OrderBuilder, RsQueryBuilder, SqlWhereType},
             SqliteStore,
+            sql::{OrderBuilder, RsQueryBuilder, SqlWhereType, pagination_clause},
         },
     },
 };
 use rs_plugin_common_interfaces::domain::element_type::element_type_rusqlite;
-use rusqlite::{params, Row};
+use rusqlite::{Row, params};
 
 impl SqliteLibraryStore {
     fn row_to_deleted(row: &Row) -> rusqlite::Result<RsDeleted> {

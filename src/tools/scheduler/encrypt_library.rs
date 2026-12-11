@@ -1,16 +1,16 @@
 use crate::{
-    domain::{library::LibraryStatusMessage, ElementAction},
+    domain::{ElementAction, library::LibraryStatusMessage},
     error::{RsError, RsResult},
     model::{
+        ModelController,
         libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
         users::ConnectedUser,
-        ModelController,
     },
     plugins::sources::{AsyncReadPinBox, Source},
     tools::{
-        encryption::{derive_key, CtrDecryptReader, CtrEncryptWriter, CTR_NONCE_SIZE},
+        encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter, derive_key},
         get_time,
-        log::{log_error, LogServiceType},
+        log::{LogServiceType, log_error},
     },
 };
 use axum::async_trait;
@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf, pin::Pin};
 use tokio::{
     fs,
-    io::{copy, AsyncWrite, AsyncWriteExt, BufReader, BufWriter},
+    io::{AsyncWrite, AsyncWriteExt, BufReader, BufWriter, copy},
 };
 
 use super::{RsSchedulerTask, RsSchedulerWhen, RsTaskType};
@@ -403,7 +403,7 @@ impl EncryptLibraryTask {
             kind => {
                 return Err(RsError::Error(format!(
                     "Unknown library encryption item kind {kind}"
-                )))
+                )));
             }
         }
         mc.store
@@ -540,7 +540,7 @@ mod tests {
     use crate::tools::encryption::CTR_NONCE_SIZE;
     use std::path::Path;
     use tokio::fs;
-    use tokio::io::{duplex, AsyncReadExt};
+    use tokio::io::{AsyncReadExt, duplex};
 
     #[test]
     fn transformed_size_accounts_for_both_encryption_layers() {

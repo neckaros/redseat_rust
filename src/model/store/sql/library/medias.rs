@@ -7,9 +7,8 @@ use rs_plugin_common_interfaces::{
     url::RsLink,
 };
 use rusqlite::{
-    params, params_from_iter,
+    OptionalExtension, Row, ToSql, params, params_from_iter,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    OptionalExtension, Row, ToSql,
 };
 use serde::{Deserialize, Serialize};
 use stream_map_any::StreamMapAnyVariant;
@@ -45,7 +44,7 @@ use crate::{
     tools::{
         array_tools::AddOrSetArray,
         file_tools::{file_type_from_mime_or_filename, get_mime_from_filename},
-        log::{log_info, LogServiceType},
+        log::{LogServiceType, log_info},
         text_tools::{extract_people, extract_tags},
     },
 };
@@ -1475,7 +1474,7 @@ impl SqliteLibraryStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{media_backup_query, SqliteLibraryStore};
+    use super::{SqliteLibraryStore, media_backup_query};
     use crate::domain::media::MediaForAddExt;
     use crate::domain::media::{FileType, MediaForAdd};
     use crate::model::{
@@ -1769,11 +1768,13 @@ mod tests {
             delay: Some(60),
             ..Default::default()
         };
-        assert!(store
-            .get_media_ids(MediaQuery::default(), delayed)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .get_media_ids(MediaQuery::default(), delayed)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -1828,14 +1829,18 @@ mod tests {
                 .unwrap();
         }
 
-        assert!(store
-            .media_source_has_other_references("first", "shared/source.jpg")
-            .await
-            .unwrap());
+        assert!(
+            store
+                .media_source_has_other_references("first", "shared/source.jpg")
+                .await
+                .unwrap()
+        );
         store.remove_media("second".to_string()).await.unwrap();
-        assert!(!store
-            .media_source_has_other_references("first", "shared/source.jpg")
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .media_source_has_other_references("first", "shared/source.jpg")
+                .await
+                .unwrap()
+        );
     }
 }

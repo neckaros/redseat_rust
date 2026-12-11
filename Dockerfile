@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Rust toolchain shared by the application builder.
-FROM rust:1.90-trixie AS rust-toolchain
+FROM rust:1.100.1-trixie AS rust-toolchain
 ARG SCCACHE_VERSION=0.17.0
 ARG SCCACHE_SHA256=67c4a96dd237c1f518f6b36083f270f9976d516f1e57fce891755ea782e50006
 RUN apt-get update && apt-get install -y \

@@ -9,43 +9,43 @@ use std::{
 };
 
 use async_zip::{
-    base::read1::{seek::ZipArchiveReader, ZipOptions},
-    tokio::write::ZipFileWriter,
     Compression, DeflateOption, ZipEntryBuilder,
+    base::read1::{ZipOptions, seek::ZipArchiveReader},
+    tokio::write::ZipFileWriter,
 };
 use chrono::{Datelike, Utc};
 use futures::{
+    TryStreamExt,
     channel::mpsc::Sender,
     io::{AsyncBufRead as FuturesAsyncBufRead, AsyncSeek as FuturesAsyncSeek},
-    TryStreamExt,
 };
 use http::header::CONTENT_TYPE;
-use mime::{Mime, APPLICATION_OCTET_STREAM};
+use mime::{APPLICATION_OCTET_STREAM, Mime};
 use mime_guess::get_mime_extensions_str;
 use nanoid::nanoid;
 use query_external_ip::SourceError;
 use regex::Regex;
 use rs_plugin_common_interfaces::{
+    ElementType, PluginType, RsCookie,
     request::{RsGroupDownload, RsRequest, RsRequestStatus},
     url::{RsLink, RsLinkType},
     video::{
         RsVideoTranscodeJob, RsVideoTranscodeJobPluginRequest, RsVideoTranscodeStatus,
         VideoConvertRequest, VideoOverlayType,
     },
-    ElementType, PluginType, RsCookie,
 };
 use rusqlite::{
-    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
     ToSql,
+    types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 use tokio::{
     fs::File,
-    io::{copy, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy},
     sync::mpsc,
-    time::sleep,
     time::Duration,
+    time::sleep,
 };
 use tokio_stream::StreamExt;
 use tokio_util::{
@@ -56,26 +56,26 @@ use tokio_util::{
 
 use crate::{
     domain::{
+        MediaElement,
         deleted::RsDeleted,
         library::LibraryType,
         media::{
-            self, ConvertMessage, ConvertProgress, RsGpsPosition, VideoMergeRequest, DEFAULT_MIME,
+            self, ConvertMessage, ConvertProgress, DEFAULT_MIME, RsGpsPosition, VideoMergeRequest,
         },
         plugin,
         plugin_convert_queue::{
             PluginConvertQueueForInsert, PluginConvertQueueForUpdate, PluginConvertQueueItem,
             PluginConvertQueueStatus,
         },
-        MediaElement,
     },
     error::RsError,
     model::store::sql::SqlOrder,
-    plugins::sources::{path_provider::PathProvider, Source},
+    plugins::sources::{Source, path_provider::PathProvider},
     routes::infos,
     server::get_config,
     tools::{
         file_tools::{filename_from_path, remove_extension},
-        image_tools::{convert_image_reader, image_infos, IMAGES_MIME_FULL_BROWSER_SUPPORT},
+        image_tools::{IMAGES_MIME_FULL_BROWSER_SUPPORT, convert_image_reader, image_infos},
         recognition,
         video_tools::VideoCommandBuilder,
     },
@@ -83,44 +83,44 @@ use crate::{
 
 use crate::{
     domain::{
+        ElementAction,
         library::{LibraryLimits, LibraryRole},
         media::{
             FileType, Media, MediaForAdd, MediaForInsert, MediaForUpdate, MediaItemReference,
             MediaWithAction, MediasMessage, UploadProgressMessage,
         },
         progress::{RsProgress, RsProgressType},
-        ElementAction,
     },
     error::RsResult,
     plugins::{
         get_plugin_fodler,
         sources::{
-            async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
             AsyncReadPinBox, Cleanup, FileStreamResult, SourceRead,
+            async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
         },
     },
     routes::mw_range::RangeDefinition,
     server::get_server_port,
     tools::{
-        auth::{sign_local, ClaimsLocal},
-        encryption::{CtrDecryptReader, CtrEncryptWriter, CTR_NONCE_SIZE},
+        auth::{ClaimsLocal, sign_local},
+        encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter},
         file_tools::{file_type_from_mime_or_filename, get_extension_from_mime},
-        image_tools::{self, resize_image_reader, ImageSize},
-        log::{log_error, log_info, log_warn, LogServiceType},
-        prediction::{predict_net, preload_model, PredictionTagResult},
+        image_tools::{self, ImageSize, resize_image_reader},
+        log::{LogServiceType, log_error, log_info, log_warn},
+        prediction::{PredictionTagResult, predict_net, preload_model},
         rar::{count_rar_pages, is_image_name, read_rar_page},
-        video_tools::{self, concat_videos, probe_video, VideoTime},
+        video_tools::{self, VideoTime, concat_videos, probe_video},
         zip_range::{count_zip_pages_from_request, extract_zip_page_from_request, ranged_link},
     },
 };
 use rs_plugin_common_interfaces::domain::ItemWithRelations;
 
 use super::{
+    ModelController, RunningConvert, VideoConvertQueueElement,
     error::{Error, Result},
     plugins::PluginQuery,
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
-    ModelController, RunningConvert, VideoConvertQueueElement,
 };
 use crate::routes::sse::SseEvent;
 
@@ -335,11 +335,7 @@ impl ModelController {
                 is_image_name(std::path::Path::new(name.as_ref()))
             })
             .collect::<Vec<_>>();
-        if images.is_empty() {
-            files
-        } else {
-            images
-        }
+        if images.is_empty() { files } else { images }
     }
 
     async fn count_zip_pages<R>(reader: R) -> RsResult<usize>

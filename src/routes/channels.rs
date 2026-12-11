@@ -1,34 +1,34 @@
 use axum::{
+    Json, Router,
     body::{Body, Bytes},
     extract::{Path, Query, State},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
-    Json, Router,
 };
 use futures::StreamExt;
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{io, time::Duration};
 use tokio_util::io::ReaderStream;
 
 use crate::{
+    Error, Result,
     domain::channel::Channel,
     model::{
+        ModelController,
         channels::{ChannelQuery, ImportRequest, StreamQuery},
         users::ConnectedUser,
-        ModelController,
     },
     tools::{
         hls_session::PLAYLIST_READY_TIMEOUT_MS,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
-    Error, Result,
 };
 
 use super::{
-    image_cache::{ImageCache, VersionedImage},
     ImageRequestOptions,
+    image_cache::{ImageCache, VersionedImage},
 };
 
 pub fn routes(mc: ModelController) -> Router {

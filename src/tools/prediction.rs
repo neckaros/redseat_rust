@@ -9,13 +9,13 @@ use std::{
 
 use crate::{Error, Result};
 use image::{
-    imageops::{self, FilterType},
     DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Rgb, Rgba,
+    imageops::{self, FilterType},
 };
-use ndarray::{s, Array, Array4, Axis};
+use ndarray::{Array, Array4, Axis, s};
 use ort::{
     inputs,
-    session::{builder::GraphOptimizationLevel, Session, SessionOutputs},
+    session::{Session, SessionOutputs, builder::GraphOptimizationLevel},
     value::{Tensor, ValueType},
 };
 use serde::{Deserialize, Serialize};
@@ -91,7 +91,7 @@ pub async fn preload_model(path: &PathBuf) -> Result<PredictionSession> {
 }
 
 pub fn preload_model_sync(path: &PathBuf) -> Result<Session> {
-    Ok(Session::builder()?
+    Ok(crate::tools::onnx::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(4)?
         .commit_from_file(path)?)
@@ -129,7 +129,7 @@ pub fn predict_net_sync(
 
     let mut loaded_session = if model.is_none() {
         Some(
-            Session::builder()?
+            crate::tools::onnx::session_builder()?
                 .with_optimization_level(GraphOptimizationLevel::Level3)?
                 .with_intra_threads(4)?
                 .commit_from_file(path)?,
@@ -238,7 +238,7 @@ pub fn predict_wd(path: PathBuf, buffer_image: Vec<u8>) -> Result<Vec<Prediction
     mapping_path.set_extension("csv");
     let tags = mapping(mapping_path)?;
 
-    let model = Session::builder()?
+    let model = crate::tools::onnx::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(4)?
         .commit_from_file(path)?;

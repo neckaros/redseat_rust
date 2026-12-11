@@ -1,5 +1,5 @@
 use rs_plugin_common_interfaces::ImageType;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 
 use crate::domain::channel::{Channel, ChannelForUpdate, ChannelVariant};
 use crate::model::store::sql::pagination_clause;

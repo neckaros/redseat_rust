@@ -5,18 +5,18 @@ use crate::model::episodes::{EpisodeForUpdate, EpisodeQuery};
 use crate::model::movies::MovieQuery;
 use crate::model::people::PeopleQuery;
 use crate::model::series::SerieForUpdate;
-use crate::tools::clock::{now, Clock};
+use crate::tools::clock::{Clock, now};
 use crate::{
     domain::library,
     error::RsResult,
-    model::{series::SerieQuery, users::ConnectedUser, ModelController},
+    model::{ModelController, series::SerieQuery, users::ConnectedUser},
     plugins::sources::Source,
     tools::{
         clock::UtcDate,
         log::{log_error, log_info},
     },
 };
-use axum::{async_trait, Error};
+use axum::{Error, async_trait};
 use chrono::DateTime;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

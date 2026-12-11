@@ -1,53 +1,52 @@
 use std::{io::Cursor, path::PathBuf, str::FromStr};
 
 use super::{
+    ImageRequestOptions, ImageUploadOptions,
     image_cache::{ImageCache, VersionedImage},
     mw_range::RangeDefinition,
-    ImageRequestOptions, ImageUploadOptions,
 };
 use crate::{
+    Error, Result,
     domain::{
+        ElementAction,
         embedding::{MediaEmbeddingProcessResult, MediaEmbeddingProcessStatus},
         library::LibraryType,
         media::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
             MediaItemReference, MediaWithAction, MediasMessage, VideoMergeRequest,
         },
-        ElementAction,
     },
     error::RsError,
     model::{
-        self,
+        self, ModelController,
         embeddings::MediaEmbeddingSearchQuery,
         medias::{MediaFileQuery, MediaQuery},
         series::{SerieForUpdate, SerieQuery},
         users::ConnectedUser,
-        ModelController,
     },
-    plugins::sources::{error::SourcesError, SourceRead},
+    plugins::sources::{SourceRead, error::SourcesError},
     tools::{
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
         prediction::predict_net,
     },
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::{Multipart, Path, State},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use axum_extra::extract::Query;
 use futures::TryStreamExt;
-use hyper::{header::ACCEPT_RANGES, StatusCode};
+use hyper::{StatusCode, header::ACCEPT_RANGES};
 use rs_plugin_common_interfaces::{
     request::{RsGroupDownload, RsRequest},
     video::{RsVideoTranscodeStatus, VideoConvertRequest},
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -938,7 +937,7 @@ fn find_media_hls_session<'a>(
     library_id: &str,
     media_id: &str,
 ) -> Option<&'a crate::tools::media_hls_session::MediaHlsSession> {
-    let session = if let Some(ref session_key) = query_key {
+    let session = if let Some(session_key) = query_key {
         sessions.get(session_key)
     } else {
         let prefix = format!("{}:{}:", library_id, media_id);

@@ -5,7 +5,7 @@ use std::sync::{Arc, RwLock};
 
 use rcgen::{Certificate, CertificateParams, DistinguishedName, PKCS_ECDSA_P384_SHA384};
 use rustls::{
-    pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer},
+    pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
     sign::CertifiedKey,
 };
@@ -297,9 +297,11 @@ mod tests {
         let (chain, key) = self_signed(vec![NAME.to_string()]);
         let resolver = SniResolver::default();
         resolver.set_direct(SniCertificate::from_pem(&chain, &key).unwrap());
-        assert!(resolver
-            .find("82-64-1-2.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud")
-            .is_some());
+        assert!(
+            resolver
+                .find("82-64-1-2.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud")
+                .is_some()
+        );
         assert!(resolver.find("82.64.1.2").is_none());
         assert!(resolver.serves_label("abcdefghijklmnopqrstuvwxyz234567"));
         assert!(!resolver.serves_label("otherlabel"));
@@ -314,12 +316,16 @@ mod tests {
         let resolver = SniResolver::default();
         resolver.set_direct(SniCertificate::from_pem(&old_chain, &old_key).unwrap());
         resolver.set_direct(SniCertificate::from_pem(&new_chain, &new_key).unwrap());
-        assert!(resolver
-            .find("1-2-3-4.oldlabel.servers.redseat.cloud")
-            .is_some());
-        assert!(resolver
-            .find("1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud")
-            .is_some());
+        assert!(
+            resolver
+                .find("1-2-3-4.oldlabel.servers.redseat.cloud")
+                .is_some()
+        );
+        assert!(
+            resolver
+                .find("1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud")
+                .is_some()
+        );
     }
 
     #[test]

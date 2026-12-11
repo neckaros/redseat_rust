@@ -1,6 +1,7 @@
 use std::{convert::Infallible, io::Cursor, time::Duration};
 
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::Multipart,
@@ -8,36 +9,36 @@ use axum::{
     response::sse::{Event, KeepAlive, Sse},
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use futures::{Stream, TryStreamExt};
-use rs_plugin_common_interfaces::domain::{rs_ids::RsIds, ItemWithRelations, Relations};
+use rs_plugin_common_interfaces::domain::{ItemWithRelations, Relations, rs_ids::RsIds};
 use rs_plugin_common_interfaces::lookup::{RsLookupBook, RsLookupQuery};
 use rs_plugin_common_interfaces::{ElementType, ExternalImage, ImageType, MediaType};
 
-use crate::tools::log::{log_info, LogServiceType};
-use serde_json::{json, Value};
+use crate::tools::log::{LogServiceType, log_info};
+use serde_json::{Value, json};
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use serde::Deserialize;
 
 use crate::{
+    Error, Result,
     domain::{
         book::{Book, BookForUpdate},
         watched::{WatchedForAdd, WatchedForDelete, WatchedLight},
     },
     model::{
+        ModelController,
         books::BookQuery,
         history::{book_history_id, book_history_ids},
         medias::MediaQuery,
         users::{ConnectedUser, HistoryQuery},
-        ModelController,
     },
     routes::{
-        bind_downloads_to_book, image_cache::ImageCache, parse_lookup_filters, ImageRequestOptions,
-        LookupPagination, RatingUpdateBody, SearchResultGroup, SseLookupSearchEvent,
+        ImageRequestOptions, LookupPagination, RatingUpdateBody, SearchResultGroup,
+        SseLookupSearchEvent, bind_downloads_to_book, image_cache::ImageCache,
+        parse_lookup_filters,
     },
-    Error, Result,
 };
 
 async fn first_person_name(
