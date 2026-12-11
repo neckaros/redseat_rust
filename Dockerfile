@@ -33,6 +33,8 @@ WORKDIR /usr/src/redseat-daemon
 
 # Cache this whole layer for unchanged manifests; sccache reuses unaffected crates
 # when a manifest change requires Cargo to rebuild the layer.
+# The placeholder build is cleaned with `cargo clean -p`, not by path: where Cargo
+# keeps its artifacts and fingerprints depends on its version (build-dir layout).
 COPY Cargo.toml Cargo.lock build.rs ./
 RUN --mount=type=secret,id=sccache_gha_token \
     --mount=type=secret,id=sccache_gha_url \
@@ -51,7 +53,7 @@ RUN --mount=type=secret,id=sccache_gha_token \
     if [ "${SCCACHE_GHA_ENABLED:-}" = on ]; then \
       sccache --stop-server; \
     fi; \
-    rm -rf target/release/deps/redseat* target/release/redseat*
+    cargo clean --release -p redseat-rust
 
 # Copy real source and rebuild only your code
 COPY src/ src/
