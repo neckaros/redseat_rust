@@ -100,17 +100,24 @@ impl SqliteLibraryStore {
         Ok(follows)
     }
 
-    pub async fn add_person_follow(&self, follow: StoredPersonFollow) -> Result<()> {
-        self.connection
+    /// Adds the follow, unless the person is already followed on its plugin: the follow
+    /// stored, and whether it is the one added.
+    pub async fn add_person_follow(
+        &self,
+        stored: StoredPersonFollow,
+    ) -> Result<(StoredPersonFollow, bool)> {
+        let added = self
+            .connection
             .call(move |conn| {
                 let StoredPersonFollow {
                     follow,
                     next_check,
                     started,
-                } = follow;
-                conn.execute(
+                } = stored;
+                let inserted = conn.execute(
                     "INSERT INTO person_follows (id, person, plugin, created, last_checked, added, failures, last_error, next_check, started)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     ON CONFLICT (person, plugin) DO NOTHING",
                     params![
                         follow.id,
                         follow.person,
@@ -123,11 +130,16 @@ impl SqliteLibraryStore {
                         next_check,
                         started
                     ],
+                )? > 0;
+                let stored = conn.query_row(
+                    &format!("SELECT {COLUMNS} FROM person_follows WHERE person = ? AND plugin = ?"),
+                    params![follow.person, follow.plugin],
+                    Self::row_to_person_follow,
                 )?;
-                Ok(())
+                Ok((stored, inserted))
             })
             .await?;
-        Ok(())
+        Ok(added)
     }
 
     /// Records a check: `check.added` adds to the medias it added so far.
@@ -253,6 +265,14 @@ mod tests {
             .add_person_follow(follow("f2", "p2", 50))
             .await
             .unwrap();
+
+        // Following them again on the same plugin keeps the follow there is.
+        let (again, added) = store
+            .add_person_follow(follow("f3", "p1", 1))
+            .await
+            .unwrap();
+        assert!(!added);
+        assert_eq!(again.follow.id, "f1");
 
         let due = store.get_due_person_follows(100).await.unwrap();
         assert_eq!(

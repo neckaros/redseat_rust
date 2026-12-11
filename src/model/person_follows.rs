@@ -69,6 +69,13 @@ fn now() -> i64 {
     get_time().as_millis() as i64
 }
 
+/// The plugins rate limited at `now`.
+fn paused_plugins(now: i64) -> HashSet<String> {
+    let mut paused = PAUSED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
+    paused.retain(|_, until| *until > now);
+    paused.keys().cloned().collect()
+}
+
 /// When the next check is due after one at `now` that failed `failures` times in a
 /// row (0: it did not fail): a day, plus up to an hour; failing, 1, 2, 4, then 8 days.
 fn next_check(now: i64, failures: u32) -> i64 {
@@ -102,11 +109,32 @@ pub fn person_media_query(
     })
 }
 
-/// What the plugin found (newest first) that the follow has not seen, oldest first.
-fn unseen(found: Vec<RsRequest>, seen: &HashSet<String>) -> Vec<RsRequest> {
-    let mut unseen: Vec<RsRequest> = found
+/// An item a plugin found: a post, the requests of its group, seen by the link of the
+/// first.
+#[derive(Debug)]
+struct Item {
+    key: String,
+    requests: Vec<RsRequest>,
+}
+
+fn items(groups: Vec<RsGroupDownload>) -> Vec<Item> {
+    groups
         .into_iter()
-        .filter(|request| !seen.contains(&seen_key(request)))
+        .filter_map(|group| {
+            let key = seen_key(group.requests.first()?);
+            Some(Item {
+                key,
+                requests: group.requests,
+            })
+        })
+        .collect()
+}
+
+/// What the plugin found (newest first) that the follow has not seen, oldest first.
+fn unseen(found: Vec<Item>, seen: &HashSet<String>) -> Vec<Item> {
+    let mut unseen: Vec<Item> = found
+        .into_iter()
+        .filter(|item| !seen.contains(&item.key))
         .collect();
     unseen.reverse();
     unseen
@@ -135,7 +163,7 @@ fn outcome(result: RsResult<Vec<String>>) -> Outcome {
 }
 
 impl ModelController {
-    fn send_person_follow(
+    pub(super) fn send_person_follow(
         &self,
         library: &str,
         action: ElementAction,
@@ -217,16 +245,8 @@ impl ModelController {
         let person = self.saved_person(library_id, person_id, user).await?;
         let plugin = self.follow_plugin(library_id, &add.plugin).await?;
         let store = self.store.get_library_store(library_id)?;
-        if let Some(existing) = store
-            .get_person_follows(Some(person.id.clone()))
-            .await?
-            .into_iter()
-            .find(|stored| stored.follow.plugin == plugin.plugin.id)
-        {
-            return Ok(existing.follow);
-        }
         let now = now();
-        let stored = StoredPersonFollow {
+        let new = StoredPersonFollow {
             follow: PersonFollow {
                 id: nanoid!(),
                 person: person.id,
@@ -237,8 +257,11 @@ impl ModelController {
             next_check: now,
             started: false,
         };
-        store.add_person_follow(stored.clone()).await?;
+        let (stored, added) = store.add_person_follow(new).await?;
         let follow = stored.follow.clone();
+        if !added {
+            return Ok(follow);
+        }
         self.send_person_follow(library_id, ElementAction::Added, follow.clone(), vec![]);
         let (mc, library_id) = (self.clone(), library_id.to_string());
         tokio::spawn(async move {
@@ -278,11 +301,7 @@ impl ModelController {
     /// (and none for a plugin rate limited).
     pub async fn check_person_follows(&self) -> RsResult<()> {
         let now = now();
-        let mut busy: HashSet<String> = {
-            let mut paused = PAUSED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
-            paused.retain(|_, until| *until > now);
-            paused.keys().cloned().collect()
-        };
+        let mut busy = paused_plugins(now);
         let libraries = self.get_libraries(&ConnectedUser::ServerAdmin).await?;
         for library in libraries {
             let Ok(store) = self.store.get_library_store(&library.id) else {
@@ -307,14 +326,17 @@ impl ModelController {
     }
 
     /// Checks one follow: what its plugin finds that it has not seen is added (on its
-    /// first check, only seen).
+    /// first check, only seen). A follow of a plugin rate limited is left due.
     pub async fn check_person_follow(
         &self,
         library_id: &str,
         stored: StoredPersonFollow,
     ) -> RsResult<()> {
-        let store = self.store.get_library_store(library_id)?;
         let follow = stored.follow;
+        if paused_plugins(now()).contains(&follow.plugin) {
+            return Ok(());
+        }
+        let store = self.store.get_library_store(library_id)?;
         let Some(person) = store.get_person(&follow.person).await? else {
             store.remove_person_follow(&follow.id).await?;
             self.send_person_follow(library_id, ElementAction::Deleted, follow, vec![]);
@@ -329,13 +351,8 @@ impl ModelController {
             }
             Err(error) => Err((format!("{error:#}"), 404)),
         };
-        let requests: Vec<RsRequest> = match found {
-            Ok(found) => found
-                .map(|found| found.results)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|group| group.requests.into_iter().next())
-                .collect(),
+        let found: Vec<Item> = match found {
+            Ok(found) => items(found.map(|found| found.results).unwrap_or_default()),
             Err((message, code)) => {
                 if code == 429 {
                     PAUSED_PLUGINS
@@ -358,7 +375,7 @@ impl ModelController {
             }
         };
 
-        let keys: Vec<String> = requests.iter().map(seen_key).collect();
+        let keys: Vec<String> = found.iter().map(|item| item.key.clone()).collect();
         if !stored.started {
             store.add_person_follow_seen(&follow.id, keys).await?;
             let check = PersonFollowCheck {
@@ -376,16 +393,19 @@ impl ModelController {
         let mut added = vec![];
         let mut done = vec![];
         let mut last_error = None;
-        for request in unseen(requests, &seen) {
-            let key = seen_key(&request);
-            let (ids, error) = self.add_followed(library_id, &follow.person, request).await;
-            added.extend(ids);
-            match error {
-                None => done.push(key),
+        for item in unseen(found, &seen) {
+            let mut failed = None;
+            for request in item.requests {
+                let (ids, error) = self.add_followed(library_id, &follow.person, request).await;
+                added.extend(ids);
+                failed = error.or(failed);
+            }
+            match failed {
+                None => done.push(item.key),
                 Some(error) => {
                     log_error(
                         LogServiceType::Scheduler,
-                        format!("Adding {key} for a person followed failed: {error}"),
+                        format!("Adding {} for a person followed failed: {error}", item.key),
                     );
                     last_error = Some(error);
                 }
@@ -497,15 +517,37 @@ mod tests {
         }
     }
 
+    fn group(requests: Vec<RsRequest>) -> RsGroupDownload {
+        RsGroupDownload {
+            requests,
+            ..Default::default()
+        }
+    }
+
     #[test]
     fn what_is_not_seen_is_added_oldest_first() {
         let seen = HashSet::from([seen_key(&post("B"))]);
-        let found = vec![post("D"), post("C"), post("B"), post("A")];
-        let keys: Vec<String> = unseen(found, &seen).iter().map(seen_key).collect();
+        let found = ["D", "C", "B", "A"].map(|code| group(vec![post(code)]));
+        let keys: Vec<String> = unseen(items(found.into()), &seen)
+            .into_iter()
+            .map(|item| item.key)
+            .collect();
         assert_eq!(
             keys,
             [post("A"), post("C"), post("D")].map(|p| seen_key(&p))
         );
+    }
+
+    #[test]
+    fn a_group_found_is_one_item_with_all_its_requests() {
+        let found = items(vec![
+            group(vec![post("A"), post("A2")]),
+            group(vec![]),
+            group(vec![post("B")]),
+        ]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].key, seen_key(&post("A")));
+        assert_eq!(found[0].requests.len(), 2);
     }
 
     #[test]
