@@ -1,8 +1,8 @@
 use rs_plugin_common_interfaces::{
-    domain::{rs_ids::RsIds, ItemWithRelations},
     ImageType,
+    domain::{ItemWithRelations, rs_ids::RsIds},
 };
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::Error;
@@ -13,8 +13,8 @@ use crate::{
         store::{
             from_pipe_separated_optional,
             sql::{
-                pagination_clause, OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder,
-                SqlOrder, SqlWhereType,
+                OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder, SqlOrder, SqlWhereType,
+                pagination_clause,
             },
             to_pipe_separated_optional,
         },
@@ -449,9 +449,11 @@ mod tests {
                 alt: Some(aliases),
                 ..loaded.clone()
             };
-            assert!(!SerieForUpdate::from_refresh(&loaded, partial)
-                .unwrap()
-                .has_update());
+            assert!(
+                !SerieForUpdate::from_refresh(&loaded, partial)
+                    .unwrap()
+                    .has_update()
+            );
         }
         assert_eq!(loaded.year, Some(2026));
         assert_eq!(loaded.tvdb, Some(42));
@@ -470,22 +472,28 @@ mod tests {
             loaded.params,
             Some(serde_json::json!({"overview":"Description"}))
         );
-        assert!(loaded
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("offline", "keep"));
-        assert!(loaded
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("provider", "123"));
+        assert!(
+            loaded
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("offline", "keep")
+        );
+        assert!(
+            loaded
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("provider", "123")
+        );
         let sparse = Serie {
             name: loaded.name.clone(),
             ..Default::default()
         };
-        assert!(!SerieForUpdate::from_refresh(&loaded, sparse)
-            .unwrap()
-            .has_update());
+        assert!(
+            !SerieForUpdate::from_refresh(&loaded, sparse)
+                .unwrap()
+                .has_update()
+        );
     }
 }

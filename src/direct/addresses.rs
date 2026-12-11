@@ -7,11 +7,11 @@ use std::{
 };
 
 use igd_next::{
-    aio::{
-        tokio::{search_gateway, Tokio},
-        Gateway,
-    },
     AddPortError, PortMappingProtocol, SearchOptions,
+    aio::{
+        Gateway,
+        tokio::{Tokio, search_gateway},
+    },
 };
 
 use super::cloud::AddressReport;

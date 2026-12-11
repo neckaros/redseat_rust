@@ -5,4 +5,4 @@ mod signaling;
 
 pub use dispatcher::DispatcherSink;
 pub use peer::{EstablishedPeer, EstablishedPeerSink, PeerRegistry};
-pub use signaling::{start_from_config, SignalingHandle};
+pub use signaling::{SignalingHandle, start_from_config};

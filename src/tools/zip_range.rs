@@ -656,7 +656,7 @@ async fn read_page(
             other => {
                 return Err(invalid_zip(format!(
                     "Unsupported ZIP compression method: {other}"
-                )))
+                )));
             }
         }
         if output.len() as u64 != expected_size {
@@ -684,7 +684,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    use axum::http::{header, HeaderMap, StatusCode};
+    use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::IntoResponse;
     use redseat_crypto::CtrCipher;
     use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};

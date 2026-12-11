@@ -5,6 +5,7 @@ use extism::convert::Json;
 use futures::StreamExt;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use rs_plugin_common_interfaces::{
+    ExternalImage, PluginCredential, PluginType,
     lookup::{
         RsLookupMetadataResultWrapper, RsLookupMetadataResults, RsLookupQuery,
         RsLookupSourceResult, RsLookupWrapper,
@@ -14,13 +15,13 @@ use rs_plugin_common_interfaces::{
         RsRequestAddResponse, RsRequestPluginRequest, RsRequestStatus,
     },
     url::RsLink,
-    ExternalImage, PluginCredential, PluginType,
 };
 
 use rs_plugin_common_interfaces::CustomParamTypes;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Error,
     domain::{plugin::PluginWithCredential, progress::RsProgressCallback},
     error::RsResult,
     plugins::sources::{AsyncReadPinBox, FileStreamResult},
@@ -31,13 +32,11 @@ use crate::{
         log::{self, log_error, log_info},
         video_tools::ytdl::YydlContext,
     },
-    Error,
 };
 
 use super::{
-    plugin_call_error,
+    PluginManager, plugin_call_error,
     sources::{RsRequestHeader, SourceRead},
-    PluginManager,
 };
 
 /// One provider's downloadable lookup results and its optional continuation
@@ -115,7 +114,7 @@ fn prepare_lookup_source_results(
 
 #[cfg(test)]
 mod lookup_pagination_tests {
-    use super::{prepare_lookup_source_results, LookupPluginResult};
+    use super::{LookupPluginResult, prepare_lookup_source_results};
     use rs_plugin_common_interfaces::lookup::RsLookupSourceResult;
 
     #[test]

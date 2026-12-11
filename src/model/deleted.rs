@@ -3,12 +3,12 @@ use rs_plugin_common_interfaces::ElementType;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    Error,
     domain::{deleted::RsDeleted, episode::Episode, library::LibraryRole},
     error::RsResult,
-    Error,
 };
 
-use super::{store::sql::SqlOrder, users::ConnectedUser, ModelController};
+use super::{ModelController, store::sql::SqlOrder, users::ConnectedUser};
 
 impl ModelController {
     pub async fn get_deleted(

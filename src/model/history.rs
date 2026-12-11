@@ -1,19 +1,19 @@
 use std::collections::{HashMap, HashSet};
 
-use rs_plugin_common_interfaces::{domain::rs_ids::RsIds, MediaType};
+use rs_plugin_common_interfaces::{MediaType, domain::rs_ids::RsIds};
 
 use crate::domain::{
     book::Book, episode::Episode, library::LibraryType, movie::Movie, serie::Serie,
 };
-use crate::tools::log::{log_info, LogServiceType};
+use crate::tools::log::{LogServiceType, log_info};
 
 use super::{
+    ModelController,
     books::BookQuery,
     episodes::EpisodeQuery,
     movies::MovieQuery,
     series::SerieQuery,
     store::sql::users::{HistoryIdRewrite, ProgressIdRewrite},
-    ModelController,
 };
 
 const HISTORY_MIGRATION: &str = "canonical_history_ids_v5";
@@ -553,7 +553,7 @@ impl ModelController {
 mod tests {
     use super::{book_history_aliases, book_history_id, book_history_ids, normalize_history_id};
     use crate::domain::book::Book;
-    use rs_plugin_common_interfaces::{domain::other_ids::OtherIds, MediaType};
+    use rs_plugin_common_interfaces::{MediaType, domain::other_ids::OtherIds};
 
     #[test]
     fn book_history_prefers_isbn13_and_keeps_provider_aliases() {

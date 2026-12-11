@@ -3,8 +3,8 @@ use std::hash::Hash;
 
 use serde_json::Value;
 
-use crate::error::RsResult;
 use crate::Error;
+use crate::error::RsResult;
 
 pub fn replace_add_remove_from_array<T: PartialEq + Clone>(
     existing: Option<Vec<T>>,

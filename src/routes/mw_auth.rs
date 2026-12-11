@@ -1,17 +1,17 @@
 use axum::async_trait;
 use axum::extract::{FromRequestParts, Query, Request, State};
-use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use axum::http::request::Parts;
 use axum::middleware::Next;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
 
+use crate::model::ModelController;
 use crate::model::server::AuthMessage;
 use crate::model::users::{ConnectedUser, GuestUser, UserRole};
-use crate::model::ModelController;
 use crate::server::get_server_id;
-use crate::tools::auth::{verify, verify_local, ClaimsLocalType};
-use crate::{error::Error, Result};
+use crate::tools::auth::{ClaimsLocalType, verify, verify_local};
+use crate::{Result, error::Error};
 
 const BEARER: &str = "Bearer ";
 
@@ -30,7 +30,7 @@ pub async fn mw_must_be_admin(user: ConnectedUser, req: Request, next: Next) -> 
             }
         }
         ConnectedUser::Anonymous | ConnectedUser::Guest(_) | ConnectedUser::UploadKey(_) => {
-            return Err(Error::Forbiden)
+            return Err(Error::Forbiden);
         }
         ConnectedUser::ServerAdmin => {}
         ConnectedUser::Share(share) => {

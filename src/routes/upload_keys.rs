@@ -1,16 +1,16 @@
 use crate::{
-    model::{
-        users::{ConnectedUser, UploadKeyForCreate},
-        ModelController,
-    },
     Result,
+    model::{
+        ModelController,
+        users::{ConnectedUser, UploadKeyForCreate},
+    },
 };
 use axum::{
+    Json, Router,
     extract::{Path, State},
     routing::{delete, get, post},
-    Json, Router,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()

@@ -1,22 +1,22 @@
-use extism::{convert::Json, FromBytesOwned};
+use extism::{FromBytesOwned, convert::Json};
 use rs_plugin_common_interfaces::{
+    PluginType, RsPluginRequest,
     provider::{RsProviderAddRequest, RsProviderAddResponse, RsProviderEntry, RsProviderPath},
     request::RsRequest,
-    PluginType, RsPluginRequest,
 };
 use serde::Serialize;
 
 use crate::{
+    Error,
     domain::{
         library::LibraryStorage,
         plugin::{PluginWasm, PluginWithCredential},
     },
     error::RsResult,
     plugins::sources::error::SourcesError,
-    Error,
 };
 
-use super::{plugin_call_error, PluginManager};
+use super::{PluginManager, plugin_call_error};
 
 /// A provider plugin's error. Plugins answer 404 when the file is not on the storage.
 fn provider_call_error(plugin: &str, function: &str, error: (extism::Error, i32)) -> Error {
@@ -155,8 +155,8 @@ impl PluginManager {
 #[cfg(test)]
 mod tests {
     use super::provider_call_error;
-    use crate::plugins::sources::{error::SourcesError, is_missing_file_error};
     use crate::Error;
+    use crate::plugins::sources::{error::SourcesError, is_missing_file_error};
 
     #[test]
     fn provider_errors_keep_not_found_and_timeouts() {

@@ -19,14 +19,14 @@ use crate::{
     },
     error::RsResult,
     model::ModelController,
-    plugins::{sources::local_provider_for_library, PluginManager},
+    plugins::{PluginManager, sources::local_provider_for_library},
     routes::mw_range::RangeDefinition,
     server::get_server_file_path_array,
 };
 
 use super::{
-    error::{SourcesError, SourcesResult},
     AsyncReadPinBox, AsyncSeekableWrite, BoxedStringFuture, FileStreamResult, Source, SourceRead,
+    error::{SourcesError, SourcesResult},
 };
 
 pub struct VirtualProvider {

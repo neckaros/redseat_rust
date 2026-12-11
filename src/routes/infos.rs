@@ -1,30 +1,30 @@
 use std::time::Duration;
 
 use crate::{
+    Result,
     model::{
-        users::{ConnectedUser, ServerUser, UserRole},
         ModelController,
+        users::{ConnectedUser, ServerUser, UserRole},
     },
     server::{
-        check_unregistered, get_config, get_install_url, get_server_file_path, get_server_id,
-        get_web_url, update_config, PublicServerInfos,
+        PublicServerInfos, check_unregistered, get_config, get_install_url, get_server_file_path,
+        get_server_id, get_web_url, update_config,
     },
     tools::{
         image_tools::image_magick::Red,
-        log::{log_error, log_info, LogServiceType},
+        log::{LogServiceType, log_error, log_info},
     },
-    Result,
 };
 use axum::{
+    Json, Router,
     extract::{Query, State},
     response::Redirect,
     routing::{get, post},
-    Json, Router,
 };
 use query_external_ip::Consensus;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use tokio::time::{sleep, Sleep};
+use serde_json::{Value, json};
+use tokio::time::{Sleep, sleep};
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()

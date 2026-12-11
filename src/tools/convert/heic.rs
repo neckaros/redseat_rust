@@ -11,7 +11,7 @@ use libheif_sys as lh;
 
 use crate::error::RsError;
 use crate::error::RsResult;
-use crate::tools::image_tools::{color, ImageAndProfile};
+use crate::tools::image_tools::{ImageAndProfile, color};
 
 fn is_float(heif_image: *mut lh::heif_image) -> bool {
     if heif_image.is_null() {

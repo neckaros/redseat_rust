@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use extism::{convert::Json, host_fn, Function, UserData, PTR};
+use extism::{Function, PTR, UserData, convert::Json, host_fn};
 use serde::Deserialize;
 
 use crate::tools::cache::MemoryCache;

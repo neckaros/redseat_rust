@@ -3,17 +3,17 @@ use std::{
     io::SeekFrom,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
 
 use async_trait::async_trait;
 use axum::{
-    body::{Body, Bytes, HttpBody},
-    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri},
     Router,
+    body::{Body, Bytes, HttpBody},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri, header},
 };
 use futures::{Stream, StreamExt, TryStreamExt};
 use http_body_util::BodyExt;
@@ -23,7 +23,7 @@ use serde_json::Value;
 use tokio::{
     fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt},
-    sync::{mpsc, Mutex, Semaphore},
+    sync::{Mutex, Semaphore, mpsc},
 };
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::{
@@ -32,18 +32,18 @@ use tokio_util::{
 };
 use tower::ServiceExt;
 use webrtc::data_channel::{
-    data_channel_message::DataChannelMessage, data_channel_state::RTCDataChannelState,
-    RTCDataChannel,
+    RTCDataChannel, data_channel_message::DataChannelMessage,
+    data_channel_state::RTCDataChannelState,
 };
 
-use crate::tools::log::{log_error, LogServiceType};
+use crate::tools::log::{LogServiceType, log_error};
 
 use super::{
     peer::{EstablishedPeer, EstablishedPeerSink, PeerRegistry},
     protocol::{
-        decode_binary, decode_control, encode_binary, encode_control, max_chunk_size,
-        validate_identifier, CancelTarget, IncomingControl, OutgoingControl, PayloadDescriptor,
-        PayloadEncoding, RequestFrame, SubscribeFrame, WireError, MAX_MESSAGE_SIZE, WIRE_VERSION,
+        CancelTarget, IncomingControl, MAX_MESSAGE_SIZE, OutgoingControl, PayloadDescriptor,
+        PayloadEncoding, RequestFrame, SubscribeFrame, WIRE_VERSION, WireError, decode_binary,
+        decode_control, encode_binary, encode_control, max_chunk_size, validate_identifier,
     },
 };
 
@@ -575,7 +575,7 @@ impl IncomingPayload {
                     self.spool_chunk(index, &bytes, budgets).await?;
                 }
                 Err(mpsc::error::TrySendError::Full(Err(_))) => {
-                    return Err("invalid request body queue value".to_owned())
+                    return Err("invalid request body queue value".to_owned());
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => return Ok(false),
             }
@@ -2438,7 +2438,7 @@ impl SseDecoder {
                 self.id = Some(value.to_owned())
             }
             "id" if !value.contains('\0') => {
-                return Err("SSE event ID exceeds the transport limit".to_owned())
+                return Err("SSE event ID exceeds the transport limit".to_owned());
             }
             "retry" => self.retry = value.parse().ok(),
             _ => {}
@@ -2510,11 +2510,11 @@ async fn send_event(
 mod tests {
     use super::*;
     use axum::{
+        Json,
         extract::{Multipart, Query},
         http::StatusCode,
         response::IntoResponse,
         routing::{get, post},
-        Json,
     };
     use serde_json::json;
     use webrtc::{
@@ -2525,7 +2525,7 @@ mod tests {
         },
     };
 
-    use crate::webrtc::peer::{PeerSession, DATA_CHANNEL_LABEL, STREAM_CHANNEL_LABEL};
+    use crate::webrtc::peer::{DATA_CHANNEL_LABEL, PeerSession, STREAM_CHANNEL_LABEL};
     use webrtc::peer_connection::RTCPeerConnection;
 
     fn test_spool_budgets() -> SpoolBudgets {
@@ -2751,10 +2751,12 @@ mod tests {
     #[test]
     fn sse_decoder_preserves_fields_order_and_multiline_data() {
         let mut decoder = SseDecoder::default();
-        assert!(decoder
-            .push(b"event: result\nid: 7\ndata: {\"line\":1}\ndata: second")
-            .unwrap()
-            .is_empty());
+        assert!(
+            decoder
+                .push(b"event: result\nid: 7\ndata: {\"line\":1}\ndata: second")
+                .unwrap()
+                .is_empty()
+        );
         let events = decoder.push(b"\nretry: 1000\n\n").unwrap();
         assert_eq!(
             events,
@@ -2922,10 +2924,12 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(3);
         assert!(payload.attach_body(tx).await.unwrap());
         payload.validate_complete().unwrap();
-        assert!(payload
-            .add_chunk(0, 3, b"aa".to_vec(), &budgets)
-            .await
-            .is_err());
+        assert!(
+            payload
+                .add_chunk(0, 3, b"aa".to_vec(), &budgets)
+                .await
+                .is_err()
+        );
         drop(payload);
         let mut bytes = Vec::new();
         while let Some(chunk) = rx.recv().await {

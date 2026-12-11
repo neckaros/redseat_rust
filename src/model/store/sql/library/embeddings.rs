@@ -1,7 +1,7 @@
 use crate::domain::media::MediaForAddExt;
 use std::collections::HashMap;
 
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use super::{Result, SqliteLibraryStore};
@@ -694,10 +694,12 @@ mod tests {
         let store = store_with_medias().await;
         store.remove_media("photo-1".to_string()).await.unwrap();
 
-        assert!(!store
-            .add_media_embedding("photo-1".into(), EMBEDDER.into(), vec![1, 2])
-            .await
-            .unwrap());
+        assert!(
+            !store
+                .add_media_embedding("photo-1".into(), EMBEDDER.into(), vec![1, 2])
+                .await
+                .unwrap()
+        );
         let attempts = store
             .mark_media_embedding_error("photo-1".into(), EMBEDDER.into(), "boom".into())
             .await
@@ -718,10 +720,12 @@ mod tests {
         assert_eq!(rows, 0);
 
         // A media that is still there is written as before.
-        assert!(store
-            .add_media_embedding("photo-2".into(), EMBEDDER.into(), vec![1, 2])
-            .await
-            .unwrap());
+        assert!(
+            store
+                .add_media_embedding("photo-2".into(), EMBEDDER.into(), vec![1, 2])
+                .await
+                .unwrap()
+        );
         let attempts = store
             .mark_media_embedding_error("video-1".into(), EMBEDDER.into(), "boom".into())
             .await

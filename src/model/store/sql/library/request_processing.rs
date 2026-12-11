@@ -3,7 +3,7 @@ use crate::domain::request_processing::{
     RsRequestProcessing, RsRequestProcessingForInsert, RsRequestProcessingForUpdate,
 };
 use rs_plugin_common_interfaces::request::RsProcessingStatus;
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 use std::str::FromStr;
 
 impl SqliteLibraryStore {

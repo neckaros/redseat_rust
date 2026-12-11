@@ -1,9 +1,9 @@
 use std::{cmp::Ordering, str::FromStr};
 
-use rs_plugin_common_interfaces::{domain::rs_ids::RsIds, MediaType, RsRequest};
+use rs_plugin_common_interfaces::{MediaType, RsRequest, domain::rs_ids::RsIds};
 use rusqlite::{
-    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
     ToSql,
+    types::{FromSql, FromSqlError, FromSqlResult, ValueRef},
 };
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
@@ -23,12 +23,12 @@ use crate::{
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     history::{direct_history_ids, normalize_history_id},
     libraries::ServerLibraryForRead,
     medias::RsSort,
-    store::sql::{users::WatchedQuery, SqlOrder},
-    ModelController,
+    store::sql::{SqlOrder, users::WatchedQuery},
 };
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Clone)]

@@ -1,7 +1,7 @@
 use derive_more::From;
 use hyper::StatusCode;
 use serde::Serialize;
-use serde_with::{serde_as, DisplayFromStr};
+use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{error::ClientError, model::medias::MediaSource, tools::image_tools::ImageError};
 

@@ -17,7 +17,7 @@ use lazy_static::lazy_static;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::request::{RsCookie, RsRequest};
 use tokio::{
-    fs::{self, remove_file, File},
+    fs::{self, File, remove_file},
     io::{AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
     sync::{Mutex, RwLock},
@@ -25,15 +25,16 @@ use tokio::{
 };
 use tokio_stream::StreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
-use youtube_dl::{download_yt_dlp, YoutubeDl};
+use youtube_dl::{YoutubeDl, download_yt_dlp};
 
 pub mod ytdl_model;
 
 use crate::{
+    Error,
     domain::progress::{self, RsProgress, RsProgressCallback, RsProgressType},
     error::RsResult,
     plugins::sources::{
-        error::SourcesError, AsyncReadPinBox, CleanupFiles, FileStreamResult, SourceRead,
+        AsyncReadPinBox, CleanupFiles, FileStreamResult, SourceRead, error::SourcesError,
     },
     server::{get_server_file_path_array, get_server_folder_path_array, get_server_temp_file_path},
     tools::{
@@ -41,7 +42,6 @@ use crate::{
         log::{log_error, log_info},
         video_tools::ytdl::ytdl_model::{Playlist, SingleVideo},
     },
-    Error,
 };
 
 use self::ytdl_model::YoutubeDlOutput;
@@ -735,9 +735,11 @@ mod tests {
         assert_eq!(fs::read(&target).await.unwrap(), b"new");
         assert!(fs::metadata(&downloaded).await.is_err());
         #[cfg(windows)]
-        assert!(fs::metadata(YydlContext::windows_backup_path(&target))
-            .await
-            .is_err());
+        assert!(
+            fs::metadata(YydlContext::windows_backup_path(&target))
+                .await
+                .is_err()
+        );
         fs::remove_dir_all(directory).await.unwrap();
     }
 
@@ -757,9 +759,11 @@ mod tests {
         );
 
         assert_eq!(fs::read(&target).await.unwrap(), b"old");
-        assert!(fs::metadata(YydlContext::windows_backup_path(&target))
-            .await
-            .is_err());
+        assert!(
+            fs::metadata(YydlContext::windows_backup_path(&target))
+                .await
+                .is_err()
+        );
         fs::remove_dir_all(directory).await.unwrap();
     }
 }

@@ -36,30 +36,30 @@ use crate::{
     },
     error::{RsError, RsResult},
     plugins::{
+        PluginManager,
         medias::{imdb::ImdbContext, trakt::TraktContext},
         sources::{
-            error::SourcesError, local_provider_for_library, path_provider::PathProvider,
             AsyncReadPinBox, FileStreamResult, GuardedSource, Source, SourceRead,
+            error::SourcesError, local_provider_for_library, path_provider::PathProvider,
         },
-        PluginManager,
     },
     tools::{
         clock::SECONDS_IN_HOUR,
-        encryption::{derive_key, CtrDecryptReader, CtrEncryptWriter, CTR_NONCE_SIZE},
-        image_tools::{self, resize_image_reader, with_sniffed_image_mime, ImageSize},
+        encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter, derive_key},
+        image_tools::{self, ImageSize, resize_image_reader, with_sniffed_image_mime},
         log::log_info,
         scheduler::{
-            self, embedding::EmbeddingTask, face_recognition::FaceRecognitionTask,
-            iptv_refresh::IptvRefreshTask, refresh::RefreshTask,
-            request_progress::RequestProgressTask, RsScheduler, RsTaskType,
+            self, RsScheduler, RsTaskType, embedding::EmbeddingTask,
+            face_recognition::FaceRecognitionTask, iptv_refresh::IptvRefreshTask,
+            refresh::RefreshTask, request_progress::RequestProgressTask,
         },
     },
 };
 use futures::lock::Mutex;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
-    video::{RsVideoTranscodeStatus, VideoConvertRequest},
     ImageType, RsRequest,
+    video::{RsVideoTranscodeStatus, VideoConvertRequest},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -79,9 +79,9 @@ use self::{
 };
 use error::{Error, Result};
 use tokio::{
-    fs::{self, remove_file, File},
-    io::{copy, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    sync::{broadcast, RwLock},
+    fs::{self, File, remove_file},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy},
+    sync::{RwLock, broadcast},
 };
 use tokio_util::sync::CancellationToken;
 

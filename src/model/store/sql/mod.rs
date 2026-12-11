@@ -11,11 +11,10 @@ use std::fmt::Display;
 
 use rsa::{pkcs8::der::TagNumber, rand_core::le};
 use rusqlite::{
-    params, params_from_iter,
+    ParamsFromIter, Row, ToSql, params, params_from_iter,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    ParamsFromIter, Row, ToSql,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use strum::additional_attributes;
 use strum_macros::EnumString;
@@ -727,7 +726,7 @@ pub fn deserialize_from_row<T: DeserializeOwned>(
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate_database, pagination_clause, MAX_PAGINATION_LIMIT};
+    use super::{MAX_PAGINATION_LIMIT, migrate_database, pagination_clause};
     use crate::model::error::Error;
     use tokio_rusqlite::Connection;
 

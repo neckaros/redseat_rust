@@ -1,7 +1,7 @@
 use crate::{
     domain::library::LibraryStatusMessage,
     error::RsResult,
-    model::{users::ConnectedUser, ModelController},
+    model::{ModelController, users::ConnectedUser},
     tools::log::{log_error, log_info},
 };
 use axum::async_trait;
@@ -200,7 +200,13 @@ impl RsSchedulerTask for FaceRecognitionTask {
             {
                 Ok(result) => {
                     if result.clusters_created > 0 {
-                        log_info(crate::tools::log::LogServiceType::Scheduler, format!("Final clustering: Created {} clusters from remaining unassigned faces in library {}", result.clusters_created, library.name));
+                        log_info(
+                            crate::tools::log::LogServiceType::Scheduler,
+                            format!(
+                                "Final clustering: Created {} clusters from remaining unassigned faces in library {}",
+                                result.clusters_created, library.name
+                            ),
+                        );
                     }
                 }
                 Err(e) => {

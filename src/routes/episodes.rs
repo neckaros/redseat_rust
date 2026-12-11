@@ -3,50 +3,50 @@ use std::io::Cursor;
 use std::{convert::Infallible, time::Duration};
 
 use crate::{
+    Error, Result,
     domain::{
+        RsIdsExt,
         episode::{self, Episode},
         media::{FileEpisode, Media, MediaForUpdate},
         progress,
         view_progress::{ViewProgressForAdd, ViewProgressLigh},
         watched::{WatchedForAdd, WatchedForDelete, WatchedLight},
-        RsIdsExt,
     },
     error::RsError,
     model::{
+        ModelController,
         episodes::{EpisodeForUpdate, EpisodeQuery},
         history::{episode_history_id, episode_history_ids, series_history_id},
         medias::MediaQuery,
         users::{ConnectedUser, HistoryQuery},
-        ModelController,
     },
     plugins::sources::error::SourcesError,
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::{Multipart, Path, Query, State},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, patch, post},
-    Json, Router,
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
+    ElementType, ImageType, MediaType,
     domain::rs_ids::RsIds,
     lookup::{RsLookupEpisode, RsLookupQuery},
     request::{RsGroupDownload, RsRequest},
-    ElementType, ImageType, MediaType,
 };
-use serde_json::{json, ser, Value};
+use serde_json::{Value, json, ser};
 use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
-    bind_downloads_to_series, image_cache::ImageCache, ImageRequestOptions, ImageUploadOptions,
-    LookupPagination, RatingUpdateBody, SseLookupSearchEvent,
+    ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody,
+    SseLookupSearchEvent, bind_downloads_to_series, image_cache::ImageCache,
 };
 
 pub fn routes(mc: ModelController) -> Router {

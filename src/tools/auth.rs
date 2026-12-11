@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{
-    decode, decode_header, encode, Algorithm, DecodingKey, EncodingKey, Validation,
+    Algorithm, DecodingKey, EncodingKey, Validation, decode, decode_header, encode,
 };
 use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
 use rsa::pkcs8::der::zeroize::Zeroizing;
@@ -15,7 +15,7 @@ use crate::error::Error;
 use crate::error::Result;
 use crate::model::users::UserRole;
 use crate::server::{get_server_file_path, get_server_file_string, write_server_file};
-use crate::tools::log::{log_error, LogServiceType};
+use crate::tools::log::{LogServiceType, log_error};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {

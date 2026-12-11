@@ -1,19 +1,18 @@
 use std::str::FromStr;
 
-use super::{deserialize_from_row, Result};
+use super::{Result, deserialize_from_row};
 use crate::domain::library::LibraryRole;
 use crate::{
     domain::library::{LibraryLimits, LibraryType, ServerLibrary, ServerLibrarySettings},
     model::{
         libraries::{ServerLibraryForUpdate, ServerLibraryInvitation},
-        store::{from_comma_separated, to_comma_separated, SqliteStore},
+        store::{SqliteStore, from_comma_separated, to_comma_separated},
         users::{ConnectedUser, ServerUser},
     },
 };
 use rusqlite::{
-    params, params_from_iter,
+    OptionalExtension, ToSql, params, params_from_iter,
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
-    OptionalExtension, ToSql,
 };
 
 impl SqliteStore {
@@ -263,7 +262,7 @@ mod tests {
 
     use crate::domain::library::LibraryType;
     use crate::model::libraries::ServerLibraryForUpdate;
-    use crate::model::store::{sql::migrate_database, SqliteStore};
+    use crate::model::store::{SqliteStore, sql::migrate_database};
 
     /// A store holding the library `library-1` with the given settings.
     async fn store_with_library(settings: &'static str) -> SqliteStore {

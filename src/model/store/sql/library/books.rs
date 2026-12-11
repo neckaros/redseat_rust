@@ -1,25 +1,25 @@
 use rs_plugin_common_interfaces::domain::{
+    ItemWithRelations, Relations,
     media::{FileEpisode, MediaItemReference},
     other_ids::OtherIds,
     rs_ids::RsIds,
-    ItemWithRelations, Relations,
 };
-use rusqlite::{params, params_from_iter, OptionalExtension, Row, ToSql};
+use rusqlite::{OptionalExtension, Row, ToSql, params, params_from_iter};
 
 use crate::{
     domain::book::{Book, BookType},
     model::{
+        Error,
         books::BookQuery,
         store::{
             from_comma_separated_optional,
             sql::{
-                pagination_clause, OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder,
-                SqlOrder, SqlWhereType,
+                OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder, SqlOrder, SqlWhereType,
+                pagination_clause,
             },
         },
-        Error,
     },
-    tools::log::{log_info, LogServiceType},
+    tools::log::{LogServiceType, log_info},
 };
 
 use super::{Result, SqliteLibraryStore};
@@ -821,11 +821,13 @@ mod tests {
             .unwrap()
             .remove("book-rel")
             .unwrap();
-        assert!(snapshot
-            .tags
-            .unwrap()
-            .iter()
-            .any(|tag| tag.id == "tag-2" && tag.conf.is_none()));
+        assert!(
+            snapshot
+                .tags
+                .unwrap()
+                .iter()
+                .any(|tag| tag.id == "tag-2" && tag.conf.is_none())
+        );
 
         // Remove tag
         store.remove_book_tag("book-rel", "tag-1").await.unwrap();

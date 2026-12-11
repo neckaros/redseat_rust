@@ -1,53 +1,52 @@
 use std::{convert::Infallible, io::Cursor, time::Duration};
 
 use crate::{
+    Error, Result,
     domain::{
+        RsIdsExt,
         media::MediaForUpdate,
         movie::{Movie, MovieForUpdate},
         view_progress::{ViewProgressForAdd, ViewProgressLigh},
         watched::{WatchedForAdd, WatchedForDelete, WatchedLight},
-        RsIdsExt,
     },
     error::RsError,
     model::{
+        ModelController,
         episodes::EpisodeQuery,
         history::{movie_history_id, movie_history_ids},
         medias::MediaQuery,
         movies::{MovieQuery, RsMovieSort},
         store::sql::SqlOrder,
         users::{ConnectedUser, HistoryQuery},
-        ModelController,
     },
     tools::clock::now,
-    Error, Result,
 };
 use axum::{
+    Json, Router,
     body::Body,
     debug_handler,
     extract::{Multipart, Path, Query, State},
     response::{
-        sse::{Event, KeepAlive, Sse},
         IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
     },
     routing::{delete, get, patch, post, put},
-    Json, Router,
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
-    domain::{rs_ids::RsIds, ItemWithRelations},
+    ElementType, ExternalImage, ImageType, MediaType, RsRequest,
+    domain::{ItemWithRelations, rs_ids::RsIds},
     lookup::{RsLookupMovie, RsLookupQuery},
     request::RsGroupDownload,
-    ElementType, ExternalImage, ImageType, MediaType, RsRequest,
 };
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::io::AsyncRead;
 use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
-    bind_downloads_to_movie,
-    image_cache::{ImageCache, VersionedImage},
     ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody, SearchQuery,
-    SearchResultGroup, SseLookupSearchEvent,
+    SearchResultGroup, SseLookupSearchEvent, bind_downloads_to_movie,
+    image_cache::{ImageCache, VersionedImage},
 };
 
 pub fn routes(mc: ModelController) -> Router {

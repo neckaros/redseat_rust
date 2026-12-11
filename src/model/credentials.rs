@@ -8,9 +8,9 @@ use serde_json::Value;
 use crate::{domain::credential::Credential, plugins::sources::error::SourcesError};
 
 use super::{
+    ModelController,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
-    ModelController,
 };
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

@@ -2,22 +2,23 @@ use std::collections::HashMap;
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
+    CustomParam, ExternalImage, PluginCredential, PluginInformation, PluginType, RsPluginRequest,
     lookup::{RsLookupMetadataResultWrapper, RsLookupMetadataResults, RsLookupQuery},
     request::{RsGroupDownload, RsProcessingStatus, RsRequest},
     url::{RsLink, RsLinkType},
-    CustomParam, ExternalImage, PluginCredential, PluginInformation, PluginType, RsPluginRequest,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
     fs::{self, File},
-    io::{copy, BufWriter},
+    io::{BufWriter, copy},
     sync::mpsc::Sender,
 };
 
 use crate::{
     domain::{
+        ElementAction,
         backup::Backup,
         library::LibraryRole,
         plugin::{
@@ -29,12 +30,11 @@ use crate::{
             RequestProcessingMessage, RequestProcessingWithAction, RsRequestProcessing,
             RsRequestProcessingForInsert, RsRequestProcessingForUpdate,
         },
-        ElementAction,
     },
     error::{RsError, RsResult},
     plugins::{
         get_plugin_fodler,
-        sources::{error::SourcesError, AsyncReadPinBox, SourceRead},
+        sources::{AsyncReadPinBox, SourceRead, error::SourcesError},
         url::{self, LookupSourceResults, PluginTarget},
     },
     tools::{
@@ -43,9 +43,9 @@ use crate::{
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
-    ModelController,
 };
 
 pub mod video_convert_plugin;
@@ -67,7 +67,7 @@ fn plugin_matches_sources(plugin: &PluginWithCredential, sources: Option<&[Strin
 
 #[cfg(test)]
 mod source_filter_tests {
-    use super::{plugin_matches_sources, PluginWithCredential};
+    use super::{PluginWithCredential, plugin_matches_sources};
 
     #[test]
     fn lookup_source_filter_accepts_stored_id_and_plugin_path() {

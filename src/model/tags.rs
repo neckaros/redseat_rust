@@ -11,10 +11,10 @@ use x509_parser::nom::branch::alt;
 
 use crate::{
     domain::{
+        ElementAction,
         deleted::RsDeleted,
         library::LibraryRole,
         tag::{self, Tag, TagMessage, TagWithAction},
-        ElementAction,
     },
     error::RsResult,
     plugins::sources::error::SourcesError,
@@ -22,9 +22,9 @@ use crate::{
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     users::ConnectedUser,
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 

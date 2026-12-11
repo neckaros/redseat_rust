@@ -53,4 +53,4 @@ pub mod watched;
 
 pub mod progress;
 
-pub use rs_plugin_common_interfaces::domain::{merge_refresh_ids, ElementAction};
+pub use rs_plugin_common_interfaces::domain::{ElementAction, merge_refresh_ids};

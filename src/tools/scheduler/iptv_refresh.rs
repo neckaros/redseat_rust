@@ -4,8 +4,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     domain::library::LibraryType,
     error::RsResult,
-    model::{users::ConnectedUser, ModelController},
-    tools::log::{log_error, log_info, LogServiceType},
+    model::{ModelController, users::ConnectedUser},
+    tools::log::{LogServiceType, log_error, log_info},
 };
 
 use super::RsSchedulerTask;

@@ -9,13 +9,13 @@ use std::{
 
 use crate::{Error, Result};
 use image::{
-    imageops::{self, FilterType},
     DynamicImage, GenericImageView, ImageBuffer, ImageFormat, Rgb, Rgba,
+    imageops::{self, FilterType},
 };
-use ndarray::{s, Array, Array4, Axis};
+use ndarray::{Array, Array4, Axis, s};
 use ort::{
     inputs,
-    session::{builder::GraphOptimizationLevel, Session, SessionOutputs},
+    session::{Session, SessionOutputs, builder::GraphOptimizationLevel},
     value::{Tensor, ValueType},
 };
 use serde::{Deserialize, Serialize};

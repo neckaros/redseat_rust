@@ -11,19 +11,18 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpStream, sync::mpsc, task::JoinHandle};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{
-        protocol::{frame::coding::CloseCode, CloseFrame, WebSocketConfig},
         Message,
+        protocol::{CloseFrame, WebSocketConfig, frame::coding::CloseCode},
     },
-    MaybeTlsStream, WebSocketStream,
 };
 use tokio_util::sync::CancellationToken;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 
 use crate::{
     server::ServerConfig,
-    tools::log::{log_error, log_info, LogServiceType},
+    tools::log::{LogServiceType, log_error, log_info},
 };
 
 use super::{
@@ -947,7 +946,7 @@ struct OutDescription<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
     use tokio::net::TcpListener;
     use tokio_tungstenite::accept_async;
 
@@ -1081,9 +1080,11 @@ mod tests {
             CancellationToken::new(),
         )
         .await;
-        assert!(result
-            .unwrap_err()
-            .contains("before authentication completed"));
+        assert!(
+            result
+                .unwrap_err()
+                .contains("before authentication completed")
+        );
         assert!(!peers.contains_session("session-before-auth").await);
         broker.await.unwrap();
     }

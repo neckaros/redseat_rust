@@ -1,7 +1,7 @@
 use crate::{
     error::RsResult,
-    model::{users::ConnectedUser, ModelController},
-    tools::log::{log_error, log_info, LogServiceType},
+    model::{ModelController, users::ConnectedUser},
+    tools::log::{LogServiceType, log_error, log_info},
 };
 use axum::async_trait;
 use serde::{Deserialize, Serialize};

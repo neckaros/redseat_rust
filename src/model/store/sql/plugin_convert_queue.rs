@@ -1,6 +1,6 @@
 use std::str::FromStr;
 
-use rusqlite::{params, params_from_iter, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use crate::{
     domain::plugin_convert_queue::{
@@ -312,7 +312,7 @@ mod tests {
     use rs_plugin_common_interfaces::video::{RsVideoFormat, VideoConvertRequest};
     use tokio_rusqlite::Connection;
 
-    use crate::model::store::{sql::migrate_database, SqliteStore};
+    use crate::model::store::{SqliteStore, sql::migrate_database};
 
     use super::*;
 
@@ -419,20 +419,24 @@ mod tests {
             failed[0].error.as_deref(),
             Some("Unable to save converted video")
         );
-        assert!(store
-            .list_active_plugin_convert_jobs()
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_active_plugin_convert_jobs()
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         store
             .remove_plugin_convert_queue_item("convert-1")
             .await
             .unwrap();
-        assert!(store
-            .get_plugin_convert_queue_item("convert-1")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .get_plugin_convert_queue_item("convert-1")
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

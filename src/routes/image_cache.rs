@@ -14,22 +14,22 @@ use axum::{
     body::Body,
     extract::{FromRequestParts, Query},
     http::{
+        HeaderMap, HeaderValue, StatusCode,
         header::{CACHE_CONTROL, CONTENT_LENGTH, ETAG, IF_NONE_MATCH, VARY},
         request::Parts,
-        HeaderMap, HeaderValue, StatusCode,
     },
     response::{IntoResponse, Response},
 };
-use rs_plugin_common_interfaces::{domain::rs_ids::RsIds, ImageType};
+use rs_plugin_common_interfaces::{ImageType, domain::rs_ids::RsIds};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 use tokio_util::io::ReaderStream;
 
 use crate::{
-    model::{image_files, users::ConnectedUser, ModelController},
-    plugins::sources::{AsyncReadPinBox, FileStreamResult},
     Error, Result,
+    model::{ModelController, image_files, users::ConnectedUser},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult},
 };
 
 pub const IMMUTABLE: &str = "private, max-age=31536000, immutable";

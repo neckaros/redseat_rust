@@ -1,5 +1,5 @@
 use rs_plugin_common_interfaces::domain::{other_ids::OtherIds, rs_ids::RsIds};
-use rusqlite::{params, params_from_iter, types::FromSqlError, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter, types::FromSqlError};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::Error;
@@ -10,8 +10,8 @@ use crate::{
         store::{
             from_pipe_separated_optional,
             sql::{
-                deserialize_from_row, pagination_clause, OrderBuilder, QueryBuilder,
-                QueryWhereType, RsQueryBuilder, SqlOrder, SqlWhereType,
+                OrderBuilder, QueryBuilder, QueryWhereType, RsQueryBuilder, SqlOrder, SqlWhereType,
+                deserialize_from_row, pagination_clause,
             },
             to_pipe_separated_optional,
         },

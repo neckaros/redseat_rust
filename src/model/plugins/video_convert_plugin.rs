@@ -1,11 +1,11 @@
 use extism::convert::Json;
 use rs_plugin_common_interfaces::{
+    CustomParamTypes, PluginCredential, PluginType, RsRequest,
     video::{
         RsVideoCapabilities, RsVideoTranscodeCancelResponse, RsVideoTranscodeJob,
         RsVideoTranscodeJobPluginAction, RsVideoTranscodeJobPluginRequest,
         RsVideoTranscodeJobStatus, VideoConvertRequest,
     },
-    CustomParamTypes, PluginCredential, PluginType, RsRequest,
 };
 use serde_json::{Map, Value};
 
@@ -16,11 +16,11 @@ use crate::{
     },
     error::RsResult,
     model::{
+        ModelController,
         plugins::PluginQuery,
         users::{ConnectedUser, UserRole},
-        ModelController,
     },
-    plugins::{plugin_call_error, PluginManager},
+    plugins::{PluginManager, plugin_call_error},
     tools::log::log_error,
 };
 use tokio::sync::mpsc::Sender;

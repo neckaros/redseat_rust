@@ -18,7 +18,7 @@ use image::imageops::FilterType;
 use ort::ep::{self, ExecutionProvider};
 use ort::{
     memory::Allocator,
-    session::{builder::GraphOptimizationLevel, Session},
+    session::{Session, builder::GraphOptimizationLevel},
     value::{Tensor, TensorRef},
 };
 use sha2::{Digest, Sha256};
@@ -26,8 +26,8 @@ use tokenizers::Tokenizer;
 use tokio::io::AsyncWriteExt;
 
 use super::{
-    l2_normalize, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError,
-    EmbeddingResult, Report,
+    Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError, EmbeddingResult,
+    Report, l2_normalize,
 };
 
 /// Vision tokens per image. Part of the embedder id: another budget is another space.

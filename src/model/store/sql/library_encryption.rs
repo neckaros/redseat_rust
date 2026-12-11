@@ -1,4 +1,4 @@
-use rusqlite::{params, OptionalExtension, Row};
+use rusqlite::{OptionalExtension, Row, params};
 
 use crate::model::{
     libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
@@ -343,7 +343,7 @@ mod tests {
 
     use crate::model::{
         libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
-        store::{sql::migrate_database, SqliteStore},
+        store::{SqliteStore, sql::migrate_database},
     };
 
     async fn test_store() -> SqliteStore {
@@ -458,11 +458,13 @@ mod tests {
             .unwrap();
         assert_eq!(failed.phase, "failed");
         assert_eq!(failed.last_error.as_deref(), Some("scheduler unavailable"));
-        assert!(store
-            .list_active_library_encryption_jobs()
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            store
+                .list_active_library_encryption_jobs()
+                .await
+                .unwrap()
+                .is_empty()
+        );
         store.resume_library_encryption_job(&job.id).await.unwrap();
         let resumed = store
             .get_library_encryption_job("library-1")

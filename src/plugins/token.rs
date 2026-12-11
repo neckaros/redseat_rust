@@ -5,13 +5,14 @@ use extism::convert::Json;
 use futures::future::ok;
 use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
 use rs_plugin_common_interfaces::{
+    CredentialType, PluginCredential, PluginType, RsPluginRequest,
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
     request::{RsRequest, RsRequestPluginRequest, RsRequestStatus},
     url::RsLink,
-    CredentialType, PluginCredential, PluginType, RsPluginRequest,
 };
 
 use crate::{
+    Error,
     domain::{
         plugin::{Plugin, PluginWithCredential},
         progress::RsProgressCallback,
@@ -25,13 +26,11 @@ use crate::{
         log::log_error,
         video_tools::ytdl::YydlContext,
     },
-    Error,
 };
 
 use super::{
-    plugin_call_error,
+    PluginManager, plugin_call_error,
     sources::{RsRequestHeader, SourceRead},
-    PluginManager,
 };
 
 fn check_if_oauth(credential: &Option<CredentialType>) -> bool {

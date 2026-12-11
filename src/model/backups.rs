@@ -5,16 +5,16 @@ use axum::{
     body::Body,
     response::{IntoResponse, Response},
 };
-use futures::{future::ok, TryFutureExt};
+use futures::{TryFutureExt, future::ok};
 use hex_literal::hex;
-use http::{header, request, HeaderMap};
+use http::{HeaderMap, header, request};
 use nanoid::nanoid;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
-    io::{copy, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy},
     sync::mpsc,
 };
 use tokio_stream::StreamExt;
@@ -27,36 +27,36 @@ use crate::{
             BackupForUpdate, BackupMessage, BackupProcessStatus, BackupStatus, BackupWithStatus,
         },
         library::{LibraryRole, ServerLibrary},
-        media::{self, Media, MediaForUpdate, DEFAULT_MIME},
+        media::{self, DEFAULT_MIME, Media, MediaForUpdate},
         progress::{RsProgress, RsProgressType},
     },
     error::{RsError, RsResult},
     model::libraries::ServerLibraryForAdd,
     plugins::sources::{
-        async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
-        AsyncReadPinBox, FileStreamResult, SourceRead,
+        AsyncReadPinBox, FileStreamResult, SourceRead, async_reader_progress::ProgressReader,
+        error::SourcesError, is_missing_file_error,
     },
     routes::mw_range::RangeDefinition,
     tools::{
         clock::now,
         encryption::{
-            ceil_to_multiple_of_16, derive_key, estimated_encrypted_size, random_iv,
-            AesTokioDecryptStream, AesTokioEncryptStream,
+            AesTokioDecryptStream, AesTokioEncryptStream, ceil_to_multiple_of_16, derive_key,
+            estimated_encrypted_size, random_iv,
         },
         log::{log_error, log_info},
-        scheduler::{backup::BackupTask, parse_cron_schedule, RsSchedulerWhen, RsTaskType},
+        scheduler::{RsSchedulerWhen, RsTaskType, backup::BackupTask, parse_cron_schedule},
     },
 };
 
 use super::{
+    ModelController,
     error::{Error, Result},
     medias::{MediaFileQuery, MediaQuery, MediaSource},
     store::{
-        sql::backups::{BackupInfos, BackupMediaState},
         DatabaseSnapshot,
+        sql::backups::{BackupInfos, BackupMediaState},
     },
     users::{ConnectedUser, UserRole},
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 

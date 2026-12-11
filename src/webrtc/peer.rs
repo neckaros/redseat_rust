@@ -1,20 +1,20 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Weak,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 
 use async_trait::async_trait;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use webrtc::{
     api::APIBuilder,
     data_channel::{
-        data_channel_message::DataChannelMessage, data_channel_state::RTCDataChannelState,
-        RTCDataChannel,
+        RTCDataChannel, data_channel_message::DataChannelMessage,
+        data_channel_state::RTCDataChannelState,
     },
     ice_transport::{
         ice_candidate::{RTCIceCandidate, RTCIceCandidateInit},
@@ -23,12 +23,13 @@ use webrtc::{
         ice_server::RTCIceServer,
     },
     peer_connection::{
-        configuration::RTCConfiguration, peer_connection_state::RTCPeerConnectionState,
-        sdp::session_description::RTCSessionDescription, RTCPeerConnection,
+        RTCPeerConnection, configuration::RTCConfiguration,
+        peer_connection_state::RTCPeerConnectionState,
+        sdp::session_description::RTCSessionDescription,
     },
 };
 
-use crate::tools::log::{log_error, LogServiceType};
+use crate::tools::log::{LogServiceType, log_error};
 
 pub const DATA_CHANNEL_LABEL: &str = "redseat-api-v1";
 /// Reliable, ordered channel for bulk transfers (media streams, large uploads),
@@ -1203,9 +1204,11 @@ mod tests {
             RTCPeerConnectionState::Connected,
             grace,
         );
-        assert!(tokio::time::timeout(grace * 2, lifecycle_rx.recv())
-            .await
-            .is_err());
+        assert!(
+            tokio::time::timeout(grace * 2, lifecycle_rx.recv())
+                .await
+                .is_err()
+        );
 
         handle_negotiating_peer_state(
             lifecycle_tx,

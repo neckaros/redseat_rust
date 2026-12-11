@@ -5,39 +5,39 @@ use std::{collections::HashMap, io::Cursor};
 use async_recursion::async_recursion;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
+    ExternalImage, ImageType, MediaType,
     domain::{
+        ItemWithRelations, Relations,
         media::MediaItemReference,
         rs_ids::{ApplyRsIds, RsIds},
-        ItemWithRelations, Relations,
     },
     lookup::{RsLookupBook, RsLookupMetadataResult, RsLookupQuery},
-    ExternalImage, ImageType, MediaType,
 };
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 
 use crate::{
     domain::{
+        ElementAction, MediaElement,
         book::{Book, BookForUpdate, BookWithAction, BooksMessage},
         deleted::RsDeleted,
         library::LibraryRole,
-        ElementAction, MediaElement,
     },
     error::RsResult,
     model::{people::PersonForAdd, tags::TagForAdd},
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult, error::SourcesError},
     routes::sse::SseEvent,
-    tools::image_tools::{convert_image_reader, ImageSize},
+    tools::image_tools::{ImageSize, convert_image_reader},
 };
 
 use super::{
+    ModelController,
     entity_images::EntityImageConfig,
     entity_search::merge_result_ids,
     error::{Error, Result},
     history::{book_history_id, book_history_ids},
     store::sql::SqlOrder,
     users::{ConnectedUser, HistoryQuery},
-    ModelController,
 };
 
 const BOOK_SERIES_ID_KEYS: &[&str] = &["olwid", "anilist", "mangadex", "mal"];

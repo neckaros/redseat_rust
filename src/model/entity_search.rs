@@ -8,10 +8,10 @@ use rs_plugin_common_interfaces::{
 use crate::{
     domain::library::LibraryRole,
     error::RsResult,
-    tools::log::{log_warn, LogServiceType},
+    tools::log::{LogServiceType, log_warn},
 };
 
-use super::{users::ConnectedUser, ModelController};
+use super::{ModelController, users::ConnectedUser};
 
 /// Type alias for grouped search results (source_id, source_name, results)
 pub type SearchResultGroups = Vec<(String, String, RsLookupMetadataResults)>;
@@ -278,7 +278,7 @@ impl ModelController {
 mod tests {
     use super::*;
     use rs_plugin_common_interfaces::{
-        domain::{book::Book, person::PersonType, Relations},
+        domain::{Relations, book::Book, person::PersonType},
         lookup::RsLookupMetadataResult,
     };
 

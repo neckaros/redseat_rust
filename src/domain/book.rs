@@ -172,16 +172,20 @@ mod tests {
         assert_eq!(update.original.as_deref(), Some("Original"));
         assert_eq!(update.pages, Some(250));
         assert_eq!(update.overview.as_deref(), Some("Description"));
-        assert!(update
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("offline", "keep"));
-        assert!(update
-            .otherids
-            .as_ref()
-            .unwrap()
-            .contains("provider", "123"));
+        assert!(
+            update
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("offline", "keep")
+        );
+        assert!(
+            update
+                .otherids
+                .as_ref()
+                .unwrap()
+                .contains("provider", "123")
+        );
         assert!(!book_enrichment_update(&stored, Book::default()).has_update());
     }
     #[test]

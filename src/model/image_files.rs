@@ -26,8 +26,8 @@ use crate::{
     tools::{
         encryption::{CtrDecryptReader, CtrEncryptWriter},
         image_tools::{
-            image_mime, reader_to_image, save_image_native, ImageSize, PORTRAIT_QUALITY,
-            POSTER_QUALITY, STORED_IMAGE_FORMAT, THUMB_QUALITY,
+            ImageSize, PORTRAIT_QUALITY, POSTER_QUALITY, STORED_IMAGE_FORMAT, THUMB_QUALITY,
+            image_mime, reader_to_image, save_image_native,
         },
     },
 };
@@ -300,7 +300,7 @@ async fn convert_image_file_to(
     let stored = match fs::read(path).await {
         Ok(stored) => stored,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(ImageConversion::Gone)
+            return Ok(ImageConversion::Gone);
         }
         Err(error) => return Err(error.into()),
     };
@@ -511,11 +511,13 @@ mod tests {
             assert!(!path.with_extension("webp").exists());
         }
         assert_eq!(fs::read(&broken).await.unwrap(), data);
-        assert!(files_below(root.join(".thumbs"))
-            .await
-            .unwrap()
-            .iter()
-            .all(|path| !path.to_string_lossy().ends_with(CONVERTING_SUFFIX)));
+        assert!(
+            files_below(root.join(".thumbs"))
+                .await
+                .unwrap()
+                .iter()
+                .all(|path| !path.to_string_lossy().ends_with(CONVERTING_SUFFIX))
+        );
     }
 
     #[tokio::test]

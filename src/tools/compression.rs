@@ -1,4 +1,4 @@
-use async_zip::base::read1::{seek::ZipArchiveReader, ZipOptions};
+use async_zip::base::read1::{ZipOptions, seek::ZipArchiveReader};
 use flate2::read::GzDecoder;
 use std::{
     fs::File,
@@ -62,7 +62,7 @@ pub async fn unpack_zip(path: PathBuf, dest: PathBuf) -> RsResult<()> {
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(RsError::Error(format!(
                         "unsafe path in ZIP archive: {entry_name}"
-                    )))
+                    )));
                 }
             }
         }

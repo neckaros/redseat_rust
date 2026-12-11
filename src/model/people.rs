@@ -19,6 +19,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::{
     domain::{
+        ElementAction,
         deleted::RsDeleted,
         library::LibraryRole,
         media::{FileType, Media, MediaWithAction, MediasMessage},
@@ -27,34 +28,33 @@ use crate::{
             UnassignedFace,
         },
         tag::Tag,
-        ElementAction,
     },
     error::{RsError, RsResult},
     model::medias::{MediaFileQuery, VideoProcessingImage},
-    plugins::sources::{error::SourcesError, AsyncReadPinBox, FileStreamResult, Source},
+    plugins::sources::{AsyncReadPinBox, FileStreamResult, Source, error::SourcesError},
     tools::{
-        image_tools::{convert_image_reader, ImageSize},
+        image_tools::{ImageSize, convert_image_reader},
         log::log_info,
         recognition::{BBox, DetectedFace, FaceRecognitionService},
         video_tools::VideoTime,
     },
 };
 use rs_plugin_common_interfaces::{
+    ExternalImage, Gender, ImageType,
     domain::{other_ids::OtherIds, rs_ids::RsIds},
     lookup::{
         RsLookupMetadataResult, RsLookupMetadataResults, RsLookupMovie, RsLookupPerson,
         RsLookupQuery,
     },
     url::RsLink,
-    ExternalImage, Gender, ImageType,
 };
 use tokio_util::io::StreamReader;
 
 use super::{
+    ModelController,
     entity_images::EntityImageConfig,
     error::{Error, Result},
     users::ConnectedUser,
-    ModelController,
 };
 use crate::routes::sse::SseEvent;
 
@@ -506,10 +506,22 @@ impl ModelController {
                                                 .await
                                             {
                                                 Ok(_) => {
-                                                    log_info(crate::tools::log::LogServiceType::Source, format!("Successfully saved face image as person image for: {}", person_id));
+                                                    log_info(
+                                                        crate::tools::log::LogServiceType::Source,
+                                                        format!(
+                                                            "Successfully saved face image as person image for: {}",
+                                                            person_id
+                                                        ),
+                                                    );
                                                 }
                                                 Err(e) => {
-                                                    log_info(crate::tools::log::LogServiceType::Source, format!("Failed to save face image as person image: {}", e));
+                                                    log_info(
+                                                        crate::tools::log::LogServiceType::Source,
+                                                        format!(
+                                                            "Failed to save face image as person image: {}",
+                                                            e
+                                                        ),
+                                                    );
                                                 }
                                             }
                                         }
@@ -1475,7 +1487,7 @@ impl ModelController {
             FaceRecognitionService::crop_face_with_padding(&image, &bbox_for_crop, 0.3)?;
 
         // Resize to match person image sizing and encode it as a stored image (WebP)
-        use crate::tools::image_tools::{save_image_native, ImageAndProfile};
+        use crate::tools::image_tools::{ImageAndProfile, save_image_native};
         use image::{GenericImageView, ImageFormat};
         let target_size = ImageSize::Thumb.to_size(); // 258
         let (cropped_width, cropped_height) = cropped.dimensions();

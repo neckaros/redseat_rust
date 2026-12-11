@@ -1,19 +1,19 @@
 use std::{convert::Infallible, time::Duration};
 
 use axum::{
+    Json, Router,
     extract::{Path, Query, State},
     response::sse::{Event, KeepAlive, Sse},
     routing::get,
-    Json, Router,
 };
 use futures::Stream;
 use rs_plugin_common_interfaces::lookup::{RsLookupBook, RsLookupMovie, RsLookupQuery};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::{
-    model::{users::ConnectedUser, ModelController},
-    routes::{SearchQuery, SearchResultGroup},
     Result,
+    model::{ModelController, users::ConnectedUser},
+    routes::{SearchQuery, SearchResultGroup},
 };
 
 pub fn routes(mc: ModelController) -> Router {

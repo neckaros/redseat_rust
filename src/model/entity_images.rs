@@ -1,20 +1,20 @@
 use rs_plugin_common_interfaces::{
-    domain::rs_ids::RsIds, lookup::RsLookupQuery, ExternalImage, ImageType, RsRequest,
+    ExternalImage, ImageType, RsRequest, domain::rs_ids::RsIds, lookup::RsLookupQuery,
 };
 use tokio::io::AsyncWriteExt;
 
 use crate::{
     error::RsResult,
     plugins::sources::{
-        error::SourcesError, AsyncReadPinBox, FileStreamResult, Source, SourceRead,
+        AsyncReadPinBox, FileStreamResult, Source, SourceRead, error::SourcesError,
     },
     tools::{
-        image_tools::{resize_image_reader, with_sniffed_image_mime, ImageSize},
-        log::{log_error, log_info, LogServiceType},
+        image_tools::{ImageSize, resize_image_reader, with_sniffed_image_mime},
+        log::{LogServiceType, log_error, log_info},
     },
 };
 
-use super::{error::Error, image_files, users::ConnectedUser, ModelController};
+use super::{ModelController, error::Error, image_files, users::ConnectedUser};
 
 /// Configuration for entity image operations.
 /// Each entity type (movie, serie, book, person) constructs one of these.

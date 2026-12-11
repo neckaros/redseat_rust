@@ -1,10 +1,10 @@
 use rs_plugin_common_interfaces::{
+    ImageType,
     domain::media::{FileEpisode, MediaItemReference},
     lookup::{
         RsLookupBook, RsLookupMovie, RsLookupPersonFilter, RsLookupSerieFilter, RsLookupTagFilter,
     },
     request::RsGroupDownload,
-    ImageType,
 };
 use serde::{Deserialize, Serialize};
 
@@ -280,8 +280,8 @@ mod tests {
     }
 
     use super::{
-        bind_downloads_to_movie, bind_downloads_to_person, bind_downloads_to_series,
-        parse_lookup_filters, LookupPagination, SearchResultGroup, SseLookupSearchEvent,
+        LookupPagination, SearchResultGroup, SseLookupSearchEvent, bind_downloads_to_movie,
+        bind_downloads_to_person, bind_downloads_to_series, parse_lookup_filters,
     };
     use rs_plugin_common_interfaces::domain::movie::Movie;
     use rs_plugin_common_interfaces::domain::person::PersonType;
@@ -631,10 +631,12 @@ mod tests {
 
         bind_downloads_to_movie(&mut downloads, "movie-id");
 
-        assert!(downloads[0]
-            .requests
-            .iter()
-            .all(|request| request.movie.as_deref() == Some("movie-id")));
+        assert!(
+            downloads[0]
+                .requests
+                .iter()
+                .all(|request| request.movie.as_deref() == Some("movie-id"))
+        );
         assert_eq!(
             downloads[0]
                 .infos

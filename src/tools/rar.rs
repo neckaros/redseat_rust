@@ -166,7 +166,7 @@ pub fn read_rar_page(path: &Path, page: usize) -> RsResult<RarPage> {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_to_solid_prefix_size, is_image_name, MAX_RAR_SOLID_PREFIX_SIZE};
+    use super::{MAX_RAR_SOLID_PREFIX_SIZE, add_to_solid_prefix_size, is_image_name};
     use std::path::Path;
 
     #[test]

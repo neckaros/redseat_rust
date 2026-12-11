@@ -1,30 +1,30 @@
 use std::io::Cursor;
 
 use crate::{
+    ModelController, Result,
     domain::{
-        media::{MediaForUpdate, DEFAULT_MIME},
+        media::{DEFAULT_MIME, MediaForUpdate},
         plugin::{PluginForAdd, PluginForInstall, PluginForUpdate, PluginRepoAdd},
     },
     error::RsError,
     model::{credentials::CredentialForAdd, plugins::PluginQuery, users::ConnectedUser},
     tools::{
         array_tools::value_to_hashmap,
-        convert::{convert_from_to, ConvertFileSource},
+        convert::{ConvertFileSource, convert_from_to},
         http_tools::download_latest_wasm,
     },
-    ModelController, Result,
 };
 use axum::{
+    Json, Router,
     extract::{Multipart, Path, Query, State},
     routing::{delete, get, patch, post},
-    Json, Router,
 };
-use futures::pin_mut;
 use futures::TryStreamExt;
+use futures::pin_mut;
 use nanoid::nanoid;
-use rs_plugin_common_interfaces::{request::RsRequest, url::RsLink, CredentialType, PluginType};
+use rs_plugin_common_interfaces::{CredentialType, PluginType, request::RsRequest, url::RsLink};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio_util::io::StreamReader;
 
 pub fn routes(mc: ModelController) -> Router {

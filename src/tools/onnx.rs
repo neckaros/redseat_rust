@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 use ort::{
     environment::Environment,
-    session::{builder::SessionBuilder, Session},
+    session::{Session, builder::SessionBuilder},
 };
 
 static ENVIRONMENT: Mutex<Option<Environment>> = Mutex::new(None);

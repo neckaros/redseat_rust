@@ -1,4 +1,4 @@
-use chrono::{prelude::*, Duration, DurationRound};
+use chrono::{Duration, DurationRound, prelude::*};
 use serde::{Deserialize, Deserializer};
 
 use crate::error::RsResult;
