@@ -25,7 +25,11 @@ use axum::{
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
     ElementType, ExternalImage, ImageType, RsRequest,
-    domain::{person::Person, person_follow::PersonFollowForAdd, rs_ids::RsIds},
+    domain::{
+        person::Person,
+        person_follow::{PersonFollowForAdd, PersonQueueIds},
+        rs_ids::RsIds,
+    },
     lookup::{RsLookupMovie, RsLookupPerson, RsLookupQuery},
     request::RsGroupDownload,
 };
@@ -63,6 +67,9 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/search", get(handler_lookup))
         .route("/:id/searchstream", get(handler_lookup_stream))
         .route("/:id/search", post(handler_lookup_add))
+        .route("/queue", get(handler_queue))
+        .route("/queue/import", post(handler_queue_import))
+        .route("/queue/dismiss", post(handler_queue_dismiss))
         .route("/:id/follows", get(handler_follows))
         .route("/:id/follows", post(handler_follow))
         .route("/:id/follows/:follow", delete(handler_unfollow))
@@ -569,7 +576,39 @@ async fn handler_follows(
     Ok(Json(json!(follows)))
 }
 
-/// Follows the person on a lookup plugin: what it finds new each day is added.
+/// The library's import queue: what follows found, waiting for the user.
+async fn handler_queue(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let items = mc.get_person_queue(&library_id, &user).await?;
+    Ok(Json(json!(items)))
+}
+
+/// Imports queued items, in the background: the items being imported.
+async fn handler_queue_import(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(ids): Json<PersonQueueIds>,
+) -> Result<Json<Value>> {
+    let items = mc.import_person_queued(&library_id, ids, &user).await?;
+    Ok(Json(json!(items)))
+}
+
+/// Takes items out of the import queue: the items dismissed.
+async fn handler_queue_dismiss(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(ids): Json<PersonQueueIds>,
+) -> Result<Json<Value>> {
+    let items = mc.dismiss_person_queued(&library_id, ids, &user).await?;
+    Ok(Json(json!(items)))
+}
+
+/// Follows the person on a plugin: what it finds new each day is queued or added.
 async fn handler_follow(
     Path((library_id, person_id)): Path<(String, String)>,
     State(mc): State<ModelController>,

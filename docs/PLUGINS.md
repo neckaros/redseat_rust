@@ -68,16 +68,24 @@ is `PluginManager::cache`.
 
 ## Lookup plugins and people followed
 
-A lookup plugin answering a person (`RsLookupQuery::Person`, the person's media lookup
-`/people/:id/search`) can be followed for a person (`src/model/person_follows.rs`):
-once a day the server calls its `lookup` on its own, the first page only, and adds the
-items it has not seen yet, tagged with the person. For this to work a plugin should:
+A person can be followed on a plugin of their searches (`src/model/person_follows.rs`,
+`docs/SSE.md` "People followed on a lookup plugin"): in a library of photos, a lookup
+plugin answering a person (`RsLookupQuery::Person`, the person's media lookup
+`/people/:id/search`); in a library of books, movies or shows, a metadata plugin
+answering a title search filtered on the person (`RsLookupQuery::Book`, `Movie` or
+`Serie` with `people`, as Found Online asks). Once a day the server calls its `lookup`
+(or `lookup_metadata`) on its own, the first page only, and queues or adds the items it
+has not seen yet. For this to work a plugin should:
 
-- list the newest items first, and say an item by a link that stays the same from day
-  to day (`origin_url`, else `url`): that link is what a follow remembers as seen;
+- list the newest items first, and say an item by something that stays the same from
+  day to day: a post by its link (`origin_url`, else `url`), a title by its ids (the
+  best is what a follow remembers as seen; a title without ids is left out);
+- give a post's `title` and `thumbnail_url` (or the group's), and a title's poster in
+  `ext_images`: the import queue shows them;
 - keep a check to one request when it can: it runs unattended, every day;
 - answer 429 when the site rate limits it: the server then leaves the plugin's follows
   alone for 12 hours. Any other error counts as a failed check (the follow shows it).
+  A metadata plugin's errors are only logged: its check finds nothing.
 
 ## Provider plugins
 

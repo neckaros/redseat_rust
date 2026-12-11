@@ -15,7 +15,9 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use rs_plugin_common_interfaces::domain::person_follow::PersonFollowsMessage;
+use rs_plugin_common_interfaces::domain::person_follow::{
+    PersonFollowsMessage, PersonQueueMessage,
+};
 
 use crate::{
     Result,
@@ -70,6 +72,7 @@ pub enum SseEvent {
     Channels(ChannelMessage),
     EmbeddingProgress(EmbeddingProgressMessage),
     PersonFollows(PersonFollowsMessage),
+    PersonQueue(PersonQueueMessage),
 }
 
 impl SseEvent {
@@ -98,6 +101,7 @@ impl SseEvent {
             SseEvent::Channels(_) => "channels",
             SseEvent::EmbeddingProgress(_) => "embedding_progress",
             SseEvent::PersonFollows(_) => "person_follows",
+            SseEvent::PersonQueue(_) => "person_queue",
         }
     }
 
@@ -126,6 +130,7 @@ impl SseEvent {
             SseEvent::Channels(m) => Some(&m.library),
             SseEvent::EmbeddingProgress(m) => Some(&m.library),
             SseEvent::PersonFollows(m) => Some(&m.library),
+            SseEvent::PersonQueue(m) => Some(&m.library),
         }
     }
 

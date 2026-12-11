@@ -1,10 +1,13 @@
-//! The people followed on a lookup plugin (`person_follows`) and what each has seen
-//! (`person_follow_seen`). See `model::person_follows`.
+//! The people followed on a lookup plugin (`person_follows`), what each has seen
+//! (`person_follow_seen`) and the import queue (`person_queue`). See
+//! `model::person_follows`.
 
 use std::collections::HashSet;
 
-use rs_plugin_common_interfaces::domain::person_follow::PersonFollow;
-use rusqlite::{OptionalExtension, Row, params};
+use rs_plugin_common_interfaces::domain::person_follow::{
+    PersonFollow, PersonFollowMode, PersonQueued, PersonQueuedContent,
+};
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use super::{Result, SqliteLibraryStore};
 
@@ -30,8 +33,29 @@ pub struct PersonFollowCheck {
     pub last_error: Option<String>,
 }
 
-const COLUMNS: &str =
-    "id, person, plugin, created, last_checked, added, failures, last_error, next_check, started";
+const COLUMNS: &str = "id, person, plugin, created, last_checked, added, failures, last_error, next_check, started, mode";
+
+const QUEUE_COLUMNS: &str =
+    "id, person, follow, plugin, key, found, name, thumbnail, date, content, last_error";
+
+fn mode_to_sql(mode: PersonFollowMode) -> &'static str {
+    match mode {
+        PersonFollowMode::Import => "import",
+        PersonFollowMode::Queue => "queue",
+    }
+}
+
+fn mode_from_sql(mode: &str) -> PersonFollowMode {
+    match mode {
+        "queue" => PersonFollowMode::Queue,
+        _ => PersonFollowMode::Import,
+    }
+}
+
+/// `?, ?, …`: `count` placeholders.
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
+}
 
 impl SqliteLibraryStore {
     fn row_to_person_follow(row: &Row) -> rusqlite::Result<StoredPersonFollow> {
@@ -45,9 +69,31 @@ impl SqliteLibraryStore {
                 added: row.get(5)?,
                 failures: row.get(6)?,
                 last_error: row.get(7)?,
+                mode: mode_from_sql(&row.get::<_, String>(10)?),
             },
             next_check: row.get(8)?,
             started: row.get(9)?,
+        })
+    }
+
+    fn row_to_person_queued(row: &Row) -> rusqlite::Result<PersonQueued> {
+        let content: String = row.get(9)?;
+        let content: PersonQueuedContent = serde_json::from_str(&content).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, error.into())
+        })?;
+        Ok(PersonQueued {
+            id: row.get(0)?,
+            person: row.get(1)?,
+            follow: row.get(2)?,
+            plugin: row.get(3)?,
+            key: row.get(4)?,
+            found: row.get(5)?,
+            name: row.get(6)?,
+            thumbnail: row.get(7)?,
+            date: row.get(8)?,
+            content,
+            importing: false,
+            last_error: row.get(10)?,
         })
     }
 
@@ -115,8 +161,8 @@ impl SqliteLibraryStore {
                     started,
                 } = stored;
                 let inserted = conn.execute(
-                    "INSERT INTO person_follows (id, person, plugin, created, last_checked, added, failures, last_error, next_check, started)
-                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    "INSERT INTO person_follows (id, person, plugin, created, last_checked, added, failures, last_error, next_check, started, mode)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                      ON CONFLICT (person, plugin) DO NOTHING",
                     params![
                         follow.id,
@@ -128,7 +174,8 @@ impl SqliteLibraryStore {
                         follow.failures,
                         follow.last_error,
                         next_check,
-                        started
+                        started,
+                        mode_to_sql(follow.mode)
                     ],
                 )? > 0;
                 let stored = conn.query_row(
@@ -162,6 +209,20 @@ impl SqliteLibraryStore {
                         check.last_error,
                         id
                     ],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn update_person_follow_mode(&self, id: &str, mode: PersonFollowMode) -> Result<()> {
+        let id = id.to_string();
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE person_follows SET mode = ? WHERE id = ?",
+                    params![mode_to_sql(mode), id],
                 )?;
                 Ok(())
             })
@@ -222,6 +283,114 @@ impl SqliteLibraryStore {
                     }
                 }
                 tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Queues the items, but those queued already (the same person, plugin and key):
+    /// the items queued.
+    pub async fn add_person_queued(&self, items: Vec<PersonQueued>) -> Result<Vec<PersonQueued>> {
+        let added = self
+            .connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let mut added = vec![];
+                {
+                    let mut stmt = tx.prepare(&format!(
+                        "INSERT OR IGNORE INTO person_queue ({QUEUE_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                    ))?;
+                    for item in items {
+                        let content = serde_json::to_string(&item.content).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(error.into())
+                        })?;
+                        let inserted = stmt.execute(params![
+                            item.id,
+                            item.person,
+                            item.follow,
+                            item.plugin,
+                            item.key,
+                            item.found,
+                            item.name,
+                            item.thumbnail,
+                            item.date,
+                            content,
+                            item.last_error
+                        ])? > 0;
+                        if inserted {
+                            added.push(item);
+                        }
+                    }
+                }
+                tx.commit()?;
+                Ok(added)
+            })
+            .await?;
+        Ok(added)
+    }
+
+    /// The queued items of a person, or of everyone, oldest found first.
+    pub async fn get_person_queue(&self, person: Option<String>) -> Result<Vec<PersonQueued>> {
+        let items = self
+            .connection
+            .call(move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUEUE_COLUMNS} FROM person_queue WHERE ?1 IS NULL OR person = ?1 ORDER BY found, rowid"
+                ))?;
+                let rows = stmt.query_map(params![person], Self::row_to_person_queued)?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .await?;
+        Ok(items)
+    }
+
+    /// The queued items of `ids` there are.
+    pub async fn get_person_queued(&self, ids: Vec<String>) -> Result<Vec<PersonQueued>> {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let items = self
+            .connection
+            .call(move |conn| {
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {QUEUE_COLUMNS} FROM person_queue WHERE id IN ({}) ORDER BY found, rowid",
+                    placeholders(ids.len())
+                ))?;
+                let rows = stmt.query_map(params_from_iter(ids), Self::row_to_person_queued)?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            })
+            .await?;
+        Ok(items)
+    }
+
+    pub async fn set_person_queued_error(&self, id: &str, error: Option<String>) -> Result<()> {
+        let id = id.to_string();
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE person_queue SET last_error = ? WHERE id = ?",
+                    params![error, id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_person_queued(&self, ids: Vec<String>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    &format!(
+                        "DELETE FROM person_queue WHERE id IN ({})",
+                        placeholders(ids.len())
+                    ),
+                    params_from_iter(ids),
+                )?;
                 Ok(())
             })
             .await?;
@@ -342,6 +511,101 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    fn queued(id: &str, person: &str, key: &str, found: i64) -> PersonQueued {
+        PersonQueued {
+            id: id.into(),
+            person: person.into(),
+            follow: "f1".into(),
+            plugin: "instagram".into(),
+            key: key.into(),
+            found,
+            name: Some(format!("post {key}")),
+            content: PersonQueuedContent::Requests {
+                requests: vec![rs_plugin_common_interfaces::RsRequest {
+                    url: key.into(),
+                    ..Default::default()
+                }],
+            },
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_follow_keeps_its_mode() {
+        let store = store().await;
+        let mut queue = follow("f1", "p1", 1);
+        queue.follow.mode = PersonFollowMode::Queue;
+        store.add_person_follow(queue).await.unwrap();
+        store
+            .add_person_follow(follow("f2", "p2", 1))
+            .await
+            .unwrap();
+        let mode = async |id: &str| {
+            store
+                .get_person_follow(id)
+                .await
+                .unwrap()
+                .unwrap()
+                .follow
+                .mode
+        };
+        assert_eq!(mode("f1").await, PersonFollowMode::Queue);
+        assert_eq!(mode("f2").await, PersonFollowMode::Import);
+        store
+            .update_person_follow_mode("f2", PersonFollowMode::Queue)
+            .await
+            .unwrap();
+        assert_eq!(mode("f2").await, PersonFollowMode::Queue);
+    }
+
+    #[tokio::test]
+    async fn the_queue_holds_each_item_once_until_it_is_removed() {
+        let store = store().await;
+        let added = store
+            .add_person_queued(vec![queued("q1", "p1", "a", 2), queued("q2", "p1", "b", 1)])
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 2);
+        // Found again (another id): queued once; another person's is theirs.
+        let again = store
+            .add_person_queued(vec![queued("q3", "p1", "a", 3), queued("q4", "p2", "a", 3)])
+            .await
+            .unwrap();
+        let ids = |items: &[PersonQueued]| items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&again), ["q4"]);
+
+        let all = store.get_person_queue(None).await.unwrap();
+        assert_eq!(ids(&all), ["q2", "q1", "q4"]);
+        assert_eq!(all[1], queued("q1", "p1", "a", 2));
+        assert_eq!(
+            store
+                .get_person_queue(Some("p2".into()))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .set_person_queued_error("q1", Some("gone".into()))
+            .await
+            .unwrap();
+        let some = store
+            .get_person_queued(vec!["q1".into(), "nope".into()])
+            .await
+            .unwrap();
+        assert_eq!(ids(&some), ["q1"]);
+        assert_eq!(some[0].last_error.as_deref(), Some("gone"));
+
+        store
+            .remove_person_queued(vec!["q1".into(), "q2".into()])
+            .await
+            .unwrap();
+        assert_eq!(ids(&store.get_person_queue(None).await.unwrap()), ["q4"]);
+        store.remove_person("p2".into()).await.unwrap();
+        assert!(store.get_person_queue(None).await.unwrap().is_empty());
     }
 
     #[tokio::test]

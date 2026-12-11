@@ -68,7 +68,8 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `view_progress` | Resume position saved for a movie or episode | User-specific (only progress owner) |
 | `request_processing` | Request processing status updates | Library read access |
 | `embedding_progress` | Progress of a background media embedding pass | Library read access |
-| `person_follows` | People followed on a lookup plugin: followed, unfollowed, checked (with the medias a check added) | Library read access |
+| `person_follows` | People followed on a lookup plugin: followed, unfollowed, mode changed, checked (with what a check added) | Library read access |
+| `person_queue` | The people import queue: items queued, being imported or failing to, imported or dismissed | Library read access |
 
 `GET /libraries/:libraryId/books/:id/metadata/refresh` refreshes a book from
 metadata plugins and emits a `books` event with `action: "Updated"` when scalar
@@ -264,15 +265,23 @@ Background media embedding (see `docs/EMBEDDINGS.md`) does not use
 
 ### People followed on a lookup plugin
 
-A person can be followed on a lookup plugin of the person's media lookup
-(`/people/:id/search`, Instagram for their Instagram link):
+A person can be followed on a plugin of the person's searches: in a library of
+photos, a lookup plugin of their media lookup (`/people/:id/search`, Instagram for
+their Instagram link); in a library of books, movies or shows, a metadata plugin of the
+search of their titles (Found Online: an author's books, an actor's movies), by its
+source id in that search (`sourceId`).
 `GET /libraries/:libraryId/people/:id/follows` lists the follows,
-`POST .../follows` with `{"plugin": "<plugin id>"}` follows (library Write access, a
-person saved in the library; following again answers the same follow), and
-`DELETE .../follows/:followId` stops. The server then checks each follow once a day
-(see `src/model/person_follows.rs`): it reads the plugin's first page and adds what
-it has not seen yet, tagged with the person; what the plugin found when the person was
-followed counts as seen. An item already in the library is not an error.
+`POST .../follows` with `{"plugin": "<source id>", "mode": "queue"}` follows (library
+Write access, a person saved in the library; following again answers the same follow,
+in the mode asked), and `DELETE .../follows/:followId` stops. The server then checks
+each follow once a day (see `src/model/person_follows.rs`): it reads the plugin's first
+page and takes what it has not seen yet; what the plugin found when the person was
+followed counts as seen. By the follow's `mode`:
+
+- `queue` ("Follow"): it waits in the library's import queue (below) for the user;
+- `import` ("Auto import", what a follow made before the modes does): it is added at
+  once, a post tagged with the person, a title with its people, series and tags. An
+  item already in the library is not an error.
 
 Each change sends a `person_follows` event:
 
@@ -283,8 +292,8 @@ Each change sends a `person_follows` event:
     "follows": [{
       "action": "updated",
       "follow": {
-        "id": "<follow id>", "person": "<person id>", "plugin": "<plugin id>",
-        "created": 1765000000000, "lastChecked": 1765086400000,
+        "id": "<follow id>", "person": "<person id>", "plugin": "<source id>",
+        "mode": "import", "created": 1765000000000, "lastChecked": 1765086400000,
         "added": 3, "failures": 0
       },
       "added": ["<media id>"]
@@ -293,12 +302,51 @@ Each change sends a `person_follows` event:
 }
 ```
 
-- `added` (in the follow) counts the medias its checks added since it was followed;
-  `added` beside it lists the medias this check just added (left out when none).
-  Those medias also send their usual `medias` events.
+- `added` (in the follow) counts what its checks added or queued since it was
+  followed; `added` beside it lists the medias or titles this check just added (left
+  out when none, and when it queues). Those also send their usual `medias`, `books`,
+  `movies` or `series` events.
 - A check that failed (the plugin unreachable, rate limited) has `failures` (in a row)
   and `lastError`; the next check waits longer each time, up to 8 days. A follow whose
   person was deleted is removed (`deleted`).
+
+### People import queue
+
+What `queue` follows found waits in the library's import queue until the user imports
+or dismisses it: `GET /libraries/:libraryId/people/queue` lists it (library Read
+access), oldest found first. `POST .../people/queue/import` and
+`POST .../people/queue/dismiss` with `{"ids": ["<queued id>"]}` (library Write access)
+import or dismiss items: one, or all of a person's. A dismissed item stays seen: no
+check queues it again. Imports run one after the other in the background; the answer
+is the items being imported (those importing already left out). Dismissing leaves out
+the items being imported. Each change sends a `person_queue` event:
+
+```json
+{
+  "personQueue": {
+    "library": "<library id>",
+    "items": [{
+      "action": "added",
+      "item": {
+        "id": "<queued id>", "person": "<person id>", "follow": "<follow id>",
+        "plugin": "<source id>", "key": "https://www.instagram.com/p/ABC/",
+        "found": 1765086400000, "name": "A caption", "thumbnail": "https://…",
+        "date": 1765000000000,
+        "content": {"type": "requests", "requests": [{"url": "…"}]},
+        "importing": false
+      }
+    }]
+  }
+}
+```
+
+- `added`: a check queued it. `updated`: its import started (`importing`), or failed
+  (`lastError`, it stays queued). `deleted`: imported or dismissed, or its person was
+  deleted.
+- `content` is what importing adds: `requests` (a post, added as the person's lookup
+  add does, tagged with them) or `metadata` (`result`, a book, movie or show found by
+  a metadata source, created with its people, series and tags).
+- `thumbnail` is an address of the plugin's site: it may expire.
 
 ## TypeScript Client Examples
 
@@ -594,7 +642,8 @@ type SseEvent =
   | { viewProgress: ViewProgress }
   | { RequestProcessing: RequestProcessingMessage }
   | { embeddingProgress: EmbeddingProgressMessage }
-  | { personFollows: PersonFollowsMessage };
+  | { personFollows: PersonFollowsMessage }
+  | { personQueue: PersonQueueMessage };
 ```
 
 ### Listening to Events
@@ -731,7 +780,8 @@ class SseClient {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress', 'person_follows'
+      'request_processing', 'embedding_progress', 'person_follows',
+      'person_queue'
     ];
 
     events.forEach(eventName => {
@@ -798,7 +848,8 @@ function useSse(options: UseSseOptions = {}) {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress', 'person_follows'
+      'request_processing', 'embedding_progress', 'person_follows',
+      'person_queue'
     ];
 
     eventTypes.forEach(eventName => {
