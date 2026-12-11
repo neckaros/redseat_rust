@@ -137,6 +137,17 @@ fn now() -> i64 {
     get_time().as_millis() as i64
 }
 
+/// Why an import failed, and the plugin's code (429: rate limited).
+type Failure = (String, i32);
+
+/// Leaves a plugin that answered 429 alone for [`RATE_LIMIT_PAUSE`].
+fn pause_plugin(plugin: &str) {
+    PAUSED_PLUGINS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(plugin.to_string(), now() + RATE_LIMIT_PAUSE);
+}
+
 /// The plugins rate limited at `now`.
 fn paused_plugins(now: i64) -> HashSet<String> {
     let mut paused = PAUSED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
@@ -689,10 +700,7 @@ impl ModelController {
             Ok(found) => found,
             Err((message, code)) => {
                 if code == 429 {
-                    PAUSED_PLUGINS
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(follow.plugin.clone(), now + RATE_LIMIT_PAUSE);
+                    pause_plugin(&follow.plugin);
                 }
                 let failures = follow.failures + 1;
                 let check = PersonFollowCheck {
@@ -806,12 +814,17 @@ impl ModelController {
             added.extend(ids);
             match failed {
                 None => done.push(item.key),
-                Some(error) => {
+                Some((error, code)) => {
                     log_error(
                         LogServiceType::Scheduler,
                         format!("Adding {} for a person followed failed: {error}", item.key),
                     );
                     last_error = Some(error);
+                    // Rate limited: the rest waits for the plugin's pause to end.
+                    if code == 429 {
+                        pause_plugin(&follow.plugin);
+                        break;
+                    }
                 }
             }
         }
@@ -836,56 +849,73 @@ impl ModelController {
         person_id: &str,
         plugin: &str,
         content: PersonQueuedContent,
-    ) -> (Vec<String>, Option<String>) {
+    ) -> (Vec<String>, Option<Failure>) {
         match content {
             PersonQueuedContent::Requests { requests } => {
                 let (mut added, mut failed) = (vec![], None);
                 for request in requests {
                     let (ids, error) = self.add_followed(library_id, person_id, request).await;
                     added.extend(ids);
-                    failed = error.or(failed);
+                    failed = error.map(|error| (error, 500)).or(failed);
                 }
                 (added, failed)
             }
             PersonQueuedContent::Metadata { result } => {
-                let added = self
-                    .add_found_title(library_id, person_id, plugin, result)
-                    .await;
-                match outcome(added) {
+                let title = match self
+                    .found_title(library_id, person_id, plugin, result)
+                    .await
+                {
+                    Ok(title) => title,
+                    Err(failure) => return (vec![], Some(failure)),
+                };
+                match outcome(self.add_found_title(library_id, title).await) {
                     Outcome::Added(ids) => (ids, None),
-                    Outcome::Failed(error) => (vec![], Some(error)),
-                    Outcome::Files(_) => (vec![], Some("A title has no files to choose".into())),
+                    Outcome::Failed(error) => (vec![], Some((error, 500))),
+                    Outcome::Files(_) => {
+                        (vec![], Some(("A title has no files to choose".into(), 500)))
+                    }
                 }
             }
         }
     }
 
-    /// Adds a book, movie or show a metadata source found, with its people, series and
-    /// tags, as a metadata search's add does: read whole from the source first (a
-    /// search's result may lack its people), with the person followed among its people.
-    async fn add_found_title(
+    /// The title a metadata source found, read whole from it by its ids (a search's
+    /// result may lack its people), with the person followed among its people. The
+    /// plugin's error and its code (429: rate limited).
+    async fn found_title(
         &self,
         library_id: &str,
         person_id: &str,
         plugin: &str,
-        result: RsLookupMetadataResultWrapper,
-    ) -> RsResult<Vec<String>> {
-        let admin = &ConnectedUser::ServerAdmin;
-        let details = match title_ids_query(&result.metadata) {
+        found: RsLookupMetadataResultWrapper,
+    ) -> std::result::Result<RsLookupMetadataResultWrapper, Failure> {
+        let failed = |error: RsError| (format!("{error:#}"), 500);
+        let details = match title_ids_query(&found.metadata) {
             Some(query) => {
-                let search = self.follow_search(library_id).await?;
-                let (plugin, _) = self.follow_plugin(library_id, &search, plugin).await?;
-                let found = (self.plugin_manager.lookup_metadata_one(query, plugin).await)
+                let search = self.follow_search(library_id).await.map_err(failed)?;
+                let (plugin, _) =
+                    (self.follow_plugin(library_id, &search, plugin).await).map_err(failed)?;
+                let details = (self.plugin_manager.lookup_metadata_one(query, plugin).await)
                     .map_err(|(error, code)| {
-                        Error::ServiceError(format!("The title's details ({code})"), Some(error))
+                        (format!("The title's details ({code}): {error}"), code)
                     })?;
-                found.map(|found| found.results).unwrap_or_default()
+                details.map(|details| details.results).unwrap_or_default()
             }
             None => vec![],
         };
-        let store = self.store.get_library_store(library_id)?;
-        let person = store.get_person(person_id).await?;
-        let result = title_to_import(result, details, person);
+        let store = self.store.get_library_store(library_id).map_err(failed)?;
+        let person = (store.get_person(person_id).await).map_err(|error| failed(error.into()))?;
+        Ok(title_to_import(found, details, person))
+    }
+
+    /// Adds a book, movie or show a metadata source found, with its people, series and
+    /// tags, as a metadata search's add does.
+    async fn add_found_title(
+        &self,
+        library_id: &str,
+        result: RsLookupMetadataResultWrapper,
+    ) -> RsResult<Vec<String>> {
+        let admin = &ConnectedUser::ServerAdmin;
         let relations = result.relations;
         let id = match result.metadata {
             RsLookupMetadataResult::Book(item) => {
@@ -1004,9 +1034,17 @@ impl ModelController {
         claim: Claim,
     ) -> RsResult<()> {
         let store = self.store.get_library_store(library_id)?;
-        let (_, failed) = self
-            .import_content(library_id, &item.person, &item.plugin, item.content.clone())
-            .await;
+        let failed = if paused_plugins(now()).contains(&item.plugin) {
+            Some("The source is rate limited: try again later".to_string())
+        } else {
+            let (_, failed) = self
+                .import_content(library_id, &item.person, &item.plugin, item.content.clone())
+                .await;
+            if let Some((_, 429)) = failed {
+                pause_plugin(&item.plugin);
+            }
+            failed.map(|(error, _)| error)
+        };
         match failed {
             None => {
                 store.remove_person_queued(vec![item.id.clone()]).await?;
@@ -1265,6 +1303,13 @@ mod tests {
             .relations
             .and_then(|relations| relations.people_details);
         assert_eq!(people.map(|people| people.len()), Some(1));
+    }
+
+    #[test]
+    fn a_plugin_rate_limited_is_left_alone_for_a_while() {
+        pause_plugin("rate-limited-plugin");
+        assert!(paused_plugins(now()).contains("rate-limited-plugin"));
+        assert!(!paused_plugins(now() + RATE_LIMIT_PAUSE + 1).contains("rate-limited-plugin"));
     }
 
     #[test]

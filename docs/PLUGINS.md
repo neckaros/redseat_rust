@@ -88,7 +88,8 @@ has not seen yet. For this to work a plugin should:
   and images fill what they lack; the person followed is added to its people), else
   from the search's result;
 - answer 429 when the site rate limits it: the server then leaves the plugin's follows
-  alone for 12 hours. Any other error counts as a failed check (the follow shows it),
+  alone for 12 hours (a 429 to a title's details while importing too: the other
+  titles wait, and the queue's imports from it fail until then). Any other error counts as a failed check (the follow shows it),
   for a metadata plugin too, and 404 as finding nothing.
 
 ## Provider plugins
