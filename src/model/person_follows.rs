@@ -30,7 +30,7 @@ use rs_plugin_common_interfaces::{
         ElementAction,
     },
     lookup::{RsLookupPerson, RsLookupQuery},
-    request::{RsGroupDownload, RsRequestFiles},
+    request::RsGroupDownload,
     PluginType, RsRequest,
 };
 
@@ -64,6 +64,31 @@ pub const FOLLOWS_TASK_INTERVAL: u64 = 5 * 60;
 /// Plugins rate limited, until when (ms).
 static PAUSED_PLUGINS: LazyLock<Mutex<HashMap<String, i64>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Follows being checked: a follow is checked once at a time.
+static CHECKING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// A follow claimed for a check, released when dropped.
+struct Checking(String);
+
+impl Checking {
+    /// None when the follow is being checked already.
+    fn claim(id: &str) -> Option<Self> {
+        let mut checking = CHECKING.lock().unwrap_or_else(|e| e.into_inner());
+        checking
+            .insert(id.to_string())
+            .then(|| Checking(id.to_string()))
+    }
+}
+
+impl Drop for Checking {
+    fn drop(&mut self) {
+        CHECKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.0);
+    }
+}
 
 fn now() -> i64 {
     get_time().as_millis() as i64
@@ -145,8 +170,9 @@ fn unseen(found: Vec<Item>, seen: &HashSet<String>) -> Vec<Item> {
 enum Outcome {
     /// The medias added: none when it is already in the library.
     Added(Vec<String>),
-    /// A post of several files: each is added on its own.
-    Files(Vec<RsRequestFiles>),
+    /// A post of several files (the request resolved, with its files): each is added
+    /// on its own.
+    Files(RsRequest),
     Failed(String),
 }
 
@@ -155,9 +181,7 @@ fn outcome(result: RsResult<Vec<String>>) -> Outcome {
         Ok(medias) => Outcome::Added(medias),
         // Added by hand already: the same origin or the same file.
         Err(RsError::Model(Error::Duplicate(_, _))) => Outcome::Added(vec![]),
-        Err(RsError::Model(Error::NeedFileSelection(processed))) => {
-            Outcome::Files(processed.files.unwrap_or_default())
-        }
+        Err(RsError::Model(Error::NeedFileSelection(resolved))) => Outcome::Files(resolved),
         Err(error) => Outcome::Failed(format!("{error:#}")),
     }
 }
@@ -265,7 +289,7 @@ impl ModelController {
         self.send_person_follow(library_id, ElementAction::Added, follow.clone(), vec![]);
         let (mc, library_id) = (self.clone(), library_id.to_string());
         tokio::spawn(async move {
-            if let Err(error) = mc.check_person_follow(&library_id, stored).await {
+            if let Err(error) = mc.check_person_follow(&library_id, &stored.follow.id).await {
                 log_error(
                     LogServiceType::Scheduler,
                     format!("First check of a person followed failed: {error:#}"),
@@ -311,7 +335,10 @@ impl ModelController {
                 if !busy.insert(stored.follow.plugin.clone()) {
                     continue;
                 }
-                if let Err(error) = self.check_person_follow(&library.id, stored).await {
+                if let Err(error) = self
+                    .check_person_follow(&library.id, &stored.follow.id)
+                    .await
+                {
                     log_error(
                         LogServiceType::Scheduler,
                         format!(
@@ -326,17 +353,21 @@ impl ModelController {
     }
 
     /// Checks one follow: what its plugin finds that it has not seen is added (on its
-    /// first check, only seen). A follow of a plugin rate limited is left due.
-    pub async fn check_person_follow(
-        &self,
-        library_id: &str,
-        stored: StoredPersonFollow,
-    ) -> RsResult<()> {
+    /// first check, only seen). Only when it is due and not being checked already; a
+    /// follow of a plugin rate limited is left due.
+    pub async fn check_person_follow(&self, library_id: &str, id: &str) -> RsResult<()> {
+        let Some(_checking) = Checking::claim(id) else {
+            return Ok(());
+        };
+        let store = self.store.get_library_store(library_id)?;
+        // Read once claimed: a check that just ended has moved it on.
+        let Some(stored) = store.get_person_follow(id).await? else {
+            return Ok(());
+        };
         let follow = stored.follow;
-        if paused_plugins(now()).contains(&follow.plugin) {
+        if stored.next_check > now() || paused_plugins(now()).contains(&follow.plugin) {
             return Ok(());
         }
-        let store = self.store.get_library_store(library_id)?;
         let Some(person) = store.get_person(&follow.person).await? else {
             store.remove_person_follow(&follow.id).await?;
             self.send_person_follow(library_id, ElementAction::Deleted, follow, vec![]);
@@ -454,17 +485,15 @@ impl ModelController {
         person_id: &str,
         request: RsRequest,
     ) -> (Vec<String>, Option<String>) {
-        let result = self
-            .download_followed(library_id, person_id, request.clone())
-            .await;
-        let files = match outcome(result) {
+        let result = self.download_followed(library_id, person_id, request).await;
+        let resolved = match outcome(result) {
             Outcome::Added(medias) => return (medias, None),
             Outcome::Failed(error) => return (vec![], Some(error)),
-            Outcome::Files(files) => files,
+            Outcome::Files(resolved) => resolved,
         };
         let (mut added, mut failed) = (vec![], None);
-        for file in files {
-            let mut one = request.clone();
+        for file in resolved.files.clone().unwrap_or_default() {
+            let mut one = resolved.clone();
             one.selected_file = Some(file.name);
             let result = self.download_followed(library_id, person_id, one).await;
             match outcome(result) {
@@ -498,6 +527,7 @@ impl ModelController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rs_plugin_common_interfaces::request::RsRequestFiles;
 
     #[test]
     fn checks_are_daily_and_wait_longer_after_failures() {
@@ -569,12 +599,21 @@ mod tests {
         };
         assert!(matches!(
             outcome(Err(Error::NeedFileSelection(several).into())),
-            Outcome::Files(files) if files.len() == 1
+            Outcome::Files(resolved) if resolved.files.as_ref().is_some_and(|files| files.len() == 1)
         ));
         assert!(matches!(
             outcome(Err(Error::NotFound("gone".into()).into())),
             Outcome::Failed(_)
         ));
+    }
+
+    #[test]
+    fn a_follow_is_checked_once_at_a_time() {
+        let first = Checking::claim("follow-a").unwrap();
+        assert!(Checking::claim("follow-a").is_none());
+        assert!(Checking::claim("follow-b").is_some());
+        drop(first);
+        assert!(Checking::claim("follow-a").is_some());
     }
 
     #[test]
