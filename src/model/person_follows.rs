@@ -14,7 +14,8 @@
 //! is seen at once; dismissing it later keeps it seen. Imported (at once or from the
 //! queue), a post is added as the person's lookup add does (`download_library_url`, a
 //! post of several files adding them all, tagged with the person), a title as a
-//! metadata search's add does (with its people, series and tags). An item already in
+//! metadata search's add does (with its people, series and tags), read whole from the
+//! plugin by its ids first and with the person among its people. An item already in
 //! the library (added by hand) is not an error. An auto import that fails is not
 //! seen: the next check tries it again; a queued item that fails stays queued, with
 //! why.
@@ -36,7 +37,7 @@ use rs_plugin_common_interfaces::{
         ElementAction, ItemWithRelations,
         external_images::ImageType,
         library::LibraryType,
-        person::Person,
+        person::{Person, PersonWithRoles},
         person_follow::{
             PersonFollow, PersonFollowForAdd, PersonFollowMode, PersonFollowWithAction,
             PersonFollowsMessage, PersonQueueIds, PersonQueueMessage, PersonQueued,
@@ -111,6 +112,18 @@ impl Drop for Claim {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&self.1);
     }
+}
+
+/// The queued items `ids` claimed for an import or a dismissal, by id, but those
+/// claimed already.
+fn claim_queued(ids: &[String]) -> HashMap<String, Claim> {
+    ids.iter()
+        .filter_map(|id| Some((id.clone(), Claim::new(&IMPORTING, id)?)))
+        .collect()
+}
+
+fn claimed_ids(claims: &HashMap<String, Claim>) -> Vec<String> {
+    claims.keys().cloned().collect()
 }
 
 fn importing(id: &str) -> bool {
@@ -223,6 +236,83 @@ fn person_titles_query(kind: LibraryType, person: Person) -> Option<RsLookupQuer
         })),
         _ => None,
     }
+}
+
+/// The source's search of a title found by its ids: its details, people included.
+fn title_ids_query(title: &RsLookupMetadataResult) -> Option<RsLookupQuery> {
+    let ids = title.extract_ids()?;
+    ids.as_best_external()?;
+    let ids = Some(ids);
+    match title {
+        RsLookupMetadataResult::Book(_) => Some(RsLookupQuery::Book(RsLookupBook {
+            ids,
+            ..Default::default()
+        })),
+        RsLookupMetadataResult::Movie(_) => Some(RsLookupQuery::Movie(RsLookupMovie {
+            ids,
+            ..Default::default()
+        })),
+        RsLookupMetadataResult::Serie(_) => Some(RsLookupQuery::Serie(RsLookupSerie {
+            ids,
+            ..Default::default()
+        })),
+        _ => None,
+    }
+}
+
+/// Whether two have an id of a source in common (not the library's own).
+fn share_external_id(a: &RsIds, b: &RsIds) -> bool {
+    let a: HashSet<String> = a.as_all_external_ids().into_iter().collect();
+    b.as_all_external_ids().iter().any(|id| a.contains(id))
+}
+
+/// The title to add: its details read by its ids (the one sharing an id with it), the
+/// search's people, tags, series and images where they lack them; with the person
+/// followed among its people, unless it has them already.
+fn title_to_import(
+    found: RsLookupMetadataResultWrapper,
+    details: Vec<RsLookupMetadataResultWrapper>,
+    person: Option<Person>,
+) -> RsLookupMetadataResultWrapper {
+    let ids = found.metadata.extract_ids().unwrap_or_default();
+    let whole = details.into_iter().find(|detail| {
+        std::mem::discriminant(&detail.metadata) == std::mem::discriminant(&found.metadata)
+            && (detail.metadata.extract_ids()).is_some_and(|other| share_external_id(&ids, &other))
+    });
+    let mut title = match whole {
+        Some(mut whole) => {
+            if let Some(searched) = found.relations {
+                let relations = whole.relations.get_or_insert_with(Default::default);
+                fn or_found<T>(field: &mut Option<Vec<T>>, found: Option<Vec<T>>) {
+                    if field.as_ref().is_none_or(Vec::is_empty) {
+                        *field = found;
+                    }
+                }
+                or_found(&mut relations.people_details, searched.people_details);
+                or_found(&mut relations.tags_details, searched.tags_details);
+                or_found(&mut relations.series_details, searched.series_details);
+                or_found(&mut relations.ext_images, searched.ext_images);
+            }
+            whole
+        }
+        None => found,
+    };
+    if let Some(person) = person {
+        let relations = title.relations.get_or_insert_with(Default::default);
+        let people = relations.people_details.get_or_insert_with(Vec::new);
+        let ids: RsIds = person.clone().into();
+        let credited = people.iter().any(|credit| {
+            credit.person.id == person.id
+                || share_external_id(&ids, &RsIds::from(credit.person.clone()))
+        });
+        if !credited {
+            people.push(PersonWithRoles {
+                person,
+                ..Default::default()
+            });
+        }
+    }
+    title
 }
 
 /// An item a plugin found, seen by `key`: a post (the requests of its group, seen by
@@ -407,7 +497,7 @@ impl ModelController {
             .follow_search(library_id)
             .await
             .map_err(|error| (format!("{error:#}"), 404))?;
-        let (plugin, source) = self
+        let (plugin, _) = self
             .follow_plugin(library_id, &search, &follow.plugin)
             .await
             .map_err(|error| (format!("{error:#}"), 404))?;
@@ -423,21 +513,13 @@ impl ModelController {
                 let Some(query) = person_titles_query(kind, person) else {
                     return Ok(vec![]);
                 };
-                let groups = self
-                    .exec_lookup_metadata_grouped(
-                        query,
-                        Some(library_id.to_string()),
-                        &ConnectedUser::ServerAdmin,
-                        None,
-                        Some(&[source]),
-                    )
-                    .await
-                    .map_err(|error| (format!("{error:#}"), 500))?;
-                let results = groups
-                    .into_iter()
-                    .flat_map(|(_, _, found)| found.results)
-                    .collect();
-                Ok(title_items(results))
+                let found = self
+                    .plugin_manager
+                    .lookup_metadata_one(query, plugin)
+                    .await?;
+                Ok(title_items(
+                    found.map(|found| found.results).unwrap_or_default(),
+                ))
             }
         }
     }
@@ -719,7 +801,7 @@ impl ModelController {
         let mut last_error = None;
         for item in found {
             let (ids, failed) = self
-                .import_content(library_id, &follow.person, item.content)
+                .import_content(library_id, &follow.person, &follow.plugin, item.content)
                 .await;
             added.extend(ids);
             match failed {
@@ -752,6 +834,7 @@ impl ModelController {
         &self,
         library_id: &str,
         person_id: &str,
+        plugin: &str,
         content: PersonQueuedContent,
     ) -> (Vec<String>, Option<String>) {
         match content {
@@ -765,7 +848,10 @@ impl ModelController {
                 (added, failed)
             }
             PersonQueuedContent::Metadata { result } => {
-                match outcome(self.add_found_title(library_id, result).await) {
+                let added = self
+                    .add_found_title(library_id, person_id, plugin, result)
+                    .await;
+                match outcome(added) {
                     Outcome::Added(ids) => (ids, None),
                     Outcome::Failed(error) => (vec![], Some(error)),
                     Outcome::Files(_) => (vec![], Some("A title has no files to choose".into())),
@@ -775,13 +861,31 @@ impl ModelController {
     }
 
     /// Adds a book, movie or show a metadata source found, with its people, series and
-    /// tags, as a metadata search's add does.
+    /// tags, as a metadata search's add does: read whole from the source first (a
+    /// search's result may lack its people), with the person followed among its people.
     async fn add_found_title(
         &self,
         library_id: &str,
+        person_id: &str,
+        plugin: &str,
         result: RsLookupMetadataResultWrapper,
     ) -> RsResult<Vec<String>> {
         let admin = &ConnectedUser::ServerAdmin;
+        let details = match title_ids_query(&result.metadata) {
+            Some(query) => {
+                let search = self.follow_search(library_id).await?;
+                let (plugin, _) = self.follow_plugin(library_id, &search, plugin).await?;
+                let found = (self.plugin_manager.lookup_metadata_one(query, plugin).await)
+                    .map_err(|(error, code)| {
+                        Error::ServiceError(format!("The title's details ({code})"), Some(error))
+                    })?;
+                found.map(|found| found.results).unwrap_or_default()
+            }
+            None => vec![],
+        };
+        let store = self.store.get_library_store(library_id)?;
+        let person = store.get_person(person_id).await?;
+        let result = title_to_import(result, details, person);
         let relations = result.relations;
         let id = match result.metadata {
             RsLookupMetadataResult::Book(item) => {
@@ -842,12 +946,12 @@ impl ModelController {
     ) -> RsResult<Vec<PersonQueued>> {
         user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
-        let items: Vec<PersonQueued> = (store.get_person_queued(ids.ids).await?)
-            .into_iter()
-            .filter(|item| !importing(&item.id))
-            .collect();
+        // Claimed as an import is, so an import and a dismissal never both proceed.
+        let claims = claim_queued(&ids.ids);
+        let items = store.get_person_queued(claimed_ids(&claims)).await?;
         let ids = items.iter().map(|item| item.id.clone()).collect();
         store.remove_person_queued(ids).await?;
+        drop(claims);
         self.send_person_queue(library_id, ElementAction::Deleted, items.clone());
         Ok(items)
     }
@@ -864,15 +968,19 @@ impl ModelController {
     ) -> RsResult<Vec<PersonQueued>> {
         user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
-        let claimed: Vec<(PersonQueued, Claim)> = (store.get_person_queued(ids.ids).await?)
-            .into_iter()
-            .filter_map(|mut item| {
-                let claim = Claim::new(&IMPORTING, &item.id)?;
-                item.importing = true;
-                item.last_error = None;
-                Some((item, claim))
-            })
-            .collect();
+        // Claimed before they are read: one dismissed meanwhile is not imported.
+        let mut claims = claim_queued(&ids.ids);
+        let claimed: Vec<(PersonQueued, Claim)> =
+            (store.get_person_queued(claimed_ids(&claims)).await?)
+                .into_iter()
+                .filter_map(|mut item| {
+                    let claim = claims.remove(&item.id)?;
+                    item.importing = true;
+                    item.last_error = None;
+                    Some((item, claim))
+                })
+                .collect();
+        drop(claims);
         let items: Vec<PersonQueued> = claimed.iter().map(|(item, _)| item.clone()).collect();
         self.send_person_queue(library_id, ElementAction::Updated, items.clone());
         let (mc, library_id) = (self.clone(), library_id.to_string());
@@ -897,7 +1005,7 @@ impl ModelController {
     ) -> RsResult<()> {
         let store = self.store.get_library_store(library_id)?;
         let (_, failed) = self
-            .import_content(library_id, &item.person, item.content.clone())
+            .import_content(library_id, &item.person, &item.plugin, item.content.clone())
             .await;
         match failed {
             None => {
@@ -1077,6 +1185,96 @@ mod tests {
         assert!(Claim::new(&IMPORTING, "follow-a").is_some());
         drop(first);
         assert!(Claim::new(&CHECKING, "follow-a").is_some());
+    }
+
+    #[test]
+    fn a_title_imported_is_read_whole_with_the_person_followed() {
+        use rs_plugin_common_interfaces::domain::{
+            Relations, external_images::ExternalImage, movie::Movie,
+        };
+        let movie = |name: &str, imdb: &str| {
+            RsLookupMetadataResult::Movie(Movie {
+                name: name.into(),
+                imdb: Some(imdb.into()),
+                ..Default::default()
+            })
+        };
+        let credit = |id: &str, imdb: &str| PersonWithRoles {
+            person: Person {
+                id: id.into(),
+                imdb: Some(imdb.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let followed = Person {
+            id: "alice".into(),
+            name: "Alice".into(),
+            imdb: Some("nm1".into()),
+            ..Default::default()
+        };
+        let searched = RsLookupMetadataResultWrapper {
+            metadata: movie("Heat", "tt1"),
+            relations: Some(Relations {
+                ext_images: Some(vec![ExternalImage::default()]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            title_ids_query(&searched.metadata),
+            Some(RsLookupQuery::Movie(RsLookupMovie {
+                ids: searched.metadata.extract_ids(),
+                ..Default::default()
+            }))
+        );
+
+        // Its details: the one with its id, its cast, the search's images where it has none.
+        let other = RsLookupMetadataResultWrapper {
+            metadata: movie("Other", "tt2"),
+            ..Default::default()
+        };
+        let whole = RsLookupMetadataResultWrapper {
+            metadata: movie("Heat (1995)", "tt1"),
+            relations: Some(Relations {
+                people_details: Some(vec![credit("source:pacino", "nm2")]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let title = title_to_import(searched.clone(), vec![other, whole], Some(followed.clone()));
+        let RsLookupMetadataResult::Movie(item) = &title.metadata else {
+            panic!("a movie");
+        };
+        assert_eq!(item.name, "Heat (1995)");
+        let relations = title.relations.expect("relations");
+        let people: Vec<&str> = (relations.people_details.iter().flatten())
+            .map(|credit| credit.person.id.as_str())
+            .collect();
+        assert_eq!(people, ["source:pacino", "alice"]);
+        assert_eq!(relations.ext_images.map(|images| images.len()), Some(1));
+
+        // Credited already by one of their ids: not twice. No details: the search's.
+        let mut credited = searched;
+        credited.relations = Some(Relations {
+            people_details: Some(vec![credit("source:alice", "nm1")]),
+            ..Default::default()
+        });
+        let title = title_to_import(credited, vec![], Some(followed));
+        let people = title
+            .relations
+            .and_then(|relations| relations.people_details);
+        assert_eq!(people.map(|people| people.len()), Some(1));
+    }
+
+    #[test]
+    fn a_queued_item_is_claimed_by_one_import_or_dismissal_at_a_time() {
+        let ids = vec!["claim-a".to_string(), "claim-b".to_string()];
+        let first = claim_queued(&ids[..1]);
+        let second = claim_queued(&ids);
+        assert_eq!(claimed_ids(&second), ["claim-b"]);
+        drop(first);
+        assert_eq!(claimed_ids(&claim_queued(&ids)), ["claim-a"]);
     }
 
     #[test]

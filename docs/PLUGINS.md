@@ -83,9 +83,13 @@ has not seen yet. For this to work a plugin should:
 - give a post's `title` and `thumbnail_url` (or the group's), and a title's poster in
   `ext_images`: the import queue shows them;
 - keep a check to one request when it can: it runs unattended, every day;
+- answer a title search by its ids (`ids` set, no name) with the title's details,
+  people included: a title is imported from these (the search's people, tags, series
+  and images fill what they lack; the person followed is added to its people), else
+  from the search's result;
 - answer 429 when the site rate limits it: the server then leaves the plugin's follows
-  alone for 12 hours. Any other error counts as a failed check (the follow shows it).
-  A metadata plugin's errors are only logged: its check finds nothing.
+  alone for 12 hours. Any other error counts as a failed check (the follow shows it),
+  for a metadata plugin too, and 404 as finding nothing.
 
 ## Provider plugins
 

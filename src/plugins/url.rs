@@ -792,6 +792,48 @@ impl PluginManager {
         Ok(rx)
     }
 
+    /// One metadata plugin's lookup, keeping its failure and its code (429: rate
+    /// limited), where the grouped lookups only log it. None when it finds nothing.
+    pub async fn lookup_metadata_one(
+        &self,
+        query: RsLookupQuery,
+        plugin_with_cred: PluginWithCredential,
+    ) -> std::result::Result<Option<RsLookupMetadataResults>, (String, i32)> {
+        let plugin = self
+            .plugins
+            .read()
+            .await
+            .iter()
+            .find(|p| p.filename == plugin_with_cred.plugin.path)
+            .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    format!("The plugin {} is not loaded", plugin_with_cred.plugin.name),
+                    404,
+                )
+            })?;
+        let wrapped_query = RsLookupWrapper {
+            query,
+            credential: plugin_with_cred
+                .credential
+                .clone()
+                .map(PluginCredential::from),
+            params: build_plugin_params(&plugin_with_cred),
+        };
+        match plugin
+            .call_get_error_code::<Json<RsLookupWrapper>, Json<RsLookupMetadataResults>>(
+                "lookup_metadata",
+                Json(wrapped_query),
+            )
+            .await
+        {
+            Ok(Json(results)) => Ok(Some(results)),
+            Err((_, 404)) => Ok(None),
+            Err((error, code)) => Err((error.to_string(), code)),
+        }
+    }
+
     pub async fn lookup_metadata(
         &self,
         query: RsLookupQuery,
