@@ -205,7 +205,7 @@ impl PluginManager {
         request: Option<&RsRequest>,
     ) -> crate::Result<Vec<PluginWithCredential>> {
         // Priority 1: target argument plugin_id
-        if let Some(ref t) = target {
+        if let Some(t) = target {
             if let Some(ref id) = t.plugin_id {
                 return Self::find_plugin_by_id(plugins, id);
             }

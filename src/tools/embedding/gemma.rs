@@ -14,8 +14,9 @@ use std::{
 
 use futures::StreamExt;
 use image::imageops::FilterType;
+#[cfg(feature = "gpu")]
+use ort::ep::{self, ExecutionProvider};
 use ort::{
-    ep::{self, ExecutionProvider},
     memory::Allocator,
     session::{builder::GraphOptimizationLevel, Session},
     value::{Tensor, TensorRef},
@@ -294,8 +295,15 @@ pub fn gpu_supported() -> bool {
     gpu_built_in() && gpu_library_present()
 }
 
+#[cfg(feature = "gpu")]
 fn gpu_built_in() -> bool {
-    ep::WebGPU::default().is_available().unwrap_or(false)
+    ep::WebGPU::is_available().unwrap_or(false)
+}
+
+/// The GPU provider is only compiled in the `gpu` build.
+#[cfg(not(feature = "gpu"))]
+fn gpu_built_in() -> bool {
+    false
 }
 
 /// The server links the GPU library so that Windows loads it on first use, not at
@@ -303,7 +311,7 @@ fn gpu_built_in() -> bool {
 /// end the process, so the library is loaded here first, where failing is an answer.
 #[cfg(windows)]
 fn gpu_library_present() -> bool {
-    extern "system" {
+    unsafe extern "system" {
         fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
     }
     let name: Vec<u16> = GPU_LIBRARY.encode_utf16().chain([0]).collect();
@@ -318,13 +326,20 @@ fn gpu_library_present() -> bool {
 }
 
 fn load_session(path: PathBuf, threads: usize, gpu: bool) -> EmbeddingResult<Session> {
-    let mut builder = Session::builder()?
+    let mut builder = crate::tools::onnx::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(threads)?;
     if gpu {
         // Fails instead of quietly leaving the graph on the CPU: the caller reports it.
-        builder =
-            builder.with_execution_providers([ep::WebGPU::default().build().error_on_failure()])?;
+        #[cfg(feature = "gpu")]
+        {
+            builder = builder
+                .with_execution_providers([ep::WebGPU::default().build().error_on_failure()])?;
+        }
+        #[cfg(not(feature = "gpu"))]
+        return Err(EmbeddingError::Model(
+            "this build has no GPU provider".to_string(),
+        ));
     }
     Ok(builder.commit_from_file(path)?)
 }

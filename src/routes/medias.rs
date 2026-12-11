@@ -938,7 +938,7 @@ fn find_media_hls_session<'a>(
     library_id: &str,
     media_id: &str,
 ) -> Option<&'a crate::tools::media_hls_session::MediaHlsSession> {
-    let session = if let Some(ref session_key) = query_key {
+    let session = if let Some(session_key) = query_key {
         sessions.get(session_key)
     } else {
         let prefix = format!("{}:{}:", library_id, media_id);

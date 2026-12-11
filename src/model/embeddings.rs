@@ -1578,12 +1578,14 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let config_directory = directory.path().join("config");
         let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
-        std::env::set_var("REDSEAT_DIR", &config_directory);
-        std::env::set_var("REDSEAT_NOCERT", "1");
-        std::env::set_var(
-            "REDSEAT_PORT",
-            listener.local_addr().unwrap().port().to_string(),
-        );
+        let port = listener.local_addr().unwrap().port().to_string();
+        // SAFETY: this ignored test is run alone (see above), before the server it
+        // configures reads its environment.
+        unsafe {
+            std::env::set_var("REDSEAT_DIR", &config_directory);
+            std::env::set_var("REDSEAT_NOCERT", "1");
+            std::env::set_var("REDSEAT_PORT", port);
+        }
 
         // Reuse an already downloaded model instead of fetching it again.
         if let Ok(models) = std::env::var("REDSEAT_EMBEDDING_TEST_DIR") {

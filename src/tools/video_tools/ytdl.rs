@@ -638,7 +638,7 @@ mod tests {
             match data {
                 ProgressStreamItem::Progress(p) => println!("progress: {:?}", p),
                 ProgressStreamItem::Data(b) => {
-                    file.write(&b?).await?;
+                    file.write_all(&b?).await?;
                 }
             };
         }

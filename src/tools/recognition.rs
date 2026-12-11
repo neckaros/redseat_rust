@@ -159,17 +159,17 @@ impl FaceRecognitionService {
 
     pub fn new(models_path: &str) -> RsResult<Self> {
         // CRITICAL: Set intra_threads(1) to prevent CPU thrashing
-        let detection_session = Session::builder()?
+        let detection_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/det_10g.onnx", models_path))?;
 
-        let alignment_session = Session::builder()?
+        let alignment_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/2d106det.onnx", models_path))?;
 
-        let recognition_session = Session::builder()?
+        let recognition_session = crate::tools::onnx::session_builder()?
             .with_optimization_level(GraphOptimizationLevel::Level3)?
             .with_intra_threads(1)?
             .commit_from_file(format!("{}/w600k_r50.onnx", models_path))?;
