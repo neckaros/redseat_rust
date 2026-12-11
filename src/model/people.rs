@@ -312,7 +312,11 @@ impl ModelController {
                 "remove_person".to_string(),
             ))?;
 
+        let follows = store.get_person_follows(Some(tag_id.to_string())).await?;
         store.remove_person(tag_id.to_string()).await?;
+        for stored in follows {
+            self.send_person_follow(library_id, ElementAction::Deleted, stored.follow, vec![]);
+        }
         self.add_deleted(
             library_id,
             RsDeleted::person(tag_id.to_owned()),

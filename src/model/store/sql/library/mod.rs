@@ -23,6 +23,7 @@ pub mod media_ratings;
 pub mod medias;
 pub mod movie;
 pub mod people;
+pub mod person_follows;
 pub mod request_processing;
 pub mod series;
 pub mod stats;
@@ -479,6 +480,18 @@ impl SqliteLibraryStore {
                         "064 - MEDIA EMBEDDING MODIFIED.sql"
                     )))?;
                     version = 64;
+                    conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 65 {
+                    conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "065 - PERSON FOLLOWS.sql"
+                    )))?;
+                    version = 65;
                     conn.pragma_update(None, "user_version", version)?;
                     log_info(
                         LogServiceType::Database,

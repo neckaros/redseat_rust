@@ -44,6 +44,7 @@ redseat-rust/
 | Direct HTTPS (label, certificate, addresses) | `src/direct/` | See `docs/DIRECT_HTTPS.md`, keep it updated |
 | Media files, ranges, encrypted files | `src/model/medias.rs` (`library_file`) + `src/routes/mw_range.rs` | See `docs/MEDIA_FILES.md`, keep it updated |
 | Stored images (thumbnails, posters, faces, cache), WebP and the AVIF conversion | `src/model/image_files.rs` + `src/tools/scheduler/webp_images.rs` | See `docs/MEDIA_FILES.md` "Stored images"; write slots through `update_library_image`, never AVIF; a write of a versioned slot raises its version (HTTP caching, `src/routes/image_cache.rs`) |
+| People followed on a lookup plugin (daily checks, new posts added) | `src/model/person_follows.rs` + `src/tools/scheduler/person_follows.rs` | See `docs/SSE.md` "People followed on a lookup plugin" and `docs/PLUGINS.md`; checks stay few (once a day, one per plugin per pass, 429 pauses the plugin) |
 | SSE and events | `docs/SSE.md` | don't forget to update the SSE.md file if you do modification or add events |
 | Library stats (counts, storage, backlog) | `src/model/library_stats.rs` + `src/model/store/sql/library/stats.rs` | See `docs/LIBRARY_STATS.md`, keep it updated |
 | Media embeddings and semantic search | `src/tools/embedding/` + `src/model/embeddings.rs` | See `docs/EMBEDDINGS.md`; `src/tools/embedding/` must stay free of `crate::model`, routes and store imports |

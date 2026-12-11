@@ -24,7 +24,7 @@ use axum::{
 };
 use futures::{Stream, TryStreamExt};
 use rs_plugin_common_interfaces::{
-    domain::{person::Person, rs_ids::RsIds},
+    domain::{person::Person, person_follow::PersonFollowForAdd, rs_ids::RsIds},
     lookup::{RsLookupMovie, RsLookupPerson, RsLookupQuery},
     request::RsGroupDownload,
     ElementType, ExternalImage, ImageType, RsRequest,
@@ -64,6 +64,9 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/search", get(handler_lookup))
         .route("/:id/searchstream", get(handler_lookup_stream))
         .route("/:id/search", post(handler_lookup_add))
+        .route("/:id/follows", get(handler_follows))
+        .route("/:id/follows", post(handler_follow))
+        .route("/:id/follows/:follow", delete(handler_unfollow))
         .route("/:id/image", get(handler_image))
         .route("/:id/image", post(handler_post_image))
         .route("/:id/image/search", get(handler_image_search))
@@ -545,22 +548,50 @@ async fn found_person(
         ))?)
 }
 
-/// The query lookup plugins get for media of a person: its name, ids and links
-/// (an Instagram plugin reads the Instagram username from the links).
+/// The query lookup plugins get for media of a person, `name` searched in place of
+/// theirs.
 fn person_media_query(
     person: Person,
     pagination: &LookupPagination,
     page_key: Option<String>,
 ) -> RsLookupQuery {
-    let name = pagination.name().unwrap_or_else(|| person.name.clone());
-    let socials = person.socials.clone();
-    let ids: RsIds = person.into();
-    RsLookupQuery::Person(RsLookupPerson {
-        name: Some(name),
-        ids: Some(ids),
-        socials,
-        page_key,
-    })
+    crate::model::person_follows::person_media_query(person, pagination.name(), page_key)
+}
+
+/// The plugins the person is followed on.
+async fn handler_follows(
+    Path((library_id, person_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let follows = mc
+        .get_person_follows(&library_id, &person_id, &user)
+        .await?;
+    Ok(Json(json!(follows)))
+}
+
+/// Follows the person on a lookup plugin: what it finds new each day is added.
+async fn handler_follow(
+    Path((library_id, person_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(add): Json<PersonFollowForAdd>,
+) -> Result<Json<Value>> {
+    let follow = mc
+        .add_person_follow(&library_id, &person_id, add, &user)
+        .await?;
+    Ok(Json(json!(follow)))
+}
+
+async fn handler_unfollow(
+    Path((library_id, person_id, follow_id)): Path<(String, String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let follow = mc
+        .remove_person_follow(&library_id, &person_id, &follow_id, &user)
+        .await?;
+    Ok(Json(json!(follow)))
 }
 
 /// Media of the person found by lookup plugins (photos they posted, ...).

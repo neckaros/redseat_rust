@@ -24,6 +24,7 @@ pub mod media_ratings;
 pub mod medias;
 pub mod movies;
 pub mod people;
+pub mod person_follows;
 pub mod series;
 pub mod tags;
 
@@ -253,6 +254,14 @@ impl ModelController {
                 RsTaskType::RequestProgress,
                 scheduler::RsSchedulerWhen::Every(30),
                 RequestProgressTask::new(),
+            )
+            .await?;
+        // People followed on a lookup plugin: one check per plugin each pass.
+        scheduler
+            .add(
+                RsTaskType::PersonFollows,
+                scheduler::RsSchedulerWhen::Every(person_follows::FOLLOWS_TASK_INTERVAL),
+                scheduler::person_follows::PersonFollowsTask {},
             )
             .await?;
         scheduler
