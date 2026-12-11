@@ -68,6 +68,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `view_progress` | Resume position saved for a movie or episode | User-specific (only progress owner) |
 | `request_processing` | Request processing status updates | Library read access |
 | `embedding_progress` | Progress of a background media embedding pass | Library read access |
+| `person_follows` | People followed on a lookup plugin: followed, unfollowed, checked (with the medias a check added) | Library read access |
 
 `GET /libraries/:libraryId/books/:id/metadata/refresh` refreshes a book from
 metadata plugins and emits a `books` event with `action: "Updated"` when scalar
@@ -260,6 +261,44 @@ Background media embedding (see `docs/EMBEDDINGS.md`) does not use
 - A stored vector sends no `medias` event, though it moves the media's `modified`
   forward. A client keeping the vectors (`embedding=true` on the media listing, see
   `docs/EMBEDDINGS.md`) syncs by modified date again on these events.
+
+### People followed on a lookup plugin
+
+A person can be followed on a lookup plugin of the person's media lookup
+(`/people/:id/search`, Instagram for their Instagram link):
+`GET /libraries/:libraryId/people/:id/follows` lists the follows,
+`POST .../follows` with `{"plugin": "<plugin id>"}` follows (library Write access, a
+person saved in the library; following again answers the same follow), and
+`DELETE .../follows/:followId` stops. The server then checks each follow once a day
+(see `src/model/person_follows.rs`): it reads the plugin's first page and adds what
+it has not seen yet, tagged with the person; what the plugin found when the person was
+followed counts as seen. An item already in the library is not an error.
+
+Each change sends a `person_follows` event:
+
+```json
+{
+  "personFollows": {
+    "library": "<library id>",
+    "follows": [{
+      "action": "updated",
+      "follow": {
+        "id": "<follow id>", "person": "<person id>", "plugin": "<plugin id>",
+        "created": 1765000000000, "lastChecked": 1765086400000,
+        "added": 3, "failures": 0
+      },
+      "added": ["<media id>"]
+    }]
+  }
+}
+```
+
+- `added` (in the follow) counts the medias its checks added since it was followed;
+  `added` beside it lists the medias this check just added (left out when none).
+  Those medias also send their usual `medias` events.
+- A check that failed (the plugin unreachable, rate limited) has `failures` (in a row)
+  and `lastError`; the next check waits longer each time, up to 8 days. A follow whose
+  person was deleted is removed (`deleted`).
 
 ## TypeScript Client Examples
 
@@ -554,7 +593,8 @@ type SseEvent =
   | { Unwatched: Unwatched }   // Note: different structure than Watched
   | { viewProgress: ViewProgress }
   | { RequestProcessing: RequestProcessingMessage }
-  | { embeddingProgress: EmbeddingProgressMessage };
+  | { embeddingProgress: EmbeddingProgressMessage }
+  | { personFollows: PersonFollowsMessage };
 ```
 
 ### Listening to Events
@@ -691,7 +731,7 @@ class SseClient {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress'
+      'request_processing', 'embedding_progress', 'person_follows'
     ];
 
     events.forEach(eventName => {
@@ -758,7 +798,7 @@ function useSse(options: UseSseOptions = {}) {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress'
+      'request_processing', 'embedding_progress', 'person_follows'
     ];
 
     eventTypes.forEach(eventName => {

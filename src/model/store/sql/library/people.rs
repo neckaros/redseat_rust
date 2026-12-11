@@ -263,6 +263,11 @@ else 0 end) as score", q, q, q, q, q, q);
                     &[&tag_id],
                 )?;
                 conn.execute("DELETE FROM people_faces WHERE people_ref = ?", &[&tag_id])?;
+                conn.execute(
+                    "DELETE FROM person_follow_seen WHERE follow IN (SELECT id FROM person_follows WHERE person = ?)",
+                    &[&tag_id],
+                )?;
+                conn.execute("DELETE FROM person_follows WHERE person = ?", &[&tag_id])?;
                 conn.execute("DELETE FROM people WHERE id = ?", &[&tag_id])?;
                 Ok(())
             })

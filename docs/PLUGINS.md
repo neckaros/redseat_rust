@@ -65,6 +65,20 @@ A plugin that imports these functions only loads on a server that offers them.
 Server code can use the same cache type, `tools::cache::MemoryCache`; the plugins' instance
 is `PluginManager::cache`.
 
+
+## Lookup plugins and people followed
+
+A lookup plugin answering a person (`RsLookupQuery::Person`, the person's media lookup
+`/people/:id/search`) can be followed for a person (`src/model/person_follows.rs`):
+once a day the server calls its `lookup` on its own, the first page only, and adds the
+items it has not seen yet, tagged with the person. For this to work a plugin should:
+
+- list the newest items first, and say an item by a link that stays the same from day
+  to day (`origin_url`, else `url`): that link is what a follow remembers as seen;
+- keep a check to one request when it can: it runs unattended, every day;
+- answer 429 when the site rate limits it: the server then leaves the plugin's follows
+  alone for 12 hours. Any other error counts as a failed check (the follow shows it).
+
 ## Provider plugins
 
 `src/plugins/provider.rs` calls the provider exports (`download_request`, `upload_request`,

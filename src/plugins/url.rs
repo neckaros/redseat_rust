@@ -658,6 +658,53 @@ impl PluginManager {
         Ok(results)
     }
 
+    /// One plugin's lookup, its failure kept (`lookup` logs and skips them): a check
+    /// of a person followed tells a failure, a rate limit (429) above all, from nothing
+    /// found (`None`, the plugin's 404 too). The error is the plugin's message and code.
+    pub async fn lookup_one(
+        &self,
+        query: RsLookupQuery,
+        plugin_with_cred: PluginWithCredential,
+    ) -> std::result::Result<Option<LookupSourceResults>, (String, i32)> {
+        let plugin = self
+            .plugins
+            .read()
+            .await
+            .iter()
+            .find(|p| p.filename == plugin_with_cred.plugin.path)
+            .filter(|p| p.infos.capabilities.contains(&PluginType::Lookup))
+            .cloned()
+            .ok_or_else(|| {
+                (
+                    format!("The plugin {} is not loaded", plugin_with_cred.plugin.name),
+                    404,
+                )
+            })?;
+        let wrapped_query = RsLookupWrapper {
+            query,
+            credential: plugin_with_cred
+                .credential
+                .clone()
+                .map(PluginCredential::from),
+            params: build_plugin_params(&plugin_with_cred),
+        };
+        match plugin
+            .call_get_error_code::<Json<RsLookupWrapper>, Json<LookupPluginResult>>(
+                "lookup",
+                Json(wrapped_query),
+            )
+            .await
+        {
+            Ok(Json(result)) => Ok(prepare_lookup_source_results(
+                plugin_with_cred.plugin.id,
+                plugin_with_cred.plugin.name,
+                result,
+            )),
+            Err((_, 404)) => Ok(None),
+            Err((error, code)) => Err((error.to_string(), code)),
+        }
+    }
+
     pub async fn lookup_stream_grouped(
         self: &std::sync::Arc<Self>,
         query: RsLookupQuery,

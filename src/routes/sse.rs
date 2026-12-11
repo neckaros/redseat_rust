@@ -15,6 +15,8 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use rs_plugin_common_interfaces::domain::person_follow::PersonFollowsMessage;
+
 use crate::{
     domain::{
         backup::{BackupFileProgress, BackupMessage, BackupWithStatus},
@@ -67,6 +69,7 @@ pub enum SseEvent {
     RequestProcessing(RequestProcessingMessage),
     Channels(ChannelMessage),
     EmbeddingProgress(EmbeddingProgressMessage),
+    PersonFollows(PersonFollowsMessage),
 }
 
 impl SseEvent {
@@ -94,6 +97,7 @@ impl SseEvent {
             SseEvent::RequestProcessing(_) => "request_processing",
             SseEvent::Channels(_) => "channels",
             SseEvent::EmbeddingProgress(_) => "embedding_progress",
+            SseEvent::PersonFollows(_) => "person_follows",
         }
     }
 
@@ -121,6 +125,7 @@ impl SseEvent {
             SseEvent::RequestProcessing(m) => Some(&m.library),
             SseEvent::Channels(m) => Some(&m.library),
             SseEvent::EmbeddingProgress(m) => Some(&m.library),
+            SseEvent::PersonFollows(m) => Some(&m.library),
         }
     }
 

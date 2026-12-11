@@ -31,6 +31,7 @@ pub mod embedding;
 pub mod encrypt_library;
 pub mod face_recognition;
 pub mod iptv_refresh;
+pub mod person_follows;
 pub mod refresh;
 pub mod request_progress;
 pub mod series;
@@ -323,6 +324,7 @@ pub enum RsTaskType {
     IptvRefresh,
     Embedding,
     WebpImages,
+    PersonFollows,
 }
 
 #[derive(Debug)]
@@ -367,6 +369,11 @@ impl RsSchedulerItem {
             }
             RsTaskType::WebpImages => {
                 let deserialized: WebpImagesTask = serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::PersonFollows => {
+                let deserialized: person_follows::PersonFollowsTask =
+                    serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
         }
