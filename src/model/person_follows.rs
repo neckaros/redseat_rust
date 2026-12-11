@@ -1121,7 +1121,10 @@ mod tests {
         assert_eq!(found[0].key, "imdb:tt0113277");
         assert_eq!(found[0].name.as_deref(), Some("Heat"));
         assert_eq!(found[0].date, Some(5));
-        assert_eq!(found[0].thumbnail.as_deref(), Some("https://img/poster.jpg"));
+        assert_eq!(
+            found[0].thumbnail.as_deref(),
+            Some("https://img/poster.jpg")
+        );
         assert_eq!(
             found[0].content,
             PersonQueuedContent::Metadata { result: movie }
@@ -1155,7 +1158,10 @@ mod tests {
             person_titles_query(LibraryType::Shows, person.clone()),
             Some(RsLookupQuery::Serie(_))
         ));
-        assert_eq!(FollowSearch::of(LibraryType::Photos), Some(FollowSearch::Media));
+        assert_eq!(
+            FollowSearch::of(LibraryType::Photos),
+            Some(FollowSearch::Media)
+        );
         assert_eq!(FollowSearch::of(LibraryType::Iptv), None);
         assert_eq!(
             FollowSearch::of(LibraryType::Books).map(|search| search.plugin_type()),
