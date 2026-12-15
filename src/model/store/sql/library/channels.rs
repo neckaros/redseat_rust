@@ -270,24 +270,25 @@ impl SqliteLibraryStore {
 
     // --- Channel Tag Mapping ---
 
+    /// Tags a channel. False when it already had the tag (kept as it was).
     pub async fn add_channel_tag(
         &self,
         channel_id: &str,
         tag_id: &str,
         confidence: Option<i32>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let channel_id = channel_id.to_string();
         let tag_id = tag_id.to_string();
-        self.connection
+        let inserted = self
+            .connection
             .call(move |conn| {
-                conn.execute(
+                Ok(conn.execute(
                     "INSERT OR IGNORE INTO channel_tag_mapping (channel_ref, tag_ref, confidence) VALUES (?, ?, ?)",
                     params![channel_id, tag_id, confidence],
-                )?;
-                Ok(())
+                )?)
             })
             .await?;
-        Ok(())
+        Ok(inserted > 0)
     }
 
     pub async fn remove_channel_tag(&self, channel_id: &str, tag_id: &str) -> Result<()> {

@@ -1038,10 +1038,11 @@ async fn sync_m3u_channels(
             .into_iter()
             .collect();
 
-        // Add new auto tags
+        // Add new auto tags (a tag the user already gave it stays theirs)
         for tag_id in desired_tag_ids.difference(&current_auto_tags) {
-            store.add_channel_tag(&channel_id, tag_id, Some(0)).await?;
-            changed = true;
+            if store.add_channel_tag(&channel_id, tag_id, Some(0)).await? {
+                changed = true;
+            }
         }
 
         // Remove stale auto tags
@@ -1501,6 +1502,34 @@ http://host/user/pass/42"#;
         let moved = store.get_channel(&tf1_id).await.unwrap().unwrap();
         assert!(moved.modified > after.modified);
         assert_eq!(moved.posterv, after.posterv);
+    }
+
+    #[tokio::test]
+    async fn a_group_the_user_already_tagged_is_no_change() {
+        let store = library_store().await;
+        let first = synced(&store, PLAYLIST).await;
+        let tf1_id = first
+            .actions
+            .iter()
+            .find(|a| a.channel.name.contains("TF1"))
+            .unwrap()
+            .channel
+            .id
+            .clone();
+        // The user tags the channel with its group by hand.
+        let tag = store.get_channel_auto_tag_ids(&tf1_id).await.unwrap()[0].clone();
+        store.remove_channel_auto_tag(&tf1_id, &tag).await.unwrap();
+        assert!(store.add_channel_tag(&tf1_id, &tag, None).await.unwrap());
+
+        let again = synced(&store, PLAYLIST).await;
+        assert!(again.actions.is_empty());
+        assert!(
+            store
+                .get_channel_auto_tag_ids(&tf1_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
