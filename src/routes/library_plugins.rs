@@ -16,7 +16,10 @@ use axum::{
     routing::{delete, get, patch, post},
 };
 use rs_plugin_common_interfaces::{
-    PluginType, request::RsRequest, url::RsLink, video::VideoConvertPlugin,
+    PluginType,
+    request::{RsRequest, RsRequestStatus},
+    url::RsLink,
+    video::VideoConvertPlugin,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -39,6 +42,7 @@ pub fn routes(mc: ModelController) -> Router {
             "/requests/url/sharetoken",
             get(handler_request_url_sharetoken),
         )
+        .route("/requests/thumbnail", get(handler_request_thumbnail))
         // Request processing routes
         .route("/requests/check-instant", post(handler_check_instant))
         .route("/requests/add", post(handler_request_add))
@@ -156,6 +160,34 @@ async fn handler_request_url_sharetoken(
         .get_request_share_token(&library_id, &request, 6 * 60 * 60, &user)
         .await?;
     Ok(sharetoken)
+}
+
+#[derive(Debug, Deserialize)]
+struct ThumbnailQuery {
+    /// The thumbnail's `RsRequest` as JSON (`RsRequest::thumbnail_request`).
+    request: String,
+}
+
+/// A thumbnail that loads only with headers (`RsRequest::thumbnail_request`): fetched
+/// as it is, with its headers, cookies and referer (no plugin runs), so a client can
+/// show it as an image.
+async fn handler_request_thumbnail(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(query): Query<ThumbnailQuery>,
+) -> Result<Response> {
+    let request: RsRequest = serde_json::from_str(&query.request).map_err(|error| {
+        crate::Error::InvalidParams(format!("Invalid thumbnail request: {error}"))
+    })?;
+    let request = RsRequest {
+        status: RsRequestStatus::FinalPrivate,
+        ..request
+    };
+    mc.request_to_source(&library_id, request, &user)
+        .await?
+        .into_response(&library_id, None, None, Some((mc.clone(), &user)))
+        .await
 }
 
 async fn handler_request_process(

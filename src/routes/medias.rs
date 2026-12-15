@@ -778,14 +778,14 @@ async fn handler_add_request(
     user: ConnectedUser,
     Json(request): Json<RsRequest>,
 ) -> Result<Json<Value>> {
-    let group_thumbnail_url = request.thumbnail_url.clone();
+    let group_thumbnail = request.thumbnail.as_deref().cloned();
     let group_filename = request.filename.clone();
     let group_mime = request.mime.clone();
 
     let group = RsGroupDownload {
         requests: vec![request],
         group: false,
-        group_thumbnail_url,
+        group_thumbnail,
         group_filename,
         group_mime,
         ..Default::default()

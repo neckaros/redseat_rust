@@ -507,9 +507,41 @@ impl SourceRead {
                             cleanup: None,
                         })
                     }
-                    RsRequestStatus::NeedFileSelection => {
-                        Err(Error::NeedFileSelection(request).into())
-                    }
+                    // A file chosen: its plugin processes the request again for that file.
+                    RsRequestStatus::NeedFileSelection => match (mc, library_id) {
+                        (Some((mc, user)), Some(library_id)) if request.selected_file.is_some() => {
+                            let processed = mc
+                                .exec_request(
+                                    request,
+                                    Some(library_id.to_string()),
+                                    false,
+                                    progress.clone(),
+                                    user,
+                                    None,
+                                )
+                                .await?;
+                            match processed {
+                                // Still no file: the plugin did not take the one chosen.
+                                SourceRead::Request(still)
+                                    if still.status == RsRequestStatus::NeedFileSelection =>
+                                {
+                                    Err(Error::NeedFileSelection(still).into())
+                                }
+                                processed => {
+                                    processed
+                                        .into_reader(
+                                            Some(library_id),
+                                            range,
+                                            progress,
+                                            Some((mc, user)),
+                                            None,
+                                        )
+                                        .await
+                                }
+                            }
+                        }
+                        _ => Err(Error::NeedFileSelection(request).into()),
+                    },
                     _ => Err(Error::InvalidRsRequestStatus(request.status).into()),
                 }
             }
@@ -572,24 +604,13 @@ impl SourceRead {
                     }
                 }
                 RsRequestStatus::FinalPrivate => {
-                    let mut headers = reqwest::header::HeaderMap::new();
-                    for (key, value) in request.headers.unwrap_or(vec![]) {
-                        headers.insert(
-                            reqwest::header::HeaderName::from_lowercase(
-                                key.to_lowercase().as_bytes(),
-                            )
-                            .map_err(|_| Error::UnableToFormatHeaders)?,
-                            reqwest::header::HeaderValue::from_str(&value)
-                                .map_err(|_| Error::UnableToFormatHeaders)?,
-                        );
-                    }
-                    if let Some(range) = range {
-                        let (key, val) = range.header();
-                        headers.insert(key, val);
-                    }
-
+                    // The request's headers, cookies and referer, as a download sends them.
                     let client = streaming_http_client()?;
-                    let r = client.get(request.url).headers(headers).send().await?;
+                    let r = client
+                        .get(request.url.clone())
+                        .add_request_headers(&request, &range)?
+                        .send()
+                        .await?;
 
                     let result_headers: &reqwest::header::HeaderMap = r.headers();
                     let mut response_headers = axum::http::HeaderMap::new();
@@ -965,5 +986,51 @@ mod tests {
         assert_eq!(parsed.start, Some(0), "test start parsing");
         assert_eq!(parsed.end, Some(1023), "test end parsing");
         Ok(())
+    }
+
+    /// A private request streamed to a client keeps its referer and cookies: hosts
+    /// that check them (a site's image host) refuse it otherwise.
+    #[tokio::test]
+    async fn a_private_request_is_streamed_with_its_referer_and_cookies() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        use rs_plugin_common_interfaces::request::RsCookie;
+
+        let router = Router::new().route(
+            "/image",
+            get(|headers: HeaderMap| async move {
+                let referer = headers.get("referer").and_then(|v| v.to_str().ok());
+                let cookie = headers.get("cookie").and_then(|v| v.to_str().ok());
+                if referer == Some("https://site.example/") && cookie == Some("session=s1") {
+                    (StatusCode::OK, "image")
+                } else {
+                    (StatusCode::FORBIDDEN, "no")
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/image", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        let request = |referer: Option<&str>| RsRequest {
+            url: url.clone(),
+            status: RsRequestStatus::FinalPrivate,
+            referer: referer.map(str::to_string),
+            cookies: Some(vec![RsCookie {
+                name: "session".into(),
+                value: "s1".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let response = SourceRead::Request(request(Some("https://site.example/")))
+            .into_response("library", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let response = SourceRead::Request(request(None))
+            .into_response("library", None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 403);
     }
 }
