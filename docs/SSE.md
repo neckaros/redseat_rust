@@ -226,7 +226,8 @@ without the quality: `|FR| TF1 HD` and `|FR| TF1 FHD` are variants of one channe
 Each channel comes whole, with its `variants` (its streams). A playlist refresh
 tells only the channels it added, changed (name, EPG id, logo URL, groups or
 streams) or removed: a refresh of the same playlist sends no `channels` event, and
-a channel's `modified` moves only when one of its values changes. A new logo URL
+a channel's `modified` moves only when it changes, its streams and groups
+included. A new logo URL
 raises `posterv` and drops the stored logo, so the next image request fetches the
 new one.
 

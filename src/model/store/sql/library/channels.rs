@@ -430,6 +430,21 @@ impl SqliteLibraryStore {
         Ok(row)
     }
 
+    /// Marks a channel as changed now: its streams or tags changed, not its row.
+    pub async fn touch_channel(&self, channel_id: &str) -> Result<()> {
+        let channel_id = channel_id.to_string();
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE channels SET modified = round((julianday('now') - 2440587.5)*86400.0 * 1000) WHERE id = ?",
+                    [&channel_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_channel_variant(&self, variant_id: &str) -> Result<()> {
         let variant_id = variant_id.to_string();
         self.connection

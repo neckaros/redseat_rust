@@ -1117,6 +1117,8 @@ async fn sync_m3u_channels(
             continue;
         }
         if !is_new {
+            // A change of streams or tags only leaves the row alone: its date moves too.
+            store.touch_channel(&channel_id).await?;
             result.channels_updated += 1;
         }
         // Told whole, with its streams, like the other channel events.
@@ -1484,6 +1486,21 @@ http://host/user/pass/42"#;
         let after = store.get_channel(&tf1_id).await.unwrap().unwrap();
         assert_eq!(after.posterv, Some(before.posterv.unwrap_or(0) + 1));
         assert!(after.modified > before.modified);
+
+        // A new stream URL only: told, and its date moves.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let new_stream = new_logo.replace("http://host/user/pass/1", "http://host/user/pass/10");
+        let streams = synced(&store, &new_stream).await;
+        let ids: Vec<&str> = streams
+            .actions
+            .iter()
+            .map(|a| a.channel.id.as_str())
+            .collect();
+        assert_eq!(ids, [tf1_id.as_str()]);
+        assert!(streams.new_logos.is_empty());
+        let moved = store.get_channel(&tf1_id).await.unwrap().unwrap();
+        assert!(moved.modified > after.modified);
+        assert_eq!(moved.posterv, after.posterv);
     }
 
     #[test]
