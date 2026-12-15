@@ -110,6 +110,11 @@ The server fetches it as it is, with its headers (no plugin runs; `GET` only, it
 `status` ignored), and streams the answer: `Content-Type`, `Content-Length` and the
 site's status. Like the other request routes, it needs read access to the library.
 
+A private request (`FinalPrivate`) sent to `POST .../plugins/requests/process/stream`
+that no request plugin takes stays private: the server streams it with its headers,
+cookies and referer. Only a public one answers with a redirect to its URL, which a
+host that wants a referer would refuse.
+
 A queued post's thumbnail is its group's, else the first of its requests'; a title's,
 its poster (`docs/SSE.md`, "People import queue"). A media added from a request gets its
 group's thumbnail, loaded with the headers it carries.

@@ -171,6 +171,71 @@ mod lookup_pagination_tests {
     }
 }
 
+/// A request no plugin took, as it is read: to parse (a page, a playlist), else final.
+/// A private one stays private: it loads only with its headers, cookies or referer,
+/// which the server sends when it streams it, where a public one sends the client to
+/// its URL (a thumbnail of a host that wants a referer would fail there).
+fn unclaimed(mut request: RsRequest) -> RsRequest {
+    request.status = if request.status == RsRequestStatus::NeedParsing
+        || request.url.contains(".m3u8")
+        || request.url.contains(".mpd")
+        || request.mime.as_deref() == Some("application/vnd.apple.mpegurl")
+    {
+        RsRequestStatus::NeedParsing
+    } else if request.status == RsRequestStatus::FinalPrivate {
+        RsRequestStatus::FinalPrivate
+    } else {
+        RsRequestStatus::FinalPublic
+    };
+    request
+}
+
+#[cfg(test)]
+mod unclaimed_tests {
+    use super::unclaimed;
+    use rs_plugin_common_interfaces::{RsRequest, RsRequestStatus};
+
+    fn request(url: &str, status: RsRequestStatus) -> RsRequest {
+        RsRequest {
+            url: url.into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_private_request_no_plugin_takes_stays_private() {
+        let read = unclaimed(RsRequest {
+            referer: Some("https://site.example/".into()),
+            ..request(
+                "https://img.example/th/a.jpg",
+                RsRequestStatus::FinalPrivate,
+            )
+        });
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(read.referer.as_deref(), Some("https://site.example/"));
+    }
+
+    #[test]
+    fn other_requests_are_public_or_to_parse() {
+        let status = |url: &str, status| unclaimed(request(url, status)).status;
+        let file = "https://img.example/a.jpg";
+        assert_eq!(
+            status(file, RsRequestStatus::Unprocessed),
+            RsRequestStatus::FinalPublic
+        );
+        assert_eq!(
+            status(file, RsRequestStatus::NeedParsing),
+            RsRequestStatus::NeedParsing
+        );
+        let playlist = "https://video.example/a.m3u8";
+        assert_eq!(
+            status(playlist, RsRequestStatus::FinalPrivate),
+            RsRequestStatus::NeedParsing
+        );
+    }
+}
+
 /// Build params HashMap from plugin's stored CustomParam values
 fn build_plugin_params(
     plugin_with_cred: &PluginWithCredential,
@@ -487,18 +552,7 @@ impl PluginManager {
                 return Ok(SourceRead::Request(processed));
             }
         }
-        if request.status == RsRequestStatus::NeedParsing
-            || request.url.contains(".m3u8")
-            || request.url.contains(".mpd")
-            || request.mime.as_deref().unwrap_or("no") == "application/vnd.apple.mpegurl"
-        {
-            let mut result = request.clone();
-            result.status = RsRequestStatus::NeedParsing;
-            Ok(SourceRead::Request(result))
-        } else {
-            request.status = RsRequestStatus::FinalPublic;
-            Ok(SourceRead::Request(request))
-        }
+        Ok(SourceRead::Request(unclaimed(request)))
     }
 
     pub async fn request_permanent(
