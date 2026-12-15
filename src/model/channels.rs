@@ -292,10 +292,16 @@ impl ModelController {
         let synced =
             sync_m3u_channels(&store, &playlist.live_entries, &tag_cache, &mut result).await?;
         let (channel_actions, channel_count) = (synced.actions, synced.count);
-        // A new logo URL: the stored logo goes, the next request fetches the new one.
+        // A new logo URL: the stored logo (the Poster slot) goes, the next request fetches the new one.
         for channel in &synced.new_logos {
             if let Err(e) = self
-                .remove_library_image_files(library_id, ".channels", channel, &None, &None)
+                .remove_library_image_files(
+                    library_id,
+                    ".channels",
+                    channel,
+                    &Some(ImageType::Poster),
+                    &None,
+                )
                 .await
             {
                 log_error(
