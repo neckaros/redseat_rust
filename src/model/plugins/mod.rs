@@ -1201,7 +1201,7 @@ impl ModelController {
                 // Build group download with single request
                 let group_download = RsGroupDownload {
                     group: false,
-                    group_thumbnail_url: None,
+                    group_thumbnail: None,
                     group_filename: None,
                     group_mime: None,
                     requests: vec![final_request],

@@ -330,7 +330,7 @@ the items being imported. Each change sends a `person_queue` event:
       "item": {
         "id": "<queued id>", "person": "<person id>", "follow": "<follow id>",
         "plugin": "<source id>", "key": "https://www.instagram.com/p/ABC/",
-        "found": 1765086400000, "name": "A caption", "thumbnail": "https://…",
+        "found": 1765086400000, "name": "A caption", "thumbnail": {"url": "https://…"},
         "date": 1765000000000,
         "content": {"type": "requests", "requests": [{"url": "…"}]},
         "importing": false
@@ -346,7 +346,10 @@ the items being imported. Each change sends a `person_queue` event:
 - `content` is what importing adds: `requests` (a post, added as the person's lookup
   add does, tagged with them) or `metadata` (`result`, a book, movie or show found by
   a metadata source, created with its people, series and tags).
-- `thumbnail` is an address of the plugin's site: it may expire.
+- `thumbnail` is a request on the plugin's site, which may expire: a client loads its
+  `url`, or, when it carries a `referer`, `cookies` or `headers`, shows it through
+  `GET /libraries/{id}/plugins/requests/thumbnail?request={JSON}` (`docs/PLUGINS.md`,
+  "Thumbnails").
 
 ## TypeScript Client Examples
 

@@ -332,7 +332,7 @@ fn title_to_import(
 struct Item {
     key: String,
     name: Option<String>,
-    thumbnail: Option<String>,
+    thumbnail: Option<RsRequest>,
     date: Option<i64>,
     content: PersonQueuedContent,
 }
@@ -345,8 +345,10 @@ fn items(groups: Vec<RsGroupDownload>) -> Vec<Item> {
             Some(Item {
                 key: seen_key(first),
                 name: first.title.clone().or_else(|| group.group_filename.clone()),
-                thumbnail: (group.group_thumbnail_url.clone())
-                    .or_else(|| first.thumbnail_url.clone()),
+                // The group's, else the first of its requests'.
+                thumbnail: group.group_thumbnail.clone().or_else(|| {
+                    (group.requests.iter()).find_map(|r| r.thumbnail.as_deref().cloned())
+                }),
                 date: first.created,
                 content: PersonQueuedContent::Requests {
                     requests: group.requests,
@@ -375,7 +377,7 @@ fn title_items(results: Vec<RsLookupMetadataResultWrapper>) -> Vec<Item> {
                 let poster = images
                     .iter()
                     .find(|image| image.kind == Some(ImageType::Poster));
-                Some(poster.or(images.first())?.url.url.clone())
+                Some(poster.or(images.first())?.url.clone())
             });
             Some(Item {
                 key,
@@ -1099,6 +1101,8 @@ impl ModelController {
         for file in resolved.files.clone().unwrap_or_default() {
             let mut one = resolved.clone();
             one.selected_file = Some(file.name);
+            // Each file is its own download, with its own progress.
+            one.upload_id = None;
             let result = self.download_followed(library_id, person_id, one).await;
             match outcome(result) {
                 Outcome::Added(medias) => added.extend(medias),
@@ -1185,6 +1189,32 @@ mod tests {
             &found[0].content,
             PersonQueuedContent::Requests { requests } if requests.len() == 2
         ));
+    }
+
+    #[test]
+    fn a_post_s_picture_is_the_group_s_else_the_first_of_its_requests() {
+        let thumbnail = RsRequest {
+            referer: Some("https://site.example/".into()),
+            ..RsRequest::from_url("https://images.example/th/a.jpg")
+        };
+        let with_thumbnail = RsRequest {
+            thumbnail: Some(Box::new(thumbnail.clone())),
+            ..post("A2")
+        };
+        let found = items(vec![
+            group(vec![post("A"), with_thumbnail.clone()]),
+            RsGroupDownload {
+                group_thumbnail: Some(RsRequest::from_url("https://images.example/g.jpg")),
+                ..group(vec![with_thumbnail])
+            },
+            group(vec![post("B")]),
+        ]);
+        assert_eq!(found[0].thumbnail, Some(thumbnail));
+        assert_eq!(
+            found[1].thumbnail,
+            Some(RsRequest::from_url("https://images.example/g.jpg"))
+        );
+        assert_eq!(found[2].thumbnail, None);
     }
 
     #[test]
@@ -1365,7 +1395,7 @@ mod tests {
         assert_eq!(found[0].name.as_deref(), Some("Heat"));
         assert_eq!(found[0].date, Some(5));
         assert_eq!(
-            found[0].thumbnail.as_deref(),
+            found[0].thumbnail.as_ref().map(|t| t.url.as_str()),
             Some("https://img/poster.jpg")
         );
         assert_eq!(

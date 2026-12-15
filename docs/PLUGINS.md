@@ -80,8 +80,8 @@ has not seen yet. For this to work a plugin should:
 - list the newest items first, and say an item by something that stays the same from
   day to day: a post by its link (`origin_url`, else `url`), a title by its ids (the
   best is what a follow remembers as seen; a title without ids is left out);
-- give a post's `title` and `thumbnail_url` (or the group's), and a title's poster in
-  `ext_images`: the import queue shows them;
+- give a post's `title` and `thumbnail` (or the group's `group_thumbnail`), and a
+  title's poster in `ext_images`: the import queue shows them (see "Thumbnails" below);
 - keep a check to one request when it can: it runs unattended, every day;
 - answer a title search by its ids (`ids` set, no name) with the title's details,
   people included: a title is imported from these (the search's people, tags, series
@@ -91,6 +91,28 @@ has not seen yet. For this to work a plugin should:
   alone for 12 hours (a 429 to a title's details while importing too: the other
   titles wait, and the queue's imports from it fail until then). Any other error counts as a failed check (the follow shows it),
   for a metadata plugin too, and 404 as finding nothing.
+
+## Thumbnails
+
+A thumbnail is a request (`RsRequest::thumbnail`, `RsGroupDownload::group_thumbnail`,
+`PersonQueued::thumbnail`, `ExternalImage::url`), so one that loads only with headers
+carries them: its `referer`, `cookies` or `headers`. A plain one is `RsRequest::from_url`.
+
+A client loads a thumbnail's `url` itself, unless it needs headers
+(`RsRequest::needs_headers`): a browser can't set a referer or cookies on an image, so
+it shows it through the server:
+
+```
+GET /libraries/:libraryid/plugins/requests/thumbnail?request=<the thumbnail request as JSON, URL-encoded>
+```
+
+The server fetches it as it is, with its headers (no plugin runs; `GET` only, its
+`status` ignored), and streams the answer: `Content-Type`, `Content-Length` and the
+site's status. Like the other request routes, it needs read access to the library.
+
+A queued post's thumbnail is its group's, else the first of its requests'; a title's,
+its poster (`docs/SSE.md`, "People import queue"). A media added from a request gets its
+group's thumbnail, loaded with the headers it carries.
 
 ## Provider plugins
 

@@ -4,6 +4,7 @@
 
 use std::collections::HashSet;
 
+use rs_plugin_common_interfaces::RsRequest;
 use rs_plugin_common_interfaces::domain::person_follow::{
     PersonFollow, PersonFollowMode, PersonQueued, PersonQueuedContent,
 };
@@ -52,6 +53,19 @@ fn mode_from_sql(mode: &str) -> PersonFollowMode {
     }
 }
 
+/// A queued item's thumbnail: its request as JSON. Items queued before thumbnails were
+/// requests hold a plain address: a request for it.
+fn thumbnail_from_sql(thumbnail: &str) -> RsRequest {
+    serde_json::from_str(thumbnail).unwrap_or_else(|_| RsRequest::from_url(thumbnail))
+}
+
+fn thumbnail_to_sql(thumbnail: Option<&RsRequest>) -> rusqlite::Result<Option<String>> {
+    thumbnail
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| rusqlite::Error::ToSqlConversionFailure(error.into()))
+}
+
 /// `?, ?, …`: `count` placeholders.
 fn placeholders(count: usize) -> String {
     vec!["?"; count].join(", ")
@@ -81,6 +95,7 @@ impl SqliteLibraryStore {
         let content: PersonQueuedContent = serde_json::from_str(&content).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, error.into())
         })?;
+        let thumbnail: Option<String> = row.get(7)?;
         Ok(PersonQueued {
             id: row.get(0)?,
             person: row.get(1)?,
@@ -89,7 +104,7 @@ impl SqliteLibraryStore {
             key: row.get(4)?,
             found: row.get(5)?,
             name: row.get(6)?,
-            thumbnail: row.get(7)?,
+            thumbnail: thumbnail.as_deref().map(thumbnail_from_sql),
             date: row.get(8)?,
             content,
             importing: false,
@@ -313,7 +328,7 @@ impl SqliteLibraryStore {
                             item.key,
                             item.found,
                             item.name,
-                            item.thumbnail,
+                            thumbnail_to_sql(item.thumbnail.as_ref())?,
                             item.date,
                             content,
                             item.last_error
@@ -401,6 +416,22 @@ impl SqliteLibraryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_queued_thumbnail_is_kept_as_a_request() {
+        let thumbnail = RsRequest {
+            referer: Some("https://site.example/".into()),
+            ..RsRequest::from_url("https://images.example/th/a.jpg")
+        };
+        let stored = thumbnail_to_sql(Some(&thumbnail)).unwrap().unwrap();
+        assert_eq!(thumbnail_from_sql(&stored), thumbnail);
+        assert_eq!(thumbnail_to_sql(None).unwrap(), None);
+        // Queued when thumbnails were addresses.
+        assert_eq!(
+            thumbnail_from_sql("https://images.example/old.jpg"),
+            RsRequest::from_url("https://images.example/old.jpg")
+        );
+    }
 
     async fn store() -> SqliteLibraryStore {
         let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();

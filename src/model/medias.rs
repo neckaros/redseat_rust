@@ -559,28 +559,8 @@ impl ModelController {
     }
 
     /// Try to load a thumbnail from a URL request
-    async fn load_thumbnail_from_url(
-        &self,
-        library_id: &str,
-        media_id: &str,
-        thumb_url: &str,
-        first_request: Option<&RsRequest>,
-    ) -> bool {
-        let request = RsRequest {
-            upload_id: None,
-            url: thumb_url.to_string(),
-            mime: None,
-            size: None,
-            filename: None,
-            status: RsRequestStatus::Unprocessed,
-            headers: first_request.and_then(|r| r.headers.clone()),
-            cookies: first_request.and_then(|r| r.cookies.clone()),
-            files: None,
-            selected_file: None,
-            referer: first_request.and_then(|r| r.referer.clone()),
-            ..Default::default()
-        };
-
+    /// Loads a media's thumbnail from its request, with the headers it carries.
+    async fn load_thumbnail(&self, library_id: &str, media_id: &str, request: RsRequest) -> bool {
         let thumb_reader = SourceRead::Request(request)
             .into_reader(
                 Some(library_id),
@@ -2199,7 +2179,7 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Vec<Media>> {
         let m = self.source_for_library(library_id).await?;
-        let thumbnail = files.group_thumbnail_url.clone();
+        let thumbnail = files.group_thumbnail.clone();
         let first_request = files.requests.first();
 
         let mut infos = MediaForUpdate {
@@ -2386,9 +2366,8 @@ impl ModelController {
             .await?;
 
         // Load thumbnail
-        let loaded_thumb = if let Some(thumb_url) = thumbnail {
-            self.load_thumbnail_from_url(library_id, &id, &thumb_url, first_request)
-                .await
+        let loaded_thumb = if let Some(thumbnail) = thumbnail {
+            self.load_thumbnail(library_id, &id, thumbnail).await
         } else {
             false
         };
@@ -2473,6 +2452,9 @@ impl ModelController {
                 Ok(media) => medias.push(media),
                 Err(error) => {
                     let is_duplicate = matches!(&error, RsError::Model(Error::Duplicate(_, _)));
+                    // A post of several files is a question to the caller, not a failure:
+                    // nothing was downloaded yet, and the caller resends a file chosen.
+                    let needs_file = matches!(&error, RsError::Model(Error::NeedFileSelection(_)));
                     let error_message = format!("{:#}", error);
 
                     if is_duplicate {
@@ -2483,7 +2465,7 @@ impl ModelController {
                                 request_url, error_message
                             ),
                         );
-                    } else {
+                    } else if !needs_file {
                         self.send_individual_download_failure(
                             library_id,
                             &upload_id,
