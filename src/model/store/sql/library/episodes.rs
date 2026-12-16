@@ -510,6 +510,13 @@ ORDER BY airdate ASC
                             episode.trakt_votes,
                         ],
                     )?;
+                    if changed > 0 && !existed {
+                        // Back after a refresh removed it: its deletion no longer holds.
+                        tx.execute(
+                            "DELETE FROM deleted WHERE id = ? AND type = 'episode'",
+                            [episode_id(&serie_ref, key)],
+                        )?;
+                    }
                     if changed > 0 {
                         changed_keys.insert(
                             key,
@@ -544,6 +551,12 @@ ORDER BY airdate ASC
                         ],
                     )?;
                     if removed > 0 {
+                        // Like a deletion by hand: what tells a client that missed the
+                        // event (its sync reads `deleted`).
+                        tx.execute(
+                            "INSERT OR REPLACE INTO deleted (id, type) VALUES (?, 'episode')",
+                            [episode_id(&serie_ref, *key)],
+                        )?;
                         deleted.push(EpisodeWithAction {
                             action: ElementAction::Deleted,
                             episode: episode.clone(),
@@ -595,10 +608,16 @@ ORDER BY airdate ASC
     }
 }
 
+/// An episode's id in `deleted`, as `Episode::id` writes it.
+fn episode_id(serie_ref: &str, (season, number): (u32, u32)) -> String {
+    format!("{serie_ref}x{season}x{number}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::SqliteLibraryStore;
     use crate::{domain::ElementAction, domain::episode::Episode, model::episodes::EpisodeQuery};
+    use rs_plugin_common_interfaces::domain::element_type::ElementType;
 
     fn episode(number: u32, name: &str) -> Episode {
         Episode {
@@ -695,6 +714,35 @@ mod tests {
             .await
             .unwrap();
         assert!(unchanged.changes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn episode_sync_records_its_removals_until_they_come_back() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        store.add_episode(episode(1, "One")).await.unwrap();
+        store.add_episode(episode(2, "Two")).await.unwrap();
+
+        store
+            .sync_serie_episodes("serie-1", vec![episode(1, "One")])
+            .await
+            .unwrap();
+        let deleted = store.get_deleted(Default::default()).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].id, "serie-1x1x2");
+        assert_eq!(deleted[0].kind, ElementType::Episode);
+
+        store
+            .sync_serie_episodes("serie-1", vec![episode(1, "One"), episode(2, "Two")])
+            .await
+            .unwrap();
+        assert!(
+            store
+                .get_deleted(Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
