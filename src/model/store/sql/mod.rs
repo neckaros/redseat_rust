@@ -168,9 +168,11 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
             if version < 16 {
                 let update =
                     String::from_utf8_lossy(include_bytes!("016 - CREDENTIAL LOGIN OPTIONAL.sql"));
-                conn.execute_batch(&update)?;
-
-                conn.pragma_update(None, "user_version", 16)?;
+                // One transaction: a failure midway never leaves the table dropped.
+                let tx = conn.transaction()?;
+                tx.execute_batch(&update)?;
+                tx.pragma_update(None, "user_version", 16)?;
+                tx.commit()?;
                 println!("Update SQL to version 16 (credential login and password optional)")
             }
 
@@ -778,13 +780,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn credential_login_migration_keeps_credentials_and_accepts_none() {
+        let connection = Connection::open_in_memory().await.unwrap();
+        connection
+            .call(|connection| {
+                connection.execute_batch(
+                    "CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER, refused INTEGER, refused_reason TEXT);
+                     INSERT INTO Credentials VALUES ('c', 'Site', 'plugin:site.wasm', 'token', 'me', 'secret', '{}', 'u', 'r', 9, 42, 'session ended');
+                     PRAGMA user_version = 15;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        migrate_database(&connection).await.unwrap();
+        let (kept, added) = connection
+            .call(|connection| {
+                let kept: (String, String, String, String, String, String, String, i64, i64, String) =
+                    connection.query_row(
+                        "SELECT name, source, type, login, password, user_ref, refreshtoken, expires, refused, refused_reason FROM Credentials WHERE id = 'c'",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?)),
+                    )?;
+                connection.execute(
+                    "INSERT INTO Credentials (id, name, source, type, preferences) VALUES ('d', 'Cookies', 'gallery-dl:site', 'cookies', '{}')",
+                    [],
+                )?;
+                let added: (Option<String>, Option<String>) = connection.query_row(
+                    "SELECT login, password FROM Credentials WHERE id = 'd'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )?;
+                Ok((kept, added))
+            })
+            .await
+            .unwrap();
+        assert_eq!(kept.3, "me");
+        assert_eq!(kept.4, "secret");
+        assert_eq!((kept.7, kept.8, kept.9.as_str()), (9, 42, "session ended"));
+        assert_eq!(added, (None, None));
+    }
+
+    #[tokio::test]
     async fn backup_max_versions_migration_backfills_one() {
         let connection = Connection::open_in_memory().await.unwrap();
         connection
             .call(|connection| {
                 connection.execute_batch(
                     "CREATE TABLE Backups (id TEXT PRIMARY KEY);
-                     CREATE TABLE Credentials (id TEXT PRIMARY KEY);
+                     CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER);
                      INSERT INTO Backups (id) VALUES ('existing');
                      CREATE TABLE progress (type TEXT, id TEXT, user_ref TEXT, parent TEXT, progress INTEGER, modified INTEGER DEFAULT 0, PRIMARY KEY (type, id, user_ref)) WITHOUT ROWID;
                      PRAGMA user_version = 12;",
