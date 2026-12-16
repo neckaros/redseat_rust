@@ -289,8 +289,27 @@ impl ModelController {
         };
 
         // --- Import Live Channels ---
-        let (channel_actions, channel_count) =
+        let synced =
             sync_m3u_channels(&store, &playlist.live_entries, &tag_cache, &mut result).await?;
+        let (channel_actions, channel_count) = (synced.actions, synced.count);
+        // A new logo URL: the stored logo (the Poster slot) goes, the next request fetches the new one.
+        for channel in &synced.new_logos {
+            if let Err(e) = self
+                .remove_library_image_files(
+                    library_id,
+                    ".channels",
+                    channel,
+                    &Some(ImageType::Poster),
+                    &None,
+                )
+                .await
+            {
+                log_error(
+                    LogServiceType::Source,
+                    format!("Failed to remove the old logo of channel {channel}: {e:#}"),
+                );
+            }
+        }
 
         // Emit SSE for all channel changes
         if !channel_actions.is_empty() {
@@ -897,16 +916,26 @@ fn content_excerpt(content: &str) -> String {
     excerpt
 }
 
+/// What [`sync_m3u_channels`] changed.
+struct ChannelsSynced {
+    /// The channels added, changed (with their variants) or removed, to broadcast.
+    actions: Vec<ChannelWithAction>,
+    /// The channels of the playlist.
+    count: usize,
+    /// The channels whose logo URL changed: their stored logo is stale.
+    new_logos: Vec<String>,
+}
+
 /// Makes the channels of the library match the live entries of an accepted
 /// playlist: adds, updates and removes channels, their variants and their
-/// imported tags. `tag_cache` maps each group-title to its tag id. Returns the
-/// changes to broadcast and the number of channels in the playlist.
+/// imported tags. `tag_cache` maps each group-title to its tag id. A channel the
+/// playlist leaves as it was is not written (its `modified` stays).
 async fn sync_m3u_channels(
     store: &SqliteLibraryStore,
     live_entries: &[M3uEntry],
     tag_cache: &HashMap<String, String>,
     result: &mut M3uImportResult,
-) -> RsResult<(Vec<ChannelWithAction>, usize)> {
+) -> RsResult<ChannelsSynced> {
     // Group the qualities of each channel. Not by tvg-id: providers leave it
     // empty or give the same one to different channels.
     let mut channel_groups: HashMap<String, Vec<M3uEntry>> = HashMap::new();
@@ -923,6 +952,7 @@ async fn sync_m3u_channels(
     let existing_channel_ids: Vec<String> = store.get_all_channel_ids().await?;
     let mut seen_channel_ids: HashSet<String> = HashSet::new();
     let mut channel_actions: Vec<ChannelWithAction> = Vec::new();
+    let mut new_logos: Vec<String> = Vec::new();
 
     // Upsert channels and variants
     for (channel_key, entries) in &channel_groups {
@@ -939,20 +969,32 @@ async fn sync_m3u_channels(
 
         let existing = store.get_channel_by_import_key(channel_key).await?;
 
+        // Whether the playlist changed anything of the channel: only those are
+        // written and told, so a refresh of the same playlist changes nothing.
+        let mut changed = false;
         let (channel_id, is_new) = if let Some(existing) = existing {
-            // Update if needed
-            store
-                .update_channel(
-                    &existing.id,
-                    ChannelForUpdate {
-                        name: Some(channel_name.clone()),
-                        logo: rep.tvg_logo.clone(),
-                        tvg_id: tvg_id.clone(),
-                        ..Default::default()
-                    },
-                )
-                .await?;
-            result.channels_updated += 1;
+            // A value the playlist leaves out keeps the stored one.
+            let differs = |new: &Option<String>, old: &Option<String>| {
+                new.as_ref().is_some_and(|new| Some(new) != old.as_ref())
+            };
+            let new_logo = differs(&rep.tvg_logo, &existing.logo);
+            if existing.name != channel_name || differs(&tvg_id, &existing.tvg_id) || new_logo {
+                store
+                    .update_channel(
+                        &existing.id,
+                        ChannelForUpdate {
+                            name: Some(channel_name.clone()),
+                            logo: rep.tvg_logo.clone(),
+                            tvg_id: tvg_id.clone(),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                changed = true;
+            }
+            if new_logo {
+                new_logos.push(existing.id.clone());
+            }
             (existing.id, false)
         } else {
             // Create new channel
@@ -996,14 +1038,17 @@ async fn sync_m3u_channels(
             .into_iter()
             .collect();
 
-        // Add new auto tags
+        // Add new auto tags (a tag the user already gave it stays theirs)
         for tag_id in desired_tag_ids.difference(&current_auto_tags) {
-            store.add_channel_tag(&channel_id, tag_id, Some(0)).await?;
+            if store.add_channel_tag(&channel_id, tag_id, Some(0)).await? {
+                changed = true;
+            }
         }
 
         // Remove stale auto tags
         for tag_id in current_auto_tags.difference(&desired_tag_ids) {
             store.remove_channel_auto_tag(&channel_id, tag_id).await?;
+            changed = true;
         }
 
         // Upsert variants by tvg_name
@@ -1047,23 +1092,39 @@ async fn sync_m3u_channels(
                         added: None,
                     })
                     .await?;
+                changed = true;
             }
 
             seen_tvg_names.insert(tvg_name);
         }
 
         // Remove stale variants no longer in playlist
-        let existing_variants = store.get_channel_variants(&channel_id).await?;
-        for variant in &existing_variants {
+        let mut variants = store.get_channel_variants(&channel_id).await?;
+        for variant in &variants {
             if let Some(ref name) = variant.tvg_name {
                 if !seen_tvg_names.contains(name) {
                     store.remove_channel_variant(&variant.id).await?;
+                    changed = true;
                 }
             }
         }
+        variants.retain(|v| {
+            v.tvg_name
+                .as_ref()
+                .is_none_or(|n| seen_tvg_names.contains(n))
+        });
 
-        // Fetch updated channel for SSE (after tag sync)
-        if let Some(updated) = store.get_channel(&channel_id).await? {
+        if !is_new && !changed {
+            continue;
+        }
+        if !is_new {
+            // A change of streams or tags only leaves the row alone: its date moves too.
+            store.touch_channel(&channel_id).await?;
+            result.channels_updated += 1;
+        }
+        // Told whole, with its streams, like the other channel events.
+        if let Some(mut updated) = store.get_channel(&channel_id).await? {
+            updated.variants = Some(variants);
             channel_actions.push(ChannelWithAction {
                 action: if is_new {
                     ElementAction::Added
@@ -1089,7 +1150,11 @@ async fn sync_m3u_channels(
         }
     }
 
-    Ok((channel_actions, seen_channel_ids.len()))
+    Ok(ChannelsSynced {
+        actions: channel_actions,
+        count: seen_channel_ids.len(),
+        new_logos,
+    })
 }
 
 #[cfg(test)]
@@ -1342,17 +1407,129 @@ http://host/user/pass/42"#;
         let laliga1 = channels.iter().find(|c| c.name == "DAZN LALIGA 1").unwrap();
         assert_eq!(laliga1.tvg_id.as_deref(), Some("plutotv_familyclub"));
 
-        // A refresh finds the same channels again.
+        // A refresh finds the same channels again, and changes none of them.
         let before = snapshot(&store).await;
         let result = refresh(&store, StatusCode::OK, playlist).await.unwrap();
         assert_eq!(result.channels_added + result.channels_removed, 0);
-        assert_eq!(result.channels_updated, 6);
+        assert_eq!(result.channels_updated, 0);
+        assert_eq!(snapshot(&store).await, before);
         let ids = |snapshot: &Vec<(Value, Value)>| -> Vec<String> {
             let mut ids: Vec<String> = snapshot.iter().map(|(c, _)| c["id"].to_string()).collect();
             ids.sort();
             ids
         };
         assert_eq!(ids(&snapshot(&store).await), ids(&before));
+    }
+
+    /// The steps of `import_m3u` once the playlist is downloaded, as
+    /// [`sync_m3u_channels`] gives them.
+    async fn synced(store: &SqliteLibraryStore, content: &str) -> ChannelsSynced {
+        let playlist = check_m3u_playlist(StatusCode::OK, content, 0).unwrap();
+        let tag_cache: HashMap<String, String> = playlist
+            .live_entries
+            .iter()
+            .filter_map(|e| e.group_title.clone())
+            .map(|group| (group.clone(), format!("tag-{}", group)))
+            .collect();
+        let mut result = M3uImportResult::default();
+        sync_m3u_channels(store, &playlist.live_entries, &tag_cache, &mut result)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_refresh_tells_only_what_changed_and_a_new_logo_raises_its_version() {
+        let store = library_store().await;
+        let first = synced(&store, PLAYLIST).await;
+        assert_eq!(first.actions.len(), 3);
+        // Told whole, with their streams.
+        let tf1 = first
+            .actions
+            .iter()
+            .find(|a| a.channel.name.contains("TF1"))
+            .unwrap();
+        assert_eq!(tf1.channel.variants.as_ref().map(Vec::len), Some(2));
+        let tf1_id = tf1.channel.id.clone();
+
+        // The same playlist: nothing written, nothing told.
+        let again = synced(&store, PLAYLIST).await;
+        assert!(again.actions.is_empty());
+        assert!(again.new_logos.is_empty());
+
+        // Writing the same values again leaves the date alone.
+        let before = store.get_channel(&tf1_id).await.unwrap().unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        store
+            .update_channel(
+                &tf1_id,
+                ChannelForUpdate {
+                    name: Some(before.name.clone()),
+                    logo: before.logo.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let same = store.get_channel(&tf1_id).await.unwrap().unwrap();
+        assert_eq!(same.modified, before.modified);
+        assert_eq!(same.posterv, before.posterv);
+
+        // A new logo URL: told, its version raised, its stored logo stale.
+        let new_logo = PLAYLIST.replace("https://logo/tf1.png", "https://logo/tf1-new.png");
+        let changed = synced(&store, &new_logo).await;
+        assert_eq!(changed.new_logos, [tf1_id.clone()]);
+        let ids: Vec<&str> = changed
+            .actions
+            .iter()
+            .map(|a| a.channel.id.as_str())
+            .collect();
+        assert_eq!(ids, [tf1_id.as_str()]);
+        let after = store.get_channel(&tf1_id).await.unwrap().unwrap();
+        assert_eq!(after.posterv, Some(before.posterv.unwrap_or(0) + 1));
+        assert!(after.modified > before.modified);
+
+        // A new stream URL only: told, and its date moves.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        let new_stream = new_logo.replace("http://host/user/pass/1", "http://host/user/pass/10");
+        let streams = synced(&store, &new_stream).await;
+        let ids: Vec<&str> = streams
+            .actions
+            .iter()
+            .map(|a| a.channel.id.as_str())
+            .collect();
+        assert_eq!(ids, [tf1_id.as_str()]);
+        assert!(streams.new_logos.is_empty());
+        let moved = store.get_channel(&tf1_id).await.unwrap().unwrap();
+        assert!(moved.modified > after.modified);
+        assert_eq!(moved.posterv, after.posterv);
+    }
+
+    #[tokio::test]
+    async fn a_group_the_user_already_tagged_is_no_change() {
+        let store = library_store().await;
+        let first = synced(&store, PLAYLIST).await;
+        let tf1_id = first
+            .actions
+            .iter()
+            .find(|a| a.channel.name.contains("TF1"))
+            .unwrap()
+            .channel
+            .id
+            .clone();
+        // The user tags the channel with its group by hand.
+        let tag = store.get_channel_auto_tag_ids(&tf1_id).await.unwrap()[0].clone();
+        store.remove_channel_auto_tag(&tf1_id, &tag).await.unwrap();
+        assert!(store.add_channel_tag(&tf1_id, &tag, None).await.unwrap());
+
+        let again = synced(&store, PLAYLIST).await;
+        assert!(again.actions.is_empty());
+        assert!(
+            store
+                .get_channel_auto_tag_ids(&tf1_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

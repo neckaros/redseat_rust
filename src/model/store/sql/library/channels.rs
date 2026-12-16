@@ -270,24 +270,25 @@ impl SqliteLibraryStore {
 
     // --- Channel Tag Mapping ---
 
+    /// Tags a channel. False when it already had the tag (kept as it was).
     pub async fn add_channel_tag(
         &self,
         channel_id: &str,
         tag_id: &str,
         confidence: Option<i32>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let channel_id = channel_id.to_string();
         let tag_id = tag_id.to_string();
-        self.connection
+        let inserted = self
+            .connection
             .call(move |conn| {
-                conn.execute(
+                Ok(conn.execute(
                     "INSERT OR IGNORE INTO channel_tag_mapping (channel_ref, tag_ref, confidence) VALUES (?, ?, ?)",
                     params![channel_id, tag_id, confidence],
-                )?;
-                Ok(())
+                )?)
             })
             .await?;
-        Ok(())
+        Ok(inserted > 0)
     }
 
     pub async fn remove_channel_tag(&self, channel_id: &str, tag_id: &str) -> Result<()> {
@@ -428,6 +429,21 @@ impl SqliteLibraryStore {
             })
             .await?;
         Ok(row)
+    }
+
+    /// Marks a channel as changed now: its streams or tags changed, not its row.
+    pub async fn touch_channel(&self, channel_id: &str) -> Result<()> {
+        let channel_id = channel_id.to_string();
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE channels SET modified = round((julianday('now') - 2440587.5)*86400.0 * 1000) WHERE id = ?",
+                    [&channel_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 
     pub async fn remove_channel_variant(&self, variant_id: &str) -> Result<()> {
