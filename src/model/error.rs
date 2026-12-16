@@ -204,8 +204,10 @@ impl Error {
                 },
             ),
 
+            // Adding a source already in the library answers the media instead
+            // (`download_library_url`): a duplicate left is a conflict.
             Self::Duplicate(id, element) => (
-                StatusCode::NOT_FOUND,
+                StatusCode::CONFLICT,
                 ClientError::DUPLICATE(DuplicateClientError {
                     id: id.to_string(),
                     element: element.to_owned(),

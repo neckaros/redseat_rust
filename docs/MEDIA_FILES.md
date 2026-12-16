@@ -60,6 +60,20 @@ progress comes as `request_processing` events (`docs/SSE.md`). Once finished, th
 processing is deleted (nothing is downloaded: the media's stored link reads now), and
 the media is ready.
 
+## Adding a source already in the library
+
+Adding a source (`POST .../medias/download`, `.../medias/request`, a movie, episode or
+person lookup add, an add flow that downloads once finished) whose media is already in
+the library, by its origin link or its file's hash, is not an error: the add answers the
+media already there (`200`), as it answers a new one, and adds to it the people the add
+names that it lacks (a person's lookup add tags it with the person, sending a `medias`
+`updated` event). Nothing else of it changes. Uploading a file already there
+(`POST .../medias`, and copying a media into another library) answers the same way
+(`upload_library_file`): a phone backup marks the photo backed up. The upload's
+progress event still says `duplicate`. Only a duplicate with no media to answer (a
+movie, show or book added twice) answers `409 Conflict` with the `DUPLICATE` error body
+(`{"type": "DUPLICATE", "id": ..., "element": ...}`).
+
 ## Stored images
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.

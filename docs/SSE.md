@@ -104,7 +104,9 @@ The following entity-scoped endpoints stream source lookup results as SSE:
   person (photos they posted, ...). Plugins get a person query with the
   person's name, ids and `socials` links; every result is tagged with the
   person. `POST /libraries/{libraryId}/people/{personId}/search` with one
-  result's request adds it to the library, tagged with the person. When the
+  result's request adds it to the library, tagged with the person; a result
+  already in the library answers its media, tagged with the person when it is
+  not yet (`docs/MEDIA_FILES.md`). When the
   result holds several files (an Instagram carousel), it answers
   `{"needFileSelection": true, "request": ...}` with the files in
   `request.files`: resend the request with `selectedFile` set to one name.
@@ -289,7 +291,8 @@ followed counts as seen. By the follow's `mode`:
 - `queue` ("Follow"): it waits in the library's import queue (below) for the user;
 - `import` ("Auto import", what a follow made before the modes does): it is added at
   once, a post tagged with the person, a title with its people, series and tags. An
-  item already in the library is not an error.
+  item already in the library is not an error: a post is the media there, tagged
+  with the person when it is not yet, and listed in `added`.
 
 Each change sends a `person_follows` event:
 

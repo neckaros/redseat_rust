@@ -16,7 +16,8 @@
 //! post of several files adding them all, tagged with the person), a title as a
 //! metadata search's add does (with its people, series and tags), read whole from the
 //! plugin by its ids first and with the person among its people. An item already in
-//! the library (added by hand) is not an error. An auto import that fails is not
+//! the library (added by hand) is not an error: a post is the media already there,
+//! given the person when it lacks them. An auto import that fails is not
 //! seen: the next check tries it again; a queued item that fails stays queued, with
 //! why.
 //!
@@ -403,7 +404,8 @@ fn unseen(found: Vec<Item>, seen: &HashSet<String>) -> Vec<Item> {
 /// How adding an item ended.
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    /// The medias added: none when it is already in the library.
+    /// The medias or titles added. A post already in the library is the media there
+    /// (`download_library_url`), a title already there none.
     Added(Vec<String>),
     /// A post of several files (the request resolved, with its files): each is added
     /// on its own.
@@ -414,7 +416,7 @@ enum Outcome {
 fn outcome(result: RsResult<Vec<String>>) -> Outcome {
     match result {
         Ok(medias) => Outcome::Added(medias),
-        // Added by hand already: the same origin or the same file.
+        // A title added by hand already.
         Err(RsError::Model(Error::Duplicate(_, _))) => Outcome::Added(vec![]),
         Err(RsError::Model(Error::NeedFileSelection(resolved))) => Outcome::Files(resolved),
         Err(error) => Outcome::Failed(format!("{error:#}")),
