@@ -16,7 +16,10 @@ use crate::{
         library::{LibraryMessage, LibrarySignIn, ServerLibraryForRead},
         plugin::Plugin,
     },
-    plugins::{credentials::CredentialRefusal, sources::error::SourcesError},
+    plugins::{
+        credentials::{CredentialRefusal, fingerprint},
+        sources::error::SourcesError,
+    },
     tools::log::{LogServiceType, log_error},
 };
 
@@ -31,12 +34,18 @@ use super::{
 /// to sign in again), what a library's `signIn` says. Kept in memory: libraries are
 /// read often, credentials refused rarely.
 #[derive(Debug, Clone, Default)]
-pub struct LibrarySignIns(Arc<RwLock<HashMap<String, Vec<LibrarySignIn>>>>);
+pub struct LibrarySignIns {
+    libraries: Arc<RwLock<HashMap<String, Vec<LibrarySignIn>>>>,
+    /// Held by a credential change, a refusal stored and a refresh of these lists, from
+    /// their reads to their writes: an older read never replaces a newer one, and a
+    /// refusal is never stored over a credential changed meanwhile.
+    changes: Arc<tokio::sync::Mutex<()>>,
+}
 
 impl LibrarySignIns {
     /// The plugins of the library to sign in again.
     pub fn of(&self, library: &str) -> Vec<LibrarySignIn> {
-        self.0
+        self.libraries
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(library)
@@ -46,7 +55,7 @@ impl LibrarySignIns {
 
     /// Replaces them all: the libraries whose list changed.
     fn replace(&self, sign_ins: HashMap<String, Vec<LibrarySignIn>>) -> Vec<String> {
-        let mut current = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut current = self.libraries.write().unwrap_or_else(|e| e.into_inner());
         let mut changed: Vec<String> = current
             .keys()
             .chain(sign_ins.keys())
@@ -185,10 +194,13 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Credential> {
         requesting_user.check_role(&UserRole::Admin)?;
-        // Changed, so signed in again: the store clears the refusal too.
-        self.store.update_credentials(credential_id, update).await?;
-        self.plugin_manager.credential_refusals.clear(credential_id);
-        self.refresh_library_sign_ins().await;
+        {
+            let _changes = self.library_sign_ins.changes.lock().await;
+            // Changed, so signed in again: the store clears the refusal too.
+            self.store.update_credentials(credential_id, update).await?;
+            self.plugin_manager.credential_refusals.clear(credential_id);
+            self.refresh_library_sign_ins_locked().await;
+        }
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         let credential = self.store.get_credential(credential_id).await?.ok_or(
@@ -216,11 +228,14 @@ impl ModelController {
             ),
         )?;
 
-        self.store
-            .remove_credential(credential_id.to_string())
-            .await?;
-        self.plugin_manager.credential_refusals.clear(credential_id);
-        self.refresh_library_sign_ins().await;
+        {
+            let _changes = self.library_sign_ins.changes.lock().await;
+            self.store
+                .remove_credential(credential_id.to_string())
+                .await?;
+            self.plugin_manager.credential_refusals.clear(credential_id);
+            self.refresh_library_sign_ins_locked().await;
+        }
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         Ok(credential)
@@ -231,8 +246,8 @@ impl ModelController {
     pub(super) async fn start_credential_refusals(&self) -> Result<()> {
         let refusals = self.plugin_manager.credential_refusals.clone();
         for credential in self.store.get_credentials().await? {
-            if let Some(since) = credential.refused {
-                refusals.set_refused(&credential.id, since);
+            if credential.refused.is_some() {
+                refusals.set_refused(&credential.id, fingerprint(&credential));
             }
         }
         let (sender, mut refused) = mpsc::unbounded_channel();
@@ -249,8 +264,11 @@ impl ModelController {
 
     /// Stores a refusal and tells the libraries' readers (`library` event).
     async fn record_credential_refusal(&self, refusal: CredentialRefusal) {
-        // Changed meanwhile: signed in again already.
-        if !(self.plugin_manager.credential_refusals).is_refused(&refusal.credential) {
+        let _changes = self.library_sign_ins.changes.lock().await;
+        // Changed meanwhile (signed in again already): the refusal was of the old value.
+        let current = self.store.get_credential(&refusal.credential).await;
+        let still = matches!(&current, Ok(Some(credential)) if fingerprint(credential) == refusal.fingerprint);
+        if !still {
             return;
         }
         if let Err(error) = self
@@ -266,12 +284,18 @@ impl ModelController {
                 ),
             );
         }
-        self.refresh_library_sign_ins().await;
+        self.refresh_library_sign_ins_locked().await;
     }
 
     /// Reads again which libraries need a sign-in, and sends a `library` event for
     /// each one whose list changed.
     pub(super) async fn refresh_library_sign_ins(&self) {
+        let _changes = self.library_sign_ins.changes.lock().await;
+        self.refresh_library_sign_ins_locked().await;
+    }
+
+    /// [`Self::refresh_library_sign_ins`], its caller holding `changes`.
+    async fn refresh_library_sign_ins_locked(&self) {
         let read = async {
             let plugins = self.store.get_plugins(PluginQuery::default()).await?;
             let credentials = self.store.get_credentials().await?;

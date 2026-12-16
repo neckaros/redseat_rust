@@ -71,11 +71,23 @@ impl PluginWasm {
             return Err(refused);
         }
         let queued_at = Instant::now();
+        let gate = self.credential.clone();
+        let name = plugin_name.clone();
         let result = self
             .plugin
             .run(PLUGIN_CALL_TIMEOUT, move |plugin| {
                 let started = Instant::now();
-                (plugin.call_get_error_code::<I, O>(function, input), started)
+                // Checked again once the call has its instance, and a refusal recorded
+                // before it lets go of it: a call queued behind one that got 401 never
+                // sends the credential.
+                if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
+                    return (Err(refused), started);
+                }
+                let result = plugin.call_get_error_code::<I, O>(function, input);
+                if let (Err(error), Some(gate)) = (&result, &gate) {
+                    gate.after_call(&name, error);
+                }
+                (result, started)
             })
             .await;
         let (result, started) = match result {
@@ -99,9 +111,6 @@ impl PluginWasm {
         };
         let queued_for = started.duration_since(queued_at);
         let elapsed = started.elapsed();
-        if let (Err(error), Some(gate)) = (&result, &self.credential) {
-            gate.after_call(&plugin_name, error);
-        }
         if let Err((error, _)) = &result {
             log_error(
                 LogServiceType::Plugin,

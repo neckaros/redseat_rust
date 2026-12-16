@@ -48,6 +48,11 @@ account or forbidden content. Then (`src/plugins/credentials.rs`):
   `docs/LIBRARIES.md`), and its readers get a `library` event;
 - any change of the credential (`PATCH /credentials/:id`, even with an empty body)
   is signing in again: it clears `refused`, and the libraries' `signIn` with it.
+  A refusal is of the value the call was made with: a call still running with the
+  old value when the credential changes can't refuse the new one.
+- the refusal is checked again once a call has its plugin instance, and recorded
+  before it lets go of it: a call waiting for an instance behind one that got 401
+  doesn't send the credential either.
 
 Both rules hold for every call made with a credential (lookups, metadata, requests,
 providers, conversions), in one place: `PluginWasm::call_get_error_code`, on a plugin

@@ -8,9 +8,14 @@
 //! ([`PluginManager::for_call`]) carries a [`CredentialGate`]. The refusal itself is
 //! stored and told to clients by the `ModelController`, which listens to
 //! [`CredentialRefusals`].
+//!
+//! A refusal is of the credential's value (its [`fingerprint`]): a call that started
+//! with the value an admin then changed can't refuse the new one, and a call made with
+//! the new value is not stopped by the old refusal.
 
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, OnceLock, RwLock},
 };
 
@@ -26,10 +31,27 @@ use super::PluginManager;
 /// The code a plugin answers when its credential was refused.
 pub const CREDENTIAL_REFUSED: i32 = 401;
 
+/// The value of a credential, as a plugin receives it: what a refusal is of.
+pub fn fingerprint(credential: &Credential) -> u64 {
+    let value = serde_json::json!([
+        credential.kind,
+        credential.login,
+        credential.password,
+        credential.settings,
+        credential.user_ref,
+        credential.refresh_token,
+    ]);
+    let mut hasher = DefaultHasher::new();
+    value.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// A credential a plugin just refused.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CredentialRefusal {
     pub credential: String,
+    /// The [`fingerprint`] of the value refused.
+    pub fingerprint: u64,
     /// The name of the plugin that refused it.
     pub plugin: String,
     /// When (ms since epoch).
@@ -42,8 +64,8 @@ pub struct CredentialRefusal {
 /// Loaded from the database at start; a credential changed is cleared.
 #[derive(Debug, Default)]
 pub struct CredentialRefusals {
-    /// Credential id → refused since (ms).
-    refused: RwLock<HashMap<String, i64>>,
+    /// Credential id → the [`fingerprint`] of the value refused.
+    refused: RwLock<HashMap<String, u64>>,
     /// Who stores a new refusal (the `ModelController`).
     listener: OnceLock<UnboundedSender<CredentialRefusal>>,
 }
@@ -54,19 +76,21 @@ impl CredentialRefusals {
         let _ = self.listener.set(listener);
     }
 
-    pub fn is_refused(&self, credential: &str) -> bool {
+    /// Whether this value of the credential was refused.
+    pub fn is_refused(&self, credential: &str, fingerprint: u64) -> bool {
         self.refused
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .contains_key(credential)
+            .get(credential)
+            == Some(&fingerprint)
     }
 
-    /// Marks the credential refused, as stored (at start).
-    pub fn set_refused(&self, credential: &str, since: i64) {
+    /// Marks this value of the credential refused, as stored (at start).
+    pub fn set_refused(&self, credential: &str, fingerprint: u64) {
         self.refused
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(credential.to_string(), since);
+            .insert(credential.to_string(), fingerprint);
     }
 
     /// The credential was changed: plugins may use it again.
@@ -77,18 +101,13 @@ impl CredentialRefusals {
             .remove(credential);
     }
 
-    /// A plugin answered 401 with this credential: marks it refused and tells the
-    /// listener, the first time only.
-    pub fn refuse(&self, credential: &str, plugin: &str, reason: String) {
+    /// A plugin answered 401 with this value of the credential: marks it refused and
+    /// tells the listener, the first time only.
+    pub fn refuse(&self, credential: &str, fingerprint: u64, plugin: &str, reason: String) {
         let since = crate::tools::get_time().as_millis() as i64;
         let new = {
             let mut refused = self.refused.write().unwrap_or_else(|e| e.into_inner());
-            if refused.contains_key(credential) {
-                false
-            } else {
-                refused.insert(credential.to_string(), since);
-                true
-            }
+            refused.insert(credential.to_string(), fingerprint) != Some(fingerprint)
         };
         if !new {
             return;
@@ -100,6 +119,7 @@ impl CredentialRefusals {
         if let Some(listener) = self.listener.get() {
             let _ = listener.send(CredentialRefusal {
                 credential: credential.to_string(),
+                fingerprint,
                 plugin: plugin.to_string(),
                 since,
                 reason,
@@ -112,25 +132,33 @@ impl CredentialRefusals {
 #[derive(Debug, Clone)]
 pub struct CredentialGate {
     pub credential: String,
+    /// The [`fingerprint`] of the value the call is made with.
+    pub fingerprint: u64,
     pub refusals: Arc<CredentialRefusals>,
 }
 
 impl CredentialGate {
     /// The answer of a call made with a refused credential, the plugin not run.
     pub fn refused_error(&self, plugin: &str) -> Option<(extism::Error, i32)> {
-        self.refusals.is_refused(&self.credential).then(|| {
-            (
-                extism::Error::msg(format!("sign in again: {plugin}'s credential was refused")),
-                CREDENTIAL_REFUSED,
-            )
-        })
+        self.refusals
+            .is_refused(&self.credential, self.fingerprint)
+            .then(|| {
+                (
+                    extism::Error::msg(format!("sign in again: {plugin}'s credential was refused")),
+                    CREDENTIAL_REFUSED,
+                )
+            })
     }
 
     /// Records a 401 answer as a refusal of the credential.
     pub fn after_call(&self, plugin: &str, error: &(extism::Error, i32)) {
         if error.1 == CREDENTIAL_REFUSED {
-            self.refusals
-                .refuse(&self.credential, plugin, error.0.to_string());
+            self.refusals.refuse(
+                &self.credential,
+                self.fingerprint,
+                plugin,
+                error.0.to_string(),
+            );
         }
     }
 }
@@ -146,6 +174,7 @@ impl PluginWasm {
         PluginWasm {
             credential: credential.map(|credential| CredentialGate {
                 credential: credential.id.clone(),
+                fingerprint: fingerprint(credential),
                 refusals: refusals.clone(),
             }),
             ..self.clone()
@@ -260,7 +289,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(code, 401);
         assert_eq!(error.to_string(), "x");
-        assert!(refusals.is_refused("c"));
+        assert!(refusals.is_refused("c", fingerprint(&credential("c"))));
         let refusal = refused.try_recv().unwrap();
         assert_eq!(refusal.credential, "c");
         assert_eq!(refusal.plugin, "site");
@@ -314,13 +343,37 @@ mod tests {
         let refusals = Arc::new(CredentialRefusals::default());
         let gate = CredentialGate {
             credential: "c".into(),
+            fingerprint: 1,
             refusals: refusals.clone(),
         };
         for code in [403, 404, 429, 500] {
             gate.after_call("site", &(extism::Error::msg("no"), code));
         }
-        assert!(!refusals.is_refused("c"));
+        assert!(!refusals.is_refused("c", 1));
         gate.after_call("site", &(extism::Error::msg("session ended"), 401));
-        assert!(refusals.is_refused("c"));
+        assert!(refusals.is_refused("c", 1));
+    }
+
+    #[test]
+    fn a_refusal_is_of_the_value_the_call_was_made_with() {
+        let refusals = Arc::new(CredentialRefusals::default());
+        let (sender, mut refused) = mpsc::unbounded_channel();
+        refusals.listen(sender);
+        let old = credential("c");
+        let mut new = credential("c");
+        new.password = Some("new cookie".into());
+        assert_ne!(fingerprint(&old), fingerprint(&new));
+
+        // A call made with the new value is not stopped by a refusal of the old one.
+        refusals.refuse("c", fingerprint(&old), "site", "session ended".into());
+        assert!(refusals.is_refused("c", fingerprint(&old)));
+        assert!(!refusals.is_refused("c", fingerprint(&new)));
+        assert_eq!(refused.try_recv().unwrap().fingerprint, fingerprint(&old));
+
+        // The same value refused again is told once; the new one refused is told.
+        refusals.refuse("c", fingerprint(&old), "site", "again".into());
+        assert!(refused.try_recv().is_err());
+        refusals.refuse("c", fingerprint(&new), "site", "ended too".into());
+        assert_eq!(refused.try_recv().unwrap().fingerprint, fingerprint(&new));
     }
 }
