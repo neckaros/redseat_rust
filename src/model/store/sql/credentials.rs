@@ -191,7 +191,7 @@ mod tests {
                 name: "Site".into(),
                 source: "plugin:site.wasm".into(),
                 kind: CredentialType::Token,
-                login: Some("".into()),
+                login: None, // A cookies or token credential has no login.
                 password: Some("old cookie".into()),
                 settings: serde_json::json!({}),
                 user_ref: None,
@@ -217,6 +217,7 @@ mod tests {
             .await
             .unwrap();
         let refused = store.get_credential("c").await.unwrap().unwrap();
+        assert_eq!(refused.login, None);
         assert_eq!(refused.refused, Some(42));
         assert_eq!(refused.refused_reason.as_deref(), Some("session ended"));
         assert_eq!(store.get_credentials().await.unwrap()[0].refused, Some(42));
