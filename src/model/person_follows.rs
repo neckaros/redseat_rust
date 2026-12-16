@@ -25,7 +25,10 @@
 //! up to an hour, so follows made together drift apart), one check per plugin each
 //! time the task runs (every [`FOLLOWS_TASK_INTERVAL`] seconds), and a plugin that
 //! answers 429 (rate limited) is left alone for [`RATE_LIMIT_PAUSE`]. A check that
-//! fails waits twice as long each time, up to 8 days; the follow shows why.
+//! fails waits twice as long each time, up to 8 days; the follow shows why. A plugin
+//! whose credential was refused (401, see `plugins::credentials`) is not called at
+//! all: its follows stay due, with no failure counted, and are checked at the first
+//! pass once someone signs in again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -63,6 +66,7 @@ use super::{
 use crate::{
     domain::{library::LibraryRole, plugin::PluginWithCredential},
     error::{RsError, RsResult},
+    plugins::credentials::{CREDENTIAL_REFUSED, fingerprint},
     routes::{bind_downloads_to_person, sse::SseEvent},
     tools::{
         get_time,
@@ -154,6 +158,30 @@ fn paused_plugins(now: i64) -> HashSet<String> {
     let mut paused = PAUSED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
     paused.retain(|_, until| *until > now);
     paused.keys().cloned().collect()
+}
+
+/// What a check at `now` that failed with the plugin's `message` and `code` records,
+/// after `failures` in a row before it. None when the plugin's credential was
+/// refused (401): the follow stays due, with no failure, until someone signs in again.
+fn failed_check(
+    now: i64,
+    started: bool,
+    failures: u32,
+    message: String,
+    code: i32,
+) -> Option<PersonFollowCheck> {
+    if code == CREDENTIAL_REFUSED {
+        return None;
+    }
+    let failures = failures + 1;
+    Some(PersonFollowCheck {
+        last_checked: now,
+        next_check: next_check(now, failures),
+        started,
+        added: 0,
+        failures,
+        last_error: Some(message),
+    })
 }
 
 /// When the next check is due after one at `now` that failed `failures` times in a
@@ -500,6 +528,31 @@ impl ModelController {
         Ok((found, source))
     }
 
+    /// Whether a credential an import of the follow uses is refused: its plugin's, or
+    /// the library's (a library storing its files with a plugin).
+    async fn follow_credential_refused(&self, library_id: &str, follow: &PersonFollow) -> bool {
+        let mut credentials = vec![];
+        if let Ok(search) = self.follow_search(library_id).await {
+            if let Ok((plugin, _)) = self
+                .follow_plugin(library_id, &search, &follow.plugin)
+                .await
+            {
+                credentials.extend(plugin.credential);
+            }
+        }
+        if let Ok(Some(library)) = self.store.get_library(library_id).await {
+            if let Some(id) = library.credentials {
+                if let Ok(Some(credential)) = self.store.get_credential(&id).await {
+                    credentials.push(credential);
+                }
+            }
+        }
+        let refusals = &self.plugin_manager.credential_refusals;
+        credentials
+            .iter()
+            .any(|credential| refusals.is_refused(&credential.id, fingerprint(credential)))
+    }
+
     /// What the plugin finds of the person, newest first; the plugin's error and its
     /// code (429: rate limited).
     async fn find_for_follow(
@@ -706,14 +759,9 @@ impl ModelController {
                 if code == 429 {
                     pause_plugin(&follow.plugin);
                 }
-                let failures = follow.failures + 1;
-                let check = PersonFollowCheck {
-                    last_checked: now,
-                    next_check: next_check(now, failures),
-                    started: stored.started,
-                    added: 0,
-                    failures,
-                    last_error: Some(message),
+                let Some(check) = failed_check(now, stored.started, follow.failures, message, code)
+                else {
+                    return Ok(());
                 };
                 return self
                     .record_check(library_id, &follow.id, check, vec![])
@@ -737,19 +785,21 @@ impl ModelController {
 
         let seen = store.get_person_follow_seen(&follow.id, keys).await?;
         let unseen = unseen(found, &seen);
-        let (count, added, last_error) = match follow.mode {
+        let (count, added, last_error, refused) = match follow.mode {
             PersonFollowMode::Queue => {
                 let queued = self.queue_found(library_id, &follow, unseen, now).await?;
-                (queued, vec![], None)
+                (queued, vec![], None, false)
             }
             PersonFollowMode::Import => {
-                let (added, last_error) = self.import_found(library_id, &follow, unseen).await?;
-                (added.len() as u32, added, last_error)
+                let (added, last_error, refused) =
+                    self.import_found(library_id, &follow, unseen).await?;
+                (added.len() as u32, added, last_error, refused)
             }
         };
         let check = PersonFollowCheck {
             last_checked: now,
-            next_check: next_check(now, 0),
+            // An import refused its credential: the rest waits for a new sign-in, due.
+            next_check: if refused { now } else { next_check(now, 0) },
             started: true,
             added: count,
             failures: 0,
@@ -806,11 +856,12 @@ impl ModelController {
         library_id: &str,
         follow: &PersonFollow,
         found: Vec<Item>,
-    ) -> RsResult<(Vec<String>, Option<String>)> {
+    ) -> RsResult<(Vec<String>, Option<String>, bool)> {
         let store = self.store.get_library_store(library_id)?;
         let mut added = vec![];
         let mut done = vec![];
         let mut last_error = None;
+        let mut refused = false;
         for item in found {
             let (ids, failed) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
@@ -829,6 +880,14 @@ impl ModelController {
                         pause_plugin(&follow.plugin);
                         break;
                     }
+                    // Credential refused: the rest waits for a new sign-in. A download
+                    // doesn't always answer the plugin's 401, so its credentials are read.
+                    if code == CREDENTIAL_REFUSED
+                        || self.follow_credential_refused(library_id, follow).await
+                    {
+                        refused = true;
+                        break;
+                    }
                 }
             }
         }
@@ -842,7 +901,7 @@ impl ModelController {
                 ),
             );
         }
-        Ok((added, last_error))
+        Ok((added, last_error, refused))
     }
 
     /// Adds what a follow found: the medias or titles added, and why it failed (in
@@ -1335,6 +1394,26 @@ mod tests {
             .relations
             .and_then(|relations| relations.people_details);
         assert_eq!(people.map(|people| people.len()), Some(1));
+    }
+
+    #[test]
+    fn a_check_refused_its_credential_stays_due_without_a_failure() {
+        assert!(failed_check(10, true, 2, "sign in again".into(), 401).is_none());
+
+        let check = failed_check(10, true, 2, "boom".into(), 500).unwrap();
+        assert_eq!(check.failures, 3);
+        // 3 failures in a row: 4 days.
+        let four_days = 10 + FOLLOW_INTERVAL * 4;
+        assert!((four_days..four_days + FOLLOW_JITTER).contains(&check.next_check));
+        assert_eq!(check.last_error.as_deref(), Some("boom"));
+        assert!(check.started);
+        // Forbidden content is a failure like any other.
+        assert_eq!(
+            failed_check(10, false, 0, "private".into(), 403)
+                .unwrap()
+                .failures,
+            1
+        );
     }
 
     #[test]

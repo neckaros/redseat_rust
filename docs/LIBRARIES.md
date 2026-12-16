@@ -57,3 +57,25 @@ different settings are both kept.
 | `400` | A value out of range, with the reason in `error.value.message`. Only the settings present in the request are checked. |
 
 Nothing is changed when a request is refused.
+
+## Plugins to sign in again (`signIn`)
+
+A library as `GET /libraries`, `GET /libraries/:id`, the answers of `POST /libraries`
+and `PATCH /libraries/:id` and the `library` event give it (`ServerLibraryForRead`)
+lists in `signIn` the plugins of the library whose
+credential a plugin refused (it answered 401, see `docs/PLUGINS.md` "A refused
+credential"):
+
+```json
+"signIn": [{ "plugin": "<plugin id>", "name": "Site", "since": 1765000000000 }]
+```
+
+It is left out when there is none. Every user who can read the library sees it, so
+a client can tell them that an admin has to sign in again; it carries nothing of the
+credential. The plugins of a library are those enabled for it (the plugin's
+`libraries`, with the plugin's credential) and the plugin storing its files (the
+library's `plugin`, with the library's `credentials`), each listed once. The server
+keeps the list in memory (`LibrarySignIns`, `src/model/credentials.rs`) and reads
+it again when a credential is refused, changed or removed, when a plugin is added,
+changed or removed, and when a library is added, changed or removed; each library
+whose list changed gets a `library` event (`updated`).

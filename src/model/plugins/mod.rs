@@ -130,12 +130,14 @@ impl ModelController {
         }
     }
 
-    /// Enrich a plugin with WASM runtime data (description, credential_type, merged params)
+    /// Enrich a plugin with WASM runtime data (description, credential_type,
+    /// credential_help, merged params)
     async fn enrich_plugin(&self, plugin: &mut Plugin) {
         let all_plugins = self.plugin_manager.plugins.read().await;
         if let Some(wasm) = all_plugins.iter().find(|p| p.filename == plugin.path) {
             plugin.description = wasm.infos.description.clone();
             plugin.credential_type = wasm.infos.credential_kind.clone();
+            plugin.credential_help = wasm.infos.credential_help.clone();
             plugin.params = merge_params(&wasm.infos.settings, &plugin.params);
         }
     }
@@ -155,6 +157,7 @@ impl ModelController {
             if let Some(existing) = existing {
                 existing.description = plugin.infos.description.clone();
                 existing.credential_type = plugin.infos.credential_kind.clone();
+                existing.credential_help = plugin.infos.credential_help.clone();
                 existing.params = merge_params(&plugin.infos.settings, &existing.params);
             } else {
                 installed_plugins.push(plugin.into());
@@ -270,6 +273,8 @@ impl ModelController {
     ) -> Result<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
         self.store.update_plugin(plugin_id, update).await?;
+        // Its libraries or its credential may have changed.
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
             .await;
         let mut plugin =
@@ -302,6 +307,7 @@ impl ModelController {
             plugin: plugin_for_add,
         };
         self.store.add_plugin(plugin.clone()).await?;
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         let plugin = self.get_plugin(plugin.id, &requesting_user).await?;
@@ -319,6 +325,7 @@ impl ModelController {
             plugin,
         };
         self.store.add_plugin(plugin.clone()).await?;
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         let plugin = self.get_plugin(plugin.id, &requesting_user).await?;
@@ -341,6 +348,7 @@ impl ModelController {
                 ))?;
 
         self.store.remove_plugin(plugin_id.to_string()).await?;
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
             .await;
         self.reload_plugins(&requesting_user).await?;

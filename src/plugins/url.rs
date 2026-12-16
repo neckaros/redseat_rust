@@ -452,7 +452,7 @@ impl PluginManager {
             .await
             .iter()
             .find(|p| p.filename == plugin_with_cred.plugin.path)
-            .cloned()
+            .map(|p| self.for_call(p, &plugin_with_cred))
         {
             let Json(res) = plugin
                 .call::<Json<Option<PluginCredential>>, Json<PluginCredential>>(
@@ -553,7 +553,7 @@ impl PluginManager {
                 .await
                 .iter()
                 .find(|p| p.filename == plugin_with_cred.plugin.path)
-                .cloned()
+                .map(|p| self.for_call(p, plugin_with_cred))
             else {
                 continue;
             };
@@ -627,7 +627,7 @@ impl PluginManager {
                     .await
                     .iter()
                     .find(|p| p.filename == plugin_with_cred.plugin.path)
-                    .cloned()
+                    .map(|p| self.for_call(p, &plugin_with_cred))
                 {
                     if plugin.infos.capabilities.contains(&PluginType::Request) {
                         let req = RsRequestPluginRequest {
@@ -695,7 +695,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::Lookup))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_id = plugin_with_cred.plugin.id.clone();
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
@@ -780,7 +780,7 @@ impl PluginManager {
             .iter()
             .find(|p| p.filename == plugin_with_cred.plugin.path)
             .filter(|p| p.infos.capabilities.contains(&PluginType::Lookup))
-            .cloned()
+            .map(|p| self.for_call(p, &plugin_with_cred))
             .ok_or_else(|| {
                 (
                     format!("The plugin {} is not loaded", plugin_with_cred.plugin.name),
@@ -831,7 +831,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::Lookup))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_id = plugin_with_cred.plugin.id.clone();
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
@@ -914,7 +914,7 @@ impl PluginManager {
             .iter()
             .find(|p| p.filename == plugin_with_cred.plugin.path)
             .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
-            .cloned()
+            .map(|p| self.for_call(p, &plugin_with_cred))
             .ok_or_else(|| {
                 (
                     format!("The plugin {} is not loaded", plugin_with_cred.plugin.name),
@@ -960,7 +960,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1033,7 +1033,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_id = plugin_with_cred.plugin.path.clone();
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
@@ -1105,7 +1105,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1179,7 +1179,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_id = plugin_with_cred.plugin.path.clone();
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
@@ -1253,7 +1253,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1331,7 +1331,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1410,7 +1410,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1498,7 +1498,7 @@ impl PluginManager {
                         .find(|p| p.filename == plugin_with_cred.plugin.path)
                         .filter(|p| p.infos.capabilities.contains(&PluginType::LookupMetadata))
                         .map(|p| {
-                            let plugin_runtime = p.clone();
+                            let plugin_runtime = self.for_call(p, &plugin_with_cred);
                             let plugin_name = plugin_with_cred.plugin.name.clone();
                             let wrapped_query = RsLookupWrapper {
                                 query: query.clone(),
@@ -1576,7 +1576,7 @@ impl PluginManager {
     ) -> RsResult<Option<bool>> {
         let plugins = Self::filter_plugins_by_target(plugins, &target, None)?;
         for plugin_with_cred in plugins {
-            if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+            if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
                 if plugin.infos.capabilities.contains(&PluginType::Request) {
                     let req = RsRequestPluginRequest {
                         request: request.clone(),
@@ -1618,7 +1618,7 @@ impl PluginManager {
     ) -> RsResult<Option<(String, RsRequestAddResponse)>> {
         let plugins = Self::filter_plugins_by_target(plugins, &target, Some(&request))?;
         for plugin_with_cred in plugins.iter() {
-            if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+            if let Some(plugin) = self.plugin_for_call(plugin_with_cred).await {
                 if plugin.infos.capabilities.contains(&PluginType::Request) {
                     let req = RsRequestPluginRequest {
                         request: request.clone(),
@@ -1659,7 +1659,7 @@ impl PluginManager {
         processing_id: &str,
         plugin_with_cred: &PluginWithCredential,
     ) -> RsResult<RsProcessingProgress> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(plugin_with_cred).await {
             let req = RsProcessingActionRequest {
                 processing_id: processing_id.to_string(),
                 credential: plugin_with_cred
@@ -1702,7 +1702,7 @@ impl PluginManager {
         processing_id: &str,
         plugin_with_cred: &PluginWithCredential,
     ) -> RsResult<()> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(plugin_with_cred).await {
             let req = RsProcessingActionRequest {
                 processing_id: processing_id.to_string(),
                 credential: plugin_with_cred
@@ -1732,7 +1732,7 @@ impl PluginManager {
         processing_id: &str,
         plugin_with_cred: &PluginWithCredential,
     ) -> RsResult<()> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(plugin_with_cred).await {
             let req = RsProcessingActionRequest {
                 processing_id: processing_id.to_string(),
                 credential: plugin_with_cred

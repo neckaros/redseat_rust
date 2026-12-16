@@ -30,12 +30,14 @@ use crate::{
     },
 };
 
+use self::credentials::CredentialRefusals;
 use self::instances::{PluginInstanceError, PluginInstances, plugin_instance_limit};
 
 use self::sources::{
     Source, error::SourcesResult, path_provider::PathProvider, virtual_provider::VirtualProvider,
 };
 
+pub mod credentials;
 pub mod error;
 pub mod host;
 pub mod instances;
@@ -60,12 +62,32 @@ impl PluginWasm {
         O: FromBytesOwned + Send + 'static,
     {
         let plugin_name = self.infos.name.clone();
+        // A refused credential is never sent: see `credentials`.
+        if let Some(refused) = self
+            .credential
+            .as_ref()
+            .and_then(|gate| gate.refused_error(&plugin_name))
+        {
+            return Err(refused);
+        }
         let queued_at = Instant::now();
+        let gate = self.credential.clone();
+        let name = plugin_name.clone();
         let result = self
             .plugin
             .run(PLUGIN_CALL_TIMEOUT, move |plugin| {
                 let started = Instant::now();
-                (plugin.call_get_error_code::<I, O>(function, input), started)
+                // Checked again once the call has its instance, and a refusal recorded
+                // before it lets go of it: a call queued behind one that got 401 never
+                // sends the credential.
+                if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
+                    return (Err(refused), started);
+                }
+                let result = plugin.call_get_error_code::<I, O>(function, input);
+                if let (Err(error), Some(gate)) = (&result, &gate) {
+                    gate.after_call(&name, error);
+                }
+                (result, started)
             })
             .await;
         let (result, started) = match result {
@@ -132,6 +154,8 @@ pub struct PluginManager {
     pub plugins: RwLock<Vec<PluginWasm>>,
     /// Server cache plugins reach through the `rs_cache_*` host functions.
     pub cache: Arc<MemoryCache>,
+    /// Credentials a plugin refused: no call is made with them.
+    pub credential_refusals: Arc<CredentialRefusals>,
 }
 
 pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
@@ -162,6 +186,7 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<PluginWasm> {
         path,
         infos,
         plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+        credential: None,
     })
 }
 
@@ -245,6 +270,7 @@ impl PluginManager {
         Ok(PluginManager {
             plugins: RwLock::new(vec![]),
             cache: Arc::new(host::plugin_cache()),
+            credential_refusals: Arc::new(CredentialRefusals::default()),
         })
     }
 
@@ -359,6 +385,7 @@ mod tests {
                 plugin,
                 instances::PLUGIN_DEFAULT_INSTANCES,
             )),
+            credential: None,
         };
 
         let second_plugin = plugin.clone();
@@ -389,6 +416,7 @@ mod tests {
             path: PathBuf::from("spin.wasm"),
             infos,
             plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+            credential: None,
         }
     }
 

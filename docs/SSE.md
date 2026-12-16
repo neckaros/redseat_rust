@@ -47,7 +47,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | Event Name | Description | Required Permission |
 |------------|-------------|---------------------|
 | `heartbeat` | Transport keepalive emitted every 30 seconds; clients should ignore its `{}` payload | None beyond SSE authentication |
-| `library` | Library created/updated/deleted | Library read access |
+| `library` | Library created/updated/deleted, and its plugins to sign in again changed (`signIn`) | Library read access |
 | `library-status` | Library status changes | Library admin |
 | `medias` | Media items created/updated/deleted | Library read access |
 | `upload_progress` | Upload progress | Library read access |
@@ -320,6 +320,9 @@ Each change sends a `person_follows` event:
 - A check that failed (the plugin unreachable, rate limited) has `failures` (in a row)
   and `lastError`; the next check waits longer each time, up to 8 days. A follow whose
   person was deleted is removed (`deleted`).
+- A follow whose plugin's credential was refused (401, see `docs/PLUGINS.md`) is not
+  checked and stays due, with no failure and no event: it is checked at the first
+  pass once an admin signs in again. The library's `signIn` names the plugin.
 
 ### People import queue
 
@@ -440,6 +443,15 @@ interface LibraryMessage {
   action: ElementAction;
   library: ServerLibrary;
 }
+
+// In `library`: the plugins whose credential was refused. Sent again (`updated`)
+// when the list changes; left out when empty.
+interface LibrarySignIn {
+  plugin: string; // plugin id
+  name: string;
+  since: number; // ms since epoch
+}
+// ServerLibrary.signIn?: LibrarySignIn[]
 
 interface LibraryStatusMessage {
   message: string;

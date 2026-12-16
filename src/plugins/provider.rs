@@ -29,13 +29,14 @@ fn provider_call_error(plugin: &str, function: &str, error: (extism::Error, i32)
 }
 
 impl PluginManager {
-    /// The loaded plugin behind `plugin_with_creds`, when it is a provider.
+    /// The loaded plugin behind `plugin_with_creds`, when it is a provider, to call
+    /// with its credential.
     async fn provider_plugin(
         &self,
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<PluginWasm> {
         let plugin = self
-            .plugin_by_filename(&plugin_with_creds.plugin.path)
+            .plugin_for_call(plugin_with_creds)
             .await
             .ok_or_else(|| {
                 Error::ModelNotFound(format!(

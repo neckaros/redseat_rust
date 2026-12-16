@@ -18,6 +18,47 @@ Instances share nothing: a value a plugin keeps with `var::set` is only seen by 
 instance that set it. State that must outlive a call or be seen by every call belongs in
 the server cache below.
 
+## Credentials
+
+A plugin row points at one credential (`/credentials`, admins only), and several
+plugins may share it. The server sends it with each call (`credential` in the
+request). A plugin tells the user what to do to connect it with
+`credential_help` in its `PluginInformation`: which cookie to copy, where to find a
+token. Clients read it as `credentialHelp` on the plugin (`GET /plugins`).
+
+`CredentialType::Cookies { url }` is the cookies of a browser signed in to the site,
+`url` being the site's sign-in page. The credential's `password` holds them as
+Netscape cookies.txt text, and `settings.userAgent` the user agent of the browser
+they came from (a site may end a session used with another one).
+
+### A refused credential: 401
+
+A plugin answers **401** when the site refused its credential (the session ended,
+the token was revoked). Only 401 means this: 403 does not, as it is often a private
+account or forbidden content. Then (`src/plugins/credentials.rs`):
+
+- the credential is marked refused: `refused` (when, ms) and `refusedReason` (the
+  plugin's message) on the credential, as admins read it with `GET /credentials`
+  (there is no credentials event: the `library` event below tells it happened);
+- no plugin call is made with it any more, by any plugin sharing it: a call answers
+  401 `sign in again: <plugin>'s credential was refused` at once, without running
+  the plugin. A dead session is never sent again to the site, which could flag the
+  account;
+- each library using a plugin with that credential lists it in its `signIn` (see
+  `docs/LIBRARIES.md`), and its readers get a `library` event;
+- any change of the credential (`PATCH /credentials/:id`, even with an empty body)
+  is signing in again: it clears `refused`, and the libraries' `signIn` with it.
+  A refusal is of the value the call was made with: a call still running with the
+  old value when the credential changes can't refuse the new one.
+- the refusal is checked again once a call has its plugin instance, and recorded
+  before it lets go of it: a call waiting for an instance behind one that got 401
+  doesn't send the credential either.
+
+Both rules hold for every call made with a credential (lookups, metadata, requests,
+providers, conversions), in one place: `PluginWasm::call_get_error_code`, on a plugin
+resolved for the call with `PluginManager::for_call` (or `plugin_for_call`). Calls
+made without the credential (`parse`, `expand`, `exchange_token`) are not concerned.
+
 ## Server cache (host functions)
 
 The server offers a key/value cache to every plugin, in the default Extism host namespace
@@ -90,7 +131,10 @@ has not seen yet. For this to work a plugin should:
 - answer 429 when the site rate limits it: the server then leaves the plugin's follows
   alone for 12 hours (a 429 to a title's details while importing too: the other
   titles wait, and the queue's imports from it fail until then). Any other error counts as a failed check (the follow shows it),
-  for a metadata plugin too, and 404 as finding nothing.
+  for a metadata plugin too, and 404 as finding nothing;
+- answer 401 when the site refused its credential (see "A refused credential"
+  above): its follows then stay due, with no failure counted, and are checked at the
+  first pass once someone signs in again.
 
 ## Requests
 
