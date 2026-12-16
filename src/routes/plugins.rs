@@ -38,6 +38,11 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/expand", post(handler_expand))
         .route("/convert", post(handler_convert))
         .route("/urlrequest", get(handler_urlrequest))
+        .route("/gallerydl/sites", get(handler_gallery_dl_sites))
+        .route(
+            "/gallerydl/sites/:category",
+            post(handler_add_gallery_dl_site),
+        )
         .route("/", post(handler_post))
         .route("/:id", get(handler_get))
         .route("/:id/reload", get(handler_reload))
@@ -57,6 +62,27 @@ async fn handler_list(
     let libraries = mc.get_all_plugins(query, &user).await?;
     let body = Json(json!(libraries));
     Ok(body)
+}
+
+/// Every site gallery-dl reads, `plugin` set on those added (admins only). 503 while
+/// the list is not downloaded yet.
+async fn handler_gallery_dl_sites(
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let sites = mc.get_gallery_dl_sites(&user).await?;
+    Ok(Json(json!(sites)))
+}
+
+/// Adds a gallery-dl site as a plugin and answers it; a site already added answers its
+/// plugin. Removing it is `DELETE /plugins/:id`.
+async fn handler_add_gallery_dl_site(
+    Path(category): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let plugin = mc.add_gallery_dl_site(&category, &user).await?;
+    Ok(Json(json!(plugin)))
 }
 
 async fn handler_install(

@@ -109,6 +109,8 @@ pub enum Error {
 
     // -- Servers errors.
     ChannelStreamUnavailable(String),
+    /// Not available yet (a download still to finish): 503 with the message.
+    ServiceUnavailable(String),
     ServerNoServerId,
     ServerMalformatedConfigFile,
     ServerUnableToAccessServerLocalFolder,
@@ -306,6 +308,12 @@ impl Error {
 
             Self::ChannelStreamUnavailable(message) => (
                 StatusCode::BAD_GATEWAY,
+                ClientError::Custom {
+                    message: message.clone(),
+                },
+            ),
+            Self::ServiceUnavailable(message) => (
+                StatusCode::SERVICE_UNAVAILABLE,
                 ClientError::Custom {
                     message: message.clone(),
                 },

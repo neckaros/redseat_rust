@@ -1,0 +1,78 @@
+//! gallery-dl: reads the posts and files of the sites it supports. The server runs it
+//! for the sites an admin adds as plugins (`src/plugins/gallery_dl.rs`) and for page
+//! links of these sites no plugin takes. See `docs/GALLERY_DL.md`.
+//!
+//! - [`binary`]: the gallery-dl executable and its list of sites, downloaded into the
+//!   server's `tools` folder and refreshed weekly.
+//! - [`sites`]: that list, parsed, and what the server builds from a site (a profile's
+//!   link, the site of a link).
+//! - [`run`]: one run of gallery-dl on a link, read into posts and their files.
+//! - [`credentials`]: a plugin credential as gallery-dl options (cookies file, login,
+//!   API key).
+//!
+//! This module must not import `crate::model`, the routes or the store.
+
+use std::fmt;
+
+pub mod binary;
+pub mod credentials;
+pub mod run;
+pub mod sites;
+
+pub use binary::{initialize, load_saved_sites};
+
+/// A failed gallery-dl run, with the code a plugin would answer: 401 the site refused
+/// the credential, 404 nothing there (or a link gallery-dl doesn't read), 429 rate
+/// limited, 403 an anti-bot check, 504 too long, 500 anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GalleryDlError {
+    pub code: i32,
+    pub message: String,
+}
+
+impl GalleryDlError {
+    pub fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    pub fn internal(message: impl fmt::Display) -> Self {
+        Self::new(500, message.to_string())
+    }
+}
+
+impl fmt::Display for GalleryDlError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "gallery-dl ({}): {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for GalleryDlError {}
+
+impl From<std::io::Error> for GalleryDlError {
+    fn from(error: std::io::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<reqwest::Error> for GalleryDlError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<serde_json::Error> for GalleryDlError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+impl From<crate::Error> for GalleryDlError {
+    fn from(error: crate::Error) -> Self {
+        Self::internal(error)
+    }
+}
+
+pub type GalleryDlResult<T> = Result<T, GalleryDlError>;

@@ -10,7 +10,7 @@ use crate::{
     Error,
     domain::{
         library::LibraryStorage,
-        plugin::{PluginWasm, PluginWithCredential},
+        plugin::{LoadedPlugin, PluginWithCredential},
     },
     error::RsResult,
     plugins::sources::error::SourcesError,
@@ -34,7 +34,7 @@ impl PluginManager {
     async fn provider_plugin(
         &self,
         plugin_with_creds: &PluginWithCredential,
-    ) -> RsResult<PluginWasm> {
+    ) -> RsResult<LoadedPlugin> {
         let plugin = self
             .plugin_for_call(plugin_with_creds)
             .await
@@ -128,11 +128,7 @@ impl PluginManager {
         plugin_with_creds: &PluginWithCredential,
     ) -> RsResult<Option<LibraryStorage>> {
         let plugin = self.provider_plugin(plugin_with_creds).await?;
-        if !plugin
-            .plugin
-            .function_exists("storage_info", super::PLUGIN_CALL_TIMEOUT)
-            .await
-        {
+        if !plugin.function_exists("storage_info").await {
             return Ok(None);
         }
         let Json(storage) = self

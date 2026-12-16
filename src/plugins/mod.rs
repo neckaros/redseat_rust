@@ -19,7 +19,7 @@ use crate::{
     domain::{
         backup::Backup,
         library::ServerLibrary,
-        plugin::{self, PluginWasm},
+        plugin::{LoadedPlugin, PluginRuntime},
     },
     error::RsResult,
     model::ModelController,
@@ -39,6 +39,7 @@ use self::sources::{
 
 pub mod credentials;
 pub mod error;
+pub mod gallery_dl;
 pub mod host;
 pub mod instances;
 pub mod medias;
@@ -51,7 +52,10 @@ pub use url::PluginTarget;
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
 
-impl PluginWasm {
+impl LoadedPlugin {
+    /// Calls `function` with `input`: a wasm export, or the server's code of a
+    /// gallery-dl site (same JSON in and out). Every plugin call goes through here: a
+    /// refused credential is never sent (see `credentials`).
     pub async fn call_get_error_code<I, O>(
         &self,
         function: &'static str,
@@ -62,7 +66,6 @@ impl PluginWasm {
         O: FromBytesOwned + Send + 'static,
     {
         let plugin_name = self.infos.name.clone();
-        // A refused credential is never sent: see `credentials`.
         if let Some(refused) = self
             .credential
             .as_ref()
@@ -71,42 +74,24 @@ impl PluginWasm {
             return Err(refused);
         }
         let queued_at = Instant::now();
-        let gate = self.credential.clone();
-        let name = plugin_name.clone();
-        let result = self
-            .plugin
-            .run(PLUGIN_CALL_TIMEOUT, move |plugin| {
-                let started = Instant::now();
-                // Checked again once the call has its instance, and a refusal recorded
-                // before it lets go of it: a call queued behind one that got 401 never
-                // sends the credential.
-                if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
-                    return (Err(refused), started);
-                }
-                let result = plugin.call_get_error_code::<I, O>(function, input);
-                if let (Err(error), Some(gate)) = (&result, &gate) {
-                    gate.after_call(&name, error);
-                }
+        let (result, started) = match &self.runtime {
+            PluginRuntime::Wasm(instances) => self.call_wasm(instances, function, input).await?,
+            PluginRuntime::GalleryDl(site) => {
+                let input = input
+                    .to_bytes()
+                    .map(|bytes| bytes.as_ref().to_vec())
+                    .map_err(|error| (error, 400))?;
+                let (result, started) = gallery_dl::call(
+                    site,
+                    function,
+                    &input,
+                    self.credential.as_ref(),
+                    &plugin_name,
+                )
+                .await;
+                let result = result
+                    .and_then(|output| O::from_bytes_owned(&output).map_err(|error| (error, 500)));
                 (result, started)
-            })
-            .await;
-        let (result, started) = match result {
-            Ok(result) => result,
-            Err(PluginInstanceError::Busy) => {
-                log_error(
-                    LogServiceType::Plugin,
-                    format!(
-                        "Plugin {plugin_name} call {function} timed out waiting for the plugin"
-                    ),
-                );
-                return Err((extism::Error::msg("timeout"), 504));
-            }
-            Err(PluginInstanceError::Failed(error)) => {
-                log_error(
-                    LogServiceType::Plugin,
-                    format!("Plugin {plugin_name} call {function} could not run: {error:?}"),
-                );
-                return Err((error, 500));
             }
         };
         let queued_for = started.duration_since(queued_at);
@@ -125,6 +110,73 @@ impl PluginWasm {
             );
         }
         result
+    }
+
+    /// Whether the plugin has `function` (a wasm export, or one of a gallery-dl site's).
+    pub async fn function_exists(&self, function: &str) -> bool {
+        match &self.runtime {
+            PluginRuntime::Wasm(instances) => {
+                instances
+                    .function_exists(function, PLUGIN_CALL_TIMEOUT)
+                    .await
+            }
+            PluginRuntime::GalleryDl(_) => gallery_dl::FUNCTIONS.contains(&function),
+        }
+    }
+
+    /// A call of a wasm export on a free instance, and when it started. Fails at once
+    /// when no instance frees up in time.
+    async fn call_wasm<I, O>(
+        &self,
+        instances: &Arc<PluginInstances>,
+        function: &'static str,
+        input: I,
+    ) -> std::result::Result<
+        (std::result::Result<O, (extism::Error, i32)>, Instant),
+        (extism::Error, i32),
+    >
+    where
+        I: for<'a> ToBytes<'a> + Send + 'static,
+        O: FromBytesOwned + Send + 'static,
+    {
+        let plugin_name = self.infos.name.clone();
+        let gate = self.credential.clone();
+        let name = plugin_name.clone();
+        let result = instances
+            .run(PLUGIN_CALL_TIMEOUT, move |plugin| {
+                let started = Instant::now();
+                // Checked again once the call has its instance, and a refusal recorded
+                // before it lets go of it: a call queued behind one that got 401 never
+                // sends the credential.
+                if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
+                    return (Err(refused), started);
+                }
+                let result = plugin.call_get_error_code::<I, O>(function, input);
+                if let (Err(error), Some(gate)) = (&result, &gate) {
+                    gate.after_call(&name, error);
+                }
+                (result, started)
+            })
+            .await;
+        match result {
+            Ok(result) => Ok(result),
+            Err(PluginInstanceError::Busy) => {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Plugin {plugin_name} call {function} timed out waiting for the plugin"
+                    ),
+                );
+                Err((extism::Error::msg("timeout"), 504))
+            }
+            Err(PluginInstanceError::Failed(error)) => {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Plugin {plugin_name} call {function} could not run: {error:?}"),
+                );
+                Err((error, 500))
+            }
+        }
     }
 
     pub async fn call<I, O>(
@@ -151,7 +203,7 @@ pub fn plugin_call_error(plugin: &str, function: &str, error: (extism::Error, i3
 }
 
 pub struct PluginManager {
-    pub plugins: RwLock<Vec<PluginWasm>>,
+    pub plugins: RwLock<Vec<LoadedPlugin>>,
     /// Server cache plugins reach through the `rs_cache_*` host functions.
     pub cache: Arc<MemoryCache>,
     /// Credentials a plugin refused: no call is made with them.
@@ -163,7 +215,7 @@ pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
 }
 
 /// Compiles the plugin at `path` with the server's host functions and reads its infos.
-fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<PluginWasm> {
+fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<LoadedPlugin> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -181,16 +233,20 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<PluginWasm> {
     let mut plugin = ExtismPlugin::new_from_compiled(&compiled)?;
     let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
     let max_instances = plugin_instance_limit(infos.max_instances);
-    Ok(PluginWasm {
+    Ok(LoadedPlugin {
         filename,
         path,
         infos,
-        plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+        runtime: PluginRuntime::Wasm(Arc::new(PluginInstances::new(
+            compiled,
+            plugin,
+            max_instances,
+        ))),
         credential: None,
     })
 }
 
-pub async fn list_plugins(cache: Arc<MemoryCache>) -> crate::Result<Vec<PluginWasm>> {
+pub async fn list_plugins(cache: Arc<MemoryCache>) -> crate::Result<Vec<LoadedPlugin>> {
     let folder = get_plugin_fodler().await?;
     log_info(
         crate::tools::log::LogServiceType::Plugin,
@@ -274,7 +330,7 @@ impl PluginManager {
         })
     }
 
-    pub(crate) async fn plugin_by_filename(&self, filename: &str) -> Option<PluginWasm> {
+    pub(crate) async fn plugin_by_filename(&self, filename: &str) -> Option<LoadedPlugin> {
         self.plugins
             .read()
             .await
@@ -283,15 +339,57 @@ impl PluginManager {
             .cloned()
     }
 
+    /// Loads the wasm plugins of the `plugins` folder again. The gallery-dl plugins,
+    /// made from plugin rows, stay.
     pub async fn reload(&self) -> Result<()> {
         let mut plugins = list_plugins(self.cache.clone()).await?;
         log_info(
             LogServiceType::Plugin,
             format!("Reloaded {} plugins", plugins.len()),
         );
-        self.plugins.write().await.clear();
-        self.plugins.write().await.append(&mut plugins);
+        let mut loaded = self.plugins.write().await;
+        loaded.retain(|plugin| matches!(plugin.runtime, PluginRuntime::GalleryDl(_)));
+        loaded.append(&mut plugins);
         Ok(())
+    }
+
+    /// Loads the plugin a plugin row's `path` names: a gallery-dl site
+    /// (`gallery-dl:<category>`) or a wasm file.
+    pub async fn load_plugin(&self, path: &str) -> RsResult<PluginInformation> {
+        match gallery_dl::path_category(path) {
+            Some(category) => self.load_gallery_dl_plugin(category).await,
+            None => self.load_wasm_plugin(path).await,
+        }
+    }
+
+    /// Loads (or loads again) the plugin of a gallery-dl site, from the list of sites.
+    pub async fn load_gallery_dl_plugin(&self, category: &str) -> RsResult<PluginInformation> {
+        let site = crate::tools::gallery_dl::sites::site(category).ok_or_else(|| {
+            Error::NotFound(format!(
+                "No gallery-dl site {category} in the list of sites"
+            ))
+        })?;
+        let filename = gallery_dl::plugin_path(category);
+        let plugin = LoadedPlugin {
+            path: PathBuf::from(&filename),
+            infos: gallery_dl::plugin_infos(&site),
+            runtime: PluginRuntime::GalleryDl(Arc::new(site)),
+            credential: None,
+            filename,
+        };
+        let infos = plugin.infos.clone();
+        let mut loaded = self.plugins.write().await;
+        loaded.retain(|existing| existing.filename != plugin.filename);
+        loaded.push(plugin);
+        Ok(infos)
+    }
+
+    /// Forgets a loaded plugin (a gallery-dl site's, once its row is removed).
+    pub async fn unload_plugin(&self, filename: &str) {
+        self.plugins
+            .write()
+            .await
+            .retain(|plugin| plugin.filename != filename);
     }
 
     pub async fn load_wasm_plugin(&self, filename: &str) -> RsResult<PluginInformation> {
@@ -376,15 +474,15 @@ mod tests {
         let plugin = ExtismPlugin::new_from_compiled(&compiled).unwrap();
         let mut infos = PluginInformation::default();
         infos.name = "slow-test-plugin".to_string();
-        let plugin = PluginWasm {
+        let plugin = LoadedPlugin {
             filename: "slow-test-plugin.wasm".to_string(),
             path: PathBuf::from("slow-test-plugin.wasm"),
             infos,
-            plugin: Arc::new(PluginInstances::new(
+            runtime: PluginRuntime::Wasm(Arc::new(PluginInstances::new(
                 compiled,
                 plugin,
                 instances::PLUGIN_DEFAULT_INSTANCES,
-            )),
+            ))),
             credential: None,
         };
 
@@ -405,22 +503,26 @@ mod tests {
         }
     }
 
-    fn spin_plugin(max_instances: usize, timeout: Duration) -> PluginWasm {
+    fn spin_plugin(max_instances: usize, timeout: Duration) -> LoadedPlugin {
         let manifest = Manifest::new([Wasm::data(SPIN_WASM)]).with_timeout(timeout);
         let compiled = CompiledPlugin::new(PluginBuilder::new(manifest)).unwrap();
         let plugin = ExtismPlugin::new_from_compiled(&compiled).unwrap();
         let mut infos = PluginInformation::default();
         infos.name = "spin".to_string();
-        PluginWasm {
+        LoadedPlugin {
             filename: "spin.wasm".to_string(),
             path: PathBuf::from("spin.wasm"),
             infos,
-            plugin: Arc::new(PluginInstances::new(compiled, plugin, max_instances)),
+            runtime: PluginRuntime::Wasm(Arc::new(PluginInstances::new(
+                compiled,
+                plugin,
+                max_instances,
+            ))),
             credential: None,
         }
     }
 
-    async fn two_spins(plugin: PluginWasm) -> Duration {
+    async fn two_spins(plugin: LoadedPlugin) -> Duration {
         let started = Instant::now();
         let second = plugin.clone();
         let first = tokio::spawn(async move { plugin.call::<(), ()>("spin", ()).await });

@@ -3,6 +3,11 @@
 Plugins are Extism wasm modules in the server's `plugins` folder, loaded by
 `src/plugins/mod.rs` (`build_plugin`).
 
+A loaded plugin (`LoadedPlugin`) has a runtime (`PluginRuntime`): a wasm module, or a
+gallery-dl site an admin added (plugin path `gallery-dl:<category>`), run by the server
+with the same JSON in and out (`lookup` and `process` only). Callers don't tell them
+apart: `LoadedPlugin::call_get_error_code` dispatches. See `docs/GALLERY_DL.md`.
+
 ## Instances
 
 A wasm instance runs one call at a time. Each plugin is compiled once and the server
@@ -55,7 +60,7 @@ account or forbidden content. Then (`src/plugins/credentials.rs`):
   doesn't send the credential either.
 
 Both rules hold for every call made with a credential (lookups, metadata, requests,
-providers, conversions), in one place: `PluginWasm::call_get_error_code`, on a plugin
+providers, conversions), wasm or gallery-dl, in one place: `LoadedPlugin::call_get_error_code`, on a plugin
 resolved for the call with `PluginManager::for_call` (or `plugin_for_call`). Calls
 made without the credential (`parse`, `expand`, `exchange_token`) are not concerned.
 
@@ -170,10 +175,14 @@ and thumbnails.
 - Otherwise the request plugins run (`process`). An answer still `unprocessed` with a
   changed `url` runs them again, at most 4 passes; one whose link doesn't change stops
   there. Any other status is the answer.
-- **Fallback**, when no plugin takes it: a plain file (known by what its URL answers to
-  a quick `HEAD`, or by its extension) is `finalPublic`, unless it carries a referer,
-  cookies or headers (a client can't send them). Anything else is `finalPrivate`, read
-  by the server: a page (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp.
+- **Fallback**, when no plugin takes it: a page (not a plain file) whose host is a
+  domain of a gallery-dl site, added or not, is processed by gallery-dl without
+  credential (`docs/GALLERY_DL.md`, "Fallback"); the host is looked up in the list of
+  sites, so other links never wait for it. Otherwise, or when gallery-dl can't read
+  it: a plain file (known by what its URL answers to a quick `HEAD`, or by its
+  extension) is `finalPublic`, unless it carries a referer, cookies or headers (a
+  client can't send them). Anything else is `finalPrivate`, read by the server: a page
+  (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp.
 
 The readers never stream a page or a playlist as a file: a final request whose answer is
 `text/html` or a playlist goes to yt-dlp. A request waiting for the user (`requireAdd`,

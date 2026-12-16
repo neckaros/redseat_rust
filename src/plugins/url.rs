@@ -193,18 +193,35 @@ pub fn read_by_ytdlp(url: &str, content_type: Option<&str>) -> bool {
 /// the server reads it, and a page or a playlist goes to yt-dlp.
 /// `content_type` is what its URL answers, when known.
 fn unclaimed(mut request: RsRequest, content_type: Option<&str>) -> RsRequest {
-    let path = request.url.split(['?', '#']).next().unwrap_or(&request.url);
-    let content_type = content_type
-        .map(ToOwned::to_owned)
-        .or_else(|| get_mime_from_filename(path));
-    let plain_file =
-        content_type.is_some() && !read_by_ytdlp(&request.url, content_type.as_deref());
-    request.status = if plain_file && !request.needs_headers() {
+    request.status = if plain_file(&request.url, content_type) && !request.needs_headers() {
         RsRequestStatus::FinalPublic
     } else {
         RsRequestStatus::FinalPrivate
     };
     request
+}
+
+/// Whether the link is a plain file, known by its content type (`content_type`, what it
+/// answers, when known) or its extension: not a page or a playlist.
+fn plain_file(url: &str, content_type: Option<&str>) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let content_type = content_type
+        .map(ToOwned::to_owned)
+        .or_else(|| get_mime_from_filename(path));
+    content_type.is_some() && !read_by_ytdlp(url, content_type.as_deref())
+}
+
+/// The fallback, for a request no plugin takes: a page of a site gallery-dl reads (its
+/// host is one of a gallery-dl site's domains, added as a plugin or not) is read by
+/// gallery-dl without credential; otherwise, or when gallery-dl can't read it,
+/// [`unclaimed`].
+async fn fallback(request: RsRequest, content_type: Option<&str>) -> RsRequest {
+    if !plain_file(&request.url, content_type)
+        && let Some(read) = super::gallery_dl::process_unclaimed(&request).await
+    {
+        return read;
+    }
+    unclaimed(request, content_type)
 }
 
 #[cfg(test)]
@@ -493,7 +510,8 @@ impl PluginManager {
     /// download reader, virtual libraries, thumbnails). A final request is kept as it is.
     /// Otherwise the request plugins run, again while a plugin hands back a changed link
     /// still `unprocessed` (at most [`MAX_PLUGIN_PASSES`]); a link no plugin takes gets
-    /// the fallback ([`unclaimed`]). Never answers `unprocessed`.
+    /// the fallback ([`fallback`]: gallery-dl for a page of its sites, then
+    /// [`unclaimed`]). Never answers `unprocessed`.
     pub async fn request(
         &self,
         mut request: RsRequest,
@@ -516,26 +534,23 @@ impl PluginManager {
                     let changed = processed.url != request.url;
                     request = processed;
                     if !changed {
-                        return Ok(SourceRead::Request(unclaimed(
-                            request,
-                            content_type.as_deref(),
-                        )));
+                        return Ok(SourceRead::Request(
+                            fallback(request, content_type.as_deref()).await,
+                        ));
                     }
                 }
                 Some(processed) => return Ok(SourceRead::Request(processed)),
                 None => {
-                    return Ok(SourceRead::Request(unclaimed(
-                        request,
-                        content_type.as_deref(),
-                    )));
+                    return Ok(SourceRead::Request(
+                        fallback(request, content_type.as_deref()).await,
+                    ));
                 }
             }
         }
         let content_type = probe(&mut request).await;
-        Ok(SourceRead::Request(unclaimed(
-            request,
-            content_type.as_deref(),
-        )))
+        Ok(SourceRead::Request(
+            fallback(request, content_type.as_deref()).await,
+        ))
     }
 
     /// One pass of the request plugins: a `finalPublic` answer wins, else the last

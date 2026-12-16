@@ -235,6 +235,20 @@ impl ModelController {
         tokio::spawn(async move {
             pm_forload.reload().await.unwrap();
         });
+        // The gallery-dl sites added as plugins: from the saved list of sites at once,
+        // again once gallery-dl and its list are downloaded or refreshed.
+        let mc_gallery_dl = mc.clone();
+        tokio::spawn(async move {
+            crate::tools::gallery_dl::load_saved_sites().await;
+            mc_gallery_dl.load_gallery_dl_plugins().await;
+            if let Err(error) = crate::tools::gallery_dl::initialize().await {
+                crate::tools::log::log_error(
+                    crate::tools::log::LogServiceType::Register,
+                    format!("We were not able to prepare gallery-dl: {error}"),
+                );
+            }
+            mc_gallery_dl.load_gallery_dl_plugins().await;
+        });
 
         mc.cache_update_all_libraries().await?;
         mc.start_credential_refusals().await?;

@@ -8,6 +8,7 @@ applies; paths below are relative to this directory.
 - `recognition.rs`: ONNX face detection, alignment, embeddings, and model loading.
 - `video_tools.rs`: FFmpeg/FFprobe provisioning, `VideoCommandBuilder`, and progress.
 - `video_tools/ytdl.rs`: YT-DLP integration.
+- `gallery_dl/`: gallery-dl binary, list of sites and runs (`docs/GALLERY_DL.md`).
 - `image_tools.rs`, `image_tools/`, `convert/`: image handling and format converters.
 - `encryption.rs`: streaming encryption/decryption and the stored file format.
 - `scheduler/mod.rs`: task lifecycle and cancellation; sibling modules implement jobs.
