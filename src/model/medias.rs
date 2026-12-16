@@ -2157,6 +2157,20 @@ impl ModelController {
                 if processed.status == RsRequestStatus::NeedFileSelection
                     && stored.selected_file.is_none()
                 {
+                    let id = request
+                        .upload_id
+                        .clone()
+                        .or(request.media_id.clone())
+                        .unwrap_or_else(|| nanoid!());
+                    self.send_file_selection(
+                        library_id,
+                        &id,
+                        None,
+                        request.media_id.clone(),
+                        processed,
+                        None,
+                    )
+                    .await;
                     return Err(Error::NeedFileSelection(processed.clone()).into());
                 }
             }
@@ -2567,10 +2581,11 @@ impl ModelController {
             let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
             let filename = Self::request_progress_filename(&request);
             let request_url = request.url.clone();
+            let tx_media = request.media_id.clone();
             let tx_progress = self.create_progress_sender(
                 library_id.to_owned(),
                 Some(upload_id.clone()),
-                request.media_id.clone(),
+                tx_media.clone(),
             );
 
             match self
@@ -2588,12 +2603,21 @@ impl ModelController {
                 Ok(media) => medias.push(media),
                 Err(error) => {
                     let is_duplicate = matches!(&error, RsError::Model(Error::Duplicate(_, _)));
-                    // A post of several files is a question to the caller, not a failure:
-                    // nothing was downloaded yet, and the caller resends a file chosen.
-                    let needs_file = matches!(&error, RsError::Model(Error::NeedFileSelection(_)));
                     let error_message = format!("{:#}", error);
 
-                    if is_duplicate {
+                    // A post of several files is a question to the caller, not a failure:
+                    // nothing was downloaded yet, and the caller resends a file chosen.
+                    if let RsError::Model(Error::NeedFileSelection(asked)) = &error {
+                        self.send_file_selection(
+                            library_id,
+                            &upload_id,
+                            filename,
+                            tx_media.clone(),
+                            asked,
+                            Some(&tx_progress),
+                        )
+                        .await;
+                    } else if is_duplicate {
                         log_warn(
                             LogServiceType::Source,
                             format!(
@@ -2601,7 +2625,7 @@ impl ModelController {
                                 request_url, error_message
                             ),
                         );
-                    } else if !needs_file {
+                    } else {
                         self.send_individual_download_failure(
                             library_id,
                             &upload_id,
@@ -2895,6 +2919,38 @@ impl ModelController {
             .or_else(|| request.selected_file.clone())
             .or_else(|| filename_from_path(&request.url))
             .or_else(|| Some(request.url.clone()))
+    }
+
+    /// Asks the caller for a file: an `upload_progress` event carrying the request with
+    /// its files (`needFileSelection`). A download running in the background has no other
+    /// way to ask.
+    async fn send_file_selection(
+        &self,
+        library_id: &str,
+        upload_id: &str,
+        filename: Option<String>,
+        media: Option<String>,
+        asked: &RsRequest,
+        tx_progress: Option<&mpsc::Sender<RsProgress>>,
+    ) {
+        let progress = RsProgress {
+            id: upload_id.to_owned(),
+            total: None,
+            current: None,
+            filename,
+            kind: RsProgressType::NeedFileSelection(Box::new(asked.clone())),
+            media,
+        };
+        if let Some(tx) = tx_progress {
+            if tx.send(progress.clone()).await.is_ok() {
+                return;
+            }
+        }
+        self.send_upload_progress(UploadProgressMessage {
+            library: library_id.to_owned(),
+            progress,
+            ..Default::default()
+        });
     }
 
     async fn send_individual_download_failure(

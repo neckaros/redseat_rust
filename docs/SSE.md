@@ -375,8 +375,9 @@ library, then is `deleted`.
 ### Downloading requests into a library
 
 `POST /libraries/{libraryId}/medias/download` (an `RsGroupDownload`), and the adds of
-a title found online (`POST .../movies/{id}/search`,
-`POST .../series/{id}/seasons/{season}/episodes/{number}/search`, an `RsRequest`), run
+a file found online (`POST .../movies/{id}/search`,
+`POST .../series/{id}/seasons/{season}/episodes/{number}/search`,
+`POST .../people/{id}/search`, an `RsRequest`), run
 each download in a task of its own: a caller that stops waiting (a closed connection, a
 proxy's time limit) never stops it. With `?spawn=true` they answer at once:
 `{"downloading": true, "medias": [...]}`. Without, they answer once done, with what they
@@ -390,8 +391,11 @@ first request's id.
 Either way each request's download is followed by `upload_progress` events carrying its
 `uploadId` (set one on the request to recognize it) and `media`, the id given up front:
 its progress, then `Finished`, or `Duplicate` (whose `media` names the media already in
-the library), or `Failed` with its message. A spawned download answers nothing else, so
-a client follows these events.
+the library), or `Failed` with its message. A request of several files with none chosen
+downloads nothing: its event is `{"needFileSelection": request}`, the request with its
+`files`, which the client sends again with `selectedFile` set. A spawned download answers
+nothing else, so a client follows these events. An album (`group: true`) is the
+exception: its events carry an `uploadId` of its own, and a failure sends no event.
 
 ## TypeScript Client Examples
 
@@ -466,7 +470,8 @@ type RsProgressType =
   | 'analysing'
   | 'finished'
   | { duplicate: string }
-  | { failed: string };
+  | { failed: string }
+  | { needFileSelection: RsRequest };
 
 interface RsProgress {
   id: string;
