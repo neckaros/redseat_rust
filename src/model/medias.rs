@@ -2172,7 +2172,14 @@ impl ModelController {
         let store = self.store.get_library_store(library_id)?;
         let missing = people_to_tag(&store, &existing.id, people).await?;
         if missing.is_empty() {
-            return Ok(existing);
+            // The duplicate's media was read without a user: read it again with the
+            // requesting user's rating and progress, as a new add answers.
+            let media = store
+                .get_media(&existing.id, requesting_user.user_id().ok())
+                .await?
+                .map(|m| m.item)
+                .unwrap_or(existing);
+            return Ok(media);
         }
         let update = MediaForUpdate {
             add_people: Some(missing),
