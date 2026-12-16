@@ -67,6 +67,8 @@ pub enum Error {
     //RsRequest
     UnableToFormatHeaders,
     InvalidRsRequestStatus(RsRequestStatus),
+    /// A request a client asked to share that can't be (see `shared_requests`).
+    RequestNotShareable(String),
     NeedFileSelection(RsRequest),
     /// Not readable now: a service must fetch it first, a person must act first, or it
     /// is being prepared. Answers 409 with the readiness as its body.
@@ -194,6 +196,12 @@ impl Error {
                 },
             ),
             Error::InvalidLibraryEncryptionRequest(message) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::Custom {
+                    message: message.clone(),
+                },
+            ),
+            Error::RequestNotShareable(message) => (
                 StatusCode::BAD_REQUEST,
                 ClientError::Custom {
                     message: message.clone(),

@@ -509,7 +509,7 @@ impl Drop for YtDlCommandBuilder {
 }
 
 /// Whether yt-dlp may be given the link: `http(s)` only.
-fn is_http_link(link: &str) -> bool {
+pub fn is_http_link(link: &str) -> bool {
     reqwest::Url::parse(link).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 

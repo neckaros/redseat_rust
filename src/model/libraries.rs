@@ -32,6 +32,7 @@ use crate::{
 use super::{
     ModelController,
     error::{Error, Result},
+    shared_requests::{SHARED_REQUESTS, check_shareable},
     users::{ConnectedUser, UserRole},
 };
 
@@ -927,6 +928,58 @@ impl ModelController {
             .await
             .map_err(|_| Error::UnableToSignShareToken)?;
         Ok(token)
+    }
+
+    /// A share token for a request the user's client processed: the server keeps the
+    /// request as it is (url, headers, cookies, manifest) for `delay_in_seconds`, and the
+    /// token reads it in this library without running the plugins again
+    /// ([`Self::shared_request`]). See `shared_requests`.
+    pub async fn share_request(
+        &self,
+        library_id: &str,
+        request: RsRequest,
+        delay_in_seconds: u64,
+        requesting_user: &ConnectedUser,
+    ) -> Result<String> {
+        // A share token never makes another.
+        if matches!(requesting_user, ConnectedUser::Share(_)) {
+            return Err(Error::ShareTokenInsufficient);
+        }
+        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        check_shareable(&request)?;
+        let id = SHARED_REQUESTS.insert(
+            library_id,
+            request,
+            std::time::Duration::from_secs(delay_in_seconds),
+        );
+        let claims = ClaimsLocal {
+            cr: "service::share_request".to_string(),
+            kind: ClaimsLocalType::SharedRequest(library_id.to_string(), id),
+            exp: ClaimsLocal::generate_seconds(delay_in_seconds),
+        };
+        sign_local(claims)
+            .await
+            .map_err(|_| Error::UnableToSignShareToken)
+    }
+
+    /// The request a share token of [`Self::share_request`] names, in this library.
+    pub fn shared_request(
+        &self,
+        library_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> Result<RsRequest> {
+        let ConnectedUser::Share(claims) = requesting_user else {
+            return Err(Error::ShareTokenInsufficient);
+        };
+        let ClaimsLocalType::SharedRequest(library, id) = &claims.kind else {
+            return Err(Error::ShareTokenInsufficient);
+        };
+        if library != library_id {
+            return Err(Error::ShareTokenInsufficient);
+        }
+        SHARED_REQUESTS
+            .get(library_id, id)
+            .ok_or_else(|| Error::NotFound("This shared request has expired".to_string()))
     }
 }
 

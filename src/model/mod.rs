@@ -26,6 +26,7 @@ pub mod movies;
 pub mod people;
 pub mod person_follows;
 pub mod series;
+pub mod shared_requests;
 pub mod tags;
 
 use crate::{

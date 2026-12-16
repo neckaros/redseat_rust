@@ -236,6 +236,25 @@ cleanup). A failure is never kept. A download lasts while a read waits for it: o
 does, yt-dlp is stopped. A read that follows its progress (a download into a library)
 downloads on its own, its progress sent as before.
 
+### Sharing a request with a player
+
+A player can't send the user's token: it opens a share URL, usable by anyone for 6
+hours.
+
+- `GET .../plugins/requests/url/sharetoken?url=` then
+  `.../requests/url/stream?url=&sharetoken=`: the link only, bound to it; the stream
+  runs the plugins on it again.
+- `POST .../plugins/requests/sharetoken` with a processed request (its JSON body) then
+  `GET .../plugins/requests/shared/stream?sharetoken=`: the server keeps the request as
+  it is (url, headers, cookies, manifest) and reads that request, no plugin run again
+  (`model::shared_requests`). The token (`ClaimsLocalType::SharedRequest`, library and
+  id) reads only that request, only in its library, nothing else of it; a share token
+  can't make one. A client's request is untrusted: only a final one (`finalPrivate`,
+  `finalPublic`) whose `url` and manifest `fallback` are `http(s)` is kept (400
+  otherwise), and yt-dlp's rules ("A streaming manifest", "Safety") apply when it is
+  read. Kept in memory while its token is valid, at most 256 (the first to expire goes
+  first): after a restart its token answers 404 and the client shares it again.
+
 ### `permanent`
 
 `permanent` only says the link stays valid and can be stored: true for a page link or a
