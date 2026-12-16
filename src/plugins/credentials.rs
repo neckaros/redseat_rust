@@ -3,8 +3,8 @@
 //! plugin call is made with that credential: it answers 401 at once, without running
 //! the plugin, until the credential is changed (signed in again).
 //!
-//! Both rules live in [`PluginWasm::call_get_error_code`], the one place every plugin
-//! call goes through: a plugin resolved for a call with its credential
+//! Both rules live in [`LoadedPlugin::call_get_error_code`], the one place every plugin
+//! call goes through (a wasm plugin or a gallery-dl site): a plugin resolved for a call with its credential
 //! ([`PluginManager::for_call`]) carries a [`CredentialGate`]. The refusal itself is
 //! stored and told to clients by the `ModelController`, which listens to
 //! [`CredentialRefusals`].
@@ -23,7 +23,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::domain::{
     credential::Credential,
-    plugin::{PluginWasm, PluginWithCredential},
+    plugin::{LoadedPlugin, PluginWithCredential},
 };
 
 use super::PluginManager;
@@ -170,15 +170,15 @@ impl CredentialGate {
     }
 }
 
-impl PluginWasm {
+impl LoadedPlugin {
     /// This plugin, its calls made with `credential`: they are refused at once while
     /// the credential is, and a 401 answer refuses it.
     pub fn with_credential(
         &self,
         refusals: &Arc<CredentialRefusals>,
         credential: Option<&Credential>,
-    ) -> PluginWasm {
-        PluginWasm {
+    ) -> LoadedPlugin {
+        LoadedPlugin {
             credential: credential.map(|credential| CredentialGate {
                 credential: credential.id.clone(),
                 fingerprint: fingerprint(credential),
@@ -192,12 +192,12 @@ impl PluginWasm {
 impl PluginManager {
     /// `plugin` (a loaded plugin), to call with the credential of `with`. Every call
     /// made with a credential goes through here.
-    pub fn for_call(&self, plugin: &PluginWasm, with: &PluginWithCredential) -> PluginWasm {
+    pub fn for_call(&self, plugin: &LoadedPlugin, with: &PluginWithCredential) -> LoadedPlugin {
         plugin.with_credential(&self.credential_refusals, with.credential.as_ref())
     }
 
     /// The loaded plugin behind `with`, to call with its credential.
-    pub async fn plugin_for_call(&self, with: &PluginWithCredential) -> Option<PluginWasm> {
+    pub async fn plugin_for_call(&self, with: &PluginWithCredential) -> Option<LoadedPlugin> {
         let plugin = self.plugin_by_filename(&with.plugin.path).await?;
         Some(self.for_call(&plugin, with))
     }
@@ -249,18 +249,20 @@ mod tests {
         0x03, 0x40, 0x0c, 0x00, 0x0b, 0x0b,
     ];
 
-    fn site_plugin() -> PluginWasm {
+    fn site_plugin() -> LoadedPlugin {
         let manifest =
             Manifest::new([Wasm::data(PLUGIN_WASM)]).with_timeout(Duration::from_secs(2));
         let compiled = CompiledPlugin::new(PluginBuilder::new(manifest)).unwrap();
         let plugin = ExtismPlugin::new_from_compiled(&compiled).unwrap();
         let mut infos = PluginInformation::default();
         infos.name = "site".to_string();
-        PluginWasm {
+        LoadedPlugin {
             filename: "site.wasm".to_string(),
             path: PathBuf::from("site.wasm"),
             infos,
-            plugin: Arc::new(PluginInstances::new(compiled, plugin, 1)),
+            runtime: crate::domain::plugin::PluginRuntime::Wasm(Arc::new(PluginInstances::new(
+                compiled, plugin, 1,
+            ))),
             credential: None,
         }
     }

@@ -16,6 +16,7 @@ tools/
 │   ├── face_recognition.rs  # Chunked processing (50/batch)
 │   └── refresh.rs      # Trakt/IMDb metadata sync
 ├── convert/            # Format converters (HEIC, JXL, RAW)
+├── gallery_dl/         # gallery-dl binary, site list, runs (docs/GALLERY_DL.md)
 └── video_tools/ytdl.rs # YT-DLP integration
 ```
 
@@ -88,6 +89,7 @@ RsScheduler {
 | FFmpeg | Yes | BtbN (Win/Linux), evermeet.cx (macOS) |
 | FFprobe | Yes | Same as FFmpeg |
 | YT-DLP | Yes | GitHub releases |
+| gallery-dl | Yes (weekly) | gdl-org/builds releases; site list from Codeberg |
 | ONNX models | Yes | Hugging Face (Buffalo_L) |
 
 ## GOTCHAS

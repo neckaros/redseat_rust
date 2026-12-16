@@ -22,7 +22,7 @@ use crate::{
         backup::Backup,
         library::LibraryRole,
         plugin::{
-            Plugin, PluginForAdd, PluginForInsert, PluginForInstall, PluginForUpdate, PluginWasm,
+            LoadedPlugin, Plugin, PluginForAdd, PluginForInsert, PluginForInstall, PluginForUpdate,
             PluginWithCredential,
         },
         progress::{RsProgress, RsProgressCallback},
@@ -33,14 +33,19 @@ use crate::{
     },
     error::{RsError, RsResult},
     plugins::{
-        get_plugin_fodler,
+        gallery_dl, get_plugin_fodler,
         sources::{AsyncReadPinBox, SourceRead, error::SourcesError},
         url::{self, LookupSourceResults, PluginTarget},
     },
     tools::{
-        file_tools::extract_zip, http_tools::download_latest_wasm, video_tools::ytdl::YydlContext,
+        file_tools::extract_zip,
+        gallery_dl::sites as gallery_dl_sites,
+        http_tools::download_latest_wasm,
+        log::{LogServiceType, log_error},
+        video_tools::ytdl::YydlContext,
     },
 };
+use rs_plugin_common_interfaces::domain::gallery_dl::GalleryDlSite;
 
 use super::{
     ModelController,
@@ -257,7 +262,7 @@ impl ModelController {
         requesting_user.check_role(&UserRole::Admin)?;
         let plugin = self.get_plugin(plugin_id.clone(), requesting_user).await?;
 
-        let infos = self.plugin_manager.load_wasm_plugin(&plugin.path).await?;
+        let infos = self.plugin_manager.load_plugin(&plugin.path).await?;
         let update: PluginForUpdate = infos.into();
         let plugin = self
             .update_plugin(&plugin_id, update, requesting_user)
@@ -295,12 +300,18 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
-        let plugins = self.plugin_manager.plugins.read().await;
-        let plugin = plugins.iter().find(|p| p.filename == plugin.path).ok_or(
-            SourcesError::UnableToFindPlugin(plugin.path.to_string(), "install_plugin".to_string()),
-        )?;
-
-        let plugin_for_add: PluginForAdd = plugin.into();
+        // Read and let go: `get_plugin` below reads the plugins again, and a writer
+        // waiting between the two reads would block both.
+        let plugin_for_add: PluginForAdd = {
+            let plugins = self.plugin_manager.plugins.read().await;
+            let plugin = plugins.iter().find(|p| p.filename == plugin.path).ok_or(
+                SourcesError::UnableToFindPlugin(
+                    plugin.path.to_string(),
+                    "install_plugin".to_string(),
+                ),
+            )?;
+            plugin.into()
+        };
 
         let plugin = PluginForInsert {
             id: nanoid!(),
@@ -351,8 +362,116 @@ impl ModelController {
         self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
             .await;
+        // A site's runtime stays while another plugin row still uses it.
+        if gallery_dl::path_category(&plugin.path).is_some()
+            && !self
+                .store
+                .get_plugins(PluginQuery::default())
+                .await?
+                .iter()
+                .any(|other| other.path == plugin.path)
+        {
+            self.plugin_manager.unload_plugin(&plugin.path).await;
+        }
         self.reload_plugins(&requesting_user).await?;
         Ok(plugin)
+    }
+
+    /// Loads the plugins of the gallery-dl sites admins added (their rows), from the
+    /// list of sites: at start, and once the list is downloaded or refreshed.
+    pub async fn load_gallery_dl_plugins(&self) {
+        let plugins = match self.store.get_plugins(PluginQuery::default()).await {
+            Ok(plugins) => plugins,
+            Err(error) => {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Unable to read the gallery-dl plugins: {error:?}"),
+                );
+                return;
+            }
+        };
+        for plugin in plugins {
+            let Some(category) = gallery_dl::path_category(&plugin.path) else {
+                continue;
+            };
+            if let Err(error) = self.plugin_manager.load_gallery_dl_plugin(category).await {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Unable to load the gallery-dl plugin {}: {error:?}",
+                        plugin.path
+                    ),
+                );
+            }
+        }
+    }
+
+    /// Every site gallery-dl reads, each with the id of its plugin when it was added.
+    pub async fn get_gallery_dl_sites(
+        &self,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Vec<GalleryDlSite>> {
+        requesting_user.check_role(&UserRole::Admin)?;
+        let sites = gallery_dl_sites::sites().ok_or_else(|| {
+            // Not downloaded (the download at start failed): tried again in the
+            // background, at most once per retry interval. The sites' plugins load
+            // whatever the result, like at start: the list may have come even if the
+            // executable didn't.
+            let mc = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::tools::gallery_dl::initialize().await {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("We were not able to prepare gallery-dl: {error}"),
+                    );
+                }
+                mc.load_gallery_dl_plugins().await;
+            });
+            RsError::ServiceUnavailable(
+                "gallery-dl's list of sites is not downloaded yet: try again in a minute"
+                    .to_string(),
+            )
+        })?;
+        let plugins = self.store.get_plugins(PluginQuery::default()).await?;
+        Ok(sites
+            .iter()
+            .map(|site| GalleryDlSite {
+                plugin: plugins
+                    .iter()
+                    .find(|plugin| gallery_dl::path_category(&plugin.path) == Some(&site.category))
+                    .map(|plugin| plugin.id.clone()),
+                ..site.clone()
+            })
+            .collect())
+    }
+
+    /// Adds the plugin of a gallery-dl site: its row (path `gallery-dl:<category>`),
+    /// loaded. A site already added answers its plugin.
+    pub async fn add_gallery_dl_site(
+        &self,
+        category: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Plugin> {
+        requesting_user.check_role(&UserRole::Admin)?;
+        let path = gallery_dl::plugin_path(category);
+        let existing = self
+            .store
+            .get_plugins(PluginQuery::default())
+            .await?
+            .into_iter()
+            .find(|plugin| plugin.path == path);
+        if let Some(existing) = existing {
+            return self.get_plugin(existing.id, requesting_user).await;
+        }
+        self.plugin_manager.load_gallery_dl_plugin(category).await?;
+        self.install_plugin(
+            PluginForInstall {
+                path,
+                kind: PluginType::Lookup,
+            },
+            requesting_user,
+        )
+        .await
     }
 
     pub async fn remove_plugin_wasm(

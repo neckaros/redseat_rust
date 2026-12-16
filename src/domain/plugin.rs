@@ -1,26 +1,38 @@
 use std::{path::PathBuf, sync::Arc};
 
 use crate::plugins::{credentials::CredentialGate, instances::PluginInstances};
-use rs_plugin_common_interfaces::PluginInformation;
+use rs_plugin_common_interfaces::{PluginInformation, domain::gallery_dl::GalleryDlSite};
 use serde::Serialize;
 
 pub use rs_plugin_common_interfaces::domain::plugin::*;
 
+/// What runs a loaded plugin's calls.
+#[derive(Clone, Debug)]
+pub enum PluginRuntime {
+    /// A wasm module in the `plugins` folder.
+    Wasm(Arc<PluginInstances>),
+    /// A gallery-dl site, run by the server (`src/plugins/gallery_dl.rs`).
+    GalleryDl(Arc<GalleryDlSite>),
+}
+
+/// A plugin the server can call: a wasm module, or a gallery-dl site an admin added.
+/// `filename` is what a plugin row's `path` names: the wasm file's name, or
+/// `gallery-dl:<category>`.
 #[derive(Clone, Debug, Serialize)]
-pub struct PluginWasm {
+pub struct LoadedPlugin {
     pub filename: String,
     pub path: PathBuf,
     pub infos: PluginInformation,
     #[serde(skip_serializing)]
-    pub plugin: Arc<PluginInstances>,
+    pub runtime: PluginRuntime,
     /// The credential its calls are made with, when resolved for a call
     /// (`PluginManager::for_call`).
     #[serde(skip_serializing)]
     pub credential: Option<CredentialGate>,
 }
 
-impl From<&PluginWasm> for Plugin {
-    fn from(value: &PluginWasm) -> Self {
+impl From<&LoadedPlugin> for Plugin {
+    fn from(value: &LoadedPlugin) -> Self {
         Self {
             id: value.filename.clone(),
             name: value.infos.name.clone(),
@@ -44,8 +56,8 @@ impl From<&PluginWasm> for Plugin {
     }
 }
 
-impl From<&PluginWasm> for PluginForAdd {
-    fn from(value: &PluginWasm) -> Self {
+impl From<&LoadedPlugin> for PluginForAdd {
+    fn from(value: &LoadedPlugin) -> Self {
         Self {
             name: value.infos.name.clone(),
             path: value.filename.to_owned(),

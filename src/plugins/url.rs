@@ -193,18 +193,92 @@ pub fn read_by_ytdlp(url: &str, content_type: Option<&str>) -> bool {
 /// the server reads it, and a page or a playlist goes to yt-dlp.
 /// `content_type` is what its URL answers, when known.
 fn unclaimed(mut request: RsRequest, content_type: Option<&str>) -> RsRequest {
-    let path = request.url.split(['?', '#']).next().unwrap_or(&request.url);
-    let content_type = content_type
-        .map(ToOwned::to_owned)
-        .or_else(|| get_mime_from_filename(path));
-    let plain_file =
-        content_type.is_some() && !read_by_ytdlp(&request.url, content_type.as_deref());
-    request.status = if plain_file && !request.needs_headers() {
+    request.status = if plain_file(&request.url, content_type) && !request.needs_headers() {
         RsRequestStatus::FinalPublic
     } else {
         RsRequestStatus::FinalPrivate
     };
     request
+}
+
+/// Whether the link is a plain file, known by its content type (`content_type`, what it
+/// answers, when known) or its extension: not a page or a playlist.
+fn plain_file(url: &str, content_type: Option<&str>) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let content_type = content_type
+        .map(ToOwned::to_owned)
+        .or_else(|| get_mime_from_filename(path));
+    content_type.is_some() && !read_by_ytdlp(url, content_type.as_deref())
+}
+
+/// The fallback, for a request no plugin takes: a page of a site gallery-dl reads (one
+/// of a gallery-dl site's domains) is read by gallery-dl without credential, when
+/// [`GalleryDlFallback`] allows its site; otherwise, or when gallery-dl can't read it,
+/// [`unclaimed`].
+async fn fallback(
+    request: RsRequest,
+    content_type: Option<&str>,
+    gallery_dl: &GalleryDlFallback,
+) -> RsRequest {
+    if !plain_file(&request.url, content_type)
+        && let Some(read) =
+            super::gallery_dl::process_unclaimed(&request, |site| gallery_dl.allows(&site.category))
+                .await
+    {
+        return read;
+    }
+    unclaimed(request, content_type)
+}
+
+/// Which sites the credential-less gallery-dl fallback may read for a request: none
+/// when the request was aimed at a plugin, else those with no plugin among the ones
+/// the request could use (`gallery-dl:<category>`): that plugin's answer for the link
+/// (a refused credential, a rate limit, a failure) stands.
+#[derive(Debug, Clone, Default)]
+struct GalleryDlFallback {
+    targeted: bool,
+    /// The categories of the gallery-dl plugins the request could use.
+    with_plugin: Vec<String>,
+}
+
+impl GalleryDlFallback {
+    fn new<'a>(target: &Option<PluginTarget>, plugin_paths: impl Iterator<Item = &'a str>) -> Self {
+        Self {
+            targeted: target
+                .as_ref()
+                .is_some_and(|target| target.plugin_id.is_some() || target.plugin_name.is_some()),
+            with_plugin: plugin_paths
+                .filter_map(super::gallery_dl::path_category)
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+
+    fn allows(&self, category: &str) -> bool {
+        !self.targeted && !self.with_plugin.iter().any(|with| with == category)
+    }
+}
+
+#[cfg(test)]
+mod gallery_dl_fallback_tests {
+    use super::{GalleryDlFallback, PluginTarget};
+
+    #[test]
+    fn no_fallback_on_a_site_with_a_plugin_or_for_a_targeted_request() {
+        let paths = ["plugin-a.wasm", "gallery-dl:twitter"];
+        let fallback = GalleryDlFallback::new(&None, paths.into_iter());
+        assert!(!fallback.allows("twitter"));
+        assert!(fallback.allows("bluesky"));
+        // An empty target aims at no plugin.
+        let fallback = GalleryDlFallback::new(&Some(PluginTarget::default()), paths.into_iter());
+        assert!(fallback.allows("bluesky"));
+        let target = Some(PluginTarget {
+            plugin_id: Some("a".into()),
+            plugin_name: None,
+        });
+        let fallback = GalleryDlFallback::new(&target, paths.into_iter());
+        assert!(!fallback.allows("bluesky"));
+    }
 }
 
 #[cfg(test)]
@@ -493,7 +567,9 @@ impl PluginManager {
     /// download reader, virtual libraries, thumbnails). A final request is kept as it is.
     /// Otherwise the request plugins run, again while a plugin hands back a changed link
     /// still `unprocessed` (at most [`MAX_PLUGIN_PASSES`]); a link no plugin takes gets
-    /// the fallback ([`unclaimed`]). Never answers `unprocessed`.
+    /// the fallback ([`fallback`]: gallery-dl for a page of its sites, unless the request
+    /// is targeted or a plugin of that site is among `plugins`, then [`unclaimed`]).
+    /// Never answers `unprocessed`.
     pub async fn request(
         &self,
         mut request: RsRequest,
@@ -509,6 +585,10 @@ impl PluginManager {
             return Ok(SourceRead::Request(request));
         }
         let plugins = Self::filter_plugins_by_target(plugins, &target, None)?;
+        let gallery_dl = GalleryDlFallback::new(
+            &target,
+            plugins.iter().map(|plugin| plugin.plugin.path.as_str()),
+        );
         for _ in 0..MAX_PLUGIN_PASSES {
             let content_type = probe(&mut request).await;
             match self.run_request_plugins(&request, &plugins).await {
@@ -516,26 +596,23 @@ impl PluginManager {
                     let changed = processed.url != request.url;
                     request = processed;
                     if !changed {
-                        return Ok(SourceRead::Request(unclaimed(
-                            request,
-                            content_type.as_deref(),
-                        )));
+                        return Ok(SourceRead::Request(
+                            fallback(request, content_type.as_deref(), &gallery_dl).await,
+                        ));
                     }
                 }
                 Some(processed) => return Ok(SourceRead::Request(processed)),
                 None => {
-                    return Ok(SourceRead::Request(unclaimed(
-                        request,
-                        content_type.as_deref(),
-                    )));
+                    return Ok(SourceRead::Request(
+                        fallback(request, content_type.as_deref(), &gallery_dl).await,
+                    ));
                 }
             }
         }
         let content_type = probe(&mut request).await;
-        Ok(SourceRead::Request(unclaimed(
-            request,
-            content_type.as_deref(),
-        )))
+        Ok(SourceRead::Request(
+            fallback(request, content_type.as_deref(), &gallery_dl).await,
+        ))
     }
 
     /// One pass of the request plugins: a `finalPublic` answer wins, else the last

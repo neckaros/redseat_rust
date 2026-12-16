@@ -1,0 +1,258 @@
+//! A plugin credential as gallery-dl options of the site (a run puts them under
+//! `extractor.<category>`: a key without the site would apply to every site):
+//!
+//! - cookies (`CredentialType::Cookies`): written to
+//!   `<server config>/gallery-dl/cookies/<credential id>/<category>.txt` when they
+//!   changed (a cookie header gives each site its own domains), passed as `cookies`,
+//!   with the browser's `user-agent` (`settings.userAgent`);
+//! - a password: `username` and `password`;
+//! - a token: `api-key`.
+//!
+//! gallery-dl doesn't write cookies back in `-j` mode: the file stays what the
+//! credential holds.
+
+use nanoid::nanoid;
+use rs_plugin_common_interfaces::{
+    CredentialType, PluginCredential, domain::gallery_dl::GalleryDlSite,
+};
+use tokio::fs;
+
+use super::{GalleryDlResult, sites};
+use crate::server::get_server_file_path_array;
+
+/// Expiry of the cookies made from a cookie header (2038-01-01): gallery-dl drops a
+/// cookie without one.
+const COOKIE_EXPIRY: i64 = 2_145_916_800;
+
+/// The options of the credential for the site, by name. `file_id` names the folder of
+/// its cookies files (the credential's id); the caller holds the site's turn, which
+/// guards the site's file.
+pub async fn credential_options(
+    site: &GalleryDlSite,
+    credential: Option<&PluginCredential>,
+    file_id: &str,
+) -> GalleryDlResult<Vec<(String, String)>> {
+    let Some(credential) = credential else {
+        return Ok(vec![]);
+    };
+    let secret = credential
+        .password
+        .clone()
+        .or_else(|| credential.login.clone())
+        .filter(|secret| !secret.trim().is_empty());
+    Ok(match &credential.kind {
+        CredentialType::Cookies { .. } => {
+            let Some(cookies) = secret else {
+                return Ok(vec![]);
+            };
+            let path = cookies_path(file_id, &site.category).await?;
+            write_if_changed(&path, &netscape_cookies(&cookies, site)).await?;
+            let mut options = vec![("cookies".to_string(), path.to_string_lossy().to_string())];
+            if let Some(agent) = credential
+                .settings
+                .get("userAgent")
+                .and_then(|agent| agent.as_str())
+                .filter(|agent| !agent.is_empty())
+            {
+                options.push(("user-agent".to_string(), agent.to_string()));
+            }
+            options
+        }
+        CredentialType::Password => [
+            credential
+                .login
+                .clone()
+                .map(|login| ("username".to_string(), login)),
+            credential
+                .password
+                .clone()
+                .map(|password| ("password".to_string(), password)),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        CredentialType::Token => secret
+            .map(|token| ("api-key".to_string(), token))
+            .into_iter()
+            .collect(),
+        CredentialType::Url | CredentialType::Oauth { .. } => vec![],
+    })
+}
+
+/// Deletes the cookies files of a credential removed (its folder): its session stays
+/// on no disk.
+pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
+    let folder = get_server_file_path_array(vec![
+        "gallery-dl",
+        "cookies",
+        &file_name_part(credential_id),
+    ])
+    .await?;
+    match fs::remove_dir_all(&folder).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
+/// `cookies/<credential id>/<category>.txt` (the category is valid: see
+/// [`sites::valid_category`]).
+async fn cookies_path(file_id: &str, category: &str) -> GalleryDlResult<std::path::PathBuf> {
+    Ok(get_server_file_path_array(vec![
+        "gallery-dl",
+        "cookies",
+        &file_name_part(file_id),
+        &cookies_file_name(category),
+    ])
+    .await?)
+}
+
+fn cookies_file_name(category: &str) -> String {
+    format!("{}.txt", file_name_part(category))
+}
+
+/// A name safe in a path: ASCII letters, digits, `-`, `_` and `.` kept, `..` never.
+fn file_name_part(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    name.replace("..", "__")
+}
+
+/// Writes the file when its content differs: a temporary file beside it, then moved in
+/// place (a run never reads half a file), readable by the server's user only on unix.
+async fn write_if_changed(path: &std::path::Path, content: &str) -> GalleryDlResult<()> {
+    if fs::read_to_string(path).await.ok().as_deref() == Some(content) {
+        return Ok(());
+    }
+    let temporary = path.with_extension(format!("{}.tmp", nanoid!()));
+    write_private(&temporary, content.as_bytes()).await?;
+    if let Err(error) = fs::rename(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Creates (or replaces) a file only the server's user reads on unix (0600).
+pub async fn write_private(path: &std::path::Path, content: &[u8]) -> GalleryDlResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(content).await?;
+    file.flush().await?;
+    Ok(())
+}
+
+/// Cookies as Netscape cookies.txt text: as they are when they already are, else a
+/// cookie header (`name=value; name2=value2`) made into a line per cookie for each of
+/// the site's domains (and their subdomains).
+pub fn netscape_cookies(cookies: &str, site: &GalleryDlSite) -> String {
+    let is_netscape = cookies.trim_start().starts_with('#')
+        || cookies.lines().any(|line| line.split('\t').count() >= 7);
+    if is_netscape {
+        return cookies.to_string();
+    }
+    let mut hosts: Vec<String> = site
+        .domains
+        .iter()
+        .filter_map(|domain| sites::url_host(domain))
+        .map(|host| sites::base_host(&host).to_string())
+        .collect();
+    hosts.dedup();
+    let mut text = String::from("# Netscape HTTP Cookie File\n");
+    for pair in cookies.split(';') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.is_empty() {
+            continue;
+        }
+        for host in &hosts {
+            text.push_str(&format!(
+                ".{host}\tTRUE\t/\tTRUE\t{COOKIE_EXPIRY}\t{name}\t{value}\n"
+            ));
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn twitter() -> GalleryDlSite {
+        GalleryDlSite {
+            category: "twitter".into(),
+            domains: vec!["https://x.com/".into(), "https://twitter.com/".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_cookie_header_becomes_netscape_lines_for_each_domain() {
+        assert_eq!(
+            netscape_cookies("auth_token=abc; ct0=d=e;", &twitter()),
+            "# Netscape HTTP Cookie File\n\
+             .x.com\tTRUE\t/\tTRUE\t2145916800\tauth_token\tabc\n\
+             .twitter.com\tTRUE\t/\tTRUE\t2145916800\tauth_token\tabc\n\
+             .x.com\tTRUE\t/\tTRUE\t2145916800\tct0\td=e\n\
+             .twitter.com\tTRUE\t/\tTRUE\t2145916800\tct0\td=e\n"
+        );
+        let instagram = GalleryDlSite {
+            domains: vec!["https://www.instagram.com/".into()],
+            ..Default::default()
+        };
+        assert!(netscape_cookies("sessionid=1", &instagram).contains(".instagram.com\tTRUE"));
+    }
+
+    #[test]
+    fn cookies_files_are_named_by_site_in_a_folder_per_credential() {
+        assert_eq!(cookies_file_name("twitter"), "twitter.txt");
+        assert_eq!(cookies_file_name("mastodon.social"), "mastodon.social.txt");
+        assert_eq!(file_name_part("a/../b"), "a____b");
+        assert_eq!(file_name_part("Ab-1_c"), "Ab-1_c");
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_replaced_whole() {
+        let folder = std::env::temp_dir().join(format!("rs-gdl-cookies-{}", nanoid!()));
+        fs::create_dir_all(&folder).await.unwrap();
+        let path = folder.join("twitter.txt");
+        write_if_changed(&path, "one").await.unwrap();
+        write_if_changed(&path, "two").await.unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "two");
+        let mut entries = fs::read_dir(&folder).await.unwrap();
+        let mut names = vec![];
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+        // No temporary file left.
+        assert_eq!(names, ["twitter.txt"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).await.unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&folder).await;
+    }
+
+    #[test]
+    fn netscape_cookies_are_kept_as_they_are() {
+        let text = ".x.com\tTRUE\t/\tTRUE\t0\tauth_token\tabc\n";
+        assert_eq!(netscape_cookies(text, &twitter()), text);
+        let text = "# Netscape HTTP Cookie File\n";
+        assert_eq!(netscape_cookies(text, &twitter()), text);
+    }
+}

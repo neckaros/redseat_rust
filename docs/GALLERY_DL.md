@@ -1,0 +1,202 @@
+# gallery-dl sites
+
+[gallery-dl](https://codeberg.org/mikf/gallery-dl) reads the posts and files of
+hundreds of sites (Instagram, X/Twitter, Bluesky, Reddit...). The server runs it for:
+
+- the sites an admin adds: each is a plugin, enabled per library like any other, with
+  a credential, that finds and follows people (lookup) and reads the site's links
+  (request);
+- page links of any gallery-dl site no plugin takes (the fallback, below).
+
+Code: `src/tools/gallery_dl/` (the binary, the list of sites, a run; free of
+`crate::model`, routes and store) and `src/plugins/gallery_dl.rs` (the plugin calls and
+the fallback).
+
+## Binary and list of sites
+
+At start, in the background, the server downloads into its `tools` folder:
+
+- the one-file executable of [gdl-org/builds](https://github.com/gdl-org/builds)
+  (`gallery-dl.exe` on Windows, `gallery-dl` on Linux x86_64 and macOS arm64);
+- gallery-dl's list of supported sites (`docs/supportedsites.md`), saved parsed as
+  `gallery-dl-sites.json`.
+
+Each is downloaded again when it is a week old (checked at start and before each run):
+in the background when both are there, runs going on meanwhile; a run waits only when
+one is missing. A failed download is tried again after 15 minutes, the old files still
+used. The new executable is downloaded first, then swapped in: the swap waits for the
+runs, and new runs wait for the swap. On Windows the old executable is moved aside
+before (a file still mapped by a process can't be replaced, but it can be renamed),
+then deleted.
+
+The list skips the link shorteners (the `urlshortener` group: bit.ly, t.co) and any
+row whose category isn't ASCII letters, digits, `-`, `_` and `.` (never `..`): a
+category goes into file names and option keys.
+
+A site of the list (`GalleryDlSite`, shared crate `domain::gallery_dl`) has its
+`category` (gallery-dl's name, e.g. `twitter`), `name`, `domains` (root URLs),
+`capabilities` (kinds of pages with an example URL), `login` and `credential_help`
+(a short text for the sites we know, else gallery-dl's documentation link).
+
+## Adding a site
+
+Admins only:
+
+| Route | Answer |
+|---|---|
+| `GET /plugins/gallerydl/sites` | every site; `plugin` is the id of its plugin when added. 503 while the list is not downloaded yet |
+| `POST /plugins/gallerydl/sites/:category` | adds the site: a plugin row (path `gallery-dl:<category>`), loaded; answers the plugin. A site already added answers its plugin |
+| `DELETE /plugins/:id` | removes it, as any plugin |
+
+The plugin's infos come from the site: name `<Site> (gallery-dl)`, capabilities
+Lookup and Request, credential from `login` (Cookies: `CredentialType::Cookies` with
+the first domain; Supported/Required login: `Password`; API key: `Token`; OAuth and
+none: no credential for now).
+
+## Runtime
+
+A loaded plugin (`LoadedPlugin`) has a runtime: a wasm module, or a gallery-dl site
+(`PluginRuntime::GalleryDl`). `LoadedPlugin::call_get_error_code` dispatches on it: a
+gallery-dl site's call takes and answers the same JSON a wasm plugin's does, so every
+caller is the same. Only `lookup` and `process` exist; any other function answers 404,
+like a function a wasm plugin doesn't export.
+
+The refused credential rule (`docs/PLUGINS.md`, "A refused credential: 401") applies
+as for wasm: checked before the call, and again once the call has its site's turn; a
+401 is recorded before the turn is let go.
+
+## A run
+
+`gallery-dl --config-ignore --no-input -j -o output.jsonl=true -o output.private=true
+--cache-file <config>/gallery-dl/cache/<category>.sqlite3 [--config-json <run config>]
+...`: one JSON message per line, read as it comes. The site's options (its credential)
+are never on the command line: they are written to the run's config file,
+`<config>/gallery-dl/runs/<random>.json` (0600 on unix), as
+`{"extractor": {"<category>": {...}}}` with every value a string as it is (`-o` would
+read a password `123456` or `true` as JSON), and deleted after the run.
+`--config-ignore` skips only gallery-dl's default config files. `PYTHONUTF8=1` and
+`PYTHONIOENCODING=utf-8` keep its output UTF-8; a line that still isn't is read with
+its bad bytes replaced, and both pipes are read to their end. A Directory message starts a post (one with `count: 0` is
+skipped), its files follow (`[3, url, {fields}]`, with `_http_headers` when a download
+needs headers). A run reading no post but links to read instead (Queue messages, a
+profile answering its media page) runs again on them, in order, until one reads posts:
+gallery-dl's `-J` fails with `output.jsonl`. At most 4 links a level, 2 levels; the
+links of every link of a level make the next. A refused credential, a rate limit or the
+time limit (401, 429, 504) ends it at once; another link's failure is kept and the next
+link tried; nothing read: the last failure.
+
+- One run at a time per site (the site's turn, which also guards its cookies file); a
+  call waits for it at most 2 minutes (504), and a run lasts at most 2 minutes (504),
+  the wait for the process's exit included.
+- The gdl-org builds are one-file executables whose bootloader starts gallery-dl as a
+  child process: every stop (the time limit, a rate limit, the run dropped or
+  cancelled) kills the whole tree, the run's process group on unix, its job object on
+  Windows (`KILL_ON_JOB_CLOSE`; no console window either).
+- gallery-dl's own sleeps between requests (Instagram 6 to 12 s) are kept.
+- `-o retries=0 -o sleep-429=0 -o extractor.twitter.ratelimit=abort`: a rate limit is
+  answered at once. A run whose error output says it waits for a rate limit
+  (`Waiting for` or `Waiting until`, with `429 Too Many Requests` or `rate limit`:
+  `Waiting until 12:00:00 for rate limit reset`; Bluesky waits as long as the site
+  says) is stopped and answers 429.
+- `-o extractor.instagram.pinned=false`: the latest posts first.
+- A run that read posts answers them, even when it failed after them; a run that read
+  nothing answers its failure.
+
+### Errors
+
+In `-j` mode gallery-dl exits with 0 even on errors (64 for a link it doesn't read):
+the failure is the `[-1, {"error", "message"}]` message.
+
+| Code | gallery-dl |
+|---|---|
+| 401 | `AuthenticationError`, `AuthRequired`; `AbortExtraction` with `redirect to login`, `challenge page` or `home page`; `HttpError` `'401` |
+| 404 | `NotFoundError`; `HttpError` `'404`; `AbortExtraction` with `NotFound` or `Unable to resolve handle`; a link it doesn't read (exit 64) |
+| 429 | `HttpError` `'429`; `Rate limit exceeded`; a rate limit wait (above) |
+| 403 | `ChallengeError` (an anti-bot page); `AuthorizationError` (a private or protected resource, the session valid); `HttpError` `'403` (not a refused credential, see docs/PLUGINS.md) |
+| 504 | the 2-minute limit |
+| 500 | anything else |
+
+## Lookup
+
+`RsLookupQuery::Person` only (else not applicable): the person's social link whose
+platform is the site's category (case aside; `x` is `twitter`), post links aside. The
+profile link is the site's "User Profiles" example (else "Creators", else "Media
+Files") with the link's id in place of its one placeholder (`USER`, `USERNAME`,
+`HANDLE`, `NAME`, `MODEL`, `BLOG` or `12345`; a page with two, like `SERVICE`, is
+skipped); an id that is already a link is used as it is. The profile link must be on
+the site (see Process): an id that is a link elsewhere, or that has `/ ? # @ : \` or a
+space (a leading `@` aside), is not applicable. No link: not applicable.
+
+12 posts a page (`--post-range`); the page key is the first post of the next page,
+given while a page is full (`--post-range 13-24` reads the first pages again; fine). A
+key that isn't a number from 1, or would overflow, reads the first page.
+
+One request per post, newest first:
+
+- `url` and `origin_url`: the post key (below), `permanent`, `unprocessed`: adding it
+  processes it;
+- `kind` Album when it has several files, else Photo or Video (with `filename` and
+  `mime`);
+- `thumbnail`: its first picture (with its headers); `created` from `date`; `title`:
+  the post's title, else the first line of its text; `description`: its text
+  (`content`, `text`, `description` or `caption`).
+
+A post without a link (its key isn't one) is its first file, with the headers it
+needs, not permanent.
+
+### Post key
+
+What tells a post from another, day after day (a follow's "seen"): its first link
+among `post_url`, `url`, `permalink`; else for Bluesky
+`https://bsky.app/profile/{author.handle}/post/{post_id}`, for Twitter
+`https://x.com/{author.name}/status/{tweet_id}`; else `{category}:{post_id or id}`.
+Instagram's is `https://www.instagram.com/p/{code}/`, the key of the Instagram wasm
+plugin too.
+
+## Process
+
+Only a link (http or https) on one of the site's domains: its host is the domain's or a
+subdomain (`www.` aside), and when the domain has a path (`https://www.pixiv.net/novel`)
+the link's path starts with it. Anything else answers 404 at once, no run. Its files (every post's):
+
+- one file: the file;
+- several: `needFileSelection` with `files` (named `{filename}.{extension}`), unless
+  `selectedFile` names one.
+
+The file: its link, its headers (`_http_headers`), `filename`, `mime`, `kind`, not
+permanent; the page's referer and cookies dropped; `finalPublic` when it needs no
+headers, else `finalPrivate`. A video gallery-dl
+leaves to yt-dlp (`ytdl:<link>`) is that link, `finalPrivate`: the readers hand a page
+or a playlist to yt-dlp.
+
+## Credentials
+
+The plugin's credential becomes options for its site only (`extractor.<category>` in
+the run's config file; a key without the site would apply to every site):
+
+- **Cookies**: the credential's `password` is written to
+  `<config>/gallery-dl/cookies/<credential id>/<category>.txt` when it differs from the
+  file (a temporary file moved in place; 0600 on unix), passed as `cookies`, with
+  `settings.userAgent` as `user-agent`. Netscape cookies.txt text is written as it is;
+  a cookie header (`name=value; name2=value2`) becomes a line per cookie for each of
+  the site's domains and their subdomains: one file per site, so two sites sharing a
+  credential never write the same file. Deleting the credential deletes its folder.
+- **Password**: `username` and `password`.
+- **Token**: `api-key`.
+
+Limits:
+
+- gallery-dl doesn't write cookies back in `-j` mode: a site rotating its cookies ends
+  the session once the browser's copy moved on; sign in again (change the credential).
+- OAuth sign-in is not offered yet.
+
+## Fallback
+
+A request no plugin takes (`PluginManager::request`, see `docs/PLUGINS.md`
+"Requests"), when it is not a plain file and it is on a gallery-dl site's domains (the
+most specific site when several match): processed by gallery-dl, without credential.
+Not when the request was aimed at a plugin, nor when a plugin of that site
+(`gallery-dl:<category>`) is among the plugins the request could use: its answer (a
+refused credential, a rate limit, a failure) stands, the fallback never goes around
+it. When gallery-dl can't read it, the usual fallback (yt-dlp for a page). The link is
+looked up in the list of sites: other links never wait for gallery-dl.

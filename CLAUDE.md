@@ -48,6 +48,7 @@ redseat-rust/
 | People followed on a plugin (daily checks; new posts or titles queued or auto imported) and the people import queue | `src/model/person_follows.rs` + `src/tools/scheduler/person_follows.rs` | See `docs/SSE.md` "People followed on a lookup plugin" and "People import queue", and `docs/PLUGINS.md`; checks stay few (once a day, one per plugin per pass, 429 pauses the plugin) |
 | SSE and events | `docs/SSE.md` | don't forget to update the SSE.md file if you do modification or add events |
 | Library stats (counts, storage, backlog) | `src/model/library_stats.rs` + `src/model/store/sql/library/stats.rs` | See `docs/LIBRARY_STATS.md`, keep it updated |
+| gallery-dl sites (plugins run by the server, the fallback for their links) | `src/tools/gallery_dl/` + `src/plugins/gallery_dl.rs` | See `docs/GALLERY_DL.md`, keep it updated; `src/tools/gallery_dl/` must stay free of `crate::model`, routes and store imports |
 | Media embeddings and semantic search | `src/tools/embedding/` + `src/model/embeddings.rs` | See `docs/EMBEDDINGS.md`; `src/tools/embedding/` must stay free of `crate::model`, routes and store imports |
 
 ## ARCHITECTURE
@@ -120,6 +121,7 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 |------|---------|---------------|
 | FFmpeg/FFprobe | Video processing | Yes (platform-specific) |
 | YT-DLP | Remote video streaming | Yes |
+| gallery-dl | Posts and files of social sites (`docs/GALLERY_DL.md`) | Yes (weekly) |
 | ONNX models | Face recognition (Buffalo_L) | Yes (Hugging Face) |
 | ImageMagick | Image conversion (optional) | No, manual install |
 

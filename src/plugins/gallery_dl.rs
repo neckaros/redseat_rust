@@ -1,0 +1,814 @@
+//! gallery-dl sites as plugins: a plugin row whose path is `gallery-dl:<category>` is
+//! run by the server, not by a wasm module ([`PluginRuntime::GalleryDl`]). Its calls
+//! take and answer the JSON a wasm plugin's do:
+//!
+//! - `lookup` (a person's latest posts, from their link on the site), one request per
+//!   post, its link to process later;
+//! - `process` (a link of the site): its file, or the choice of its files.
+//!
+//! Anything else answers 404, like a function a wasm plugin doesn't export. A page link
+//! of a gallery-dl site no plugin takes is processed the same way, without credential
+//! ([`process_unclaimed`]). See `docs/GALLERY_DL.md`.
+//!
+//! [`PluginRuntime::GalleryDl`]: crate::domain::plugin::PluginRuntime
+
+use std::time::Instant;
+
+use rs_plugin_common_interfaces::{
+    CredentialType, PluginCredential, PluginInformation, PluginType, RsFileType,
+    domain::gallery_dl::{GalleryDlLogin, GalleryDlSite},
+    lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
+    request::{RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
+};
+use serde::Serialize;
+
+use super::credentials::CredentialGate;
+use crate::tools::{
+    file_tools::{filename_from_path, get_mime_from_filename},
+    gallery_dl::{
+        GalleryDlError,
+        run::{self, GalleryDlFile, GalleryDlOutput, GalleryDlPost, GalleryDlRun, RUN_TIMEOUT},
+        sites,
+    },
+    log::{LogServiceType, log_error},
+};
+
+/// The path of a gallery-dl site's plugin: `gallery-dl:<category>`.
+pub const PATH_PREFIX: &str = "gallery-dl:";
+/// The functions of a gallery-dl site's plugin.
+pub const FUNCTIONS: [&str; 2] = ["lookup", "process"];
+/// Posts in a page of a lookup.
+const PAGE_SIZE: usize = 12;
+
+pub type CallError = (extism::Error, i32);
+
+/// The path of the site's plugin.
+pub fn plugin_path(category: &str) -> String {
+    format!("{PATH_PREFIX}{category}")
+}
+
+/// The site category of a gallery-dl plugin's path.
+pub fn path_category(path: &str) -> Option<&str> {
+    path.strip_prefix(PATH_PREFIX)
+}
+
+/// The infos of the site's plugin, as a wasm plugin's `infos` answers them.
+pub fn plugin_infos(site: &GalleryDlSite) -> PluginInformation {
+    let credential_kind = match site.login {
+        GalleryDlLogin::Cookies => Some(CredentialType::Cookies {
+            url: site.domains.first().cloned().unwrap_or_default(),
+        }),
+        GalleryDlLogin::Login | GalleryDlLogin::LoginRequired => Some(CredentialType::Password),
+        GalleryDlLogin::ApiKey => Some(CredentialType::Token),
+        GalleryDlLogin::OAuth | GalleryDlLogin::None => None,
+    };
+    PluginInformation {
+        name: format!("{} (gallery-dl)", site.name),
+        capabilities: vec![PluginType::Lookup, PluginType::Request],
+        publisher: "gallery-dl".to_string(),
+        description: format!(
+            "{name} read by gallery-dl: the latest posts of a person, from their {name} \
+             link, and the files of {name} links.",
+            name = site.name
+        ),
+        credential_kind,
+        credential_help: site.credential_help.clone(),
+        version: 1,
+        interface_version: 1,
+        // One run at a time per site.
+        max_instances: Some(1),
+        ..Default::default()
+    }
+}
+
+fn call_error(error: GalleryDlError) -> CallError {
+    (extism::Error::msg(error.message), error.code)
+}
+
+fn not_found(message: impl Into<String>) -> CallError {
+    (extism::Error::msg(message.into()), 404)
+}
+
+/// Runs the plugin's `function` on its JSON input, answering JSON, and when it
+/// started running (after its turn). `gate` is the credential's, checked once the
+/// call has the site's turn and told of a 401 before it lets go of it.
+pub async fn call(
+    site: &GalleryDlSite,
+    function: &str,
+    input: &[u8],
+    gate: Option<&CredentialGate>,
+    plugin: &str,
+) -> (Result<Vec<u8>, CallError>, Instant) {
+    let parse_error = |error: serde_json::Error| {
+        (
+            Err((extism::Error::msg(error.to_string()), 400)),
+            Instant::now(),
+        )
+    };
+    match function {
+        "lookup" => match serde_json::from_slice::<RsLookupWrapper>(input) {
+            Ok(input) => json_answer(lookup(site, input, gate, plugin).await),
+            Err(error) => parse_error(error),
+        },
+        "process" => match serde_json::from_slice::<RsRequestPluginRequest>(input) {
+            Ok(input) => json_answer(
+                process(site, input.request, input.credential.as_ref(), gate, plugin).await,
+            ),
+            Err(error) => parse_error(error),
+        },
+        _ => (
+            Err(not_found(format!("gallery-dl plugins have no {function}"))),
+            Instant::now(),
+        ),
+    }
+}
+
+fn json_answer<T: Serialize>(
+    (result, started): (Result<T, CallError>, Instant),
+) -> (Result<Vec<u8>, CallError>, Instant) {
+    let result = result.and_then(|answer| {
+        serde_json::to_vec(&answer).map_err(|error| (extism::Error::msg(error.to_string()), 500))
+    });
+    (result, started)
+}
+
+/// Runs gallery-dl in the site's turn, with the credential.
+async fn run_in_turn(
+    site: &GalleryDlSite,
+    mut call: GalleryDlRun,
+    credential: Option<&PluginCredential>,
+    gate: Option<&CredentialGate>,
+    plugin: &str,
+) -> (Result<GalleryDlOutput, CallError>, Instant) {
+    let Some(turn) = run::site_turn(&site.category, RUN_TIMEOUT).await else {
+        log_error(
+            LogServiceType::Plugin,
+            format!("Plugin {plugin} timed out waiting for its turn"),
+        );
+        return (Err((extism::Error::msg("timeout"), 504)), Instant::now());
+    };
+    let started = Instant::now();
+    // A refused credential is never sent: see `credentials`.
+    if let Some(refused) = gate.and_then(|gate| gate.refused_error(plugin)) {
+        return (Err(refused), started);
+    }
+    let file_id = gate
+        .map(|gate| gate.credential.clone())
+        .unwrap_or_else(|| site.category.clone());
+    let result = async {
+        call.options =
+            crate::tools::gallery_dl::credentials::credential_options(site, credential, &file_id)
+                .await?;
+        run::run(&turn, &call).await
+    }
+    .await
+    .map_err(call_error);
+    if let (Err(error), Some(gate)) = (&result, gate) {
+        gate.after_call(plugin, error);
+    }
+    (result, started)
+}
+
+// region: lookup
+
+/// A lookup's answer with the key of the next page, as wasm plugins answer it.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LookupAnswer {
+    result: RsLookupSourceResult,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_page_key: Option<String>,
+}
+
+/// A person's latest posts on the site, [`PAGE_SIZE`] a page, from their link on it
+/// (see [`sites::profile_link`]); the page key is the first post of the next page.
+async fn lookup(
+    site: &GalleryDlSite,
+    input: RsLookupWrapper,
+    gate: Option<&CredentialGate>,
+    plugin: &str,
+) -> (Result<LookupAnswer, CallError>, Instant) {
+    let not_applicable = || LookupAnswer {
+        result: RsLookupSourceResult::NotApplicable,
+        next_page_key: None,
+    };
+    let RsLookupQuery::Person(person) = input.query else {
+        return (Ok(not_applicable()), Instant::now());
+    };
+    let profile = person
+        .socials
+        .as_deref()
+        .and_then(|socials| sites::profile_link(site, socials))
+        .and_then(|link| sites::profile_url(site, &link.id));
+    let Some(url) = profile else {
+        return (Ok(not_applicable()), Instant::now());
+    };
+    let (first, last) = page_range(person.page_key.as_deref());
+    let call = GalleryDlRun {
+        url,
+        posts: Some((first, last)),
+        ..Default::default()
+    };
+    let (output, started) = run_in_turn(site, call, input.credential.as_ref(), gate, plugin).await;
+    let answer = output.map(|output| {
+        let requests: Vec<RsRequest> = output.posts.iter().filter_map(post_request).collect();
+        LookupAnswer {
+            next_page_key: (output.listed >= PAGE_SIZE)
+                .then(|| last.checked_add(1))
+                .flatten()
+                .map(|next| next.to_string()),
+            result: if requests.is_empty() {
+                RsLookupSourceResult::NotFound
+            } else {
+                RsLookupSourceResult::Requests(requests)
+            },
+        }
+    });
+    (answer, started)
+}
+
+/// The posts of a page (counted from 1, both included) from its key, the first post:
+/// an invalid key (not a number, 0, too large) is the first page.
+fn page_range(key: Option<&str>) -> (usize, usize) {
+    key.and_then(|key| key.trim().parse::<usize>().ok())
+        .filter(|first| *first >= 1)
+        .and_then(|first| Some((first, first.checked_add(PAGE_SIZE - 1)?)))
+        .unwrap_or((1, PAGE_SIZE))
+}
+
+/// A post of a lookup: its link (the post key) to process when added, kept (a page
+/// link stays valid), with its first picture as thumbnail. A post without a link is its
+/// first file (with the headers it needs), not kept.
+pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
+    let first = post.files.first()?;
+    let key = post.key();
+    let (url, headers, permanent) = match key.as_deref().filter(|key| key.starts_with("http")) {
+        Some(link) => (link.to_string(), None, true),
+        None => {
+            let link = file_link(first);
+            (link.url, link.headers, false)
+        }
+    };
+    let single = (post.files.len() == 1).then_some(first);
+    Some(RsRequest {
+        url,
+        headers,
+        permanent,
+        status: RsRequestStatus::Unprocessed,
+        origin_url: key,
+        kind: Some(match single {
+            Some(file) => file_kind(file),
+            None => RsFileType::Album,
+        }),
+        filename: single.and_then(GalleryDlFile::filename),
+        mime: single.and_then(file_mime),
+        thumbnail: post
+            .files
+            .iter()
+            .find(|file| file_kind(file) == RsFileType::Photo)
+            .map(|file| Box::new(file_link(file))),
+        created: post.created(),
+        title: post_title(post),
+        description: post.text().map(str::to_string),
+        ..Default::default()
+    })
+}
+
+/// A short title: the post's, else the first line of its text, at most 80 characters.
+fn post_title(post: &GalleryDlPost) -> Option<String> {
+    if let Some(title) = post.title() {
+        return Some(title.to_string());
+    }
+    let line = post
+        .text()?
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let mut title: String = line.chars().take(80).collect();
+    if line.chars().count() > 80 {
+        title.push('…');
+    }
+    Some(title)
+}
+
+// endregion: lookup
+
+// region: process
+
+/// The file of a link of the site, or the choice of its files (unless `selected_file`
+/// names one). A link of another site answers 404 at once.
+async fn process(
+    site: &GalleryDlSite,
+    request: RsRequest,
+    credential: Option<&PluginCredential>,
+    gate: Option<&CredentialGate>,
+    plugin: &str,
+) -> (Result<RsRequest, CallError>, Instant) {
+    if !sites::site_has_url(site, &request.url) {
+        return (
+            Err(not_found(format!("Not a {} link", site.name))),
+            Instant::now(),
+        );
+    }
+    let call = GalleryDlRun {
+        url: request.url.clone(),
+        ..Default::default()
+    };
+    let (output, started) = run_in_turn(site, call, credential, gate, plugin).await;
+    let result = output.and_then(|output| {
+        resolve(request, &output.posts).ok_or_else(|| not_found("No such file in this link"))
+    });
+    (result, started)
+}
+
+/// A page link of a gallery-dl site no plugin took, processed without credential;
+/// `None` when it isn't one, `allowed` refuses its site (see
+/// `PluginManager::request`) or gallery-dl can't read it (the usual fallback then).
+pub async fn process_unclaimed(
+    request: &RsRequest,
+    allowed: impl Fn(&GalleryDlSite) -> bool,
+) -> Option<RsRequest> {
+    let site = sites::site_for_url(&request.url).filter(|site| allowed(site))?;
+    let name = format!("{} (gallery-dl)", site.name);
+    match process(&site, request.clone(), None, None, &name).await.0 {
+        Ok(processed) => Some(processed),
+        Err((error, code)) => {
+            if code != 404 {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("gallery-dl could not read {}: {code} {error}", request.url),
+                );
+            }
+            None
+        }
+    }
+}
+
+/// The request for one of the posts' files: the only one, else the one `selected_file`
+/// names, else the choice of them all (`NeedFileSelection`). `None`: no file, or no
+/// file of that name.
+pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequest> {
+    let files: Vec<(&GalleryDlPost, &GalleryDlFile)> = posts
+        .iter()
+        .flat_map(|post| post.files.iter().map(move |file| (post, file)))
+        .collect();
+    let names = file_names(&files);
+    let index = match (files.len(), request.selected_file.as_deref()) {
+        (0, _) => return None,
+        (1, _) => 0,
+        (_, Some(selected)) => names.iter().position(|name| name == selected)?,
+        (_, None) => {
+            request.files = Some(
+                files
+                    .iter()
+                    .zip(&names)
+                    .map(|((post, file), name)| RsRequestFiles {
+                        name: name.clone(),
+                        mime: file_mime(file),
+                        description: file.description().or(post.text()).map(str::to_string),
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+            request.status = RsRequestStatus::NeedFileSelection;
+            return Some(request);
+        }
+    };
+    let (post, file) = files[index];
+    let link = file_link(file);
+    // The file's own request: the page's referer and cookies don't go with it.
+    request.url = link.url;
+    request.headers = link.headers;
+    request.referer = None;
+    request.cookies = None;
+    request.status = if file.ytdl_url().is_some() || request.needs_headers() {
+        RsRequestStatus::FinalPrivate
+    } else {
+        RsRequestStatus::FinalPublic
+    };
+    // The size read was the page's, not the file's.
+    request.size = None;
+    // A file's link is often signed and expires.
+    request.permanent = false;
+    request.filename = Some(names[index].clone());
+    request.mime = file_mime(file);
+    request.kind = Some(file_kind(file));
+    request.created = file.created().or(post.created()).or(request.created);
+    if request.title.is_none() {
+        request.title = post_title(post);
+    }
+    if request.description.is_none() {
+        request.description = post.text().or(file.description()).map(str::to_string);
+    }
+    if request.origin_url.is_none() {
+        request.origin_url = post.key().filter(|key| key.starts_with("http"));
+    }
+    if request.thumbnail.is_none() && file_kind(file) == RsFileType::Photo {
+        request.thumbnail = Some(Box::new(file_link(file)));
+    }
+    Some(request)
+}
+
+/// The file's link with the headers it needs; a video left to yt-dlp, its page.
+fn file_link(file: &GalleryDlFile) -> RsRequest {
+    let headers = file.headers();
+    RsRequest {
+        url: file.ytdl_url().unwrap_or(&file.url).to_string(),
+        headers: (!headers.is_empty()).then_some(headers),
+        ..Default::default()
+    }
+}
+
+/// A name for each file, unique (`2_` and so on before a repeated one).
+fn file_names(files: &[(&GalleryDlPost, &GalleryDlFile)]) -> Vec<String> {
+    let mut names: Vec<String> = vec![];
+    for (index, (_, file)) in files.iter().enumerate() {
+        let name = file
+            .filename()
+            .or_else(|| filename_from_path(file.ytdl_url().unwrap_or(&file.url)))
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("{}", index + 1));
+        // Prefixed until unused: a prefixed name may itself be a file's name.
+        let mut unique = name.clone();
+        let mut prefix = index + 1;
+        while names.contains(&unique) {
+            unique = format!("{prefix}_{name}");
+            prefix += 1;
+        }
+        names.push(unique);
+    }
+    names
+}
+
+fn file_mime(file: &GalleryDlFile) -> Option<String> {
+    file.filename()
+        .and_then(|name| get_mime_from_filename(&name))
+        .or_else(|| file.ytdl_url().map(|_| "video/mp4".to_string()))
+}
+
+fn file_kind(file: &GalleryDlFile) -> RsFileType {
+    match file_mime(file) {
+        Some(mime) if mime.starts_with("image/") => RsFileType::Photo,
+        Some(mime) if mime.starts_with("video/") => RsFileType::Video,
+        _ if file.ytdl_url().is_some() => RsFileType::Video,
+        _ => RsFileType::Other,
+    }
+}
+
+// endregion: process
+
+#[cfg(test)]
+mod tests {
+    use rs_plugin_common_interfaces::{lookup::RsLookupPerson, url::RsLink};
+    use serde_json::json;
+
+    use super::*;
+
+    fn file(name: &str, extension: &str) -> GalleryDlFile {
+        GalleryDlFile {
+            url: format!("https://cdn.example/{name}.{extension}?sig=1"),
+            fields: json!({"filename": name, "extension": extension}),
+        }
+    }
+
+    fn post(files: Vec<GalleryDlFile>) -> GalleryDlPost {
+        GalleryDlPost {
+            category: "bluesky".into(),
+            fields: json!({
+                "post_id": "3abc",
+                "author": {"handle": "bsky.app"},
+                "date": "2026-12-15 17:01:04",
+                "text": "A first line\nmore text"
+            }),
+            files,
+        }
+    }
+
+    #[test]
+    fn a_post_is_its_link_to_process_later() {
+        let request = post_request(&post(vec![file("a", "jpg"), file("b", "mp4")])).unwrap();
+        assert_eq!(request.url, "https://bsky.app/profile/bsky.app/post/3abc");
+        assert_eq!(request.origin_url.as_deref(), Some(request.url.as_str()));
+        assert!(request.permanent);
+        assert_eq!(request.status, RsRequestStatus::Unprocessed);
+        assert_eq!(request.kind, Some(RsFileType::Album));
+        assert_eq!(request.filename, None);
+        assert_eq!(request.title.as_deref(), Some("A first line"));
+        assert_eq!(request.created, Some(1_797_354_064_000));
+        assert_eq!(
+            request.thumbnail.unwrap().url,
+            "https://cdn.example/a.jpg?sig=1"
+        );
+
+        let single = post_request(&post(vec![file("b", "mp4")])).unwrap();
+        assert_eq!(single.kind, Some(RsFileType::Video));
+        assert_eq!(single.filename.as_deref(), Some("b.mp4"));
+        assert_eq!(single.mime.as_deref(), Some("video/mp4"));
+        assert!(single.thumbnail.is_none());
+        assert!(post_request(&post(vec![])).is_none());
+    }
+
+    #[test]
+    fn several_files_ask_which_one() {
+        let posts = vec![post(vec![file("a", "jpg"), file("b", "mp4")])];
+        let request = RsRequest {
+            url: "https://bsky.app/profile/bsky.app/post/3abc".into(),
+            permanent: true,
+            ..Default::default()
+        };
+        let choice = resolve(request.clone(), &posts).unwrap();
+        assert_eq!(choice.status, RsRequestStatus::NeedFileSelection);
+        let names: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["a.jpg", "b.mp4"]);
+
+        let chosen = resolve(
+            RsRequest {
+                selected_file: Some("b.mp4".into()),
+                ..request.clone()
+            },
+            &posts,
+        )
+        .unwrap();
+        assert_eq!(chosen.url, "https://cdn.example/b.mp4?sig=1");
+        assert_eq!(chosen.status, RsRequestStatus::FinalPublic);
+        assert!(!chosen.permanent);
+        assert_eq!(chosen.kind, Some(RsFileType::Video));
+        assert_eq!(
+            chosen.origin_url.as_deref(),
+            Some("https://bsky.app/profile/bsky.app/post/3abc")
+        );
+        assert!(
+            resolve(
+                RsRequest {
+                    selected_file: Some("c.jpg".into()),
+                    ..request
+                },
+                &posts
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn file_names_stay_unique_and_the_page_size_is_dropped() {
+        let posts = vec![post(vec![
+            file("3_a", "jpg"),
+            file("a", "jpg"),
+            file("a", "jpg"),
+        ])];
+        let request = RsRequest {
+            size: Some(1234),
+            ..Default::default()
+        };
+        let choice = resolve(request.clone(), &posts).unwrap();
+        let names: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["3_a.jpg", "a.jpg", "4_a.jpg"]);
+
+        let chosen = resolve(
+            RsRequest {
+                selected_file: Some("4_a.jpg".into()),
+                ..request
+            },
+            &posts,
+        )
+        .unwrap();
+        assert_eq!(chosen.filename.as_deref(), Some("4_a.jpg"));
+        assert_eq!(chosen.size, None);
+    }
+
+    #[test]
+    fn a_resolved_file_drops_the_page_request() {
+        let page = RsRequest {
+            url: "https://site.example/p/1".into(),
+            referer: Some("https://site.example/".into()),
+            cookies: Some(vec![]),
+            headers: Some(vec![("Cookie".into(), "a=b".into())]),
+            ..Default::default()
+        };
+        let read = resolve(page, &[post(vec![file("a", "jpg")])]).unwrap();
+        assert_eq!(read.url, "https://cdn.example/a.jpg?sig=1");
+        assert_eq!(read.referer, None);
+        assert_eq!(read.cookies, None);
+        assert_eq!(read.headers, None);
+        assert_eq!(read.status, RsRequestStatus::FinalPublic);
+    }
+
+    #[test]
+    fn a_post_without_a_link_keeps_its_file_headers() {
+        let mut first = file("a", "jpg");
+        first.fields["_http_headers"] = json!({"Referer": "https://site.example/"});
+        let request = post_request(&GalleryDlPost {
+            category: "site".into(),
+            fields: json!({}),
+            files: vec![first],
+        })
+        .unwrap();
+        assert_eq!(request.url, "https://cdn.example/a.jpg?sig=1");
+        assert!(!request.permanent);
+        assert_eq!(
+            request.headers.unwrap(),
+            [("Referer".to_string(), "https://site.example/".to_string())]
+        );
+    }
+
+    #[test]
+    fn page_keys_never_overflow() {
+        assert_eq!(page_range(None), (1, 12));
+        assert_eq!(page_range(Some("13")), (13, 24));
+        assert_eq!(page_range(Some("0")), (1, 12));
+        assert_eq!(page_range(Some("x")), (1, 12));
+        assert_eq!(page_range(Some(&usize::MAX.to_string())), (1, 12));
+        assert_eq!(page_range(Some("99999999999999999999999")), (1, 12));
+    }
+
+    #[test]
+    fn a_file_needing_headers_or_yt_dlp_is_read_by_the_server() {
+        let mut with_headers = file("a", "jpg");
+        with_headers.fields["_http_headers"] = json!({"Referer": "https://site.example/"});
+        let read = resolve(RsRequest::default(), &[post(vec![with_headers])]).unwrap();
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(
+            read.headers.unwrap(),
+            [("Referer".to_string(), "https://site.example/".to_string())]
+        );
+
+        let video = GalleryDlFile {
+            url: "ytdl:https://video.example/watch/1".into(),
+            fields: json!({"filename": "1", "extension": "mp4"}),
+        };
+        let read = resolve(RsRequest::default(), &[post(vec![video])]).unwrap();
+        assert_eq!(read.url, "https://video.example/watch/1");
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+    }
+
+    fn bluesky() -> GalleryDlSite {
+        GalleryDlSite {
+            category: "bluesky".into(),
+            name: "Bluesky".into(),
+            domains: vec!["https://bsky.app/".into()],
+            login: GalleryDlLogin::Login,
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn calls_without_a_run() {
+        let site = bluesky();
+        // A function gallery-dl plugins don't have.
+        let (result, _) = call(&site, "lookup_metadata", b"{}", None, "Bluesky").await;
+        assert_eq!(result.unwrap_err().1, 404);
+        // A link of another site: no run.
+        let input = serde_json::to_vec(&RsRequestPluginRequest {
+            request: RsRequest::from_url("https://x.com/someone/status/1"),
+            credential: None,
+            params: None,
+        })
+        .unwrap();
+        let (result, _) = call(&site, "process", &input, None, "Bluesky").await;
+        assert_eq!(result.unwrap_err().1, 404);
+        // A person without a Bluesky link.
+        let input = serde_json::to_vec(&RsLookupWrapper {
+            query: RsLookupQuery::Person(RsLookupPerson {
+                socials: Some(vec![RsLink {
+                    platform: "instagram".into(),
+                    id: "someone".into(),
+                    ..Default::default()
+                }]),
+                ..Default::default()
+            }),
+            credential: None,
+            params: None,
+        })
+        .unwrap();
+        let (result, _) = call(&site, "lookup", &input, None, "Bluesky").await;
+        let answer: serde_json::Value = serde_json::from_slice(&result.unwrap()).unwrap();
+        assert_eq!(answer["result"], json!("notApplicable"));
+    }
+
+    #[tokio::test]
+    async fn a_refused_credential_is_never_sent() {
+        use crate::{
+            domain::{
+                credential::Credential,
+                plugin::{LoadedPlugin, PluginRuntime},
+            },
+            plugins::credentials::{CredentialRefusals, fingerprint},
+        };
+        use std::sync::Arc;
+
+        let credential = Credential {
+            id: "c".into(),
+            name: "c".into(),
+            source: "plugin".into(),
+            kind: CredentialType::Password,
+            login: Some("me".into()),
+            password: Some("secret".into()),
+            settings: serde_json::Value::Null,
+            user_ref: None,
+            refresh_token: None,
+            expires: None,
+            refused: None,
+            refused_reason: None,
+        };
+        let refusals = Arc::new(CredentialRefusals::default());
+        refusals.set_refused("c", fingerprint(&credential));
+        let site = bluesky();
+        let plugin = LoadedPlugin {
+            filename: plugin_path("bluesky"),
+            path: plugin_path("bluesky").into(),
+            infos: plugin_infos(&site),
+            runtime: PluginRuntime::GalleryDl(Arc::new(site)),
+            credential: None,
+        }
+        .with_credential(&refusals, Some(&credential));
+        let request = RsRequestPluginRequest {
+            request: RsRequest::from_url("https://bsky.app/profile/bsky.app/post/3abc"),
+            credential: Some(credential.into()),
+            params: None,
+        };
+        let (error, code) = plugin
+            .call_get_error_code::<extism::convert::Json<RsRequestPluginRequest>, extism::convert::Json<RsRequest>>(
+                "process",
+                extism::convert::Json(request),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(code, 401);
+        assert!(error.to_string().starts_with("sign in again"));
+    }
+
+    #[test]
+    fn infos_follow_the_site_credential() {
+        let mut site = bluesky();
+        let infos = plugin_infos(&site);
+        assert_eq!(infos.name, "Bluesky (gallery-dl)");
+        assert_eq!(
+            infos.capabilities,
+            [PluginType::Lookup, PluginType::Request]
+        );
+        assert_eq!(infos.credential_kind, Some(CredentialType::Password));
+        site.login = GalleryDlLogin::Cookies;
+        assert_eq!(
+            plugin_infos(&site).credential_kind,
+            Some(CredentialType::Cookies {
+                url: "https://bsky.app/".into()
+            })
+        );
+        site.login = GalleryDlLogin::OAuth;
+        assert_eq!(plugin_infos(&site).credential_kind, None);
+        assert_eq!(path_category(&plugin_path("bluesky")), Some("bluesky"));
+    }
+
+    /// A live run on public Bluesky (a few requests): `cargo test -- --ignored live`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_bluesky_profile() {
+        let site = bluesky();
+        let turn = run::site_turn("bluesky", RUN_TIMEOUT).await.unwrap();
+        let output = run::run(
+            &turn,
+            &GalleryDlRun {
+                url: sites::profile_url(
+                    &GalleryDlSite {
+                        capabilities: vec![
+                            rs_plugin_common_interfaces::domain::gallery_dl::GalleryDlCapability {
+                                label: "User Profiles".into(),
+                                example: "https://bsky.app/profile/HANDLE".into(),
+                            },
+                        ],
+                        ..site
+                    },
+                    "bsky.app",
+                )
+                .unwrap(),
+                posts: Some((1, 3)),
+                // An option: the run's config file, deleted after it.
+                options: vec![("videos".into(), "true".into())],
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!output.posts.is_empty());
+        let runs = crate::server::get_server_folder_path_array(vec!["gallery-dl", "runs"])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
+        let request = post_request(&output.posts[0]).unwrap();
+        assert!(
+            request
+                .url
+                .starts_with("https://bsky.app/profile/bsky.app/post/")
+        );
+        drop(turn);
+
+        // The post's link, processed: its file or the choice of its files.
+        let (processed, _) = process(&bluesky(), request, None, None, "Bluesky").await;
+        let processed = processed.unwrap();
+        assert!(matches!(
+            processed.status,
+            RsRequestStatus::FinalPublic
+                | RsRequestStatus::FinalPrivate
+                | RsRequestStatus::NeedFileSelection
+        ));
+    }
+}
