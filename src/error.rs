@@ -371,6 +371,28 @@ mod tests {
                 if message == "Plugin pcloud timed out while calling download_request"
         ));
     }
+
+    #[tokio::test]
+    async fn a_duplicate_is_a_conflict_with_its_duplicate_body() {
+        let existing = crate::domain::media::Media {
+            id: "m1".to_string(),
+            ..Default::default()
+        };
+        let error: Error =
+            crate::model::error::Error::Duplicate("m1".to_string(), MediaElement::Media(existing))
+                .into();
+        let response = error.into_response();
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let value = &body["error"]["value"];
+        assert_eq!(value["type"], "DUPLICATE");
+        assert_eq!(value["id"], "m1");
+        assert_eq!(value["element"]["media"]["id"], "m1");
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, strum_macros::AsRefStr)]
