@@ -139,9 +139,8 @@ impl SqliteStore {
                 credential.name,
                 credential.source,
                 credential.kind,
-                // Optional (a cookies or token credential has no login), the columns aren't.
-                credential.login.unwrap_or_default(),
-                credential.password.unwrap_or_default(),
+                credential.login,
+                credential.password,
                 credential.settings,
                 credential.user_ref,
                 credential.refresh_token,
@@ -218,6 +217,7 @@ mod tests {
             .await
             .unwrap();
         let refused = store.get_credential("c").await.unwrap().unwrap();
+        assert_eq!(refused.login, None);
         assert_eq!(refused.refused, Some(42));
         assert_eq!(refused.refused_reason.as_deref(), Some("session ended"));
         assert_eq!(store.get_credentials().await.unwrap()[0].refused, Some(42));

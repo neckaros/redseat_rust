@@ -165,8 +165,17 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 15 (credentials refused by a plugin)")
             }
 
+            if version < 16 {
+                let update =
+                    String::from_utf8_lossy(include_bytes!("016 - CREDENTIAL LOGIN OPTIONAL.sql"));
+                conn.execute_batch(&update)?;
+
+                conn.pragma_update(None, "user_version", 16)?;
+                println!("Update SQL to version 16 (credential login and password optional)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(15)
+            Ok(16)
         })
         .await?;
 
