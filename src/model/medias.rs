@@ -3197,7 +3197,7 @@ impl ModelController {
             total: None,
             current: None,
             filename,
-            kind: RsProgressType::NeedFileSelection(Box::new(asked.clone())),
+            kind: RsProgressType::NeedFileSelection(Box::new(file_choice(asked))),
             media,
         };
         if let Some(tx) = tx_progress {
@@ -5463,6 +5463,24 @@ impl ModelController {
     }
 }
 
+/// What a file-choice event shows of a request: its files and what names it, nothing
+/// else. Every reader of the library gets the event, so its link, headers, cookies and
+/// body stay on the server; the caller sends its own request again with a file chosen.
+fn file_choice(asked: &RsRequest) -> RsRequest {
+    RsRequest {
+        upload_id: asked.upload_id.clone(),
+        media_id: asked.media_id.clone(),
+        status: asked.status.clone(),
+        filename: asked.filename.clone(),
+        title: asked.title.clone(),
+        mime: asked.mime.clone(),
+        size: asked.size,
+        plugin_name: asked.plugin_name.clone(),
+        files: asked.files.clone(),
+        ..Default::default()
+    }
+}
+
 /// Gives each media a download makes its id, up front (`RsRequest::media_id`, a client's
 /// replaced): the media is created under it, and every progress event names it. The
 /// ids of the medias it will add, in order: an album (`group`) is one media, its first
@@ -5476,6 +5494,41 @@ pub fn give_media_ids(files: &mut RsGroupDownload) -> Vec<String> {
         ids.take(1).collect()
     } else {
         ids.collect()
+    }
+}
+
+#[cfg(test)]
+mod file_choice_tests {
+    use super::file_choice;
+    use rs_plugin_common_interfaces::request::{RsCookie, RsRequest, RsRequestFiles};
+
+    #[test]
+    fn a_file_choice_shows_the_files_and_keeps_credentials_on_the_server() {
+        let asked = RsRequest {
+            url: "https://cdn.example/private?token=secret".into(),
+            headers: Some(vec![("Authorization".into(), "Bearer secret".into())]),
+            cookies: Some(vec![RsCookie {
+                name: "session".into(),
+                value: "secret".into(),
+                ..Default::default()
+            }]),
+            json_body: Some(serde_json::json!({"token": "secret"})),
+            thumbnail: Some(Box::new(RsRequest::from_url(
+                "https://cdn.example/t?token=secret",
+            ))),
+            title: Some("A pack".into()),
+            files: Some(vec![RsRequestFiles {
+                name: "Film.mkv".into(),
+                size: 9000,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let shown = file_choice(&asked);
+        assert_eq!(shown.files, asked.files);
+        assert_eq!(shown.title.as_deref(), Some("A pack"));
+        let json = serde_json::to_string(&shown).unwrap();
+        assert!(!json.contains("secret"), "{json}");
     }
 }
 

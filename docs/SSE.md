@@ -398,8 +398,10 @@ id given up front. A file downloaded sends its progress, then `Finished`, or `Du
 (whose `media` names the media already in the library), or `Failed` with its message. A
 virtual library stores the link without downloading: its only event is its end, `Finished`
 or `Failed`. A request of several files with none chosen
-downloads nothing: its event is `{"needFileSelection": request}`, the request with its
-`files`, which the client sends again with `selectedFile` set. A spawned download answers
+downloads nothing: its event is `{"needFileSelection": request}`, the request's `files`
+and what names it (`filename`, `title`). Every reader of the library gets it, so its link,
+headers, cookies and body stay on the server: the client sends its own request again with
+`selectedFile` set. A spawned download answers
 nothing else, so a client follows these events. An album (`group: true`) is the
 exception: its events carry an `uploadId` of its own, and a failure sends no event.
 
