@@ -77,6 +77,15 @@ pub async fn credential_options(
     })
 }
 
+/// Deletes the cookies file of a credential removed: its session stays on no disk.
+pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
+    let path = cookies_path(credential_id).await?;
+    match fs::remove_file(&path).await {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Ok(()),
+    }
+}
+
 async fn cookies_path(file_id: &str) -> GalleryDlResult<std::path::PathBuf> {
     let name: String = file_id
         .chars()

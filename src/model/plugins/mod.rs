@@ -300,12 +300,18 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
-        let plugins = self.plugin_manager.plugins.read().await;
-        let plugin = plugins.iter().find(|p| p.filename == plugin.path).ok_or(
-            SourcesError::UnableToFindPlugin(plugin.path.to_string(), "install_plugin".to_string()),
-        )?;
-
-        let plugin_for_add: PluginForAdd = plugin.into();
+        // Read and let go: `get_plugin` below reads the plugins again, and a writer
+        // waiting between the two reads would block both.
+        let plugin_for_add: PluginForAdd = {
+            let plugins = self.plugin_manager.plugins.read().await;
+            let plugin = plugins.iter().find(|p| p.filename == plugin.path).ok_or(
+                SourcesError::UnableToFindPlugin(
+                    plugin.path.to_string(),
+                    "install_plugin".to_string(),
+                ),
+            )?;
+            plugin.into()
+        };
 
         let plugin = PluginForInsert {
             id: nanoid!(),

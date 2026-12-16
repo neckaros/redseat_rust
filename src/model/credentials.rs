@@ -254,6 +254,16 @@ impl ModelController {
             self.store
                 .remove_credential(credential_id.to_string())
                 .await?;
+            if let Err(error) =
+                crate::tools::gallery_dl::credentials::remove_cookies(credential_id).await
+            {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Unable to delete the gallery-dl cookies of {credential_id}: {error:#}"
+                    ),
+                );
+            }
             self.refresh_library_sign_ins_locked().await;
         }
         self.clear_plugin_convert_concurrency_limit_cache(None)

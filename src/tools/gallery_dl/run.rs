@@ -309,7 +309,10 @@ pub fn error_code(class: &str, message: &str) -> i32 {
         "AuthenticationError" | "AuthorizationError" | "AuthRequired" => 401,
         "NotFoundError" => 404,
         "ChallengeError" => 403,
-        "HttpError" if has(&["'401", "'403"]) => 401,
+        // 403 is not a refused credential (private or forbidden content): see
+        // docs/PLUGINS.md.
+        "HttpError" if has(&["'401"]) => 401,
+        "HttpError" if has(&["'403"]) => 403,
         "HttpError" if has(&["'404"]) => 404,
         "HttpError" if has(&["'429"]) => 429,
         "AbortExtraction" if has(&["redirect to login", "challenge page", "home page"]) => 401,
@@ -600,7 +603,7 @@ mod tests {
             ("AbortExtraction", "HTTP redirect to challenge page", 401),
             ("AbortExtraction", "Redirect to home page", 401),
             ("HttpError", "'401 Unauthorized' for 'https://x'", 401),
-            ("HttpError", "'403 Forbidden' for 'https://x'", 401),
+            ("HttpError", "'403 Forbidden' for 'https://x'", 403),
             ("NotFoundError", "Requested user could not be found", 404),
             ("HttpError", "'404 Not Found' for 'https://x'", 404),
             (

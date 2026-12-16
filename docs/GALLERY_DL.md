@@ -85,10 +85,10 @@ the failure is the `[-1, {"error", "message"}]` message.
 
 | Code | gallery-dl |
 |---|---|
-| 401 | `AuthenticationError`, `AuthorizationError`, `AuthRequired`; `AbortExtraction` with `redirect to login`, `challenge page` or `home page`; `HttpError` `'401` or `'403` |
+| 401 | `AuthenticationError`, `AuthorizationError`, `AuthRequired`; `AbortExtraction` with `redirect to login`, `challenge page` or `home page`; `HttpError` `'401` |
 | 404 | `NotFoundError`; `HttpError` `'404`; `AbortExtraction` with `NotFound` or `Unable to resolve handle`; a link it doesn't read (exit 64) |
 | 429 | `HttpError` `'429`; `Rate limit exceeded`; a rate limit wait (above) |
-| 403 | `ChallengeError` (an anti-bot page) |
+| 403 | `ChallengeError` (an anti-bot page); `HttpError` `'403` (not a refused credential, see docs/PLUGINS.md) |
 | 504 | the 2-minute limit |
 | 500 | anything else |
 
@@ -148,7 +148,8 @@ a key without the site would apply to every site):
   `<config>/gallery-dl/cookies/<credential id>.txt` when it differs from the file,
   passed as `cookies`, with `settings.userAgent` as `user-agent`. Netscape cookies.txt
   text is written as it is; a cookie header (`name=value; name2=value2`) becomes a line
-  per cookie for each of the site's domains and their subdomains.
+  per cookie for each of the site's domains and their subdomains. Deleting the
+  credential deletes its file.
 - **Password**: `username` and `password`.
 - **Token**: `api-key`.
 
