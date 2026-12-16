@@ -139,8 +139,9 @@ impl SqliteStore {
                 credential.name,
                 credential.source,
                 credential.kind,
-                credential.login,
-                credential.password,
+                // Optional (a cookies or token credential has no login), the columns aren't.
+                credential.login.unwrap_or_default(),
+                credential.password.unwrap_or_default(),
                 credential.settings,
                 credential.user_ref,
                 credential.refresh_token,
@@ -191,7 +192,7 @@ mod tests {
                 name: "Site".into(),
                 source: "plugin:site.wasm".into(),
                 kind: CredentialType::Token,
-                login: Some("".into()),
+                login: None, // A cookies or token credential has no login.
                 password: Some("old cookie".into()),
                 settings: serde_json::json!({}),
                 user_ref: None,
