@@ -414,12 +414,18 @@ impl ModelController {
         requesting_user.check_role(&UserRole::Admin)?;
         let sites = gallery_dl_sites::sites().ok_or_else(|| {
             // Not downloaded (the download at start failed): tried again in the
-            // background, at most once per retry interval.
+            // background, at most once per retry interval. The sites' plugins load
+            // whatever the result, like at start: the list may have come even if the
+            // executable didn't.
             let mc = self.clone();
             tokio::spawn(async move {
-                if crate::tools::gallery_dl::initialize().await.is_ok() {
-                    mc.load_gallery_dl_plugins().await;
+                if let Err(error) = crate::tools::gallery_dl::initialize().await {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("We were not able to prepare gallery-dl: {error}"),
+                    );
                 }
+                mc.load_gallery_dl_plugins().await;
             });
             RsError::ServiceUnavailable(
                 "gallery-dl's list of sites is not downloaded yet: try again in a minute"
