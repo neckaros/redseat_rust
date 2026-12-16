@@ -145,6 +145,25 @@ impl std::error::Error for Error {}
 // endregion: --- Error Boilerplate
 
 impl Error {
+    /// What the error says to everyone who may see it (an event every reader of a
+    /// library gets): an error holding a request says what its HTTP answer says, so the
+    /// request's link, headers and cookies never leave the server; any other, its text.
+    pub fn public_message(&self) -> String {
+        match self {
+            Error::NeedFileSelection(_)
+            | Error::NotReady(_)
+            | Error::LinkCantBeKept(_)
+            | Error::RequestNeedsModelControllerForResolution(_)
+            | Error::RequestNeedsLibraryIdForResolution(_) => {
+                match self.client_status_and_error().1 {
+                    ClientError::Custom { message } => message,
+                    _ => "The request could not be processed".to_owned(),
+                }
+            }
+            other => format!("{other:#}"),
+        }
+    }
+
     pub fn client_status_and_error(&self) -> (StatusCode, ClientError) {
         #[allow(unreachable_patterns)]
         match self {

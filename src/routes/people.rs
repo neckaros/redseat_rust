@@ -41,6 +41,7 @@ use super::{
     ImageRequestOptions, LookupPagination, RatingUpdateBody, SearchQuery, SearchResultGroup,
     SseLookupSearchEvent, bind_downloads_to_person,
     image_cache::{ImageCache, VersionedImage},
+    medias::{UploadOption, spawn_download},
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -691,6 +692,7 @@ async fn handler_lookup_add(
     Path((library_id, person_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
+    Query(option): Query<UploadOption>,
     Json(request): Json<RsRequest>,
 ) -> Result<Json<Value>> {
     // Media can only be tagged with a person saved in the library: a person only
@@ -709,6 +711,9 @@ async fn handler_lookup_add(
     }];
     bind_downloads_to_person(&mut groups, &person.id);
     let group = groups.remove(0);
+    if option.spawn {
+        return spawn_download(mc, library_id, group, user).await;
+    }
     let added = match mc.download_library_url(&library_id, group, &user).await {
         Ok(added) => added,
         // A post holding several files: the client resends the request with `selectedFile`.

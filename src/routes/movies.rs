@@ -47,6 +47,7 @@ use super::{
     ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody, SearchQuery,
     SearchResultGroup, SseLookupSearchEvent, bind_downloads_to_movie,
     image_cache::{ImageCache, VersionedImage},
+    medias::{UploadOption, spawn_download},
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -303,6 +304,7 @@ async fn handler_lookup_add(
     Path((library_id, movie_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
+    Query(option): Query<UploadOption>,
     Json(mut request): Json<RsRequest>,
 ) -> Result<Json<Value>> {
     // Set movie info directly on the request
@@ -313,6 +315,9 @@ async fn handler_lookup_add(
         group: false,
         ..Default::default()
     };
+    if option.spawn {
+        return spawn_download(mc, library_id, group, user).await;
+    }
     let added = mc.download_library_url(&library_id, group, &user).await?;
     let added = added
         .into_iter()

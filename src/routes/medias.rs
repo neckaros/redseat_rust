@@ -316,10 +316,35 @@ struct PredictOption {
     pub tag: bool,
 }
 
+/// `spawn`: answer at once (`{"downloading": true}`), the download reported by its
+/// events, instead of answering what it added once done. Either way the download runs
+/// on its own: a caller that stops waiting doesn't stop it.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-struct UploadOption {
+pub(crate) struct UploadOption {
     #[serde(default)]
     pub spawn: bool,
+}
+
+/// Starts a download without waiting for it: the answer of a `spawn` request,
+/// `{"downloading": true, "medias": [...]}`, the ids of the medias it will add (an
+/// album one), given up front: the `upload_progress` events of the download name them.
+pub(crate) async fn spawn_download(
+    mc: ModelController,
+    library_id: String,
+    mut download: RsGroupDownload,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    user.check_library_role(&library_id, crate::domain::library::LibraryRole::Write)?;
+    let medias = mc.give_media_ids(&library_id, &mut download).await;
+    tokio::spawn(async move {
+        if let Err(error) = mc.download_given(&library_id, download, &user).await {
+            log_error(
+                LogServiceType::Source,
+                format!("Unable to download media request: {:#}", error),
+            );
+        }
+    });
+    Ok(Json(json!({"downloading": true, "medias": medias})))
 }
 
 async fn handler_predict(
@@ -772,16 +797,7 @@ async fn handler_download(
     Json(download): Json<RsGroupDownload>,
 ) -> Result<Json<Value>> {
     if query.spawn {
-        tokio::spawn(async move {
-            if let Err(error) = mc.download_library_url(&library_id, download, &user).await {
-                log_error(
-                    LogServiceType::Source,
-                    format!("Unable to download media request: {:#}", error),
-                );
-            }
-        });
-
-        Ok(Json(json!({"downloading": true})))
+        spawn_download(mc, library_id, download, user).await
     } else {
         match mc.download_library_url(&library_id, download, &user).await {
             Ok(body) => Ok(Json(json!(body))),

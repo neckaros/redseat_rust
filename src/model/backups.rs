@@ -775,6 +775,7 @@ impl ModelController {
         let mut reader = ProgressReader::new(
             reader.stream,
             RsProgress {
+                media: None,
                 id: id.clone(),
                 total: source_size,
                 current: Some(0),

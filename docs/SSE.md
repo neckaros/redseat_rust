@@ -375,6 +375,36 @@ is downloaded: the processing is `deleted`, and the media reads now (ask its rea
 again, or play it). An add without `mediaRef` downloads the finished request into the
 library, then is `deleted`.
 
+### Downloading requests into a library
+
+`POST /libraries/{libraryId}/medias/download` (an `RsGroupDownload`), and the adds of
+a file found online (`POST .../movies/{id}/search`,
+`POST .../series/{id}/seasons/{season}/episodes/{number}/search`,
+`POST .../people/{id}/search`, an `RsRequest`), run
+each download in a task of its own: a caller that stops waiting (a closed connection, a
+proxy's time limit) never stops it. With `?spawn=true` they answer at once:
+`{"downloading": true, "medias": [...]}`. Without, they answer once done, with what they
+added.
+
+The server gives each media a download makes its id when it accepts the download
+(`RsRequest.mediaId`; a client's is replaced), and creates the media under it. `medias`
+lists those ids in the requests' order. An album (`group: true`) is one media, with its
+first request's id, except in a virtual library, which stores each request as a media of
+its own.
+
+Either way each request's download is followed by `upload_progress` events carrying its
+`uploadId` (set one on the request to recognize it; else the media's id) and `media`, the
+id given up front. A file downloaded sends its progress, then `Finished`, or `Duplicate`
+(whose `media` names the media already in the library), or `Failed` with its message. A
+virtual library stores the link without downloading: its only event is its end, `Finished`
+or `Failed`. A request of several files with none chosen
+downloads nothing: its event is `{"needFileSelection": request}`, the request's `files`
+and what names it (`filename`, `title`). Every reader of the library gets it, so its link,
+headers, cookies and body stay on the server: the client sends its own request again with
+`selectedFile` set. A spawned download answers
+nothing else, so a client follows these events. An album (`group: true`) is the
+exception: its events carry an `uploadId` of its own, and a failure sends no event.
+
 ## TypeScript Client Examples
 
 ### Basic Connection
@@ -448,7 +478,8 @@ type RsProgressType =
   | 'analysing'
   | 'finished'
   | { duplicate: string }
-  | { failed: string };
+  | { failed: string }
+  | { needFileSelection: RsRequest };
 
 interface RsProgress {
   id: string;
