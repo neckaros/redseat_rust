@@ -219,7 +219,7 @@ async fn handler_transfert(
             )
             .await?;
         let media = mc
-            .add_library_file(
+            .upload_library_file(
                 &destination,
                 &existing.item.name,
                 Some(existing.item.clone().into()),
@@ -663,7 +663,7 @@ async fn handler_post(
             }));
 
             let media = mc
-                .add_library_file(&library_id, &filename, Some(info), reader, &user)
+                .upload_library_file(&library_id, &filename, Some(info), reader, &user)
                 .await?;
             return Ok(Json(json!(media)));
         }

@@ -1959,6 +1959,29 @@ impl ModelController {
         Ok(())
     }
 
+    /// An upload or copy into a library: a file already there (same hash) answers its
+    /// media, as an add of a link does (`download_library_url`). `add_library_file`
+    /// keeps answering the duplicate, which the download flows need.
+    pub async fn upload_library_file<T: Sized + AsyncRead + Send + Unpin>(
+        &self,
+        library_id: &str,
+        filename: &str,
+        infos: Option<MediaForUpdate>,
+        reader: T,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
+        match self
+            .add_library_file(library_id, filename, infos, reader, requesting_user)
+            .await
+        {
+            Err(error) => {
+                self.already_added(library_id, error, &[], requesting_user)
+                    .await
+            }
+            added => added,
+        }
+    }
+
     pub async fn add_library_file<T: Sized + AsyncRead + Send + Unpin>(
         &self,
         library_id: &str,

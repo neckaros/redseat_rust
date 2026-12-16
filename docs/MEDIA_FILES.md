@@ -65,11 +65,14 @@ the media is ready.
 Adding a source (`POST .../medias/download`, `.../medias/request`, a movie, episode or
 person lookup add, an add flow that downloads once finished) whose media is already in
 the library, by its origin link or its file's hash, is not an error: the add answers the
-media already there, as it answers a new one, and adds to it the people the add names
-that it lacks (a person's lookup add tags it with the person, sending a `medias`
-`updated` event). Nothing else of it changes. Any other duplicate (a movie, show or book
-added twice, an upload of a file already there) answers `409 Conflict` with the
-`DUPLICATE` error body (`{"type": "DUPLICATE", "id": ..., "element": ...}`).
+media already there (`200`), as it answers a new one, and adds to it the people the add
+names that it lacks (a person's lookup add tags it with the person, sending a `medias`
+`updated` event). Nothing else of it changes. Uploading a file already there
+(`POST .../medias`, and copying a media into another library) answers the same way
+(`upload_library_file`): a phone backup marks the photo backed up. The upload's
+progress event still says `duplicate`. Only a duplicate with no media to answer (a
+movie, show or book added twice) answers `409 Conflict` with the `DUPLICATE` error body
+(`{"type": "DUPLICATE", "id": ..., "element": ...}`).
 
 ## Stored images
 
