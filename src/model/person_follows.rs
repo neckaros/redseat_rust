@@ -760,19 +760,21 @@ impl ModelController {
 
         let seen = store.get_person_follow_seen(&follow.id, keys).await?;
         let unseen = unseen(found, &seen);
-        let (count, added, last_error) = match follow.mode {
+        let (count, added, last_error, refused) = match follow.mode {
             PersonFollowMode::Queue => {
                 let queued = self.queue_found(library_id, &follow, unseen, now).await?;
-                (queued, vec![], None)
+                (queued, vec![], None, false)
             }
             PersonFollowMode::Import => {
-                let (added, last_error) = self.import_found(library_id, &follow, unseen).await?;
-                (added.len() as u32, added, last_error)
+                let (added, last_error, refused) =
+                    self.import_found(library_id, &follow, unseen).await?;
+                (added.len() as u32, added, last_error, refused)
             }
         };
         let check = PersonFollowCheck {
             last_checked: now,
-            next_check: next_check(now, 0),
+            // An import refused its credential: the rest waits for a new sign-in, due.
+            next_check: if refused { now } else { next_check(now, 0) },
             started: true,
             added: count,
             failures: 0,
@@ -829,11 +831,12 @@ impl ModelController {
         library_id: &str,
         follow: &PersonFollow,
         found: Vec<Item>,
-    ) -> RsResult<(Vec<String>, Option<String>)> {
+    ) -> RsResult<(Vec<String>, Option<String>, bool)> {
         let store = self.store.get_library_store(library_id)?;
         let mut added = vec![];
         let mut done = vec![];
         let mut last_error = None;
+        let mut refused = false;
         for item in found {
             let (ids, failed) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
@@ -854,6 +857,7 @@ impl ModelController {
                     }
                     // Credential refused: the rest waits for a new sign-in.
                     if code == CREDENTIAL_REFUSED {
+                        refused = true;
                         break;
                     }
                 }
@@ -869,7 +873,7 @@ impl ModelController {
                 ),
             );
         }
-        Ok((added, last_error))
+        Ok((added, last_error, refused))
     }
 
     /// Adds what a follow found: the medias or titles added, and why it failed (in

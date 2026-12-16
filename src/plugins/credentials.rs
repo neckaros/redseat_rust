@@ -14,7 +14,7 @@
 //! the new value is not stopped by the old refusal.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     sync::{Arc, OnceLock, RwLock},
 };
@@ -64,8 +64,9 @@ pub struct CredentialRefusal {
 /// Loaded from the database at start; a credential changed is cleared.
 #[derive(Debug, Default)]
 pub struct CredentialRefusals {
-    /// Credential id → the [`fingerprint`] of the value refused.
-    refused: RwLock<HashMap<String, u64>>,
+    /// Credential id → the [`fingerprint`]s of its values refused (a call still running
+    /// with an older value may be refused after a newer one was).
+    refused: RwLock<HashMap<String, HashSet<u64>>>,
     /// Who stores a new refusal (the `ModelController`).
     listener: OnceLock<UnboundedSender<CredentialRefusal>>,
 }
@@ -82,7 +83,7 @@ impl CredentialRefusals {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(credential)
-            == Some(&fingerprint)
+            .is_some_and(|refused| refused.contains(&fingerprint))
     }
 
     /// Marks this value of the credential refused, as stored (at start).
@@ -90,7 +91,9 @@ impl CredentialRefusals {
         self.refused
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(credential.to_string(), fingerprint);
+            .entry(credential.to_string())
+            .or_default()
+            .insert(fingerprint);
     }
 
     /// The credential was changed: plugins may use it again.
@@ -107,7 +110,10 @@ impl CredentialRefusals {
         let since = crate::tools::get_time().as_millis() as i64;
         let new = {
             let mut refused = self.refused.write().unwrap_or_else(|e| e.into_inner());
-            refused.insert(credential.to_string(), fingerprint) != Some(fingerprint)
+            refused
+                .entry(credential.to_string())
+                .or_default()
+                .insert(fingerprint)
         };
         if !new {
             return;
@@ -375,5 +381,15 @@ mod tests {
         assert!(refused.try_recv().is_err());
         refusals.refuse("c", fingerprint(&new), "site", "ended too".into());
         assert_eq!(refused.try_recv().unwrap().fingerprint, fingerprint(&new));
+
+        // An old call refused after the new value was keeps the new value refused.
+        refusals.refuse("c", fingerprint(&old), "site", "late".into());
+        assert!(refusals.is_refused("c", fingerprint(&new)));
+        assert!(refusals.is_refused("c", fingerprint(&old)));
+
+        // Changed: every value of it may be used again.
+        refusals.clear("c");
+        assert!(!refusals.is_refused("c", fingerprint(&new)));
+        assert!(!refusals.is_refused("c", fingerprint(&old)));
     }
 }
