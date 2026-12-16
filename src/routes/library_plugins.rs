@@ -35,7 +35,6 @@ pub fn routes(mc: ModelController) -> Router {
             "/requests/process/stream",
             post(handler_request_process_stream),
         )
-        .route("/requests/permanent", post(handler_request_permanent))
         .route("/requests/url", get(handler_request_url))
         .route("/requests/url/stream", get(handler_request_url_stream))
         .route(
@@ -223,19 +222,6 @@ async fn handler_request_process_stream(
         .await?;
     wasm.into_response(&library_id, range, None, Some((mc.clone(), &user)))
         .await
-}
-
-async fn handler_request_permanent(
-    Path(library_id): Path<String>,
-    State(mc): State<ModelController>,
-    user: ConnectedUser,
-    Json(request): Json<RsRequest>,
-) -> Result<Json<Value>> {
-    let request = mc
-        .exec_permanent(request, Some(library_id), None, &user, None)
-        .await?;
-    let body = Json(json!(request));
-    Ok(body)
 }
 
 async fn handler_list_video_convert(

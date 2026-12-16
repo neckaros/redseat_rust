@@ -92,6 +92,66 @@ has not seen yet. For this to work a plugin should:
   titles wait, and the queue's imports from it fail until then). Any other error counts as a failed check (the follow shows it),
   for a metadata plugin too, and 404 as finding nothing.
 
+## Requests
+
+A request (`RsRequest`) is a link to read. Its `status` says what reading it takes next,
+one meaning each:
+
+| Status | Meaning | Who acts |
+|---|---|---|
+| `unprocessed` | not readable yet | the server: request plugins, then the fallback (below) |
+| `needFileSelection` | several files (`files`), one must be picked | the app (best file, or the user) sets `selectedFile`, then the plugins again |
+| `requireAdd` | a service must fetch it first (takes time, may use a slot) | the user chooses; then the plugin's `request_add`, progress, `process` again |
+| `requireUser` | a person must act first: `requireUser` gives the action and the URL | the user chooses; the app does the action |
+| `finalPrivate` | readable, only through the server (token in the URL, referer, cookies, headers) | the server streams it |
+| `finalPublic` | readable by anyone | a redirect |
+
+A page link a plugin hands to another plugin is `unprocessed`.
+
+`requireUser` comes with `requireUser: {action, url}`:
+
+- `verify`: an anti-bot check on the URL's domain. Once solved, the same request is
+  processed again.
+- `browser`: only the user's own browser can get the file (a login, a site that blocks
+  servers). The app opens the URL in the user's browser; the request stops there.
+
+### What reading a request takes
+
+One function decides it for every path (`PluginManager::request`, reached through
+`ModelController::exec_request`): `POST .../plugins/requests/process` and
+`.../process/stream`, the download reader (`SourceRead::into_reader`), virtual libraries
+and thumbnails.
+
+- A final request (`finalPrivate`, `finalPublic`) is kept as it is: no plugin runs.
+- Otherwise the request plugins run (`process`). An answer still `unprocessed` with a
+  changed `url` runs them again, at most 4 passes; one whose link doesn't change stops
+  there. Any other status is the answer.
+- **Fallback**, when no plugin takes it: a plain file (known by what its URL answers to
+  a quick `HEAD`, or by its extension) is `finalPublic`, unless it carries a referer,
+  cookies or headers (a client can't send them). Anything else is `finalPrivate`, read
+  by the server: a page (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp.
+
+The readers never stream a page or a playlist as a file: a final request whose answer is
+`text/html` or a playlist goes to yt-dlp. A request waiting for the user (`requireAdd`,
+`requireUser`) is never read: the read answers 409 with a `MediaReadiness` body
+(`docs/MEDIA_FILES.md`, "Virtual libraries: readiness"), and `needFileSelection` without
+`selectedFile` asks for a file. Nothing is added to a service unless the user chooses
+to (`POST .../plugins/requests/add`).
+
+### `permanent`
+
+`permanent` only says the link stays valid and can be stored: true for a page link or a
+magnet, false for a signed or expiring file link, or a search result's token link.
+Plugins say the truth.
+
+It is checked only when the server stores a link: a virtual library stores the request's
+permanent form (`ModelController::exec_permanent`): the request itself when `permanent`,
+else what a plugin's `request_permanent` export makes of it (a plugin that can turn its
+links into permanent ones implements it). When no plugin can, adding answers 422 "This
+link can't be kept". The chosen file is stored with the link (`url|selectedFile`); a
+link that needs a file and has none chosen answers `{"needFileSelection": true,
+"request": ...}`. Apps never ask for a permanent link: there is no route for it.
+
 ## Thumbnails
 
 A thumbnail is a request (`RsRequest::thumbnail`, `RsGroupDownload::group_thumbnail`,
@@ -110,10 +170,9 @@ The server fetches it as it is, with its headers (no plugin runs; `GET` only, it
 `status` ignored), and streams the answer: `Content-Type`, `Content-Length` and the
 site's status. Like the other request routes, it needs read access to the library.
 
-A private request (`FinalPrivate`) sent to `POST .../plugins/requests/process/stream`
-that no request plugin takes stays private: the server streams it with its headers,
-cookies and referer. Only a public one answers with a redirect to its URL, which a
-host that wants a referer would refuse.
+A final request is read as it is (no plugin runs): a private one (`finalPrivate`) is
+streamed with its headers, cookies and referer; only a public one answers with a
+redirect to its URL, which a host that wants a referer would refuse.
 
 A queued post's thumbnail is its group's, else the first of its requests'; a title's,
 its poster (`docs/SSE.md`, "People import queue"). A media added from a request gets its

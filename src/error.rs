@@ -225,6 +225,12 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let nanoid = nanoid!();
         log_error(LogServiceType::Other, format!("{:?}", self));
+        // Not ready to read: the readiness itself is the body.
+        if let Self::Model(crate::model::error::Error::NotReady(readiness)) = &self {
+            let mut response = (StatusCode::CONFLICT, Json(json!(readiness))).into_response();
+            response.extensions_mut().insert(Arc::new(self));
+            return response;
+        }
         let (status_code, client_error) = self.client_status_and_error();
 
         // -- If client error, build the new reponse.

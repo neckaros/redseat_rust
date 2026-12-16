@@ -1,6 +1,8 @@
 use derive_more::From;
 use hyper::StatusCode;
-use rs_plugin_common_interfaces::{RsRequest, request::RsRequestStatus};
+use rs_plugin_common_interfaces::{
+    RsRequest, domain::request_processing::MediaReadiness, request::RsRequestStatus,
+};
 use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 
@@ -66,6 +68,11 @@ pub enum Error {
     UnableToFormatHeaders,
     InvalidRsRequestStatus(RsRequestStatus),
     NeedFileSelection(RsRequest),
+    /// Not readable now: a service must fetch it first, a person must act first, or it
+    /// is being prepared. Answers 409 with the readiness as its body.
+    NotReady(MediaReadiness),
+    /// A link to store that isn't permanent, and no plugin can make it permanent.
+    LinkCantBeKept(RsRequest),
     RequestNeedsModelControllerForResolution(RsRequest),
     RequestNeedsLibraryIdForResolution(RsRequest),
 
@@ -216,6 +223,18 @@ impl Error {
                 StatusCode::CONFLICT,
                 ClientError::Custom {
                     message: "File selection required".to_string(),
+                },
+            ),
+            Error::NotReady(_) => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: "Not ready to read".to_string(),
+                },
+            ),
+            Error::LinkCantBeKept(_) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ClientError::Custom {
+                    message: "This link can't be kept: no plugin can make it permanent".to_string(),
                 },
             ),
 

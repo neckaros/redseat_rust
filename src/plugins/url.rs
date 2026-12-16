@@ -1,9 +1,8 @@
 use std::{collections::HashMap, time::Duration};
 
-use async_recursion::async_recursion;
 use extism::convert::Json;
 use futures::StreamExt;
-use http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE};
+use http::header::{CONTENT_LENGTH, CONTENT_TYPE};
 use rs_plugin_common_interfaces::{
     ExternalImage, PluginCredential, PluginType,
     lookup::{
@@ -28,7 +27,7 @@ use crate::{
     tools::{
         array_tools::AddOrSetArray,
         file_tools::{filename_from_path, get_mime_from_filename},
-        http_tools::{extract_header, guess_filename, parse_content_disposition},
+        http_tools::extract_header,
         log::{self, log_error, log_info},
         video_tools::ytdl::YydlContext,
     },
@@ -171,69 +170,120 @@ mod lookup_pagination_tests {
     }
 }
 
-/// A request no plugin took, as it is read: to parse (a page, a playlist), else final.
-/// A private one stays private: it loads only with its headers, cookies or referer,
-/// which the server sends when it streams it, where a public one sends the client to
-/// its URL (a thumbnail of a host that wants a referer would fail there).
-fn unclaimed(mut request: RsRequest) -> RsRequest {
-    request.status = if request.status == RsRequestStatus::NeedParsing
-        || request.url.contains(".m3u8")
-        || request.url.contains(".mpd")
-        || request.mime.as_deref() == Some("application/vnd.apple.mpegurl")
-    {
-        RsRequestStatus::NeedParsing
-    } else if request.status == RsRequestStatus::FinalPrivate {
-        RsRequestStatus::FinalPrivate
-    } else {
+/// How many times the request plugins run on a request while a plugin hands back a
+/// changed link still to process (a page link, a magnet made from a torrent link).
+const MAX_PLUGIN_PASSES: usize = 4;
+
+/// Whether only yt-dlp reads it: a web page or a playlist, by its content type (when
+/// known) or its URL.
+pub fn read_by_ytdlp(url: &str, content_type: Option<&str>) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url).to_lowercase();
+    let content_type = content_type.unwrap_or_default().to_lowercase();
+    content_type.starts_with("text/html")
+        || content_type.starts_with("application/xhtml")
+        || content_type.contains("mpegurl")
+        || content_type.contains("dash+xml")
+        || path.ends_with(".m3u8")
+        || path.ends_with(".mpd")
+}
+
+/// A request no plugin takes, as the server reads it: public (a redirect) only when it
+/// is a plain file, known by its content type or its URL's extension, that carries no
+/// referer, cookies or headers (a client can't send them). Anything else is private:
+/// the server reads it, and a page or a playlist goes to yt-dlp.
+/// `content_type` is what its URL answers, when known.
+fn unclaimed(mut request: RsRequest, content_type: Option<&str>) -> RsRequest {
+    let path = request.url.split(['?', '#']).next().unwrap_or(&request.url);
+    let content_type = content_type
+        .map(ToOwned::to_owned)
+        .or_else(|| get_mime_from_filename(path));
+    let plain_file =
+        content_type.is_some() && !read_by_ytdlp(&request.url, content_type.as_deref());
+    request.status = if plain_file && !request.needs_headers() {
         RsRequestStatus::FinalPublic
+    } else {
+        RsRequestStatus::FinalPrivate
     };
     request
 }
 
 #[cfg(test)]
 mod unclaimed_tests {
-    use super::unclaimed;
+    use super::{read_by_ytdlp, unclaimed};
     use rs_plugin_common_interfaces::{RsRequest, RsRequestStatus};
 
-    fn request(url: &str, status: RsRequestStatus) -> RsRequest {
+    fn request(url: &str) -> RsRequest {
         RsRequest {
             url: url.into(),
-            status,
             ..Default::default()
         }
     }
 
     #[test]
-    fn a_private_request_no_plugin_takes_stays_private() {
-        let read = unclaimed(RsRequest {
-            referer: Some("https://site.example/".into()),
-            ..request(
-                "https://img.example/th/a.jpg",
-                RsRequestStatus::FinalPrivate,
-            )
-        });
+    fn a_file_with_headers_is_private_else_public() {
+        let read = unclaimed(
+            RsRequest {
+                referer: Some("https://site.example/".into()),
+                ..request("https://img.example/th/a.jpg")
+            },
+            Some("image/jpeg"),
+        );
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
         assert_eq!(read.referer.as_deref(), Some("https://site.example/"));
+        let read = unclaimed(request("https://img.example/a.jpg"), Some("image/jpeg"));
+        assert_eq!(read.status, RsRequestStatus::FinalPublic);
+        let read = unclaimed(request("https://img.example/a.jpg?token=1"), None);
+        assert_eq!(read.status, RsRequestStatus::FinalPublic);
     }
 
     #[test]
-    fn other_requests_are_public_or_to_parse() {
-        let status = |url: &str, status| unclaimed(request(url, status)).status;
-        let file = "https://img.example/a.jpg";
-        assert_eq!(
-            status(file, RsRequestStatus::Unprocessed),
-            RsRequestStatus::FinalPublic
-        );
-        assert_eq!(
-            status(file, RsRequestStatus::NeedParsing),
-            RsRequestStatus::NeedParsing
-        );
-        let playlist = "https://video.example/a.m3u8";
-        assert_eq!(
-            status(playlist, RsRequestStatus::FinalPrivate),
-            RsRequestStatus::NeedParsing
-        );
+    fn a_link_of_unknown_kind_is_read_by_the_server() {
+        let read = unclaimed(request("https://site.example/get/1"), None);
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
     }
+
+    #[test]
+    fn a_page_or_a_playlist_is_read_by_the_server() {
+        let page = unclaimed(
+            request("https://video.example/watch/1"),
+            Some("text/html; charset=utf-8"),
+        );
+        assert_eq!(page.status, RsRequestStatus::FinalPrivate);
+        let playlist = unclaimed(request("https://video.example/a.M3U8?token=1"), None);
+        assert_eq!(playlist.status, RsRequestStatus::FinalPrivate);
+        assert!(read_by_ytdlp(
+            "https://video.example/a",
+            Some("application/vnd.apple.mpegurl")
+        ));
+        assert!(!read_by_ytdlp(
+            "https://video.example/a.mp4",
+            Some("video/mp4")
+        ));
+    }
+}
+
+/// Asks the request's URL what it is (a quick `HEAD`, with the request's headers): sets
+/// its mime and size when it answers, and gives its content type.
+async fn probe(request: &mut RsRequest) -> Option<String> {
+    let client = reqwest::Client::new();
+    let head = client
+        .head(&request.url)
+        .add_request_headers(request, &None)
+        .ok()?
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    let headers = head.headers();
+    let content_type = extract_header(headers, CONTENT_TYPE).map(|mime| mime.to_string());
+    if let Some(mime) = &content_type {
+        request.mime = Some(mime.clone());
+    }
+    if let Some(size) = extract_header(headers, CONTENT_LENGTH).and_then(|c| c.parse::<u64>().ok())
+    {
+        request.size = Some(size);
+    }
+    content_type
 }
 
 /// Build params HashMap from plugin's stored CustomParam values
@@ -439,7 +489,11 @@ impl PluginManager {
         }
     }
 
-    #[async_recursion]
+    /// What reading a request takes next, the one place every path asks (process, the
+    /// download reader, virtual libraries, thumbnails). A final request is kept as it is.
+    /// Otherwise the request plugins run, again while a plugin hands back a changed link
+    /// still `unprocessed` (at most [`MAX_PLUGIN_PASSES`]); a link no plugin takes gets
+    /// the fallback ([`unclaimed`]). Never answers `unprocessed`.
     pub async fn request(
         &self,
         mut request: RsRequest,
@@ -448,111 +502,111 @@ impl PluginManager {
         _progress: RsProgressCallback,
         target: Option<PluginTarget>,
     ) -> RsResult<SourceRead> {
+        if matches!(
+            request.status,
+            RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+        ) {
+            return Ok(SourceRead::Request(request));
+        }
         let plugins = Self::filter_plugins_by_target(plugins, &target, None)?;
-        let initial_request = request.clone();
-
-        let client = reqwest::Client::new();
-        let r = client
-            .head(&request.url)
-            .add_request_headers(&request, &None)?;
-        let r = r.timeout(Duration::from_secs(3)).send().await;
-        if let Ok(heads) = r {
-            let headers = heads.headers();
-            if let Some(mime) = extract_header(headers, CONTENT_TYPE) {
-                request.mime = Some(mime.to_string())
-            }
-            if let Some(size) =
-                extract_header(headers, CONTENT_LENGTH).and_then(|c| c.parse::<u64>().ok())
-            {
-                request.size = Some(size);
-            }
-            if let Some(_filename) =
-                extract_header(headers, CONTENT_DISPOSITION).and_then(parse_content_disposition)
-            {
-                //println!("dispo {}", filename);
-            } else {
-                //let filename = guess_filename(&request.url, &request.mime);
-                //println!("filename {}", filename);
+        for _ in 0..MAX_PLUGIN_PASSES {
+            let content_type = probe(&mut request).await;
+            match self.run_request_plugins(&request, &plugins).await {
+                Some(processed) if processed.status == RsRequestStatus::Unprocessed => {
+                    let changed = processed.url != request.url;
+                    request = processed;
+                    if !changed {
+                        return Ok(SourceRead::Request(unclaimed(
+                            request,
+                            content_type.as_deref(),
+                        )));
+                    }
+                }
+                Some(processed) => return Ok(SourceRead::Request(processed)),
+                None => {
+                    return Ok(SourceRead::Request(unclaimed(
+                        request,
+                        content_type.as_deref(),
+                    )));
+                }
             }
         }
+        let content_type = probe(&mut request).await;
+        Ok(SourceRead::Request(unclaimed(
+            request,
+            content_type.as_deref(),
+        )))
+    }
 
+    /// One pass of the request plugins: a `finalPublic` answer wins, else the last
+    /// plugin that took it. `None` when no plugin takes it.
+    async fn run_request_plugins(
+        &self,
+        request: &RsRequest,
+        plugins: &[PluginWithCredential],
+    ) -> Option<RsRequest> {
         let mut processed_request = None;
         for plugin_with_cred in plugins.iter() {
-            if let Some(plugin) = self
+            let Some(plugin) = self
                 .plugins
                 .read()
                 .await
                 .iter()
                 .find(|p| p.filename == plugin_with_cred.plugin.path)
                 .cloned()
-            {
-                if plugin.infos.capabilities.contains(&PluginType::Request) {
-                    let req = RsRequestPluginRequest {
-                        request: request.clone(),
-                        credential: plugin_with_cred
-                            .credential
-                            .clone()
-                            .map(PluginCredential::from),
-                        params: build_plugin_params(&plugin_with_cred),
-                    };
-
-                    //println!("call plugin request {:?}: {}", plugin.path, request.url);
-                    let res = plugin
-                        .call_get_error_code::<Json<RsRequestPluginRequest>, Json<RsRequest>>(
-                            "process",
-                            Json(req),
-                        )
-                        .await;
-                    //println!("called plugin request {:?}", plugin.path);
-                    if let Ok(Json(mut res)) = res {
-                        log_info(
+            else {
+                continue;
+            };
+            if !plugin.infos.capabilities.contains(&PluginType::Request) {
+                continue;
+            }
+            let req = RsRequestPluginRequest {
+                request: request.clone(),
+                credential: plugin_with_cred
+                    .credential
+                    .clone()
+                    .map(PluginCredential::from),
+                params: build_plugin_params(plugin_with_cred),
+            };
+            let res = plugin
+                .call_get_error_code::<Json<RsRequestPluginRequest>, Json<RsRequest>>(
+                    "process",
+                    Json(req),
+                )
+                .await;
+            match res {
+                Ok(Json(mut res)) => {
+                    log_info(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!(
+                            "Request processed by plugin {}",
+                            plugin_with_cred.plugin.name
+                        ),
+                    );
+                    res.plugin_id = Some(plugin_with_cred.plugin.id.clone());
+                    res.plugin_name = Some(plugin_with_cred.plugin.name.clone());
+                    if res.mime.is_none() {
+                        res.mime = get_mime_from_filename(&res.url);
+                    }
+                    if res.filename.is_none() {
+                        res.filename = filename_from_path(&res.url);
+                    }
+                    if res.status == RsRequestStatus::FinalPublic {
+                        return Some(res);
+                    }
+                    processed_request = Some(res);
+                }
+                Err((error, code)) => {
+                    if code != 404 {
+                        log_error(
                             crate::tools::log::LogServiceType::Plugin,
-                            format!(
-                                "Request processed by plugin {}",
-                                plugin_with_cred.plugin.name
-                            ),
-                        );
-                        res.plugin_id = Some(plugin_with_cred.plugin.id.clone());
-                        res.plugin_name = Some(plugin_with_cred.plugin.name.clone());
-                        if res.mime.is_none() {
-                            res.mime = get_mime_from_filename(&res.url);
-                        }
-                        if res.filename.is_none() {
-                            res.filename = filename_from_path(&res.url);
-                        }
-                        if res.status == RsRequestStatus::FinalPublic {
-                            println!("ok request: {:?}", res);
-                            return Ok(SourceRead::Request(res));
-                        }
-                        processed_request = Some(res);
-                    } else if let Err((error, code)) = res {
-                        if code != 404 {
-                            log_error(
-                                crate::tools::log::LogServiceType::Plugin,
-                                format!(
-                                    "Error request ({}): {} {:?}",
-                                    plugin.filename, code, error
-                                ),
-                            )
-                        }
+                            format!("Error request ({}): {} {:?}", plugin.filename, code, error),
+                        )
                     }
                 }
             }
         }
-        if let Some(processed) = processed_request {
-            if processed.status == RsRequestStatus::Intermediate && processed != initial_request {
-                println!("recurse request");
-                let recursed = self
-                    .request(processed, false, plugins, _progress, target)
-                    .await?;
-                return Ok(recursed);
-            } else if processed.status == RsRequestStatus::Unprocessed {
-                return Err(Error::NotFound("Unable to process request".to_string()));
-            } else {
-                return Ok(SourceRead::Request(processed));
-            }
-        }
-        Ok(SourceRead::Request(unclaimed(request)))
+        processed_request
     }
 
     pub async fn request_permanent(

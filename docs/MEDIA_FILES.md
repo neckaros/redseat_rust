@@ -30,6 +30,36 @@ Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges a
 - **ZIP on a source that answers ranges** (a plugin's link: pCloud...): `tools/zip_range.rs` reads the ZIP's end, its central directory, then the one page (its local header and data in one request), never the whole archive. In a password-encrypted library the ranges are shifted past the nonce and decrypted where they are (CTR); the nonce and the stored size come from a first `bytes=0-15`. The page list (and nonce) is kept in memory per archive (16 archives, 30 minutes, keyed by library, media, source and size), so a page after the first is one request; a kept list that fails (the file changed) is read again.
 - **Otherwise**: a plain local file is read in place. An encrypted one, a RAR from a remote source, a source without ranges, or a ranged read that failed: the archive is read from its start (decrypted in a password-encrypted library) to a temporary file, and the page is taken from it.
 
+## Virtual libraries: readiness
+
+A virtual library's media is a stored link (its permanent form, `docs/PLUGINS.md`,
+"`permanent`"), read through the request plugins each time. Its source may not be
+readable yet: a debrid service doesn't have the torrent, a site wants an anti-bot check.
+
+Before playing a virtual media, the app asks:
+
+```
+GET /libraries/:libraryid/medias/:id/readiness
+```
+
+It answers a `MediaReadiness` (`state`): `ready`; `requireAdd` with the `request` (it
+names its plugin); `requireUser` with the `request` (`request.requireUser` gives the
+action and the URL); or `preparing` with the `processing` (`RsRequestProcessing`). A media
+of any other library is always `ready`. Asking runs the request plugins, as a read would,
+and starts nothing.
+
+Reading a media that isn't ready (`GET .../medias/:id` from an old app or an external
+player) answers **409** with the same `MediaReadiness` as its body, and starts nothing.
+Any other read of a request waiting for the user (`requireAdd`, `requireUser`) answers
+the same 409.
+
+**Prepare** (the user's choice on `requireAdd`) is the add flow: `POST
+/libraries/:libraryid/plugins/requests/add` with `{"request": <the readiness request>,
+"mediaRef": "<media id>"}`. While it runs, readiness and reads answer `preparing`, and its
+progress comes as `request_processing` events (`docs/SSE.md`). Once finished, the
+processing is deleted (nothing is downloaded: the media's stored link reads now), and
+the media is ready.
+
 ## Stored images
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.
