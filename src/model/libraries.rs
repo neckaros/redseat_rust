@@ -178,7 +178,7 @@ impl ModelController {
         let lib = self.store.get_library(library_id).await?;
         if let Some(lib) = lib {
             let return_library = map_library_for_user(lib, &requesting_user);
-            Ok(return_library)
+            Ok(return_library.map(|library| self.with_sign_in(library)))
         } else {
             Ok(None)
         }
@@ -202,7 +202,8 @@ impl ModelController {
             .get_libraries()
             .await?
             .into_iter()
-            .flat_map(|l| map_library_for_user(l, &requesting_user));
+            .flat_map(|l| map_library_for_user(l, &requesting_user))
+            .map(|library| self.with_sign_in(library));
         Ok(libraries.collect::<Vec<super::libraries::ServerLibraryForRead>>())
     }
 

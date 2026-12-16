@@ -156,8 +156,17 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 14 (per-user progress timestamps)")
             }
 
+            if version < 15 {
+                let update =
+                    String::from_utf8_lossy(include_bytes!("015 - CREDENTIAL REFUSED.sql"));
+                conn.execute_batch(&update)?;
+
+                conn.pragma_update(None, "user_version", 15)?;
+                println!("Update SQL to version 15 (credentials refused by a plugin)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(14)
+            Ok(15)
         })
         .await?;
 
@@ -766,6 +775,7 @@ mod tests {
             .call(|connection| {
                 connection.execute_batch(
                     "CREATE TABLE Backups (id TEXT PRIMARY KEY);
+                     CREATE TABLE Credentials (id TEXT PRIMARY KEY);
                      INSERT INTO Backups (id) VALUES ('existing');
                      CREATE TABLE progress (type TEXT, id TEXT, user_ref TEXT, parent TEXT, progress INTEGER, modified INTEGER DEFAULT 0, PRIMARY KEY (type, id, user_ref)) WITHOUT ROWID;
                      PRAGMA user_version = 12;",

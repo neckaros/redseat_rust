@@ -38,6 +38,7 @@ use crate::{
     },
     model::{
         ModelController,
+        credentials::LibrarySignIns,
         embeddings::{EmbeddingProgressMessage, check_library_wide_access},
         libraries::LibrarySocketMessage,
         media_progresses::MediasProgressMessage,
@@ -255,11 +256,12 @@ async fn handler_sse(
         }
     }
 
+    let sign_ins = mc.library_sign_ins.clone();
     // Create stream that filters events for this user
     let stream = async_stream::stream! {
         for event in initial_backup_events {
             if event_matches_subscription(&event, &user, library_filter.as_deref()) {
-                if let Some(data) = event_data_for_user(&event, &user) {
+                if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
                     yield Ok::<Event, Infallible>(Event::default()
                         .event(event.event_name())
                         .data(data));
@@ -269,7 +271,7 @@ async fn handler_sse(
 
         for event in queued_events {
             if event_matches_subscription(&event, &user, library_filter.as_deref()) {
-                if let Some(data) = event_data_for_user(&event, &user) {
+                if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
                     yield Ok::<Event, Infallible>(Event::default()
                         .event(event.event_name())
                         .data(data));
@@ -285,7 +287,7 @@ async fn handler_sse(
                     }
 
                     // Serialize and send event
-                    if let Some(data) = event_data_for_user(&event, &user) {
+                    if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
                         yield Ok::<Event, Infallible>(Event::default()
                             .event(event.event_name())
                             .data(data));
@@ -330,9 +332,16 @@ enum LibraryEventForSocket {
     Library(LibrarySocketMessage),
 }
 
-fn event_data_for_user(event: &SseEvent, user: &ConnectedUser) -> Option<String> {
+/// The event as `user` sees it. A library is sent with its plugins to sign in again,
+/// as they are when the event is sent.
+fn event_data_for_user(
+    event: &SseEvent,
+    user: &ConnectedUser,
+    sign_ins: &LibrarySignIns,
+) -> Option<String> {
     match event {
-        SseEvent::Library(message) => message.for_socket(user).and_then(|message| {
+        SseEvent::Library(message) => message.for_socket(user).and_then(|mut message| {
+            message.library.sign_in = sign_ins.of(&message.library.id);
             serde_json::to_string(&LibraryEventForSocket::Library(message)).ok()
         }),
         _ => serde_json::to_string(event).ok(),
@@ -390,7 +399,8 @@ fn event_matches_subscription(
 #[cfg(test)]
 mod tests {
     use super::{
-        SseEvent, backup_snapshot_events, coalesce_backup_snapshot_event, event_data_for_user,
+        LibrarySignIns, SseEvent, backup_snapshot_events, coalesce_backup_snapshot_event,
+        event_data_for_user,
     };
     use crate::domain::backup::BackupProcessStatusExt;
     use crate::domain::library::{LibraryRole, LibraryType};
@@ -450,7 +460,12 @@ mod tests {
             },
         });
 
-        let serialized = event_data_for_user(&event, &ConnectedUser::ServerAdmin).unwrap();
+        let serialized = event_data_for_user(
+            &event,
+            &ConnectedUser::ServerAdmin,
+            &LibrarySignIns::default(),
+        )
+        .unwrap();
         let json: serde_json::Value = serde_json::from_str(&serialized).unwrap();
 
         assert_eq!(json["library"]["library"]["passwordProtected"], true);

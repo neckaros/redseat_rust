@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
-use crate::plugins::instances::PluginInstances;
+use crate::plugins::{credentials::CredentialGate, instances::PluginInstances};
 use rs_plugin_common_interfaces::PluginInformation;
 use serde::Serialize;
 
@@ -13,6 +13,10 @@ pub struct PluginWasm {
     pub infos: PluginInformation,
     #[serde(skip_serializing)]
     pub plugin: Arc<PluginInstances>,
+    /// The credential its calls are made with, when resolved for a call
+    /// (`PluginManager::for_call`).
+    #[serde(skip_serializing)]
+    pub credential: Option<CredentialGate>,
 }
 
 impl From<&PluginWasm> for Plugin {
@@ -34,6 +38,7 @@ impl From<&PluginWasm> for Plugin {
             version: value.infos.version,
             description: value.infos.description.clone(),
             credential_type: value.infos.credential_kind.clone(),
+            credential_help: value.infos.credential_help.clone(),
             params: value.infos.settings.clone(),
         }
     }

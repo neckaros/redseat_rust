@@ -164,6 +164,8 @@ pub struct ModelController {
     pub backup_processes: Arc<RwLock<Vec<BackupProcessStatus>>>,
 
     pub chache_libraries: Arc<RwLock<HashMap<String, ServerLibrary>>>,
+    /// The libraries whose plugins have a refused credential: their `signIn`.
+    pub library_sign_ins: credentials::LibrarySignIns,
     /// Held by a library update from its write to its event, so the cache and the
     /// event never come from an older read than the ones of another update. One
     /// lock for all libraries: updates are rare and short.
@@ -205,6 +207,7 @@ impl ModelController {
             imdb: Arc::new(ImdbContext::new()),
             scheduler: Arc::new(scheduler),
             chache_libraries: Arc::new(RwLock::new(HashMap::new())),
+            library_sign_ins: Default::default(),
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
             library_encryption_gates: Arc::new(RwLock::new(HashMap::new())),
@@ -234,6 +237,7 @@ impl ModelController {
         });
 
         mc.cache_update_all_libraries().await?;
+        mc.start_credential_refusals().await?;
         mc.migrate_history_ids().await?;
 
         let scheduler = &mc.scheduler;

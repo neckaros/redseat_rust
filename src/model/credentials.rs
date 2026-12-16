@@ -1,17 +1,95 @@
-use std::{collections::HashMap, str::FromStr};
+use std::{
+    collections::HashMap,
+    sync::{Arc, RwLock},
+};
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::CredentialType;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::mpsc;
 
-use crate::{domain::credential::Credential, plugins::sources::error::SourcesError};
+use crate::{
+    domain::{
+        ElementAction,
+        credential::Credential,
+        library::{LibraryMessage, LibrarySignIn, ServerLibraryForRead},
+        plugin::Plugin,
+    },
+    plugins::{credentials::CredentialRefusal, sources::error::SourcesError},
+    tools::log::{LogServiceType, log_error},
+};
 
 use super::{
     ModelController,
-    error::{Error, Result},
+    error::Result,
+    plugins::PluginQuery,
     users::{ConnectedUser, UserRole},
 };
+
+/// The libraries whose plugins have a refused credential (library id -> its plugins
+/// to sign in again), what a library's `signIn` says. Kept in memory: libraries are
+/// read often, credentials refused rarely.
+#[derive(Debug, Clone, Default)]
+pub struct LibrarySignIns(Arc<RwLock<HashMap<String, Vec<LibrarySignIn>>>>);
+
+impl LibrarySignIns {
+    /// The plugins of the library to sign in again.
+    pub fn of(&self, library: &str) -> Vec<LibrarySignIn> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(library)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Replaces them all: the libraries whose list changed.
+    fn replace(&self, sign_ins: HashMap<String, Vec<LibrarySignIn>>) -> Vec<String> {
+        let mut current = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut changed: Vec<String> = current
+            .keys()
+            .chain(sign_ins.keys())
+            .filter(|library| current.get(*library) != sign_ins.get(*library))
+            .cloned()
+            .collect();
+        changed.sort();
+        changed.dedup();
+        *current = sign_ins;
+        changed
+    }
+}
+
+/// For each library, its plugins whose credential was refused.
+fn library_sign_ins(
+    plugins: &[Plugin],
+    credentials: &[Credential],
+) -> HashMap<String, Vec<LibrarySignIn>> {
+    let mut sign_ins: HashMap<String, Vec<LibrarySignIn>> = HashMap::new();
+    for plugin in plugins {
+        let Some(since) = credentials
+            .iter()
+            .find(|credential| Some(&credential.id) == plugin.credential.as_ref())
+            .and_then(|credential| credential.refused)
+        else {
+            continue;
+        };
+        for library in &plugin.libraries {
+            sign_ins
+                .entry(library.clone())
+                .or_default()
+                .push(LibrarySignIn {
+                    plugin: plugin.id.clone(),
+                    name: plugin.name.clone(),
+                    since,
+                });
+        }
+    }
+    for plugins in sign_ins.values_mut() {
+        plugins.sort_by(|a, b| a.plugin.cmp(&b.plugin));
+    }
+    sign_ins
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct CredentialForAdd {
@@ -91,6 +169,8 @@ impl ModelController {
             user_ref: credential.user_ref,
             refresh_token: credential.refresh_token,
             expires: credential.expires,
+            refused: None,
+            refused_reason: None,
         };
         self.store.add_crendential(credential.clone()).await?;
         self.clear_plugin_convert_concurrency_limit_cache(None)
@@ -105,7 +185,10 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Credential> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // Changed, so signed in again: the store clears the refusal too.
         self.store.update_credentials(credential_id, update).await?;
+        self.plugin_manager.credential_refusals.clear(credential_id);
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         let credential = self.store.get_credential(credential_id).await?.ok_or(
@@ -136,9 +219,88 @@ impl ModelController {
         self.store
             .remove_credential(credential_id.to_string())
             .await?;
+        self.plugin_manager.credential_refusals.clear(credential_id);
+        self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
         Ok(credential)
+    }
+
+    /// Loads the credentials refused before and stores those plugins refuse from now
+    /// on (see `plugins::credentials`).
+    pub(super) async fn start_credential_refusals(&self) -> Result<()> {
+        let refusals = self.plugin_manager.credential_refusals.clone();
+        for credential in self.store.get_credentials().await? {
+            if let Some(since) = credential.refused {
+                refusals.set_refused(&credential.id, since);
+            }
+        }
+        let (sender, mut refused) = mpsc::unbounded_channel();
+        refusals.listen(sender);
+        let mc = self.clone();
+        tokio::spawn(async move {
+            while let Some(refusal) = refused.recv().await {
+                mc.record_credential_refusal(refusal).await;
+            }
+        });
+        self.refresh_library_sign_ins().await;
+        Ok(())
+    }
+
+    /// Stores a refusal and tells the libraries' readers (`library` event).
+    async fn record_credential_refusal(&self, refusal: CredentialRefusal) {
+        // Changed meanwhile: signed in again already.
+        if !(self.plugin_manager.credential_refusals).is_refused(&refusal.credential) {
+            return;
+        }
+        if let Err(error) = self
+            .store
+            .set_credential_refused(&refusal.credential, refusal.since, refusal.reason)
+            .await
+        {
+            log_error(
+                LogServiceType::Plugin,
+                format!(
+                    "Unable to store that {} refused credential {}: {error:#}",
+                    refusal.plugin, refusal.credential
+                ),
+            );
+        }
+        self.refresh_library_sign_ins().await;
+    }
+
+    /// Reads again which libraries need a sign-in, and sends a `library` event for
+    /// each one whose list changed.
+    pub(super) async fn refresh_library_sign_ins(&self) {
+        let read = async {
+            let plugins = self.store.get_plugins(PluginQuery::default()).await?;
+            let credentials = self.store.get_credentials().await?;
+            Result::Ok(library_sign_ins(&plugins, &credentials))
+        };
+        let sign_ins = match read.await {
+            Ok(sign_ins) => sign_ins,
+            Err(error) => {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Unable to read the libraries needing a sign-in: {error:#}"),
+                );
+                return;
+            }
+        };
+        for library in self.library_sign_ins.replace(sign_ins) {
+            if let Ok(Some(library)) = self.store.get_library(&library).await {
+                self.send_library(LibraryMessage {
+                    action: ElementAction::Updated,
+                    library,
+                });
+            }
+        }
+    }
+
+    /// The library with the plugins to sign in again.
+    pub(super) fn with_sign_in(&self, mut library: ServerLibraryForRead) -> ServerLibraryForRead {
+        library.sign_in = self.library_sign_ins.of(&library.id);
+        library
     }
 }
 
@@ -147,6 +309,73 @@ mod tests {
     use crate::domain::library::LibraryRole;
 
     use super::*;
+
+    fn credential(id: &str, refused: Option<i64>) -> Credential {
+        Credential {
+            id: id.into(),
+            name: id.into(),
+            source: "plugin:site.wasm".into(),
+            kind: CredentialType::Token,
+            login: None,
+            password: Some("secret".into()),
+            settings: Value::Null,
+            user_ref: None,
+            refresh_token: None,
+            expires: None,
+            refused,
+            refused_reason: refused.map(|_| "session ended".into()),
+        }
+    }
+
+    fn plugin(id: &str, credential: Option<&str>, libraries: &[&str]) -> Plugin {
+        Plugin {
+            id: id.into(),
+            name: format!("{id} name"),
+            credential: credential.map(String::from),
+            libraries: libraries.iter().map(|l| l.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_library_needs_a_sign_in_for_each_of_its_plugins_with_a_refused_credential() {
+        let credentials = [credential("refused", Some(5)), credential("fine", None)];
+        let plugins = [
+            plugin("b", Some("refused"), &["photos", "movies"]),
+            plugin("a", Some("refused"), &["photos"]),
+            plugin("c", Some("fine"), &["photos"]),
+            plugin("d", None, &["photos"]),
+        ];
+        let sign_ins = library_sign_ins(&plugins, &credentials);
+        let ids = |library: &str| -> Vec<String> {
+            sign_ins[library].iter().map(|s| s.plugin.clone()).collect()
+        };
+        assert_eq!(ids("photos"), ["a", "b"]);
+        assert_eq!(ids("movies"), ["b"]);
+        assert_eq!(sign_ins.len(), 2);
+        assert_eq!(
+            sign_ins["movies"][0],
+            LibrarySignIn {
+                plugin: "b".into(),
+                name: "b name".into(),
+                since: 5,
+            }
+        );
+    }
+
+    #[test]
+    fn the_libraries_whose_sign_ins_changed_are_told() {
+        let sign_ins = LibrarySignIns::default();
+        let refused = library_sign_ins(
+            &[plugin("a", Some("c"), &["photos", "movies"])],
+            &[credential("c", Some(1))],
+        );
+        assert_eq!(sign_ins.replace(refused.clone()), ["movies", "photos"]);
+        assert_eq!(sign_ins.of("photos").len(), 1);
+        assert!(sign_ins.replace(refused).is_empty());
+        assert_eq!(sign_ins.replace(HashMap::new()), ["movies", "photos"]);
+        assert!(sign_ins.of("photos").is_empty());
+    }
 
     #[test]
     fn test_role() {

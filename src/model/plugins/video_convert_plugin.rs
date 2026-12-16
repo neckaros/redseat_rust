@@ -95,7 +95,7 @@ impl PluginManager {
     ) -> RsResult<Vec<(String, RsVideoCapabilities)>> {
         let mut results = vec![];
         for plugin_with_cred in plugins {
-            if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+            if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
                 println!("PLUGIN {}", plugin_with_cred.plugin.name);
                 if plugin
                     .infos
@@ -132,7 +132,7 @@ impl PluginManager {
         &self,
         plugin_with_cred: PluginWithCredential,
     ) -> RsResult<RsVideoCapabilities> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {}", plugin_with_cred.plugin.name);
             if plugin
                 .infos
@@ -223,7 +223,7 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
         job: RsVideoTranscodeJobPluginRequest,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {} - convert submit", plugin_with_cred.plugin.name);
             if plugin
                 .infos
@@ -263,7 +263,7 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {} - convert_status", plugin_with_cred.plugin.name);
             let action = RsVideoTranscodeJobPluginAction {
                 job_id: job_id.to_string(),
@@ -311,7 +311,7 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeCancelResponse> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {}", plugin_with_cred.plugin.name);
             if plugin
                 .infos
@@ -355,7 +355,7 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
         job_id: &str,
     ) -> RsResult<RsRequest> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {} - convert_link", plugin_with_cred.plugin.name);
             if plugin
                 .infos
@@ -410,7 +410,7 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
-        if let Some(plugin) = self.plugin_by_filename(&plugin_with_cred.plugin.path).await {
+        if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
             println!("PLUGIN {} - convert_clean", plugin_with_cred.plugin.name);
             let action = RsVideoTranscodeJobPluginAction {
                 job_id: job_id.to_string(),

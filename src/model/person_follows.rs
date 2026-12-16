@@ -25,7 +25,10 @@
 //! up to an hour, so follows made together drift apart), one check per plugin each
 //! time the task runs (every [`FOLLOWS_TASK_INTERVAL`] seconds), and a plugin that
 //! answers 429 (rate limited) is left alone for [`RATE_LIMIT_PAUSE`]. A check that
-//! fails waits twice as long each time, up to 8 days; the follow shows why.
+//! fails waits twice as long each time, up to 8 days; the follow shows why. A plugin
+//! whose credential was refused (401, see `plugins::credentials`) is not called at
+//! all: its follows stay due, with no failure counted, and are checked at the first
+//! pass once someone signs in again.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
@@ -63,6 +66,7 @@ use super::{
 use crate::{
     domain::{library::LibraryRole, plugin::PluginWithCredential},
     error::{RsError, RsResult},
+    plugins::credentials::CREDENTIAL_REFUSED,
     routes::{bind_downloads_to_person, sse::SseEvent},
     tools::{
         get_time,
@@ -154,6 +158,30 @@ fn paused_plugins(now: i64) -> HashSet<String> {
     let mut paused = PAUSED_PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
     paused.retain(|_, until| *until > now);
     paused.keys().cloned().collect()
+}
+
+/// What a check at `now` that failed with the plugin's `message` and `code` records,
+/// after `failures` in a row before it. None when the plugin's credential was
+/// refused (401): the follow stays due, with no failure, until someone signs in again.
+fn failed_check(
+    now: i64,
+    started: bool,
+    failures: u32,
+    message: String,
+    code: i32,
+) -> Option<PersonFollowCheck> {
+    if code == CREDENTIAL_REFUSED {
+        return None;
+    }
+    let failures = failures + 1;
+    Some(PersonFollowCheck {
+        last_checked: now,
+        next_check: next_check(now, failures),
+        started,
+        added: 0,
+        failures,
+        last_error: Some(message),
+    })
 }
 
 /// When the next check is due after one at `now` that failed `failures` times in a
@@ -706,14 +734,9 @@ impl ModelController {
                 if code == 429 {
                     pause_plugin(&follow.plugin);
                 }
-                let failures = follow.failures + 1;
-                let check = PersonFollowCheck {
-                    last_checked: now,
-                    next_check: next_check(now, failures),
-                    started: stored.started,
-                    added: 0,
-                    failures,
-                    last_error: Some(message),
+                let Some(check) = failed_check(now, stored.started, follow.failures, message, code)
+                else {
+                    return Ok(());
                 };
                 return self
                     .record_check(library_id, &follow.id, check, vec![])
@@ -827,6 +850,10 @@ impl ModelController {
                     // Rate limited: the rest waits for the plugin's pause to end.
                     if code == 429 {
                         pause_plugin(&follow.plugin);
+                        break;
+                    }
+                    // Credential refused: the rest waits for a new sign-in.
+                    if code == CREDENTIAL_REFUSED {
                         break;
                     }
                 }
@@ -1335,6 +1362,26 @@ mod tests {
             .relations
             .and_then(|relations| relations.people_details);
         assert_eq!(people.map(|people| people.len()), Some(1));
+    }
+
+    #[test]
+    fn a_check_refused_its_credential_stays_due_without_a_failure() {
+        assert!(failed_check(10, true, 2, "sign in again".into(), 401).is_none());
+
+        let check = failed_check(10, true, 2, "boom".into(), 500).unwrap();
+        assert_eq!(check.failures, 3);
+        // 3 failures in a row: 4 days.
+        let four_days = 10 + FOLLOW_INTERVAL * 4;
+        assert!((four_days..four_days + FOLLOW_JITTER).contains(&check.next_check));
+        assert_eq!(check.last_error.as_deref(), Some("boom"));
+        assert!(check.started);
+        // Forbidden content is a failure like any other.
+        assert_eq!(
+            failed_check(10, false, 0, "private".into(), 403)
+                .unwrap()
+                .failures,
+            1
+        );
     }
 
     #[test]
