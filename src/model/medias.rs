@@ -2233,6 +2233,19 @@ impl ModelController {
                     action: ElementAction::Added,
                 }],
             });
+            // Its download's end, like a file downloaded: what a caller follows.
+            self.send_upload_progress(UploadProgressMessage {
+                library: library_id.to_owned(),
+                progress: RsProgress {
+                    id: request.upload_id.clone().unwrap_or_else(|| id.clone()),
+                    total: None,
+                    current: None,
+                    filename: Some(media.item.name.clone()),
+                    kind: RsProgressType::Finished,
+                    media: Some(id.clone()),
+                },
+                ..Default::default()
+            });
             medias.push(media.item);
         }
 
@@ -2576,7 +2589,7 @@ impl ModelController {
 
         for mut request in files.requests {
             if request.upload_id.is_none() {
-                request.upload_id = Some(nanoid!());
+                request.upload_id = Some(request.media_id.clone().unwrap_or_else(|| nanoid!()));
             }
             let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
             let filename = Self::request_progress_filename(&request);

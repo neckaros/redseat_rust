@@ -389,9 +389,10 @@ lists those ids in the requests' order. An album (`group: true`) is one media, w
 first request's id.
 
 Either way each request's download is followed by `upload_progress` events carrying its
-`uploadId` (set one on the request to recognize it) and `media`, the id given up front:
-its progress, then `Finished`, or `Duplicate` (whose `media` names the media already in
-the library), or `Failed` with its message. A request of several files with none chosen
+`uploadId` (set one on the request to recognize it; else the media's id) and `media`, the
+id given up front. A file downloaded sends its progress, then `Finished`, or `Duplicate`
+(whose `media` names the media already in the library), or `Failed` with its message. A
+virtual library stores the link without downloading: its only event is `Finished`. A request of several files with none chosen
 downloads nothing: its event is `{"needFileSelection": request}`, the request with its
 `files`, which the client sends again with `selectedFile` set. A spawned download answers
 nothing else, so a client follows these events. An album (`group: true`) is the
