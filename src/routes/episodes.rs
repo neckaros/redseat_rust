@@ -46,7 +46,9 @@ use tokio_util::io::{ReaderStream, StreamReader};
 
 use super::{
     ImageRequestOptions, ImageUploadOptions, LookupPagination, RatingUpdateBody,
-    SseLookupSearchEvent, bind_downloads_to_series, image_cache::ImageCache,
+    SseLookupSearchEvent, bind_downloads_to_series,
+    image_cache::ImageCache,
+    medias::{UploadOption, spawn_download},
 };
 
 pub fn routes(mc: ModelController) -> Router {
@@ -382,6 +384,7 @@ async fn handler_lookup_add(
     Path((library_id, serie_id, season, number)): Path<(String, String, u32, u32)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
+    Query(option): Query<UploadOption>,
     Json(mut request): Json<RsRequest>,
 ) -> Result<Json<Value>> {
     // Set series info directly on the request
@@ -394,6 +397,9 @@ async fn handler_lookup_add(
         group: false,
         ..Default::default()
     };
+    if option.spawn {
+        return Ok(spawn_download(mc, library_id, group, user));
+    }
     let added = mc.download_library_url(&library_id, group, &user).await?;
     let added = added
         .into_iter()

@@ -454,7 +454,9 @@ impl YtDlCommandBuilder {
             .arg(&temp_path)
             .arg("-o")
             .arg(format!("{}.%(ext)s", fileroot))
-            .stdout(Stdio::piped());
+            .stdout(Stdio::piped())
+            // Stopped with whatever reads it, never left writing to a closed pipe.
+            .kill_on_drop(true);
         //.stderr(Stdio::piped());
         let mut child = self.cmd.spawn()?;
 
@@ -467,20 +469,28 @@ impl YtDlCommandBuilder {
         if let Some(progress) = progress {
             println!("Progress==");
             while let Some(p) = &mut out.next().await {
-                progress.send(p.to_owned()).await.unwrap();
+                // Its output is read to the end even when no one follows the progress.
+                let _ = progress.send(p.to_owned()).await;
             }
         }
 
-        let r = child.wait().await;
-        if let Err(error) = r {
-            log_error(
-                crate::tools::log::LogServiceType::Plugin,
-                format!("YTDLP error {:?}", error),
-            );
-            return Err(error.into());
-        }
+        let status = match child.wait().await {
+            Ok(status) => status,
+            Err(error) => {
+                log_error(
+                    crate::tools::log::LogServiceType::Plugin,
+                    format!("YTDLP error {:?}", error),
+                );
+                return Err(error.into());
+            }
+        };
         if let Some(p) = &self.cookies_path {
-            remove_file(p).await?;
+            let _ = remove_file(p).await;
+        }
+        // A failed run leaves partial files: none of them is the video.
+        if !status.success() {
+            let _ = fs::remove_dir_all(&temp_path).await;
+            return Err(Error::Error(format!("yt-dlp failed ({status})")));
         }
 
         let file = temp_path

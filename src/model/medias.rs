@@ -2018,7 +2018,21 @@ impl ModelController {
         Ok(media.item)
     }
 
+    /// Downloads the requests into the library, in a task of its own: a caller that stops
+    /// waiting (a closed connection, a proxy's time limit) never stops a download half
+    /// way. The download reports its progress, its failure included, by its events.
     pub async fn download_library_url(
+        &self,
+        library_id: &str,
+        files: RsGroupDownload,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Vec<Media>> {
+        let (mc, library_id, user) = (self.clone(), library_id.to_owned(), requesting_user.clone());
+        tokio::spawn(async move { mc.download_library_url_now(&library_id, files, &user).await })
+            .await?
+    }
+
+    async fn download_library_url_now(
         &self,
         library_id: &str,
         files: RsGroupDownload,

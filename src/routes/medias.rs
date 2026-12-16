@@ -316,10 +316,31 @@ struct PredictOption {
     pub tag: bool,
 }
 
+/// `spawn`: answer at once (`{"downloading": true}`), the download reported by its
+/// events, instead of answering what it added once done. Either way the download runs
+/// on its own: a caller that stops waiting doesn't stop it.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-struct UploadOption {
+pub(crate) struct UploadOption {
     #[serde(default)]
     pub spawn: bool,
+}
+
+/// Starts a download without waiting for it: the answer of a `spawn` request.
+pub(crate) fn spawn_download(
+    mc: ModelController,
+    library_id: String,
+    download: RsGroupDownload,
+    user: ConnectedUser,
+) -> Json<Value> {
+    tokio::spawn(async move {
+        if let Err(error) = mc.download_library_url(&library_id, download, &user).await {
+            log_error(
+                LogServiceType::Source,
+                format!("Unable to download media request: {:#}", error),
+            );
+        }
+    });
+    Json(json!({"downloading": true}))
 }
 
 async fn handler_predict(
@@ -772,16 +793,7 @@ async fn handler_download(
     Json(download): Json<RsGroupDownload>,
 ) -> Result<Json<Value>> {
     if query.spawn {
-        tokio::spawn(async move {
-            if let Err(error) = mc.download_library_url(&library_id, download, &user).await {
-                log_error(
-                    LogServiceType::Source,
-                    format!("Unable to download media request: {:#}", error),
-                );
-            }
-        });
-
-        Ok(Json(json!({"downloading": true})))
+        Ok(spawn_download(mc, library_id, download, user))
     } else {
         match mc.download_library_url(&library_id, download, &user).await {
             Ok(body) => Ok(Json(json!(body))),

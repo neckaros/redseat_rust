@@ -372,6 +372,20 @@ is downloaded: the processing is `deleted`, and the media reads now (ask its rea
 again, or play it). An add without `mediaRef` downloads the finished request into the
 library, then is `deleted`.
 
+### Downloading requests into a library
+
+`POST /libraries/{libraryId}/medias/download` (an `RsGroupDownload`), and the adds of
+a title found online (`POST .../movies/{id}/search`,
+`POST .../series/{id}/seasons/{season}/episodes/{number}/search`, an `RsRequest`), run
+each download in a task of its own: a caller that stops waiting (a closed connection, a
+proxy's time limit) never stops it. With `?spawn=true` they answer at once
+(`{"downloading": true}`); without, once done, with what they added.
+
+Either way each request's download is followed by `upload_progress` events carrying its
+`uploadId` (set one on the request to recognize it): its progress, then `Finished`, or
+`Duplicate` (the media already in the library), or `Failed` with its message.
+A spawned download answers nothing else, so a client follows these events.
+
 ## TypeScript Client Examples
 
 ### Basic Connection
