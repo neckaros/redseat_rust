@@ -362,7 +362,15 @@ impl ModelController {
         self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
             .await;
-        if gallery_dl::path_category(&plugin.path).is_some() {
+        // A site's runtime stays while another plugin row still uses it.
+        if gallery_dl::path_category(&plugin.path).is_some()
+            && !self
+                .store
+                .get_plugins(PluginQuery::default())
+                .await?
+                .iter()
+                .any(|other| other.path == plugin.path)
+        {
             self.plugin_manager.unload_plugin(&plugin.path).await;
         }
         self.reload_plugins(&requesting_user).await?;
@@ -405,6 +413,14 @@ impl ModelController {
     ) -> RsResult<Vec<GalleryDlSite>> {
         requesting_user.check_role(&UserRole::Admin)?;
         let sites = gallery_dl_sites::sites().ok_or_else(|| {
+            // Not downloaded (the download at start failed): tried again in the
+            // background, at most once per retry interval.
+            let mc = self.clone();
+            tokio::spawn(async move {
+                if crate::tools::gallery_dl::initialize().await.is_ok() {
+                    mc.load_gallery_dl_plugins().await;
+                }
+            });
             RsError::ServiceUnavailable(
                 "gallery-dl's list of sites is not downloaded yet: try again in a minute"
                     .to_string(),

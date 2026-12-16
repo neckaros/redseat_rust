@@ -368,6 +368,8 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     };
     request.url = link.url;
     request.headers = link.headers;
+    // The size read was the page's, not the file's.
+    request.size = None;
     // A file's link is often signed and expires.
     request.permanent = false;
     request.filename = Some(names[index].clone());
@@ -408,12 +410,14 @@ fn file_names(files: &[(&GalleryDlPost, &GalleryDlFile)]) -> Vec<String> {
             .or_else(|| filename_from_path(file.ytdl_url().unwrap_or(&file.url)))
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| format!("{}", index + 1));
-        let name = if names.contains(&name) {
-            format!("{}_{}", index + 1, name)
-        } else {
-            name
-        };
-        names.push(name);
+        // Prefixed until unused: a prefixed name may itself be a file's name.
+        let mut unique = name.clone();
+        let mut prefix = index + 1;
+        while names.contains(&unique) {
+            unique = format!("{prefix}_{name}");
+            prefix += 1;
+        }
+        names.push(unique);
     }
     names
 }
@@ -525,6 +529,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn file_names_stay_unique_and_the_page_size_is_dropped() {
+        let posts = vec![post(vec![
+            file("3_a", "jpg"),
+            file("a", "jpg"),
+            file("a", "jpg"),
+        ])];
+        let request = RsRequest {
+            size: Some(1234),
+            ..Default::default()
+        };
+        let choice = resolve(request.clone(), &posts).unwrap();
+        let names: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.name).collect();
+        assert_eq!(names, ["3_a.jpg", "a.jpg", "4_a.jpg"]);
+
+        let chosen = resolve(
+            RsRequest {
+                selected_file: Some("4_a.jpg".into()),
+                ..request
+            },
+            &posts,
+        )
+        .unwrap();
+        assert_eq!(chosen.filename.as_deref(), Some("4_a.jpg"));
+        assert_eq!(chosen.size, None);
     }
 
     #[test]
