@@ -560,13 +560,16 @@ impl SourceRead {
                         .await?;
 
                     let result_headers: &reqwest::header::HeaderMap = r.headers();
-                    // A page or a playlist: yt-dlp reads it, never streamed as a file.
-                    if read_by_ytdlp(
-                        &request.url,
-                        result_headers
-                            .get(reqwest::header::CONTENT_TYPE)
-                            .and_then(|h| h.to_str().ok()),
-                    ) {
+                    // A page or a playlist: yt-dlp reads it, never streamed as a file. An
+                    // error page (403, 404…) is the host's answer: forwarded as it is.
+                    if r.status().is_success()
+                        && read_by_ytdlp(
+                            &request.url,
+                            result_headers
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|h| h.to_str().ok()),
+                        )
+                    {
                         drop(r);
                         let Some((mc, user)) = mc else {
                             return Err(

@@ -508,15 +508,21 @@ async fn handler_get_file(
     range: Option<RangeDefinition>,
     Query(query): Query<MediaFileQuery>,
 ) -> Result<Response> {
-    let reader = mc
-        .library_file(&library_id, &media_id, range.clone(), query, &user)
-        .await?;
-    // Being prepared: a 409 with the progress, starting nothing (as any other not ready).
+    // Being prepared: a 409 with the progress, before any file work (an archive's page
+    // reads the archive), starting nothing (as any other not ready).
+    user.check_file_role(
+        &library_id,
+        &media_id,
+        crate::domain::library::LibraryRole::Read,
+    )?;
     if let Some(processing) = mc.media_preparing(&library_id, &media_id).await? {
         return Err(
             crate::model::error::Error::NotReady(MediaReadiness::Preparing { processing }).into(),
         );
     }
+    let reader = mc
+        .library_file(&library_id, &media_id, range.clone(), query, &user)
+        .await?;
     reader
         .into_response(&library_id, range, None, Some((mc.clone(), &user)))
         .await
