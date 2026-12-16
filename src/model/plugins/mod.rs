@@ -458,6 +458,9 @@ impl ModelController {
         return Ok(result);
     }
 
+    /// The permanent form of a link to store (a virtual library): the request itself
+    /// when it is permanent, else what a plugin's `request_permanent` makes of it.
+    /// [`Error::LinkCantBeKept`] when no plugin can.
     pub async fn exec_permanent(
         &self,
         request: RsRequest,
@@ -480,12 +483,14 @@ impl ModelController {
             })
             .await?
             .collect();
-        self.plugin_manager
-            .request_permanent(request, plugins, progress, target)
+        match self
+            .plugin_manager
+            .request_permanent(request.clone(), plugins, progress, target)
             .await?
-            .ok_or(crate::Error::NotFound(
-                "Unable to get permanent link".to_string(),
-            ))
+        {
+            Some(permanent) => Ok(permanent),
+            None => Err(Error::LinkCantBeKept(request).into()),
+        }
     }
 
     pub async fn exec_lookup(
@@ -1083,6 +1088,34 @@ impl ModelController {
         Ok(())
     }
 
+    /// Removes a finished processing and tells the clients (`request_processing`,
+    /// `deleted`).
+    async fn remove_finished_processing(&self, library_id: &str, processing: &RsRequestProcessing) {
+        let removed: RsResult<()> = async {
+            let store = self.store.get_library_store(library_id)?;
+            store.remove_request_processing(&processing.id).await?;
+            Ok(())
+        }
+        .await;
+        if let Err(e) = removed {
+            crate::tools::log::log_error(
+                crate::tools::log::LogServiceType::Scheduler,
+                format!(
+                    "Failed to remove completed processing {}: {:#}",
+                    processing.id, e
+                ),
+            );
+        } else {
+            self.send_request_processing(RequestProcessingMessage {
+                library: library_id.to_string(),
+                processings: vec![RequestProcessingWithAction {
+                    action: ElementAction::Deleted,
+                    processing: processing.clone(),
+                }],
+            });
+        }
+    }
+
     /// Process all active request processings for a library
     /// Polls plugin for progress, updates DB, and triggers download when finished
     /// Returns the number of processings that were checked
@@ -1180,6 +1213,14 @@ impl ModelController {
                 }
             }
 
+            // Prepare of a stored media (a virtual library's): it reads now, nothing
+            // to download.
+            if progress.status == RsProcessingStatus::Finished && processing.media_ref.is_some() {
+                self.remove_finished_processing(library_id, &processing)
+                    .await;
+                continue;
+            }
+
             // If finished, trigger download
             if progress.status == RsProcessingStatus::Finished {
                 // Get the final request - either from progress response or original
@@ -1223,28 +1264,8 @@ impl ModelController {
                                 processing.id
                             ),
                         );
-                        // Remove the processing record on success
-                        if let Err(e) = library_store
-                            .remove_request_processing(&processing.id)
-                            .await
-                        {
-                            crate::tools::log::log_error(
-                                crate::tools::log::LogServiceType::Scheduler,
-                                format!(
-                                    "Failed to remove completed processing {}: {:#}",
-                                    processing.id, e
-                                ),
-                            );
-                        } else {
-                            // Emit SSE event for deleted processing
-                            self.send_request_processing(RequestProcessingMessage {
-                                library: library_id.to_string(),
-                                processings: vec![RequestProcessingWithAction {
-                                    action: ElementAction::Deleted,
-                                    processing: processing.clone(),
-                                }],
-                            });
-                        }
+                        self.remove_finished_processing(library_id, &processing)
+                            .await;
                     }
                     Err(e) => {
                         crate::tools::log::log_error(

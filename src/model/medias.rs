@@ -27,6 +27,7 @@ use query_external_ip::SourceError;
 use regex::Regex;
 use rs_plugin_common_interfaces::{
     ElementType, PluginType, RsCookie,
+    domain::request_processing::{MediaReadiness, RsRequestProcessing},
     request::{RsGroupDownload, RsRequest, RsRequestStatus},
     url::{RsLink, RsLinkType},
     video::{
@@ -2090,19 +2091,43 @@ impl ModelController {
         for mut request in files.requests {
             request.apply_selected_file_info();
 
-            let processed_request = if request.status == RsRequestStatus::Unprocessed {
-                self.exec_request(
+            // The link stored is the permanent one, with the file chosen.
+            let permanent = self
+                .exec_permanent(
                     request.clone(),
+                    Some(library_id.to_string()),
+                    None,
+                    requesting_user,
+                    None,
+                )
+                .await?;
+            let stored = RsRequest {
+                selected_file: request
+                    .selected_file
+                    .clone()
+                    .or(permanent.selected_file.clone()),
+                ..permanent
+            };
+
+            // What reading it takes, for its infos. A link that needs a file and has
+            // none chosen asks for one.
+            let processed_request = self
+                .exec_request(
+                    stored.clone(),
                     Some(library_id.to_string()),
                     true,
                     None,
                     requesting_user,
                     None,
                 )
-                .await?
-            } else {
-                SourceRead::Request(request.clone())
-            };
+                .await?;
+            if let Some(processed) = processed_request.request() {
+                if processed.status == RsRequestStatus::NeedFileSelection
+                    && stored.selected_file.is_none()
+                {
+                    return Err(Error::NeedFileSelection(processed.clone()).into());
+                }
+            }
 
             let infos = request_infos(&request);
             let final_infos: MediaForUpdate = (&processed_request).into();
@@ -2115,10 +2140,10 @@ impl ModelController {
             let new_file = MediaForAdd {
                 kind: file_type_from_mime_or_filename(&mimetype, &name),
                 name,
-                source: if let Some(selected) = request.selected_file.clone() {
-                    Some(format!("{}|{}", request.url, selected))
+                source: if let Some(selected) = stored.selected_file.clone() {
+                    Some(format!("{}|{}", stored.url, selected))
                 } else {
-                    Some(request.url.clone())
+                    Some(stored.url.clone())
                 },
                 mimetype,
                 size: final_infos.size.or(infos.size),
@@ -2166,6 +2191,73 @@ impl ModelController {
         }
 
         Ok(medias)
+    }
+
+    /// Whether a media can be read now (`GET .../medias/{id}/readiness`). Only a virtual
+    /// library's media can be other than ready: its stored link is processed as a read
+    /// would (the request plugins run) to see what reading it takes. Starts nothing.
+    pub async fn media_readiness(
+        &self,
+        library_id: &str,
+        media_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<MediaReadiness> {
+        requesting_user.check_file_role(library_id, media_id, LibraryRole::Read)?;
+        if !self
+            .cache_get_library(library_id)
+            .await
+            .is_some_and(|library| library.is_virtual())
+        {
+            return Ok(MediaReadiness::Ready);
+        }
+        if let Some(processing) = self.media_preparing(library_id, media_id).await? {
+            return Ok(MediaReadiness::Preparing { processing });
+        }
+        let source = self
+            .library_file(
+                library_id,
+                media_id,
+                None,
+                MediaFileQuery::default(),
+                requesting_user,
+            )
+            .await?;
+        let Some(request) = source.request().cloned() else {
+            return Ok(MediaReadiness::Ready);
+        };
+        let processed = self
+            .exec_request(
+                request,
+                Some(library_id.to_string()),
+                false,
+                None,
+                requesting_user,
+                None,
+            )
+            .await?;
+        let Some(request) = processed.request().cloned() else {
+            return Ok(MediaReadiness::Ready);
+        };
+        match request.status {
+            RsRequestStatus::RequireAdd => Ok(MediaReadiness::RequireAdd { request }),
+            RsRequestStatus::RequireUser => Ok(MediaReadiness::RequireUser { request }),
+            RsRequestStatus::NeedFileSelection => Err(Error::NeedFileSelection(request).into()),
+            _ => Ok(MediaReadiness::Ready),
+        }
+    }
+
+    /// The add in progress for a media (Prepare chosen), if any.
+    pub async fn media_preparing(
+        &self,
+        library_id: &str,
+        media_id: &str,
+    ) -> RsResult<Option<RsRequestProcessing>> {
+        let store = self.store.get_library_store(library_id)?;
+        Ok(store
+            .get_all_active_request_processings()
+            .await?
+            .into_iter()
+            .find(|processing| processing.media_ref.as_deref() == Some(media_id)))
     }
 
     /// Handle grouped downloads - creates a zip file from multiple requests

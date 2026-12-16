@@ -42,6 +42,7 @@ use axum_extra::extract::Query;
 use futures::TryStreamExt;
 use hyper::{StatusCode, header::ACCEPT_RANGES};
 use rs_plugin_common_interfaces::{
+    domain::request_processing::MediaReadiness,
     request::{RsGroupDownload, RsRequest},
     video::{RsVideoTranscodeStatus, VideoConvertRequest},
 };
@@ -70,6 +71,7 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/transfert/:destination", post(handler_transfert))
         .route("/:id/split", get(handler_split))
         .route("/:id/metadata", get(handler_get))
+        .route("/:id/readiness", get(handler_readiness))
         .route("/:id/metadata/refresh", get(handler_refresh))
         .route("/:id/sharetoken", get(handler_sharetoken))
         .route("/:id/predict", get(handler_predict))
@@ -509,9 +511,25 @@ async fn handler_get_file(
     let reader = mc
         .library_file(&library_id, &media_id, range.clone(), query, &user)
         .await?;
+    // Being prepared: a 409 with the progress, starting nothing (as any other not ready).
+    if let Some(processing) = mc.media_preparing(&library_id, &media_id).await? {
+        return Err(
+            crate::model::error::Error::NotReady(MediaReadiness::Preparing { processing }).into(),
+        );
+    }
     reader
         .into_response(&library_id, range, None, Some((mc.clone(), &user)))
         .await
+}
+
+/// Whether a media can be read now: the app asks before playing a virtual media.
+async fn handler_readiness(
+    Path((library_id, media_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let readiness = mc.media_readiness(&library_id, &media_id, &user).await?;
+    Ok(Json(json!(readiness)))
 }
 
 async fn handler_get_last_backup(

@@ -359,6 +359,19 @@ the items being imported. Each change sends a `person_queue` event:
   `GET /libraries/{id}/plugins/requests/thumbnail?request={JSON}` (`docs/PLUGINS.md`,
   "Thumbnails").
 
+### Preparing a media (request processing)
+
+`request_processing` events follow the adds a plugin runs (`request_add`, the status
+`requireAdd`): `added` when one starts, `updated` when its `status` or `progress`
+changes (checked every 30 seconds), `deleted` once done.
+
+An add started with a `mediaRef` is **Prepare** for a virtual library's media
+(`docs/MEDIA_FILES.md`, "Virtual libraries: readiness"): while it runs, the media's
+readiness and reads answer `preparing` with this processing. When it finishes, nothing
+is downloaded: the processing is `deleted`, and the media reads now (ask its readiness
+again, or play it). An add without `mediaRef` downloads the finished request into the
+library, then is `deleted`.
+
 ## TypeScript Client Examples
 
 ### Basic Connection
@@ -615,7 +628,7 @@ interface RsRequestProcessing {
   status: string;       // "pending", "processing", "paused", "finished", "error"
   error?: string;       // Error message if status is "error"
   eta?: number;         // UTC timestamp (ms) for estimated completion
-  mediaRef?: string;    // Optional reference to the media this processing is for
+  mediaRef?: string;    // The media being prepared (Prepare): finished, nothing is downloaded
   originalRequest?: RsRequest; // The original request that started this processing
   modified: number;     // Last modified timestamp
   added: number;        // Creation timestamp

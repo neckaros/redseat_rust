@@ -1,3 +1,4 @@
+use crate::plugins::url::read_by_ytdlp;
 use async_recursion::async_recursion;
 use axum::{async_trait, body::Body, extract::Request, response::IntoResponse};
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use mime::{APPLICATION_OCTET_STREAM, Mime};
 use nanoid::nanoid;
 use path_provider::PathProvider;
 use reqwest::RequestBuilder;
+use rs_plugin_common_interfaces::domain::request_processing::MediaReadiness;
 use rs_plugin_common_interfaces::request::{RsCookies, RsRequest, RsRequestStatus};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -363,51 +365,6 @@ impl SourceRead {
             SourceRead::Request(request) => {
                 //println!("into_reader req {:?}", request);
                 match request.status {
-                    RsRequestStatus::Unprocessed => {
-                        if let Some((mc, user)) = mc {
-                            if let Some(library_id_string) = &library_id {
-                                let new_request = mc
-                                    .exec_request(
-                                        request.clone(),
-                                        Some(library_id_string.to_string()),
-                                        false,
-                                        progress.clone(),
-                                        user,
-                                        None,
-                                    )
-                                    .await?;
-                                new_request
-                                    .into_reader(
-                                        library_id,
-                                        range.clone(),
-                                        progress.clone(),
-                                        Some((mc, user)),
-                                        None,
-                                    )
-                                    .await
-                            } else {
-                                Err(Error::RequestNeedsLibraryIdForResolution(request).into())
-                            }
-                        } else {
-                            Err(Error::RequestNeedsModelControllerForResolution(request).into())
-                        }
-                    }
-                    RsRequestStatus::NeedParsing => {
-                        if let Some((mc, user)) = mc {
-                            let new_request = mc.parse_request(request, progress.clone()).await?;
-                            new_request
-                                .into_reader(
-                                    library_id,
-                                    range.clone(),
-                                    progress.clone(),
-                                    Some((mc, user)),
-                                    None,
-                                )
-                                .await
-                        } else {
-                            Err(Error::InvalidRsRequestStatus(request.status).into())
-                        }
-                    }
                     RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic => {
                         let client = streaming_http_client()?;
                         let r = client
@@ -440,6 +397,26 @@ impl SourceRead {
                             .into());
                         }
                         let result_headers: &reqwest::header::HeaderMap = r.headers();
+                        // A page or a playlist: yt-dlp reads it, never streamed as a file.
+                        if read_by_ytdlp(
+                            &request.url,
+                            result_headers
+                                .get(reqwest::header::CONTENT_TYPE)
+                                .and_then(|h| h.to_str().ok()),
+                        ) {
+                            drop(r);
+                            let Some((mc, user)) = mc else {
+                                return Err(Error::RequestNeedsModelControllerForResolution(
+                                    request,
+                                )
+                                .into());
+                            };
+                            return mc
+                                .parse_request(request, progress.clone())
+                                .await?
+                                .into_reader(library_id, range, progress, Some((mc, user)), None)
+                                .await;
+                        }
                         let accept_range =
                             result_headers.get(reqwest::header::ACCEPT_RANGES).is_some();
                         let range_response = if let Some(range) =
@@ -507,42 +484,32 @@ impl SourceRead {
                             cleanup: None,
                         })
                     }
-                    // A file chosen: its plugin processes the request again for that file.
-                    RsRequestStatus::NeedFileSelection => match (mc, library_id) {
-                        (Some((mc, user)), Some(library_id)) if request.selected_file.is_some() => {
-                            let processed = mc
-                                .exec_request(
-                                    request,
-                                    Some(library_id.to_string()),
-                                    false,
-                                    progress.clone(),
-                                    user,
-                                    None,
-                                )
-                                .await?;
-                            match processed {
-                                // Still no file: the plugin did not take the one chosen.
-                                SourceRead::Request(still)
-                                    if still.status == RsRequestStatus::NeedFileSelection =>
-                                {
-                                    Err(Error::NeedFileSelection(still).into())
-                                }
-                                processed => {
-                                    processed
-                                        .into_reader(
-                                            Some(library_id),
-                                            range,
-                                            progress,
-                                            Some((mc, user)),
-                                            None,
-                                        )
-                                        .await
-                                }
-                            }
-                        }
-                        _ => Err(Error::NeedFileSelection(request).into()),
-                    },
-                    _ => Err(Error::InvalidRsRequestStatus(request.status).into()),
+                    // Not final yet: what reading it takes, then read that.
+                    _ => {
+                        let request = processable(request)?;
+                        let Some((mc, user)) = mc else {
+                            return Err(
+                                Error::RequestNeedsModelControllerForResolution(request).into()
+                            );
+                        };
+                        let Some(library_id) = library_id else {
+                            return Err(Error::RequestNeedsLibraryIdForResolution(request).into());
+                        };
+                        let processed = mc
+                            .exec_request(
+                                request,
+                                Some(library_id.to_string()),
+                                false,
+                                progress.clone(),
+                                user,
+                                None,
+                            )
+                            .await?;
+                        still_needs_file(&processed)?;
+                        processed
+                            .into_reader(Some(library_id), range, progress, Some((mc, user)), None)
+                            .await
+                    }
                 }
             }
         }
@@ -583,26 +550,6 @@ impl SourceRead {
                 Ok((status, headers, body).into_response())
             }
             SourceRead::Request(request) => match request.status {
-                RsRequestStatus::Unprocessed | RsRequestStatus::NeedParsing => {
-                    if let Some((mc, user)) = mc {
-                        let new_request = mc
-                            .exec_request(
-                                request.clone(),
-                                Some(library_id.to_string()),
-                                false,
-                                progress,
-                                user,
-                                None,
-                            )
-                            .await?;
-
-                        new_request
-                            .into_response(library_id, range.clone(), None, Some((mc, user)))
-                            .await
-                    } else {
-                        Err(Error::InvalidRsRequestStatus(request.status).into())
-                    }
-                }
                 RsRequestStatus::FinalPrivate => {
                     // The request's headers, cookies and referer, as a download sends them.
                     let client = streaming_http_client()?;
@@ -613,6 +560,25 @@ impl SourceRead {
                         .await?;
 
                     let result_headers: &reqwest::header::HeaderMap = r.headers();
+                    // A page or a playlist: yt-dlp reads it, never streamed as a file.
+                    if read_by_ytdlp(
+                        &request.url,
+                        result_headers
+                            .get(reqwest::header::CONTENT_TYPE)
+                            .and_then(|h| h.to_str().ok()),
+                    ) {
+                        drop(r);
+                        let Some((mc, user)) = mc else {
+                            return Err(
+                                Error::RequestNeedsModelControllerForResolution(request).into()
+                            );
+                        };
+                        return mc
+                            .parse_request(request, progress)
+                            .await?
+                            .into_response(library_id, range, None, Some((mc, user)))
+                            .await;
+                    }
                     let mut response_headers = axum::http::HeaderMap::new();
 
                     if let Some(accept) = result_headers.get(reqwest::header::ACCEPT_RANGES) {
@@ -668,10 +634,56 @@ impl SourceRead {
                     let body = Body::empty();
                     Ok((status, headers, body).into_response())
                 }
-                RsRequestStatus::NeedFileSelection => Err(Error::NeedFileSelection(request).into()),
-                _ => Err(Error::InvalidRsRequestStatus(request.status).into()),
+                // Not final yet: what reading it takes, then read that.
+                _ => {
+                    let request = processable(request)?;
+                    let Some((mc, user)) = mc else {
+                        return Err(Error::RequestNeedsModelControllerForResolution(request).into());
+                    };
+                    let processed = mc
+                        .exec_request(
+                            request,
+                            Some(library_id.to_string()),
+                            false,
+                            progress,
+                            user,
+                            None,
+                        )
+                        .await?;
+                    still_needs_file(&processed)?;
+                    processed
+                        .into_response(library_id, range, None, Some((mc, user)))
+                        .await
+                }
             },
         }
+    }
+}
+
+/// A request the server can process now: `requireAdd` and `requireUser` wait for the
+/// user's choice, `needFileSelection` for a file chosen.
+fn processable(request: RsRequest) -> RsResult<RsRequest> {
+    match request.status {
+        RsRequestStatus::RequireAdd => {
+            Err(Error::NotReady(MediaReadiness::RequireAdd { request }).into())
+        }
+        RsRequestStatus::RequireUser => {
+            Err(Error::NotReady(MediaReadiness::RequireUser { request }).into())
+        }
+        RsRequestStatus::NeedFileSelection if request.selected_file.is_none() => {
+            Err(Error::NeedFileSelection(request).into())
+        }
+        _ => Ok(request),
+    }
+}
+
+/// Processed with a file chosen yet still asking for one: the plugin did not take it.
+fn still_needs_file(processed: &SourceRead) -> RsResult<()> {
+    match processed.request() {
+        Some(still) if still.status == RsRequestStatus::NeedFileSelection => {
+            Err(Error::NeedFileSelection(still.clone()).into())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1032,5 +1044,57 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 403);
+    }
+}
+
+#[cfg(test)]
+mod processable_tests {
+    use super::{SourceRead, processable, still_needs_file};
+    use crate::model::error::Error;
+    use rs_plugin_common_interfaces::{
+        RsRequest, RsRequestStatus, domain::request_processing::MediaReadiness,
+    };
+
+    fn request(status: RsRequestStatus) -> RsRequest {
+        RsRequest {
+            url: "magnet:?xt=urn:btih:a".into(),
+            status,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_request_waiting_for_the_user_is_not_ready() {
+        let not_ready = |status| match processable(request(status)) {
+            Err(crate::Error::Model(Error::NotReady(readiness))) => Some(readiness),
+            _ => None,
+        };
+        assert!(matches!(
+            not_ready(RsRequestStatus::RequireAdd),
+            Some(MediaReadiness::RequireAdd { .. })
+        ));
+        assert!(matches!(
+            not_ready(RsRequestStatus::RequireUser),
+            Some(MediaReadiness::RequireUser { .. })
+        ));
+        assert!(matches!(
+            processable(request(RsRequestStatus::NeedFileSelection)),
+            Err(crate::Error::Model(Error::NeedFileSelection(_)))
+        ));
+    }
+
+    #[test]
+    fn unprocessed_or_a_file_chosen_is_processed() {
+        assert!(processable(request(RsRequestStatus::Unprocessed)).is_ok());
+        let chosen = RsRequest {
+            selected_file: Some("a.mkv".into()),
+            ..request(RsRequestStatus::NeedFileSelection)
+        };
+        assert!(processable(chosen.clone()).is_ok());
+        // The plugin asking again for a file: it did not take the one chosen.
+        assert!(still_needs_file(&SourceRead::Request(chosen)).is_err());
+        assert!(
+            still_needs_file(&SourceRead::Request(request(RsRequestStatus::FinalPublic))).is_ok()
+        );
     }
 }
