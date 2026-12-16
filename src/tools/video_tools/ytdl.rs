@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     process::Stdio,
     str::from_utf8,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, Instant, SystemTime},
 };
 use stream_map_any::StreamMapAny;
@@ -18,7 +18,7 @@ use nanoid::nanoid;
 use rs_plugin_common_interfaces::request::{RsCookie, RsManifestKind, RsRequest};
 use tokio::{
     fs::{self, File, remove_file},
-    io::{AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
     sync::{Mutex, RwLock},
     time::timeout,
@@ -34,12 +34,14 @@ use crate::{
     domain::progress::{self, RsProgress, RsProgressCallback, RsProgressType},
     error::RsResult,
     plugins::sources::{
-        AsyncReadPinBox, CleanupFiles, FileStreamResult, SourceRead, error::SourcesError,
+        AsyncReadPinBox, Cleanup, FileStreamResult, RangeResponse, SourceRead, error::SourcesError,
     },
+    routes::mw_range::RangeDefinition,
     server::{get_server_file_path_array, get_server_folder_path_array, get_server_temp_file_path},
     tools::{
         file_tools::get_mime_from_filename,
         log::{log_error, log_info},
+        shared_runs::{SharedRuns, key_of},
         video_tools::ytdl::ytdl_model::{Playlist, SingleVideo},
     },
 };
@@ -266,20 +268,39 @@ impl YydlContext {
     }
 
     /// Reads the request with yt-dlp: its link, or its manifest
-    /// ([`YtDlCommandBuilder::for_request`]). A manifest that fails gives its fallback
-    /// file instead, when it has one: the request to read next.
+    /// ([`YtDlCommandBuilder::for_request`]), into a file of the server's temp folder,
+    /// then `range` of that file. A manifest that fails gives its fallback file instead,
+    /// when it has one: the request to read next.
+    ///
+    /// One download per video at a time: a read of the same request (see
+    /// [`download_key`]) while it downloads waits for that download, and the file
+    /// answers the same request for [`DOWNLOAD_KEEP`] (the range requests of a player).
+    /// A read that follows its progress (a download into a library) downloads on its
+    /// own.
     pub async fn request(
         &self,
         request: &RsRequest,
+        range: Option<RangeDefinition>,
         progress: RsProgressCallback,
     ) -> RsResult<SourceRead> {
-        let result = async {
-            let mut command = YtDlCommandBuilder::for_request(request, &self.binary_path).await?;
-            command.run_with_cache(progress).await
-        }
-        .await;
+        let result = match progress {
+            Some(progress) => self.download(request, Some(progress)).await.map(Arc::new),
+            None => {
+                let (context, owned) = (self.clone(), request.clone());
+                DOWNLOADS
+                    .run(download_key(request), move || async move {
+                        context
+                            .download(&owned, None)
+                            .await
+                            .map(Arc::new)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+                    .map_err(Error::Error)
+            }
+        };
         match (result, request.manifest_fallback()) {
-            (Ok(output), _) => Ok(SourceRead::Stream(output)),
+            (Ok(download), _) => Ok(SourceRead::Stream(download.open(range).await?)),
             (Err(error), Some(fallback)) => {
                 log_info(
                     crate::tools::log::LogServiceType::Plugin,
@@ -292,6 +313,15 @@ impl YydlContext {
             }
             (Err(error), None) => Err(error),
         }
+    }
+
+    async fn download(
+        &self,
+        request: &RsRequest,
+        progress: RsProgressCallback,
+    ) -> RsResult<YtdlDownload> {
+        let mut command = YtDlCommandBuilder::for_request(request, &self.binary_path).await?;
+        command.download(progress).await
     }
 
     pub async fn request_infos(&self, request: &RsRequest) -> RsResult<Option<SingleVideo>> {
@@ -363,6 +393,100 @@ pub fn progress_from_ytdl(str: &str) -> Option<RsProgress> {
         })
     } else {
         None
+    }
+}
+
+/// How long a downloaded video answers the same request again: see
+/// [`YydlContext::request`].
+pub const DOWNLOAD_KEEP: Duration = Duration::from_secs(5 * 60);
+/// At most this many downloaded videos kept.
+const DOWNLOADS_KEPT: usize = 8;
+
+/// The downloads of yt-dlp reads, shared: see [`YydlContext::request`].
+static DOWNLOADS: LazyLock<SharedRuns<String, Arc<YtdlDownload>, String>> =
+    LazyLock::new(|| SharedRuns::new(DOWNLOAD_KEEP, DOWNLOADS_KEPT));
+
+/// What tells a download from another: what yt-dlp is given of the request (its link,
+/// manifest, headers, cookies and referer), hashed.
+pub fn download_key(request: &RsRequest) -> String {
+    key_of(&serde_json::json!([
+        request.url,
+        request.manifest,
+        request.headers,
+        request.cookies,
+        request.referer,
+    ]))
+}
+
+/// A folder of the server's temp folder, removed when dropped.
+#[derive(Debug)]
+struct TempFolder(PathBuf);
+
+impl Drop for TempFolder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A video yt-dlp downloaded, its folder removed once no one holds it (each reader
+/// holds it until its read ends).
+#[derive(Debug)]
+pub struct YtdlDownload {
+    path: PathBuf,
+    _folder: TempFolder,
+}
+
+/// Keeps a download while a reader reads it.
+#[derive(Debug)]
+struct DownloadHeld(#[allow(dead_code)] Arc<YtdlDownload>);
+impl Cleanup for DownloadHeld {}
+
+impl YtdlDownload {
+    /// `range` of the video (all of it without one), its download held by the reader.
+    pub async fn open(
+        self: Arc<Self>,
+        range: Option<RangeDefinition>,
+    ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
+        let file = File::open(&self.path).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                SourcesError::NotFound(self.path.to_str().map(|a| a.to_string()))
+            } else {
+                SourcesError::Io(err)
+            }
+        })?;
+        let total = file.metadata().await?.len();
+        let mime = self.path.to_str().and_then(get_mime_from_filename);
+        let name = self
+            .path
+            .file_name()
+            .and_then(|p| p.to_str())
+            .map(|f| f.to_owned());
+        let mut reader = BufReader::new(file);
+        let (stream, size, range): (AsyncReadPinBox, u64, Option<RangeResponse>) = match range {
+            Some(range) => {
+                let (start, end) = range
+                    .resolve(total)
+                    .ok_or(Error::RangeNotSatisfiable(total))?;
+                reader.seek(io::SeekFrom::Start(start)).await?;
+                let size = end - start + 1;
+                let answered = RangeResponse {
+                    size: Some(total),
+                    start: Some(start),
+                    end: Some(end),
+                };
+                (Box::pin(reader.take(size)), size, Some(answered))
+            }
+            None => (Box::pin(reader), total, None),
+        };
+        Ok(FileStreamResult {
+            stream,
+            size: Some(size),
+            accept_range: true,
+            range,
+            mime,
+            name,
+            cleanup: Some(Box::new(DownloadHeld(self))),
+        })
     }
 }
 
@@ -497,8 +621,14 @@ impl YtDlCommandBuilder {
         &mut self,
         progress: RsProgressCallback,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
+        Arc::new(self.download(progress).await?).open(None).await
+    }
+
+    /// Downloads the video into a folder of the server's temp folder, removed with the
+    /// answer (or when the download fails or is dropped: its process is stopped).
+    pub async fn download(&mut self, progress: RsProgressCallback) -> RsResult<YtdlDownload> {
         let _execution_lock = YTDL_EXECUTION_LOCK.read().await;
-        let temp_path = get_server_temp_file_path().await?;
+        let folder = TempFolder(get_server_temp_file_path().await?);
         let fileroot = nanoid!();
         self.cmd
             .arg("--write-info-json")
@@ -512,7 +642,7 @@ impl YtDlCommandBuilder {
             .arg("--progress-template")
             .arg("\"download:progress=%(progress.downloaded_bytes)s-%(progress.total_bytes)s\"")
             .arg("-P")
-            .arg(&temp_path)
+            .arg(&folder.0)
             .arg("-o")
             .arg(format!("{}.%(ext)s", fileroot))
             .stdout(Stdio::piped())
@@ -521,17 +651,19 @@ impl YtDlCommandBuilder {
         //.stderr(Stdio::piped());
         let mut child = self.cmd.spawn()?;
 
-        let mut out = ReaderStream::new(child.stdout.take().unwrap()).filter_map(|f| {
-            let r = f
-                .ok()
-                .and_then(|b| from_utf8(&b).ok().and_then(progress_from_ytdl));
-            r
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| Error::Error("yt-dlp has no output".to_owned()))?;
+        let mut out = ReaderStream::new(stdout).filter_map(|f| {
+            f.ok()
+                .and_then(|b| from_utf8(&b).ok().and_then(progress_from_ytdl))
         });
-        if let Some(progress) = progress {
-            println!("Progress==");
-            while let Some(p) = &mut out.next().await {
-                // Its output is read to the end even when no one follows the progress.
-                let _ = progress.send(p.to_owned()).await;
+        // Its output is read to the end, even when no one follows the progress: a full
+        // pipe would stop yt-dlp.
+        while let Some(p) = out.next().await {
+            if let Some(progress) = &progress {
+                let _ = progress.send(p).await;
             }
         }
 
@@ -545,55 +677,27 @@ impl YtDlCommandBuilder {
                 return Err(error.into());
             }
         };
-        // A failed run leaves partial files: none of them is the video.
+        // A failed run leaves partial files (removed with the folder): none of them is
+        // the video.
         if !status.success() {
-            let _ = fs::remove_dir_all(&temp_path).await;
             return Err(Error::Error(format!("yt-dlp failed ({status})")));
         }
 
-        let file = temp_path
+        let path = folder
+            .0
             .read_dir()?
-            .into_iter()
-            .filter_map(|f| if let Ok(file) = f { Some(file) } else { None })
-            .find(|f| {
-                if let Some(p) = f.path().file_name().and_then(|p| p.to_str()) {
-                    p.starts_with(&fileroot) && !p.ends_with(".json")
-                } else {
-                    false
-                }
-            });
-
-        let result = file.ok_or(Error::Error("unable to get ytdl output path".to_owned()))?;
-        let final_path = result.path();
-        let file = File::open(&final_path).await.map_err(|err| {
-            if err.kind() == std::io::ErrorKind::NotFound {
-                SourcesError::NotFound(result.path().to_str().map(|a| a.to_string()))
-            } else {
-                SourcesError::Io(err)
-            }
-        })?;
-        let metadata = file.metadata().await?;
-        let mime = final_path.to_str().and_then(get_mime_from_filename);
-        let size = metadata.len();
-
-        let filereader = BufReader::new(file);
-        let cleanup = CleanupFiles {
-            paths: vec![temp_path],
-        };
-        let fs: FileStreamResult<AsyncReadPinBox> = FileStreamResult {
-            stream: Box::pin(filereader),
-            size: Some(size),
-            accept_range: false,
-            range: None,
-            mime,
-            name: final_path
-                .file_name()
-                .and_then(|p| p.to_str())
-                .map(|f| f.to_owned()),
-            cleanup: Some(Box::new(cleanup)),
-        };
-
-        Ok(fs)
+            .filter_map(|f| f.ok())
+            .map(|f| f.path())
+            .find(|path| {
+                path.file_name()
+                    .and_then(|p| p.to_str())
+                    .is_some_and(|p| p.starts_with(&fileroot) && !p.ends_with(".json"))
+            })
+            .ok_or(Error::Error("unable to get ytdl output path".to_owned()))?;
+        Ok(YtdlDownload {
+            path,
+            _folder: folder,
+        })
     }
 
     pub async fn infos(&mut self) -> RsResult<Option<SingleVideo>> {
@@ -808,6 +912,103 @@ mod tests {
     }
 
     #[test]
+    fn a_download_is_shared_only_with_the_same_request() {
+        let request = manifest_request(Some("<MPD/>"));
+        let key = download_key(&request);
+        // What yt-dlp isn't given (a title, a status) doesn't matter.
+        assert_eq!(
+            key,
+            download_key(&RsRequest {
+                title: Some("A title".into()),
+                status: rs_plugin_common_interfaces::request::RsRequestStatus::FinalPublic,
+                ..request.clone()
+            })
+        );
+        let mut other_data = request.clone();
+        other_data.manifest.as_mut().unwrap().data = Some("<MPD></MPD>".into());
+        for other in [
+            other_data,
+            RsRequest {
+                url: "https://www.site.example/p/abd/1.mp4".into(),
+                ..request.clone()
+            },
+            RsRequest {
+                headers: None,
+                ..request.clone()
+            },
+            RsRequest {
+                cookies: Some(vec![RsCookie {
+                    name: "session".into(),
+                    value: "s".into(),
+                    ..Default::default()
+                }]),
+                ..request.clone()
+            },
+            RsRequest {
+                referer: Some("https://site.example/".into()),
+                ..request.clone()
+            },
+        ] {
+            assert_ne!(key, download_key(&other));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_download_serves_ranges_and_is_removed_after_its_last_reader() {
+        use tokio::io::AsyncReadExt;
+        let folder = std::env::temp_dir().join(format!("redseat-ytdl-{}", nanoid!()));
+        std::fs::create_dir(&folder).unwrap();
+        let path = folder.join("video.mp4");
+        let content: Vec<u8> = (0..=255u8).cycle().take(2000).collect();
+        std::fs::write(&path, &content).unwrap();
+        let download = Arc::new(YtdlDownload {
+            path,
+            _folder: TempFolder(folder.clone()),
+        });
+
+        let mut read = Arc::clone(&download)
+            .open(Some(RangeDefinition {
+                start: Some(1500),
+                end: Some(1599),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(read.size, Some(100));
+        assert!(read.accept_range);
+        let answered = read.range.as_ref().unwrap();
+        assert_eq!(
+            (answered.start, answered.end, answered.size),
+            (Some(1500), Some(1599), Some(2000))
+        );
+        assert_eq!(read.mime.as_deref(), Some("video/mp4"));
+        let mut bytes = vec![];
+        read.stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, content[1500..1600]);
+
+        let mut whole = Arc::clone(&download).open(None).await.unwrap();
+        assert_eq!((whole.size, whole.range.is_none()), (Some(2000), true));
+        assert!(
+            Arc::clone(&download)
+                .open(Some(RangeDefinition {
+                    start: Some(2000),
+                    end: None,
+                }))
+                .await
+                .is_err()
+        );
+
+        // Kept while a reader holds it.
+        drop(download);
+        drop(read);
+        assert!(folder.exists());
+        let mut bytes = vec![];
+        whole.stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(bytes, content);
+        drop(whole);
+        assert!(!folder.exists());
+    }
+
+    #[test]
     fn a_manifest_data_is_a_data_url() {
         assert_eq!(
             manifest_data_url(RsManifestKind::Dash, "<MPD a=\"1\"/>\n"),
@@ -907,14 +1108,14 @@ mod tests {
         let request = manifest_request(Some(&mpd(
             "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4",
         )));
-        let SourceRead::Stream(read) = ctx.request(&request, None).await? else {
+        let SourceRead::Stream(read) = ctx.request(&request, None, None).await? else {
             panic!("the manifest is read");
         };
         assert_eq!(read.mime.as_deref(), Some("video/mp4"));
         assert!(read.size.unwrap_or_default() > 100_000);
 
         let relative = manifest_request(Some(&mpd("secret.mp4")));
-        let SourceRead::Request(fallback) = ctx.request(&relative, None).await? else {
+        let SourceRead::Request(fallback) = ctx.request(&relative, None, None).await? else {
             panic!("the fallback is read instead");
         };
         assert_eq!(fallback.url, "https://cdn.site.example/720.mp4");

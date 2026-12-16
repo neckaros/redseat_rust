@@ -200,8 +200,7 @@ A request with a `manifest` (`{kind: "dash" | "hls", data?, fallback?}`) is a vi
 yt-dlp reads from a streaming manifest instead of opening its `url`, with the request's
 headers, cookies and referer. It is final (gallery-dl's sites give it, `finalPrivate`),
 and the readers (`into_reader`, `into_response`) hand it to yt-dlp at once
-(`YydlContext::request`): never streamed as a file, never read by ranges, never
-redirected to. yt-dlp's generic extractor reads it (`--force-generic-extractor`):
+(`YydlContext::request`): never streamed from its link, never redirected to. yt-dlp's generic extractor reads it (`--force-generic-extractor`):
 
 - with `data` (the MPD or M3U8 text): the `url` is only a name, never opened. The data
   goes to yt-dlp as a `data:` URL in a batch file (`--batch-file`) of the server's temp
@@ -222,6 +221,20 @@ reads a server file. In a `data:` URL, file links stay disabled and a relative l
 resolves against the `data:` URL and fails: a manifest's links only reach `http(s)`, as
 a client's plain `url` already does. So the data must name absolute links; of
 gallery-dl's sites only Instagram gives data, a DASH MPD with absolute links.
+
+### A yt-dlp read
+
+yt-dlp downloads the video (a page, a playlist, a manifest) into a folder of the
+server's temp folder (`YydlContext::request`); the reader then reads that file, by
+ranges (`206`, `Accept-Ranges: bytes`) when asked. One download per video at a time,
+whatever asks (a player, a download, a thumbnail): a read of the same request (its
+link, manifest, headers, cookies and referer, hashed: `download_key`) while it
+downloads waits for that download, and the file answers the same request for 5 minutes
+(the range requests of one playback). At most 8 files kept, the oldest first; a file is
+removed once it is no longer kept and its last read ended (the response body holds its
+cleanup). A failure is never kept. A download lasts while a read waits for it: once none
+does, yt-dlp is stopped. A read that follows its progress (a download into a library)
+downloads on its own, its progress sent as before.
 
 ### `permanent`
 

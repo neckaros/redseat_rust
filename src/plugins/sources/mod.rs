@@ -374,7 +374,7 @@ impl SourceRead {
                                 Error::RequestNeedsModelControllerForResolution(request).into()
                             );
                         };
-                        mc.parse_request(request, progress.clone())
+                        mc.parse_request(request, range.clone(), progress.clone())
                             .await?
                             .into_reader(library_id, range, progress, Some((mc, user)), None)
                             .await
@@ -426,7 +426,7 @@ impl SourceRead {
                                 .into());
                             };
                             return mc
-                                .parse_request(request, progress.clone())
+                                .parse_request(request, range.clone(), progress.clone())
                                 .await?
                                 .into_reader(library_id, range, progress, Some((mc, user)), None)
                                 .await;
@@ -554,7 +554,12 @@ impl SourceRead {
                 let headers = reader
                     .hearders()
                     .map_err(|_| Error::UnableToFormatHeaders)?;
-                let stream = ReaderStream::with_capacity(reader.stream, STREAM_BUFFER_SIZE);
+                // Its cleanup (temp files) waits for the end of the body.
+                let stream: AsyncReadPinBox = Box::pin(CleanupAfterRead {
+                    inner: reader.stream,
+                    _cleanup: std::sync::Mutex::new(reader.cleanup),
+                });
+                let stream = ReaderStream::with_capacity(stream, STREAM_BUFFER_SIZE);
                 let body = Body::from_stream(stream);
                 let status = if reader.range.is_some() {
                     axum::http::StatusCode::PARTIAL_CONTENT
@@ -571,7 +576,7 @@ impl SourceRead {
                     let Some((mc, user)) = mc else {
                         return Err(Error::RequestNeedsModelControllerForResolution(request).into());
                     };
-                    mc.parse_request(request, progress)
+                    mc.parse_request(request, range.clone(), progress)
                         .await?
                         .into_response(library_id, range, None, Some((mc, user)))
                         .await
@@ -603,7 +608,7 @@ impl SourceRead {
                             );
                         };
                         return mc
-                            .parse_request(request, progress)
+                            .parse_request(request, range.clone(), progress)
                             .await?
                             .into_response(library_id, range, None, Some((mc, user)))
                             .await;
@@ -713,6 +718,23 @@ fn still_needs_file(processed: &SourceRead) -> RsResult<()> {
             Err(Error::NeedFileSelection(still.clone()).into())
         }
         _ => Ok(()),
+    }
+}
+
+/// A reader whose cleanup (temp files) happens once it is dropped, not before.
+struct CleanupAfterRead {
+    inner: AsyncReadPinBox,
+    /// Only dropped (a mutex: a reader is `Sync`, a cleanup is not).
+    _cleanup: std::sync::Mutex<Option<Box<dyn Cleanup>>>,
+}
+
+impl AsyncRead for CleanupAfterRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().inner.as_mut().poll_read(cx, buf)
     }
 }
 
