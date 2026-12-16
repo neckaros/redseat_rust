@@ -2370,11 +2370,11 @@ impl ModelController {
                         )
                         .await;
                     } else {
-                        let message = format!("{:#}", error);
                         log_error(
                             LogServiceType::Source,
-                            format!("Unable to add the link {}: {}", request_url, message),
+                            format!("Unable to add the link {}: {:#}", request_url, error),
                         );
+                        let message = public_message(&error);
                         self.send_upload_progress(ended(RsProgressType::Failed(message), filename));
                     }
                     first_error.get_or_insert(error);
@@ -2870,8 +2870,6 @@ impl ModelController {
             match result {
                 Ok(media) => medias.push(media),
                 Err(error) => {
-                    let error_message = format!("{:#}", error);
-
                     // A post of several files is a question to the caller, not a failure:
                     // nothing was downloaded yet, and the caller resends a file chosen.
                     if let RsError::Model(Error::NeedFileSelection(asked)) = &error {
@@ -2890,7 +2888,7 @@ impl ModelController {
                             &upload_id,
                             filename,
                             &request_url,
-                            &error_message,
+                            &error,
                             &tx_progress,
                         )
                         .await;
@@ -3218,16 +3216,17 @@ impl ModelController {
         upload_id: &str,
         filename: Option<String>,
         request_url: &str,
-        error_message: &str,
+        error: &RsError,
         tx_progress: &mpsc::Sender<RsProgress>,
     ) {
         log_error(
             LogServiceType::Source,
             format!(
-                "Unable to download individual media request {}: {}",
-                request_url, error_message
+                "Unable to download individual media request {}: {:#}",
+                request_url, error
             ),
         );
+        let error_message = public_message(error);
         let progress = RsProgress {
             media: None,
             id: upload_id.to_owned(),
@@ -5463,6 +5462,16 @@ impl ModelController {
     }
 }
 
+/// What a failure event says of `error`: every reader of the library gets the event, so
+/// an error holding a request says only what its HTTP answer says
+/// ([`Error::public_message`]).
+fn public_message(error: &RsError) -> String {
+    match error {
+        RsError::Model(error) => error.public_message(),
+        other => format!("{:#}", other),
+    }
+}
+
 /// What a file-choice event shows of a request: its files and what names it, nothing
 /// else. Every reader of the library gets the event, so its link, headers, cookies and
 /// body stay on the server; the caller sends its own request again with a file chosen.
@@ -5529,6 +5538,25 @@ mod file_choice_tests {
         assert_eq!(shown.title.as_deref(), Some("A pack"));
         let json = serde_json::to_string(&shown).unwrap();
         assert!(!json.contains("secret"), "{json}");
+    }
+
+    #[test]
+    fn a_failure_holding_a_request_says_only_what_its_answer_says() {
+        use super::public_message;
+        use crate::{error::RsError, model::error::Error};
+
+        let request = RsRequest {
+            url: "https://cdn.example/private?token=secret".into(),
+            headers: Some(vec![("Authorization".into(), "Bearer secret".into())]),
+            ..Default::default()
+        };
+        let kept = public_message(&RsError::Model(Error::LinkCantBeKept(request)));
+        assert_eq!(
+            kept,
+            "This link can't be kept: no plugin can make it permanent"
+        );
+        let other = Error::ServiceError("the host is down".into(), None);
+        assert!(public_message(&RsError::Model(other)).contains("the host is down"));
     }
 }
 
