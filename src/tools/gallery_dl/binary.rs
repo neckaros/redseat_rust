@@ -1,6 +1,6 @@
 //! The gallery-dl executable and its list of sites, in the server's `tools` folder:
-//! downloaded when missing, refreshed when a week old (a failed attempt is retried
-//! after 15 minutes), both at the same time. The list is saved parsed, as JSON.
+//! downloaded when missing, refreshed in the background when a week old (a failed
+//! attempt is retried after 15 minutes). The list is saved parsed, as JSON.
 
 use std::{
     path::{Path, PathBuf},
@@ -58,7 +58,8 @@ struct UpdateState {
 /// Loads the saved list of sites, then downloads what is missing or a week old. Run
 /// in the background at start.
 pub async fn initialize() -> GalleryDlResult<()> {
-    ensure_ready().await.map(|_| ())
+    load_saved_sites().await;
+    update().await
 }
 
 /// Loads the list of sites saved by the last download, if any.
@@ -78,34 +79,53 @@ pub async fn load_saved_sites() {
     }
 }
 
-/// The executable, downloaded or refreshed first when needed, with the list of sites.
+/// The executable, with the list of sites. When both are there, a week-old one is
+/// refreshed in the background (runs go on meanwhile); else the download is waited for.
 pub async fn ensure_ready() -> GalleryDlResult<PathBuf> {
     let binary = binary_path().await?;
     let sites_file = sites_path().await?;
-    let mut state = UPDATE_STATE.lock().await;
     if sites::sites().is_none() {
         load_saved_sites().await;
     }
+    if fs::metadata(&binary).await.is_ok() && sites::sites().is_some() {
+        if needs_update(&binary).await || needs_update(&sites_file).await {
+            tokio::spawn(async {
+                let _ = update().await;
+            });
+        }
+        return Ok(binary);
+    }
+    let result = update().await;
+    if fs::metadata(&binary).await.is_ok() {
+        return Ok(binary);
+    }
+    Err(match result {
+        Err(error) => error,
+        Ok(()) => GalleryDlError::internal("gallery-dl is not downloaded yet"),
+    })
+}
+
+/// Downloads what is missing or a week old, one update at a time (runs don't wait for
+/// it, only for the swap of the executable). A failed attempt is tried again after 15
+/// minutes: until then, its error.
+async fn update() -> GalleryDlResult<()> {
+    let binary = binary_path().await?;
+    let sites_file = sites_path().await?;
+    let mut state = UPDATE_STATE.lock().await;
     let binary_old = needs_update(&binary).await;
     let sites_old = needs_update(&sites_file).await || sites::sites().is_none();
     if !binary_old && !sites_old {
-        return Ok(binary);
+        return Ok(());
     }
-    let binary_exists = fs::metadata(&binary).await.is_ok();
-    let attempted_recently = state
+    if state
         .last_attempt
-        .is_some_and(|attempt| attempt.elapsed() < UPDATE_RETRY_INTERVAL);
-    if attempted_recently {
-        return if binary_exists {
-            Ok(binary)
-        } else {
-            Err(GalleryDlError::internal(format!(
-                "gallery-dl is not downloaded yet: {}",
-                state
-                    .last_error
-                    .as_deref()
-                    .unwrap_or("download in progress")
-            )))
+        .is_some_and(|attempt| attempt.elapsed() < UPDATE_RETRY_INTERVAL)
+    {
+        return match &state.last_error {
+            Some(error) => Err(GalleryDlError::internal(format!(
+                "gallery-dl could not be downloaded: {error}"
+            ))),
+            None => Ok(()),
         };
     }
     state.last_attempt = Some(Instant::now());
@@ -116,8 +136,6 @@ pub async fn ensure_ready() -> GalleryDlResult<PathBuf> {
         errors.push(format!("site list: {error}"));
     }
     if binary_old {
-        // Runs finish before the executable is replaced.
-        let _execution = EXECUTION_LOCK.write().await;
         match download_binary(&binary).await {
             Ok(()) => log_info(
                 LogServiceType::Other,
@@ -126,20 +144,18 @@ pub async fn ensure_ready() -> GalleryDlResult<PathBuf> {
             Err(error) => errors.push(format!("executable: {error}")),
         }
     }
-    if !errors.is_empty() {
-        let error = errors.join("; ");
-        log_error(
-            LogServiceType::Other,
-            format!("Unable to update gallery-dl: {error}"),
-        );
-        state.last_error = Some(error.clone());
-        if fs::metadata(&binary).await.is_err() {
-            return Err(GalleryDlError::internal(format!(
-                "gallery-dl could not be downloaded: {error}"
-            )));
-        }
+    if errors.is_empty() {
+        return Ok(());
     }
-    Ok(binary)
+    let error = errors.join("; ");
+    log_error(
+        LogServiceType::Other,
+        format!("Unable to update gallery-dl: {error}"),
+    );
+    state.last_error = Some(error.clone());
+    Err(GalleryDlError::internal(format!(
+        "gallery-dl could not be downloaded: {error}"
+    )))
 }
 
 /// Held while gallery-dl runs, so the executable isn't replaced meanwhile.
@@ -182,7 +198,8 @@ async fn download(url: &str) -> GalleryDlResult<bytes::Bytes> {
         .await?)
 }
 
-/// Writes `content` beside `target`, then moves it in place.
+/// Writes `content` beside `target`, then moves it in place. The executable's swap
+/// waits for the runs (the execution lock), not its download.
 async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlResult<()> {
     let temporary = target.with_file_name(format!(".{}.{}.download", FILE_NAME, nanoid!()));
     fs::write(&temporary, content).await?;
@@ -191,12 +208,35 @@ async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlRe
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).await?;
     }
-    #[cfg(not(unix))]
-    let _ = executable;
-    if let Err(error) = fs::rename(&temporary, target).await {
+    let result = if executable {
+        let _execution = EXECUTION_LOCK.write().await;
+        replace(&temporary, target).await
+    } else {
+        replace(&temporary, target).await
+    };
+    if result.is_err() {
         let _ = fs::remove_file(&temporary).await;
-        return Err(error.into());
     }
+    result
+}
+
+/// Moves `source` onto `target`. On Windows a file still mapped by a process can't be
+/// replaced, but it can be renamed: the old one is moved aside first (put back if the
+/// move fails), then deleted when it can be.
+async fn replace(source: &Path, target: &Path) -> GalleryDlResult<()> {
+    #[cfg(windows)]
+    if fs::metadata(target).await.is_ok() {
+        let backup = target.with_extension("old");
+        let _ = fs::remove_file(&backup).await;
+        fs::rename(target, &backup).await?;
+        if let Err(error) = fs::rename(source, target).await {
+            let _ = fs::rename(&backup, target).await;
+            return Err(error.into());
+        }
+        let _ = fs::remove_file(&backup).await;
+        return Ok(());
+    }
+    fs::rename(source, target).await?;
     Ok(())
 }
 

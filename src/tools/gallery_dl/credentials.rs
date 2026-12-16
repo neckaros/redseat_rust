@@ -1,15 +1,17 @@
-//! A plugin credential as gallery-dl options, every key under the site's
-//! `extractor.<category>` (a key without it would apply to every site):
+//! A plugin credential as gallery-dl options of the site (a run puts them under
+//! `extractor.<category>`: a key without the site would apply to every site):
 //!
 //! - cookies (`CredentialType::Cookies`): written to
-//!   `<server config>/gallery-dl/cookies/<credential id>.txt` when they changed, passed
-//!   as `cookies`, with the browser's `user-agent` (`settings.userAgent`);
+//!   `<server config>/gallery-dl/cookies/<credential id>/<category>.txt` when they
+//!   changed (a cookie header gives each site its own domains), passed as `cookies`,
+//!   with the browser's `user-agent` (`settings.userAgent`);
 //! - a password: `username` and `password`;
 //! - a token: `api-key`.
 //!
 //! gallery-dl doesn't write cookies back in `-j` mode: the file stays what the
 //! credential holds.
 
+use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential, domain::gallery_dl::GalleryDlSite,
 };
@@ -22,8 +24,9 @@ use crate::server::get_server_file_path_array;
 /// cookie without one.
 const COOKIE_EXPIRY: i64 = 2_145_916_800;
 
-/// The options of the credential for the site. `file_id` names its cookies file (the
-/// credential's id); the caller holds the site's turn, which guards that file.
+/// The options of the credential for the site, by name. `file_id` names the folder of
+/// its cookies files (the credential's id); the caller holds the site's turn, which
+/// guards the site's file.
 pub async fn credential_options(
     site: &GalleryDlSite,
     credential: Option<&PluginCredential>,
@@ -32,7 +35,6 @@ pub async fn credential_options(
     let Some(credential) = credential else {
         return Ok(vec![]);
     };
-    let key = |name: &str| format!("extractor.{}.{}", site.category, name);
     let secret = credential
         .password
         .clone()
@@ -43,16 +45,16 @@ pub async fn credential_options(
             let Some(cookies) = secret else {
                 return Ok(vec![]);
             };
-            let path = cookies_path(file_id).await?;
+            let path = cookies_path(file_id, &site.category).await?;
             write_if_changed(&path, &netscape_cookies(&cookies, site)).await?;
-            let mut options = vec![(key("cookies"), path.to_string_lossy().to_string())];
+            let mut options = vec![("cookies".to_string(), path.to_string_lossy().to_string())];
             if let Some(agent) = credential
                 .settings
                 .get("userAgent")
                 .and_then(|agent| agent.as_str())
                 .filter(|agent| !agent.is_empty())
             {
-                options.push((key("user-agent"), agent.to_string()));
+                options.push(("user-agent".to_string(), agent.to_string()));
             }
             options
         }
@@ -60,50 +62,94 @@ pub async fn credential_options(
             credential
                 .login
                 .clone()
-                .map(|login| (key("username"), login)),
+                .map(|login| ("username".to_string(), login)),
             credential
                 .password
                 .clone()
-                .map(|password| (key("password"), password)),
+                .map(|password| ("password".to_string(), password)),
         ]
         .into_iter()
         .flatten()
         .collect(),
         CredentialType::Token => secret
-            .map(|token| (key("api-key"), token))
+            .map(|token| ("api-key".to_string(), token))
             .into_iter()
             .collect(),
         CredentialType::Url | CredentialType::Oauth { .. } => vec![],
     })
 }
 
-/// Deletes the cookies file of a credential removed: its session stays on no disk.
+/// Deletes the cookies files of a credential removed (its folder): its session stays
+/// on no disk.
 pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
-    let path = cookies_path(credential_id).await?;
-    match fs::remove_file(&path).await {
+    let folder = get_server_file_path_array(vec![
+        "gallery-dl",
+        "cookies",
+        &file_name_part(credential_id),
+    ])
+    .await?;
+    match fs::remove_dir_all(&folder).await {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
 }
 
-async fn cookies_path(file_id: &str) -> GalleryDlResult<std::path::PathBuf> {
-    let name: String = file_id
+/// `cookies/<credential id>/<category>.txt` (the category is valid: see
+/// [`sites::valid_category`]).
+async fn cookies_path(file_id: &str, category: &str) -> GalleryDlResult<std::path::PathBuf> {
+    Ok(get_server_file_path_array(vec![
+        "gallery-dl",
+        "cookies",
+        &file_name_part(file_id),
+        &cookies_file_name(category),
+    ])
+    .await?)
+}
+
+fn cookies_file_name(category: &str) -> String {
+    format!("{}.txt", file_name_part(category))
+}
+
+/// A name safe in a path: ASCII letters, digits, `-`, `_` and `.` kept, `..` never.
+fn file_name_part(name: &str) -> String {
+    let name: String = name
         .chars()
         .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
                 c
             } else {
                 '_'
             }
         })
         .collect();
-    Ok(get_server_file_path_array(vec!["gallery-dl", "cookies", &format!("{name}.txt")]).await?)
+    name.replace("..", "__")
 }
 
+/// Writes the file when its content differs: a temporary file beside it, then moved in
+/// place (a run never reads half a file), readable by the server's user only on unix.
 async fn write_if_changed(path: &std::path::Path, content: &str) -> GalleryDlResult<()> {
-    if fs::read_to_string(path).await.ok().as_deref() != Some(content) {
-        fs::write(path, content).await?;
+    if fs::read_to_string(path).await.ok().as_deref() == Some(content) {
+        return Ok(());
     }
+    let temporary = path.with_extension(format!("{}.tmp", nanoid!()));
+    write_private(&temporary, content.as_bytes()).await?;
+    if let Err(error) = fs::rename(&temporary, path).await {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Creates (or replaces) a file only the server's user reads on unix (0600).
+pub async fn write_private(path: &std::path::Path, content: &[u8]) -> GalleryDlResult<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(content).await?;
+    file.flush().await?;
     Ok(())
 }
 
@@ -168,6 +214,38 @@ mod tests {
             ..Default::default()
         };
         assert!(netscape_cookies("sessionid=1", &instagram).contains(".instagram.com\tTRUE"));
+    }
+
+    #[test]
+    fn cookies_files_are_named_by_site_in_a_folder_per_credential() {
+        assert_eq!(cookies_file_name("twitter"), "twitter.txt");
+        assert_eq!(cookies_file_name("mastodon.social"), "mastodon.social.txt");
+        assert_eq!(file_name_part("a/../b"), "a____b");
+        assert_eq!(file_name_part("Ab-1_c"), "Ab-1_c");
+    }
+
+    #[tokio::test]
+    async fn a_changed_file_is_replaced_whole() {
+        let folder = std::env::temp_dir().join(format!("rs-gdl-cookies-{}", nanoid!()));
+        fs::create_dir_all(&folder).await.unwrap();
+        let path = folder.join("twitter.txt");
+        write_if_changed(&path, "one").await.unwrap();
+        write_if_changed(&path, "two").await.unwrap();
+        assert_eq!(fs::read_to_string(&path).await.unwrap(), "two");
+        let mut entries = fs::read_dir(&folder).await.unwrap();
+        let mut names = vec![];
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            names.push(entry.file_name().to_string_lossy().to_string());
+        }
+        // No temporary file left.
+        assert_eq!(names, ["twitter.txt"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).await.unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&folder).await;
     }
 
     #[test]

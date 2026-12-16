@@ -30,38 +30,68 @@ pub fn site(category: &str) -> Option<GalleryDlSite> {
         .cloned()
 }
 
-/// The site a link is on, by its host: one of the site's domains or a subdomain of it
-/// (`www.` aside).
+/// The site a link is on (see [`site_in`]).
 pub fn site_for_url(url: &str) -> Option<GalleryDlSite> {
-    let host = url_host(url)?;
-    sites()?
-        .iter()
-        .find(|site| site_has_host(site, &host))
-        .cloned()
+    site_in(&sites()?, url).cloned()
 }
 
-/// Whether the link's host is one of the site's.
+/// The site of the list a link is on: one of the site's domains (see
+/// [`site_has_url`]), the most specific when several are (a domain with a path before
+/// its root).
+pub fn site_in<'a>(sites: &'a [GalleryDlSite], url: &str) -> Option<&'a GalleryDlSite> {
+    let url = reqwest::Url::parse(url).ok()?;
+    let mut best: Option<(&GalleryDlSite, usize)> = None;
+    for site in sites {
+        if let Some(length) = matching_domain(site, &url)
+            && best.is_none_or(|(_, best)| length > best)
+        {
+            best = Some((site, length));
+        }
+    }
+    best.map(|(site, _)| site)
+}
+
+/// Whether the link is on one of the site's domains: its host is the domain's or a
+/// subdomain of it (`www.` aside), and when the domain has a path (a site at
+/// `https://www.pixiv.net/novel`), the link's path starts with it.
 pub fn site_has_url(site: &GalleryDlSite, url: &str) -> bool {
-    url_host(url).is_some_and(|host| site_has_host(site, &host))
+    reqwest::Url::parse(url)
+        .ok()
+        .is_some_and(|url| matching_domain(site, &url).is_some())
 }
 
-fn site_has_host(site: &GalleryDlSite, host: &str) -> bool {
-    let host = base_host(host);
+/// The length of the path of the site's domain the link is on, if any.
+fn matching_domain(site: &GalleryDlSite, url: &reqwest::Url) -> Option<usize> {
+    let host = web_host(url)?;
+    let host = base_host(&host);
+    let path = url.path();
     site.domains
         .iter()
-        .filter_map(|domain| url_host(domain))
-        .any(|domain| {
-            let domain = base_host(&domain);
-            host == domain || host.ends_with(&format!(".{domain}"))
+        .filter_map(|domain| reqwest::Url::parse(domain).ok())
+        .filter_map(|domain| {
+            let domain_host = web_host(&domain)?;
+            let domain_host = base_host(&domain_host);
+            let on_host = host == domain_host || host.ends_with(&format!(".{domain_host}"));
+            let root = domain.path().trim_end_matches('/');
+            let on_path = root.is_empty()
+                || path == root
+                || path
+                    .strip_prefix(root)
+                    .is_some_and(|rest| rest.starts_with('/'));
+            (on_host && on_path).then_some(root.len())
         })
+        .max()
 }
 
-/// The lower-case host of a link.
+/// The lower-case host of an http or https link.
 pub fn url_host(url: &str) -> Option<String> {
-    reqwest::Url::parse(url)
-        .ok()?
-        .host_str()
-        .map(|host| host.to_lowercase())
+    web_host(&reqwest::Url::parse(url).ok()?)
+}
+
+fn web_host(url: &reqwest::Url) -> Option<String> {
+    matches!(url.scheme(), "http" | "https")
+        .then(|| url.host_str().map(str::to_lowercase))
+        .flatten()
 }
 
 /// A host without its `www.`.
@@ -81,20 +111,29 @@ const PROFILE_PLACEHOLDERS: [&str; 7] = [
 static PLACEHOLDER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[A-Z][A-Z0-9_]+|12345").expect("placeholder regex"));
 
-/// The link of a profile on the site: an id that is already a link as it is, else the
-/// site's profile page (its "User Profiles" example, else "Creators", else "Media
-/// Files") with the id in place of its one placeholder. `None` when the site has no
-/// such page with a single placeholder (one taking two values is skipped).
+/// Characters a profile id never has: it goes into a link of the site.
+const NOT_IN_ID: [char; 6] = ['/', '?', '#', '@', ':', '\\'];
+
+/// The link of a profile on the site: an id that is already a link of the site as it
+/// is, else the site's profile page (its "User Profiles" example, else "Creators",
+/// else "Media Files") with the id in place of its one placeholder. `None` when the
+/// link would not be one of the site's, the id has a character of a link (`/ ? # @ :
+/// \` or a space; a leading `@` aside), or the site has no such page with a single
+/// placeholder (one taking two values is skipped).
 pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     let id = id.trim();
     if id.starts_with("https://") || id.starts_with("http://") {
-        return Some(id.to_string());
+        return site_has_url(site, id).then(|| id.to_string());
     }
     let id = id.trim_start_matches('@');
-    if id.is_empty() {
+    if id.is_empty()
+        || id
+            .chars()
+            .any(|c| c.is_whitespace() || NOT_IN_ID.contains(&c))
+    {
         return None;
     }
-    PROFILE_PAGES.iter().find_map(|label| {
+    let url = PROFILE_PAGES.iter().find_map(|label| {
         let example = &site
             .capabilities
             .iter()
@@ -110,7 +149,8 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
             )),
             _ => None,
         }
-    })
+    })?;
+    site_has_url(site, &url).then_some(url)
 }
 
 /// The person's profile link on the site: their social link whose platform is the
@@ -145,16 +185,26 @@ static HREF: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"href="([^"]*)""#).expect("href regex"));
 static BR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<br\s*/?>").expect("br regex"));
 
+/// The group of gallery-dl's link shorteners (bit.ly, t.co): they only redirect, they
+/// are no site to read.
+const SHORTENERS_GROUP: &str = "urlshortener";
+
 /// Parses gallery-dl's `supportedsites.md`, an HTML table: one row per site (Site,
-/// URL, Capabilities, Authentication). Group rows (one cell) and rows without a root
-/// URL are skipped; a category listed twice keeps its first row.
+/// URL, Capabilities, Authentication). Skipped: group rows (one cell, the instances of
+/// a kind of site follow, until the next group row), the link shorteners' group, rows
+/// without a root URL or with a category not [`valid_category`]; a category listed
+/// twice keeps its first row.
 pub fn parse_supported_sites(html: &str) -> Vec<GalleryDlSite> {
     let mut sites: Vec<GalleryDlSite> = vec![];
+    let mut group = String::new();
     for row in ROW.captures_iter(html) {
         let category = row[1].trim().to_string();
         let cells: Vec<_> = CELL.captures_iter(&row[2]).collect();
-        if category.is_empty() || cells.len() != 4 || cells.iter().any(|c| c[1].contains("colspan"))
-        {
+        if cells.iter().any(|c| c[1].contains("colspan")) {
+            group = category;
+            continue;
+        }
+        if group == SHORTENERS_GROUP || !valid_category(&category) || cells.len() != 4 {
             continue;
         }
         let domains: Vec<String> = BR
@@ -191,6 +241,16 @@ pub fn parse_supported_sites(html: &str) -> Vec<GalleryDlSite> {
         });
     }
     sites
+}
+
+/// A category the server uses in file names and option keys: ASCII letters, digits,
+/// `-`, `_` and `.` (`mastodon.social`), never `..`.
+pub fn valid_category(category: &str) -> bool {
+    !category.is_empty()
+        && !category.contains("..")
+        && category
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
 /// The credential of the site, from its Authentication cell.
@@ -310,12 +370,54 @@ mod tests {
     <td><span title="a/ID">Albums</span></td>
     <td></td>
 </tr>
+<tr id="pixiv" title="pixiv">
+    <td>pixiv</td>
+    <td>https://www.pixiv.net/</td>
+    <td><span title="https://www.pixiv.net/en/users/12345">User Profiles</span></td>
+    <td></td>
+</tr>
+<tr id="pixiv-novel" title="pixiv-novel">
+    <td>pixiv Novels</td>
+    <td>https://www.pixiv.net/novel</td>
+    <td><span title="https://www.pixiv.net/novel/show.php?id=12345">Novels</span></td>
+    <td></td>
+</tr>
+<tr id="tumblr" title="tumblr">
+    <td>Tumblr</td>
+    <td>https://www.tumblr.com/</td>
+    <td><span title="https://BLOG.tumblr.com/">User Profiles</span></td>
+    <td></td>
+</tr>
+<tr id="../bad" title="bad">
+    <td>Bad</td>
+    <td>https://bad.example/</td>
+    <td><span title="https://bad.example/USER">User Profiles</span></td>
+    <td></td>
+</tr>
 <tr id="patreon" title="patreon">
     <td>Patreon</td>
     <td>https://www.patreon.com/</td>
     <td><span title="https://www.patreon.com/c/USER">Creators</span> |
         <span title="https://www.patreon.com/home">User Profiles</span></td>
     <td><a href="https://codeberg.org/mikf/gallery-dl#cookies">Cookies</a></td>
+</tr>
+<tr id="urlshortener" title="urlshortener">
+    <td colspan="4"><strong>URL Shorteners</strong></td>
+</tr>
+<tr id="tco" title="tco">
+    <td>Twitter t.co</td>
+    <td>https://t.co/</td>
+    <td><span title="https://t.co/abcde">Links</span></td>
+    <td></td>
+</tr>
+<tr id="mastodon" title="mastodon">
+    <td colspan="4"><strong>Mastodon Instances</strong></td>
+</tr>
+<tr id="mastodon.social" title="mastodon.social">
+    <td>mastodon.social</td>
+    <td>https://mastodon.social/</td>
+    <td><span title="https://mastodon.social/@USER">User Profiles</span></td>
+    <td></td>
 </tr>
 </tbody>"#;
 
@@ -330,7 +432,8 @@ mod tests {
     fn parses_the_sites_table() {
         let sites = parse_supported_sites(FRAGMENT);
         let categories: Vec<_> = sites.iter().map(|s| s.category.as_str()).collect();
-        // The group row and the row without a URL are skipped.
+        // Skipped: group rows, the row without a URL, the one with a bad category and
+        // the link shorteners.
         assert_eq!(
             categories,
             [
@@ -342,7 +445,11 @@ mod tests {
                 "wallpapers",
                 "keys",
                 "creators",
-                "patreon"
+                "pixiv",
+                "pixiv-novel",
+                "tumblr",
+                "patreon",
+                "mastodon.social"
             ]
         );
 
@@ -407,10 +514,28 @@ mod tests {
             profile_url(&parsed("patreon"), "someone").as_deref(),
             Some("https://www.patreon.com/c/someone")
         );
-        // An id already a link is used as it is.
+        // An id already a link of the site is used as it is, a link elsewhere never.
         assert_eq!(
             profile_url(&parsed("twitter"), "https://x.com/other").as_deref(),
             Some("https://x.com/other")
+        );
+        assert_eq!(
+            profile_url(&parsed("twitter"), "https://evil.example/x.com"),
+            None
+        );
+        // An id with a character of a link is refused, in a path or a host.
+        for id in ["a/b", "a?b", "a#b", "a@b", "a:b", "a\\b", "a b"] {
+            assert_eq!(profile_url(&parsed("twitter"), id), None, "{id}");
+        }
+        assert_eq!(
+            profile_url(&parsed("tumblr"), "someone").as_deref(),
+            Some("https://someone.tumblr.com/")
+        );
+        assert_eq!(profile_url(&parsed("tumblr"), "evil.example/"), None);
+        assert_eq!(profile_url(&parsed("tumblr"), "evil.example#"), None);
+        assert_eq!(
+            profile_url(&parsed("mastodon.social"), "@someone").as_deref(),
+            Some("https://mastodon.social/@someone")
         );
         // A profile taking two values is skipped.
         assert_eq!(profile_url(&parsed("creators"), "12"), None);
@@ -457,5 +582,53 @@ mod tests {
         let instagram = parsed("instagram");
         assert!(site_has_url(&instagram, "https://instagram.com/p/a/"));
         assert!(site_has_url(&instagram, "https://www.instagram.com/p/a/"));
+        assert!(!site_has_url(&instagram, "ftp://www.instagram.com/p/a/"));
+
+        // A domain with a path: the link's path starts with it.
+        let novel = parsed("pixiv-novel");
+        assert!(site_has_url(&novel, "https://www.pixiv.net/novel"));
+        assert!(site_has_url(
+            &novel,
+            "https://www.pixiv.net/novel/show.php?id=1"
+        ));
+        assert!(!site_has_url(&novel, "https://www.pixiv.net/novels/1"));
+        assert!(!site_has_url(&novel, "https://www.pixiv.net/en/users/1"));
+        assert!(site_has_url(
+            &parsed("pixiv"),
+            "https://www.pixiv.net/novel/show.php?id=1"
+        ));
+    }
+
+    #[test]
+    fn the_site_of_a_link_is_the_most_specific() {
+        let sites = parse_supported_sites(FRAGMENT);
+        let category = |url: &str| site_in(&sites, url).map(|site| site.category.clone());
+        assert_eq!(
+            category("https://www.pixiv.net/novel/show.php?id=1").as_deref(),
+            Some("pixiv-novel")
+        );
+        assert_eq!(
+            category("https://www.pixiv.net/en/users/1").as_deref(),
+            Some("pixiv")
+        );
+        // Link shorteners are no site.
+        assert_eq!(category("https://t.co/abcde"), None);
+        assert_eq!(category("https://unknown.example/a"), None);
+    }
+
+    #[test]
+    fn valid_categories() {
+        for category in [
+            "twitter",
+            "mastodon.social",
+            "gelbooru_v02",
+            "2ch-hk",
+            "E621",
+        ] {
+            assert!(valid_category(category), "{category}");
+        }
+        for category in ["", "..", "a..b", "../x", "a/b", "a b", "a\\b", "\u{e9}"] {
+            assert!(!valid_category(category), "{category}");
+        }
     }
 }

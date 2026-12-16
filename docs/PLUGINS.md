@@ -175,10 +175,12 @@ and thumbnails.
 - Otherwise the request plugins run (`process`). An answer still `unprocessed` with a
   changed `url` runs them again, at most 4 passes; one whose link doesn't change stops
   there. Any other status is the answer.
-- **Fallback**, when no plugin takes it: a page (not a plain file) whose host is a
-  domain of a gallery-dl site, added or not, is processed by gallery-dl without
-  credential (`docs/GALLERY_DL.md`, "Fallback"); the host is looked up in the list of
-  sites, so other links never wait for it. Otherwise, or when gallery-dl can't read
+- **Fallback**, when no plugin takes it: a page (not a plain file) on a domain of a
+  gallery-dl site is processed by gallery-dl without credential (`docs/GALLERY_DL.md`,
+  "Fallback"), unless the request was aimed at a plugin or a plugin of that site
+  (`gallery-dl:<category>`) is among the plugins it could use: that plugin's answer (a
+  refused credential, a rate limit, a failure) stands. The link is looked up in the list
+  of sites, so other links never wait for it. Otherwise, or when gallery-dl can't read
   it: a plain file (known by what its URL answers to a quick `HEAD`, or by its
   extension) is `finalPublic`, unless it carries a referer, cookies or headers (a
   client can't send them). Anything else is `finalPrivate`, read by the server: a page

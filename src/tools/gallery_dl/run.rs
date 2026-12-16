@@ -18,9 +18,10 @@ use std::{
     time::Duration,
 };
 
+use nanoid::nanoid;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, BufReader},
     process::Command,
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
 };
@@ -71,7 +72,8 @@ pub async fn site_turn(category: &str, wait: Duration) -> Option<SiteTurn> {
 #[derive(Debug, Clone, Default)]
 pub struct GalleryDlRun {
     pub url: String,
-    /// `-o key=value` options (the site's credential), keys under `extractor.<category>`.
+    /// Options of the site by name (its credential), written to the run's config file
+    /// under `extractor.<category>`.
     pub options: Vec<(String, String)>,
     /// Only these posts, counted from 1 (`--post-range`).
     pub posts: Option<(usize, usize)>,
@@ -306,7 +308,9 @@ pub fn error_code(class: &str, message: &str) -> i32 {
         return 429;
     }
     match class {
-        "AuthenticationError" | "AuthorizationError" | "AuthRequired" => 401,
+        "AuthenticationError" | "AuthRequired" => 401,
+        // A private or protected resource, the session valid: not a refused credential.
+        "AuthorizationError" => 403,
         "NotFoundError" => 404,
         "ChallengeError" => 403,
         // 403 is not a refused credential (private or forbidden content): see
@@ -321,20 +325,22 @@ pub fn error_code(class: &str, message: &str) -> i32 {
     }
 }
 
-/// A line gallery-dl prints when it waits for a rate limit to end (Bluesky waits as
-/// long as the site says): the run is stopped and answers 429.
+/// A line gallery-dl prints when it waits for a rate limit to end (`Waiting for 0:14:59
+/// (429 Too Many Requests)`, `Waiting until 12:00:00 for rate limit reset`; Bluesky
+/// waits as long as the site says): the run is stopped and answers 429.
 pub fn is_rate_limit_wait(line: &str) -> bool {
     let line = line.to_lowercase();
-    line.contains("waiting for")
+    (line.contains("waiting for") || line.contains("waiting until"))
         && (line.contains("429 too many requests") || line.contains("rate limit"))
 }
 
 // endregion: messages
 
-/// The arguments of a run, `-o` values given as they are (gallery-dl reads them as
-/// JSON when they parse, else as a string).
-fn arguments(run: &GalleryDlRun, cache_file: &str) -> Vec<String> {
+/// The arguments of a run: fixed flags (no secret) on the command line; the site's
+/// options, when any, in the run's config file (`config_file`).
+fn arguments(run: &GalleryDlRun, cache_file: &str, config_file: Option<&str>) -> Vec<String> {
     let mut args: Vec<String> = [
+        // Default config files are not read; the run's own is (`--config-json`).
         "--config-ignore",
         "--no-input",
         "-j",
@@ -356,15 +362,47 @@ fn arguments(run: &GalleryDlRun, cache_file: &str) -> Vec<String> {
     .map(String::from)
     .collect();
     args.extend(["--cache-file".to_string(), cache_file.to_string()]);
+    if let Some(config_file) = config_file {
+        args.extend(["--config-json".to_string(), config_file.to_string()]);
+    }
     if let Some((first, last)) = run.posts {
         args.extend(["--post-range".to_string(), format!("{first}-{last}")]);
-    }
-    for (key, value) in &run.options {
-        args.extend(["-o".to_string(), format!("{key}={value}")]);
     }
     args.push("--".to_string());
     args.push(run.url.clone());
     args
+}
+
+/// The run's config: the site's options under `extractor.<category>`, every value a
+/// string as it is (`-o` would read `123456` or `true` as JSON).
+fn config_json(category: &str, options: &[(String, String)]) -> Value {
+    let site: serde_json::Map<String, Value> = options
+        .iter()
+        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+        .collect();
+    serde_json::json!({ "extractor": { category: site } })
+}
+
+/// The config file of a run, in the server's gallery-dl folder (it may hold the
+/// credential): readable by the server's user only on unix, deleted when dropped.
+struct RunConfig(std::path::PathBuf);
+
+impl RunConfig {
+    async fn write(category: &str, options: &[(String, String)]) -> GalleryDlResult<Self> {
+        let path =
+            get_server_file_path_array(vec!["gallery-dl", "runs", &format!("{}.json", nanoid!())])
+                .await?;
+        let config = Self(path);
+        let content = serde_json::to_vec(&config_json(category, options))?;
+        super::credentials::write_private(&config.0, &content).await?;
+        Ok(config)
+    }
+}
+
+impl Drop for RunConfig {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Runs gallery-dl on the link, in the site's turn, following the links it answers
@@ -378,60 +416,260 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
     ])
     .await?;
     let cache_file = cache_file.to_string_lossy().to_string();
+    let config = match run.options.is_empty() {
+        true => None,
+        false => Some(RunConfig::write(turn.category(), &run.options).await?),
+    };
+    let config_file = config
+        .as_ref()
+        .map(|config| config.0.to_string_lossy().to_string());
     let _execution = binary::execution_guard().await;
     let deadline = tokio::time::Instant::now() + RUN_TIMEOUT;
-    let mut output = run_once(&binary, turn.category(), run, &cache_file, deadline).await?;
+    let once = |url: String| {
+        let run = GalleryDlRun { url, ..run.clone() };
+        let (binary, cache_file, config_file) = (&binary, &cache_file, config_file.as_deref());
+        async move {
+            run_once(
+                binary,
+                turn.category(),
+                &run,
+                cache_file,
+                config_file,
+                deadline,
+            )
+            .await
+        }
+    };
+    let first = once(run.url.clone()).await?;
+    follow_queue(first, once).await
+}
+
+/// Follows the links a run answered instead of posts ([`MAX_QUEUED`] of them a level,
+/// [`MAX_QUEUE_DEPTH`] levels), in order, until one reads posts. A refused
+/// credential, a rate limit or the time limit (401, 429, 504) ends it at once; another
+/// link's failure is kept and the next link tried. Nothing read: the last failure,
+/// else the empty output.
+async fn follow_queue<F, Fut>(
+    mut output: GalleryDlOutput,
+    mut run_link: F,
+) -> GalleryDlResult<GalleryDlOutput>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = GalleryDlResult<GalleryDlOutput>>,
+{
+    let mut failure = None;
     for _ in 0..MAX_QUEUE_DEPTH {
         if !output.posts.is_empty() || output.queued.is_empty() {
             break;
         }
-        let queued = std::mem::take(&mut output.queued);
-        for url in queued.into_iter().take(MAX_QUEUED) {
-            let next = GalleryDlRun { url, ..run.clone() };
-            output = run_once(&binary, turn.category(), &next, &cache_file, deadline).await?;
-            if !output.posts.is_empty() {
-                break;
+        let mut next_level = GalleryDlOutput::default();
+        for url in std::mem::take(&mut output.queued)
+            .into_iter()
+            .take(MAX_QUEUED)
+        {
+            match run_link(url).await {
+                Ok(next) if !next.posts.is_empty() => return Ok(next),
+                Ok(next) => {
+                    next_level.listed += next.listed;
+                    next_level.queued.extend(next.queued);
+                }
+                Err(error) if matches!(error.code, 401 | 429 | 504) => return Err(error),
+                Err(error) => failure = Some(error),
+            }
+        }
+        output = next_level;
+    }
+    match failure {
+        Some(error) if output.posts.is_empty() => Err(error),
+        _ => Ok(output),
+    }
+}
+
+/// The process tree of a run. The gdl-org builds are one-file executables whose
+/// bootloader starts gallery-dl as a child process: killing the bootloader alone would
+/// leave gallery-dl running (still reading the site, holding its cache, and on Windows
+/// the executable). So every stop (the time limit, a rate limit, the run dropped)
+/// kills the whole tree: on unix the run's process group, on Windows its job object.
+struct ProcessTree {
+    #[cfg(unix)]
+    group: Option<i32>,
+    /// The job's handle, as an integer (a handle is not `Send`).
+    #[cfg(windows)]
+    job: Option<isize>,
+}
+
+impl ProcessTree {
+    /// Spawns the command with its tree tracked: its own process group on unix, a job
+    /// object on Windows (no console window either).
+    fn spawn(command: &mut Command) -> std::io::Result<(tokio::process::Child, Self)> {
+        #[cfg(unix)]
+        {
+            command.process_group(0);
+            let child = command.spawn()?;
+            // The group's id is the child's: it can't be reused while the child isn't
+            // reaped.
+            let group = child.id().and_then(|id| i32::try_from(id).ok());
+            Ok((child, Self { group }))
+        }
+        #[cfg(windows)]
+        {
+            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+            let child = command.spawn()?;
+            let job = child
+                .raw_handle()
+                .and_then(|process| windows_job(process as _));
+            Ok((child, Self { job }))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            Ok((command.spawn()?, Self {}))
+        }
+    }
+
+    /// Kills every process of the tree (the bootloader too).
+    fn kill(&mut self) {
+        #[cfg(unix)]
+        if let Some(group) = self.group.take() {
+            // SAFETY: kill(2) on a process group id; no memory is involved.
+            unsafe {
+                libc::kill(-group, libc::SIGKILL);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            use windows_sys::Win32::{
+                Foundation::CloseHandle, System::JobObjects::TerminateJobObject,
+            };
+            // SAFETY: `job` is a job handle this tree owns, closed only here.
+            unsafe {
+                TerminateJobObject(job as _, 1);
+                CloseHandle(job as _);
             }
         }
     }
-    Ok(output)
+
+    /// The run ended by itself and was reaped: nothing is left to kill (on unix its
+    /// group id may now be reused). On Windows, closing the job kills any leftover.
+    fn finished(&mut self) {
+        #[cfg(unix)]
+        {
+            self.group = None;
+        }
+        #[cfg(windows)]
+        self.kill();
+    }
 }
 
-/// One gallery-dl process, stopped at `deadline`.
+impl Drop for ProcessTree {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// A job object killing its processes when closed, with `process` in it (its children
+/// join it as they start). `None` when Windows refused: the bootloader is still killed.
+#[cfg(windows)]
+fn windows_job(process: windows_sys::Win32::Foundation::HANDLE) -> Option<isize> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        },
+    };
+    // SAFETY: plain Win32 calls on a job created here and the child's process handle,
+    // valid while the child is alive; the job is closed on failure.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return None;
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let configured = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) != 0;
+        if !configured || AssignProcessToJobObject(job, process) == 0 {
+            CloseHandle(job);
+            return None;
+        }
+        Some(job as isize)
+    }
+}
+
+/// The next line of a pipe, invalid UTF-8 replaced (a line never stops the reading).
+/// `None` at the end of the pipe. Cancel safe: a line partly read stays in `buffer`
+/// for the next call.
+async fn read_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    let read = reader.read_until(b'\n', buffer).await?;
+    if read == 0 && buffer.is_empty() {
+        return Ok(None);
+    }
+    let line = String::from_utf8_lossy(buffer)
+        .trim_end_matches(['\r', '\n'])
+        .to_string();
+    buffer.clear();
+    Ok(Some(line))
+}
+
+/// One gallery-dl process, stopped (its whole tree) at `deadline`.
 async fn run_once(
     binary: &std::path::Path,
     category: &str,
     run: &GalleryDlRun,
     cache_file: &str,
+    config_file: Option<&str>,
     deadline: tokio::time::Instant,
 ) -> GalleryDlResult<GalleryDlOutput> {
-    let mut child = Command::new(binary)
-        .args(arguments(run, cache_file))
+    let mut command = Command::new(binary);
+    command
+        .args(arguments(run, cache_file, config_file))
+        // gallery-dl's output in UTF-8 whatever the system's code page.
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    // Declared after the child: dropped first, the tree is killed before the child.
+    let (mut child, mut tree) = ProcessTree::spawn(&mut command)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         return Err(GalleryDlError::internal(
             "gallery-dl's output is not readable",
         ));
     };
-    let mut stdout = BufReader::new(stdout).lines();
-    let mut stderr = BufReader::new(stderr).lines();
+    let (mut stdout, mut stderr) = (BufReader::new(stdout), BufReader::new(stderr));
+    let (mut stdout_line, mut stderr_line) = (vec![], vec![]);
     let mut reader = MessageReader::new(category);
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
     let (mut stdout_done, mut stderr_done) = (false, false);
     let mut failure = None;
-    let deadline = tokio::time::sleep_until(deadline);
-    tokio::pin!(deadline);
+    let timeout = || {
+        GalleryDlError::new(
+            504,
+            format!(
+                "timeout: gallery-dl ran more than {} s",
+                RUN_TIMEOUT.as_secs()
+            ),
+        )
+    };
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+    // Both pipes are read to their end (a full pipe would block gallery-dl).
     while !(stdout_done && stderr_done) {
         tokio::select! {
-            line = stdout.next_line(), if !stdout_done => match line {
+            line = read_line(&mut stdout, &mut stdout_line), if !stdout_done => match line {
                 Ok(Some(line)) => reader.push_line(&line),
                 _ => stdout_done = true,
             },
-            line = stderr.next_line(), if !stderr_done => match line {
+            line = read_line(&mut stderr, &mut stderr_line), if !stderr_done => match line {
                 Ok(Some(line)) => {
                     if is_rate_limit_wait(&line) {
                         failure = Some(GalleryDlError::new(429, format!("rate limited: {line}")));
@@ -444,24 +682,31 @@ async fn run_once(
                 }
                 _ => stderr_done = true,
             },
-            _ = &mut deadline => {
-                failure = Some(GalleryDlError::new(
-                    504,
-                    format!("timeout: gallery-dl ran more than {} s", RUN_TIMEOUT.as_secs()),
-                ));
+            _ = &mut sleep => {
+                failure = Some(timeout());
                 break;
             }
         }
     }
-    if failure.is_some() {
-        let _ = child.kill().await;
-    }
-    let status = child.wait().await?;
-    if failure.is_none() && !status.success() {
-        let stderr = Vec::from(stderr_tail).join(
-            "
-",
-        );
+    let status = match failure {
+        Some(_) => None,
+        None => tokio::time::timeout_at(deadline, child.wait()).await.ok(),
+    };
+    let status = match status {
+        Some(Ok(status)) => {
+            tree.finished();
+            status
+        }
+        Some(Err(error)) => return Err(error.into()),
+        None => {
+            failure.get_or_insert_with(timeout);
+            tree.kill();
+            let _ = child.kill().await;
+            return reader.finish(failure);
+        }
+    };
+    if !status.success() {
+        let stderr = Vec::from(stderr_tail).join("\n");
         failure = Some(match status.code() {
             Some(UNSUPPORTED_URL_EXIT) => {
                 GalleryDlError::new(404, format!("gallery-dl doesn't read this link: {stderr}"))
@@ -597,7 +842,7 @@ mod tests {
     fn maps_failures_to_codes() {
         let cases = [
             ("AuthenticationError", "Invalid username or password", 401),
-            ("AuthorizationError", "", 401),
+            ("AuthorizationError", "Insufficient privileges", 403),
             ("AuthRequired", "cookies needed", 401),
             ("AbortExtraction", "Redirect to login page", 401),
             ("AbortExtraction", "HTTP redirect to challenge page", 401),
@@ -624,8 +869,11 @@ mod tests {
         assert!(is_rate_limit_wait(
             "[bluesky][info] Waiting for 0:14:59 (429 Too Many Requests)"
         ));
+        assert!(is_rate_limit_wait(
+            "[twitter][info] Waiting until 12:00:00 for rate limit reset."
+        ));
         assert!(!is_rate_limit_wait(
-            "[twitter][info] Waiting until 12:00 (rate limit)"
+            "[twitter][info] Waiting for 6.2 seconds"
         ));
         assert!(is_rate_limit_wait(
             "[twitter][info] Waiting for 12 minutes (rate limit)"
@@ -633,19 +881,144 @@ mod tests {
     }
 
     #[test]
-    fn arguments_put_options_and_the_range_before_the_link() {
+    fn arguments_put_the_config_and_the_range_before_the_link() {
         let args = arguments(
             &GalleryDlRun {
                 url: "https://bsky.app/profile/bsky.app".into(),
-                options: vec![("extractor.bluesky.username".into(), "me".into())],
+                options: vec![("password".into(), "secret".into())],
                 posts: Some((13, 24)),
             },
             "cache.sqlite3",
+            Some("run.json"),
         );
         let joined = args.join(" ");
         assert!(joined.contains("--post-range 13-24"));
-        assert!(joined.contains("-o extractor.bluesky.username=me"));
+        assert!(joined.contains("--config-json run.json"));
         assert!(joined.contains("--cache-file cache.sqlite3"));
+        // Options (secrets) never on the command line.
+        assert!(!joined.contains("secret"));
         assert_eq!(args.last().unwrap(), "https://bsky.app/profile/bsky.app");
+    }
+
+    #[test]
+    fn the_config_keeps_option_values_as_strings_under_the_site() {
+        let config = config_json(
+            "mastodon.social",
+            &[
+                ("password".into(), "123456".into()),
+                ("username".into(), "true".into()),
+                ("api-key".into(), "null".into()),
+            ],
+        );
+        assert_eq!(
+            config,
+            serde_json::json!({"extractor": {"mastodon.social": {
+                "password": "123456", "username": "true", "api-key": "null"
+            }}})
+        );
+    }
+
+    #[tokio::test]
+    async fn lines_are_read_past_invalid_utf8() {
+        let mut pipe: &[u8] = b"[2,{\"a\":\"\xff\"}]\r\nsecond\nlast";
+        let mut buffer = vec![];
+        let mut lines = vec![];
+        while let Some(line) = read_line(&mut pipe, &mut buffer).await.unwrap() {
+            lines.push(line);
+        }
+        assert_eq!(lines, ["[2,{\"a\":\"\u{fffd}\"}]", "second", "last"]);
+    }
+
+    fn queued(urls: &[&str]) -> GalleryDlOutput {
+        GalleryDlOutput {
+            queued: urls.iter().map(|url| url.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn with_post() -> GalleryDlOutput {
+        GalleryDlOutput {
+            posts: vec![GalleryDlPost {
+                files: vec![GalleryDlFile::default()],
+                ..Default::default()
+            }],
+            listed: 1,
+            ..Default::default()
+        }
+    }
+
+    /// Follows the queue with answers by link, giving the links run.
+    async fn follow(
+        first: GalleryDlOutput,
+        answers: &[(&str, GalleryDlResult<GalleryDlOutput>)],
+    ) -> (GalleryDlResult<GalleryDlOutput>, Vec<String>) {
+        let answers: HashMap<String, GalleryDlResult<GalleryDlOutput>> = answers
+            .iter()
+            .map(|(url, answer)| (url.to_string(), answer.clone()))
+            .collect();
+        let run = std::sync::Mutex::new(vec![]);
+        let result = follow_queue(first, |url: String| {
+            run.lock().unwrap().push(url.clone());
+            let answer = answers
+                .get(&url)
+                .cloned()
+                .unwrap_or_else(|| Ok(queued(&[])));
+            async move { answer }
+        })
+        .await;
+        (result, run.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_failed_queued_link_lets_the_next_one_run() {
+        let (result, run) = follow(
+            queued(&["a", "b"]),
+            &[
+                ("a", Err(GalleryDlError::new(404, "gone"))),
+                ("b", Ok(with_post())),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap().posts.len(), 1);
+        assert_eq!(run, ["a", "b"]);
+
+        // Nothing read: the failure.
+        let (result, _) = follow(
+            queued(&["a"]),
+            &[("a", Err(GalleryDlError::new(500, "broken")))],
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, 500);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_or_a_rate_limit_ends_the_queue() {
+        for code in [401, 429, 504] {
+            let (result, run) = follow(
+                queued(&["a", "b"]),
+                &[
+                    ("a", Err(GalleryDlError::new(code, "stop"))),
+                    ("b", Ok(with_post())),
+                ],
+            )
+            .await;
+            assert_eq!(result.unwrap_err().code, code);
+            assert_eq!(run, ["a"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_links_of_every_sibling_are_followed() {
+        let (result, run) = follow(
+            queued(&["a", "b"]),
+            &[
+                ("a", Ok(queued(&["a1"]))),
+                ("b", Ok(queued(&["b1"]))),
+                ("b1", Ok(with_post())),
+            ],
+        )
+        .await;
+        assert_eq!(result.unwrap().posts.len(), 1);
+        assert_eq!(run, ["a", "b", "a1", "b1"]);
     }
 }

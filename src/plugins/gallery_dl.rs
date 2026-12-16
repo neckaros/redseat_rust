@@ -203,22 +203,20 @@ async fn lookup(
     let Some(url) = profile else {
         return (Ok(not_applicable()), Instant::now());
     };
-    let first = person
-        .page_key
-        .as_deref()
-        .and_then(|key| key.parse::<usize>().ok())
-        .filter(|first| *first >= 1)
-        .unwrap_or(1);
+    let (first, last) = page_range(person.page_key.as_deref());
     let call = GalleryDlRun {
         url,
-        posts: Some((first, first + PAGE_SIZE - 1)),
+        posts: Some((first, last)),
         ..Default::default()
     };
     let (output, started) = run_in_turn(site, call, input.credential.as_ref(), gate, plugin).await;
     let answer = output.map(|output| {
         let requests: Vec<RsRequest> = output.posts.iter().filter_map(post_request).collect();
         LookupAnswer {
-            next_page_key: (output.listed >= PAGE_SIZE).then(|| (first + PAGE_SIZE).to_string()),
+            next_page_key: (output.listed >= PAGE_SIZE)
+                .then(|| last.checked_add(1))
+                .flatten()
+                .map(|next| next.to_string()),
             result: if requests.is_empty() {
                 RsLookupSourceResult::NotFound
             } else {
@@ -229,19 +227,32 @@ async fn lookup(
     (answer, started)
 }
 
+/// The posts of a page (counted from 1, both included) from its key, the first post:
+/// an invalid key (not a number, 0, too large) is the first page.
+fn page_range(key: Option<&str>) -> (usize, usize) {
+    key.and_then(|key| key.trim().parse::<usize>().ok())
+        .filter(|first| *first >= 1)
+        .and_then(|first| Some((first, first.checked_add(PAGE_SIZE - 1)?)))
+        .unwrap_or((1, PAGE_SIZE))
+}
+
 /// A post of a lookup: its link (the post key) to process when added, kept (a page
 /// link stays valid), with its first picture as thumbnail. A post without a link is its
-/// first file, not kept.
+/// first file (with the headers it needs), not kept.
 pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
     let first = post.files.first()?;
     let key = post.key();
-    let (url, permanent) = match key.as_deref().filter(|key| key.starts_with("http")) {
-        Some(link) => (link.to_string(), true),
-        None => (first.ytdl_url().unwrap_or(&first.url).to_string(), false),
+    let (url, headers, permanent) = match key.as_deref().filter(|key| key.starts_with("http")) {
+        Some(link) => (link.to_string(), None, true),
+        None => {
+            let link = file_link(first);
+            (link.url, link.headers, false)
+        }
     };
     let single = (post.files.len() == 1).then_some(first);
     Some(RsRequest {
         url,
+        headers,
         permanent,
         status: RsRequestStatus::Unprocessed,
         origin_url: key,
@@ -311,9 +322,13 @@ async fn process(
 }
 
 /// A page link of a gallery-dl site no plugin took, processed without credential;
-/// `None` when it isn't one or gallery-dl can't read it (the usual fallback then).
-pub async fn process_unclaimed(request: &RsRequest) -> Option<RsRequest> {
-    let site = sites::site_for_url(&request.url)?;
+/// `None` when it isn't one, `allowed` refuses its site (see
+/// `PluginManager::request`) or gallery-dl can't read it (the usual fallback then).
+pub async fn process_unclaimed(
+    request: &RsRequest,
+    allowed: impl Fn(&GalleryDlSite) -> bool,
+) -> Option<RsRequest> {
+    let site = sites::site_for_url(&request.url).filter(|site| allowed(site))?;
     let name = format!("{} (gallery-dl)", site.name);
     match process(&site, request.clone(), None, None, &name).await.0 {
         Ok(processed) => Some(processed),
@@ -361,13 +376,16 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     };
     let (post, file) = files[index];
     let link = file_link(file);
-    request.status = if file.ytdl_url().is_some() || link.needs_headers() {
+    // The file's own request: the page's referer and cookies don't go with it.
+    request.url = link.url;
+    request.headers = link.headers;
+    request.referer = None;
+    request.cookies = None;
+    request.status = if file.ytdl_url().is_some() || request.needs_headers() {
         RsRequestStatus::FinalPrivate
     } else {
         RsRequestStatus::FinalPublic
     };
-    request.url = link.url;
-    request.headers = link.headers;
     // The size read was the page's, not the file's.
     request.size = None;
     // A file's link is often signed and expires.
@@ -559,6 +577,51 @@ mod tests {
     }
 
     #[test]
+    fn a_resolved_file_drops_the_page_request() {
+        let page = RsRequest {
+            url: "https://site.example/p/1".into(),
+            referer: Some("https://site.example/".into()),
+            cookies: Some(vec![]),
+            headers: Some(vec![("Cookie".into(), "a=b".into())]),
+            ..Default::default()
+        };
+        let read = resolve(page, &[post(vec![file("a", "jpg")])]).unwrap();
+        assert_eq!(read.url, "https://cdn.example/a.jpg?sig=1");
+        assert_eq!(read.referer, None);
+        assert_eq!(read.cookies, None);
+        assert_eq!(read.headers, None);
+        assert_eq!(read.status, RsRequestStatus::FinalPublic);
+    }
+
+    #[test]
+    fn a_post_without_a_link_keeps_its_file_headers() {
+        let mut first = file("a", "jpg");
+        first.fields["_http_headers"] = json!({"Referer": "https://site.example/"});
+        let request = post_request(&GalleryDlPost {
+            category: "site".into(),
+            fields: json!({}),
+            files: vec![first],
+        })
+        .unwrap();
+        assert_eq!(request.url, "https://cdn.example/a.jpg?sig=1");
+        assert!(!request.permanent);
+        assert_eq!(
+            request.headers.unwrap(),
+            [("Referer".to_string(), "https://site.example/".to_string())]
+        );
+    }
+
+    #[test]
+    fn page_keys_never_overflow() {
+        assert_eq!(page_range(None), (1, 12));
+        assert_eq!(page_range(Some("13")), (13, 24));
+        assert_eq!(page_range(Some("0")), (1, 12));
+        assert_eq!(page_range(Some("x")), (1, 12));
+        assert_eq!(page_range(Some(&usize::MAX.to_string())), (1, 12));
+        assert_eq!(page_range(Some("99999999999999999999999")), (1, 12));
+    }
+
+    #[test]
     fn a_file_needing_headers_or_yt_dlp_is_read_by_the_server() {
         let mut with_headers = file("a", "jpg");
         with_headers.fields["_http_headers"] = json!({"Referer": "https://site.example/"});
@@ -719,12 +782,17 @@ mod tests {
                 )
                 .unwrap(),
                 posts: Some((1, 3)),
-                ..Default::default()
+                // An option: the run's config file, deleted after it.
+                options: vec![("videos".into(), "true".into())],
             },
         )
         .await
         .unwrap();
         assert!(!output.posts.is_empty());
+        let runs = crate::server::get_server_folder_path_array(vec!["gallery-dl", "runs"])
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_dir(runs).unwrap().count(), 0);
         let request = post_request(&output.posts[0]).unwrap();
         assert!(
             request
