@@ -19,6 +19,7 @@ use std::{
 };
 
 use nanoid::nanoid;
+use rs_plugin_common_interfaces::request::{RsManifestKind, RsRequestManifest};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, BufReader},
@@ -171,21 +172,47 @@ impl GalleryDlFile {
 
     /// The headers its download needs (`_http_headers`).
     pub fn headers(&self) -> Vec<(String, String)> {
-        self.fields
-            .get("_http_headers")
-            .and_then(Value::as_object)
-            .map(|headers| {
-                headers
-                    .iter()
-                    .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default()
+        string_pairs(self.fields.get("_http_headers"))
     }
 
     /// A video gallery-dl leaves to yt-dlp (`ytdl:<link>`): that link.
     pub fn ytdl_url(&self) -> Option<&str> {
         self.url.strip_prefix("ytdl:")
+    }
+
+    /// The streaming manifest of a video left to yt-dlp, when gallery-dl gives one
+    /// (`_ytdl_manifest`, `dash` or `hls`): read instead of opening the link, as
+    /// gallery-dl's own downloader does. Its data (`_ytdl_manifest_data`), else the link
+    /// is the manifest's; the first of its `_fallback` links.
+    pub fn manifest(&self) -> Option<RsRequestManifest> {
+        self.ytdl_url()?;
+        let kind = match str_field(&self.fields, "_ytdl_manifest")? {
+            "dash" => RsManifestKind::Dash,
+            "hls" => RsManifestKind::Hls,
+            _ => return None,
+        };
+        let fallback = self
+            .fields
+            .get("_fallback")
+            .and_then(Value::as_array)
+            .and_then(|links| links.iter().filter_map(Value::as_str).next())
+            .map(str::to_string);
+        Some(RsRequestManifest {
+            kind,
+            data: str_field(&self.fields, "_ytdl_manifest_data").map(str::to_string),
+            fallback,
+        })
+    }
+
+    /// The headers reading its manifest needs (`_ytdl_manifest_headers`).
+    pub fn manifest_headers(&self) -> Vec<(String, String)> {
+        string_pairs(self.fields.get("_ytdl_manifest_headers"))
+    }
+
+    /// The cookies reading its manifest needs (`_ytdl_manifest_cookies`, an object or a
+    /// list of name and value pairs), as name and value.
+    pub fn manifest_cookies(&self) -> Vec<(String, String)> {
+        string_pairs(self.fields.get("_ytdl_manifest_cookies"))
     }
 
     pub fn created(&self) -> Option<i64> {
@@ -199,6 +226,24 @@ impl GalleryDlFile {
 
 fn str_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field)?.as_str()
+}
+
+/// Names and string values: of an object, or of a list of `[name, value]` pairs.
+fn string_pairs(value: Option<&Value>) -> Vec<(String, String)> {
+    match value {
+        Some(Value::Object(pairs)) => pairs
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+            .collect(),
+        Some(Value::Array(pairs)) => pairs
+            .iter()
+            .filter_map(|pair| match pair.as_array()?.as_slice() {
+                [name, value] => Some((name.as_str()?.to_string(), value.as_str()?.to_string())),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
 }
 
 /// An id, a string or a number.
@@ -762,6 +807,60 @@ mod tests {
             second.headers(),
             [("Referer".to_string(), "https://bsky.app/".to_string())]
         );
+        assert_eq!(second.manifest(), None);
+    }
+
+    /// Videos with a streaming manifest: its data (an MPD naming the CDN's files) with a
+    /// fallback file, as Instagram gives; its link only, with cookies as pairs.
+    const MANIFESTS: &str = r#"[2,{"category":"instagram","post_id":"1","count":2}]
+[3,"ytdl:https://www.site.example/p/abc/1.mp4",{"filename":"1","extension":"mp4","_ytdl_manifest":"dash","_ytdl_manifest_data":"<MPD><Period><AdaptationSet><Representation id=\"v\"><BaseURL>https://cdn.site.example/v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>","_fallback":["https://cdn.site.example/720.mp4"],"_http_headers":{"User-Agent":"Mozilla/5.0"}}]
+[3,"ytdl:https://cdn.site.example/v/master.m3u8",{"filename":"2","extension":"mp4","_ytdl_manifest":"hls","_ytdl_manifest_headers":{"Referer":"https://site.example/"},"_ytdl_manifest_cookies":[["Key-Pair-Id","k"],["Signature","s"]]}]
+"#;
+
+    #[test]
+    fn reads_the_streaming_manifest_of_a_video() {
+        let output = read(MANIFESTS).finish(None).unwrap();
+        let files = &output.posts[0].files;
+        assert_eq!(
+            files[0].manifest(),
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: Some("<MPD><Period><AdaptationSet><Representation id=\"v\"><BaseURL>https://cdn.site.example/v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>".into()),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            })
+        );
+        assert!(files[0].manifest_headers().is_empty());
+        assert_eq!(
+            files[1].manifest(),
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Hls,
+                data: None,
+                fallback: None,
+            })
+        );
+        assert_eq!(
+            files[1].manifest_headers(),
+            [("Referer".to_string(), "https://site.example/".to_string())]
+        );
+        assert_eq!(
+            files[1].manifest_cookies(),
+            [
+                ("Key-Pair-Id".to_string(), "k".to_string()),
+                ("Signature".to_string(), "s".to_string())
+            ]
+        );
+
+        // Only a link left to yt-dlp, of a kind yt-dlp's manifests have.
+        let plain = GalleryDlFile {
+            url: "https://cdn.site.example/v.mp4".into(),
+            fields: serde_json::json!({"_ytdl_manifest": "dash"}),
+        };
+        assert_eq!(plain.manifest(), None);
+        let other = GalleryDlFile {
+            url: "ytdl:https://cdn.site.example/v.ism".into(),
+            fields: serde_json::json!({"_ytdl_manifest": "ism"}),
+        };
+        assert_eq!(other.manifest(), None);
     }
 
     #[test]

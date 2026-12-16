@@ -544,6 +544,10 @@ impl PluginManager {
     }
 
     pub async fn fill_infos(&self, request: &mut RsRequest) {
+        // A manifest names no tags, uploader or description.
+        if request.manifest.is_some() {
+            return;
+        }
         let ctx = YydlContext::new().await;
         if let Ok(ctx) = ctx {
             let video = ctx.request_infos(request).await;

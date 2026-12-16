@@ -365,6 +365,20 @@ impl SourceRead {
             SourceRead::Request(request) => {
                 //println!("into_reader req {:?}", request);
                 match request.status {
+                    // A streaming manifest: yt-dlp reads it, its link is never opened here.
+                    RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+                        if request.manifest.is_some() =>
+                    {
+                        let Some((mc, user)) = mc else {
+                            return Err(
+                                Error::RequestNeedsModelControllerForResolution(request).into()
+                            );
+                        };
+                        mc.parse_request(request, progress.clone())
+                            .await?
+                            .into_reader(library_id, range, progress, Some((mc, user)), None)
+                            .await
+                    }
                     RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic => {
                         let client = streaming_http_client()?;
                         let r = client
@@ -550,6 +564,18 @@ impl SourceRead {
                 Ok((status, headers, body).into_response())
             }
             SourceRead::Request(request) => match request.status {
+                // A streaming manifest: yt-dlp reads it, its link is never opened here.
+                RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+                    if request.manifest.is_some() =>
+                {
+                    let Some((mc, user)) = mc else {
+                        return Err(Error::RequestNeedsModelControllerForResolution(request).into());
+                    };
+                    mc.parse_request(request, progress)
+                        .await?
+                        .into_response(library_id, range, None, Some((mc, user)))
+                        .await
+                }
                 RsRequestStatus::FinalPrivate => {
                     // The request's headers, cookies and referer, as a download sends them.
                     let client = streaming_http_client()?;

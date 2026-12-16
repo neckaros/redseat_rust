@@ -15,7 +15,7 @@ use stream_map_any::StreamMapAny;
 
 use lazy_static::lazy_static;
 use nanoid::nanoid;
-use rs_plugin_common_interfaces::request::{RsCookie, RsRequest};
+use rs_plugin_common_interfaces::request::{RsCookie, RsManifestKind, RsRequest};
 use tokio::{
     fs::{self, File, remove_file},
     io::{AsyncWrite, AsyncWriteExt, BufReader},
@@ -265,42 +265,38 @@ impl YydlContext {
         Ok(())
     }
 
+    /// Reads the request with yt-dlp: its link, or its manifest
+    /// ([`YtDlCommandBuilder::for_request`]). A manifest that fails gives its fallback
+    /// file instead, when it has one: the request to read next.
     pub async fn request(
         &self,
         request: &RsRequest,
         progress: RsProgressCallback,
     ) -> RsResult<SourceRead> {
-        let mut command = YtDlCommandBuilder::new(&request.url, &self.binary_path);
-        //let mut process = YoutubeDl::new(request.url.to_owned());
-        //process.socket_timeout("15");
-        command.set_request(request).await?;
-        let output = command.run_with_cache(progress).await?;
-
-        let read = SourceRead::Stream(output);
-        Ok(read)
+        let result = async {
+            let mut command = YtDlCommandBuilder::for_request(request, &self.binary_path).await?;
+            command.run_with_cache(progress).await
+        }
+        .await;
+        match (result, request.manifest_fallback()) {
+            (Ok(output), _) => Ok(SourceRead::Stream(output)),
+            (Err(error), Some(fallback)) => {
+                log_info(
+                    crate::tools::log::LogServiceType::Plugin,
+                    format!(
+                        "yt-dlp could not read the manifest of {} ({error}); reading its fallback",
+                        request.url
+                    ),
+                );
+                Ok(SourceRead::Request(fallback))
+            }
+            (Err(error), None) => Err(error),
+        }
     }
 
     pub async fn request_infos(&self, request: &RsRequest) -> RsResult<Option<SingleVideo>> {
-        let mut command = YtDlCommandBuilder::new(&request.url, &self.binary_path);
-        //let mut process = YoutubeDl::new(request.url.to_owned());
-        //process.socket_timeout("15");
-
-        if let Some(cookies) = &request.cookies {
-            command.set_cookies(cookies).await?;
-        }
-        if let Some(headers) = &request.headers {
-            for header in headers {
-                command.add_header(&header.0, &header.1);
-            }
-        }
-
-        if let Some(referer) = &request.referer {
-            command.add_referer(&referer);
-        }
-
-        let output = command.infos().await?;
-
-        Ok(output)
+        let mut command = YtDlCommandBuilder::for_request(request, &self.binary_path).await?;
+        command.infos().await
     }
 
     pub async fn download_to(&self, request: &RsRequest) -> RsResult<PathBuf> {
@@ -376,7 +372,34 @@ pub enum ProgressStreamItem {
 }
 pub struct YtDlCommandBuilder {
     cmd: Command,
-    cookies_path: Option<PathBuf>,
+    /// Files of the run (its cookies, its manifest), removed with the builder.
+    temp_files: Vec<PathBuf>,
+}
+
+impl Drop for YtDlCommandBuilder {
+    fn drop(&mut self) {
+        for path in &self.temp_files {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Whether yt-dlp may be given the link: `http(s)` only.
+fn is_http_link(link: &str) -> bool {
+    reqwest::Url::parse(link).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// The batch file line (`--batch-file`) that gives yt-dlp a manifest's data: a `data:`
+/// URL, read by yt-dlp's generic extractor as a DASH or HLS manifest. Never a `file:`
+/// URL: file links stay disabled in yt-dlp, so whatever links a manifest names (a client
+/// sends requests too) only reach `http(s)`; a relative link resolves against the
+/// `data:` URL and fails.
+pub fn manifest_data_url(kind: RsManifestKind, data: &str) -> String {
+    let mime = match kind {
+        RsManifestKind::Dash => "application/dash+xml",
+        RsManifestKind::Hls => "application/vnd.apple.mpegurl",
+    };
+    format!("data:{mime},{}", urlencoding::encode(data))
 }
 
 impl YtDlCommandBuilder {
@@ -385,8 +408,45 @@ impl YtDlCommandBuilder {
         cmd.arg(path);
         Self {
             cmd,
-            cookies_path: None,
+            temp_files: vec![],
         }
+    }
+
+    /// The command reading a request: its link, with its cookies, headers and referer.
+    /// A request with a manifest is read by yt-dlp's generic extractor as a manifest:
+    /// from its data when it has some (a `data:` URL in a batch file in the server's
+    /// temp folder, [`manifest_data_url`]; the link is never opened), else from the link,
+    /// the manifest's own. A link must be `http(s)`: a client's request never gives
+    /// yt-dlp a `file:` URL or an option.
+    pub async fn for_request(request: &RsRequest, binary_path: &Path) -> RsResult<Self> {
+        let mut builder = Self {
+            cmd: Command::new(binary_path),
+            temp_files: vec![],
+        };
+        if let Some(manifest) = &request.manifest {
+            builder.cmd.arg("--force-generic-extractor");
+            if let Some(data) = &manifest.data {
+                let batch = get_server_temp_file_path().await?;
+                builder.temp_files.push(batch.clone());
+                fs::write(
+                    &batch,
+                    format!("{}\n", manifest_data_url(manifest.kind, data)),
+                )
+                .await?;
+                builder.cmd.arg("--batch-file").arg(&batch);
+                builder.set_request(request).await?;
+                return Ok(builder);
+            }
+        }
+        if !is_http_link(&request.url) {
+            return Err(Error::Error(format!(
+                "yt-dlp reads only http(s) links, not {}",
+                request.url
+            )));
+        }
+        builder.cmd.arg(&request.url);
+        builder.set_request(request).await?;
+        Ok(builder)
     }
 
     pub async fn set_request(&mut self, request: &RsRequest) -> RsResult<()> {
@@ -429,7 +489,7 @@ impl YtDlCommandBuilder {
         file.flush().await?;
 
         self.cmd.arg("--cookies").arg(&p);
-        self.cookies_path = Some(p);
+        self.temp_files.push(p);
         Ok(self)
     }
 
@@ -485,9 +545,6 @@ impl YtDlCommandBuilder {
                 return Err(error.into());
             }
         };
-        if let Some(p) = &self.cookies_path {
-            let _ = remove_file(p).await;
-        }
         // A failed run leaves partial files: none of them is the video.
         if !status.success() {
             let _ = fs::remove_dir_all(&temp_path).await;
@@ -546,9 +603,6 @@ impl YtDlCommandBuilder {
         let output = self.cmd.output().await?;
 
         let processed = YtDlCommandBuilder::process_json_output(output.stdout)?.into_single_video();
-        if let Some(p) = &self.cookies_path {
-            remove_file(p).await?;
-        }
         Ok(processed)
     }
 
@@ -600,7 +654,8 @@ impl YtDlCommandBuilder {
             r
         });
 
-        let cookies_path = self.cookies_path.clone();
+        // Removed once the run ends, not with the builder.
+        let temp_files = std::mem::take(&mut self.temp_files);
         tokio::spawn(async move {
             let _execution_lock = execution_lock;
             let r = child.wait().await;
@@ -610,9 +665,8 @@ impl YtDlCommandBuilder {
                     format!("YTDLP error {:?}", error),
                 );
             }
-            println!("CLEANING!!!!!");
-            if let Some(p) = cookies_path {
-                remove_file(p).await.expect("unable to delete file");
+            for path in temp_files {
+                let _ = remove_file(path).await;
             }
         });
 
@@ -728,6 +782,144 @@ mod tests {
         let command = YtDlCommandBuilder::new("https://example.com/video", &binary_path);
 
         assert_eq!(command.cmd.as_std().get_program(), binary_path.as_os_str());
+    }
+
+    fn args(command: &YtDlCommandBuilder) -> Vec<String> {
+        command
+            .cmd
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn manifest_request(data: Option<&str>) -> RsRequest {
+        use rs_plugin_common_interfaces::request::RsRequestManifest;
+        RsRequest {
+            url: "https://www.site.example/p/abc/1.mp4".into(),
+            headers: Some(vec![("User-Agent".into(), "Mozilla/5.0".into())]),
+            manifest: Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: data.map(str::to_string),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_manifest_data_is_a_data_url() {
+        assert_eq!(
+            manifest_data_url(RsManifestKind::Dash, "<MPD a=\"1\"/>\n"),
+            "data:application/dash+xml,%3CMPD%20a%3D%221%22%2F%3E%0A"
+        );
+        assert!(
+            manifest_data_url(RsManifestKind::Hls, "#EXTM3U")
+                .starts_with("data:application/vnd.apple.mpegurl,")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_data_is_read_from_a_batch_file_never_from_its_link() {
+        let binary = Path::new(FILE_NAME);
+        let command = YtDlCommandBuilder::for_request(&manifest_request(Some("<MPD/>")), binary)
+            .await
+            .unwrap();
+        let args = args(&command);
+        assert_eq!(command.temp_files.len(), 1);
+        let batch = command.temp_files[0].clone();
+        assert_eq!(
+            args,
+            [
+                "--force-generic-extractor",
+                "--batch-file",
+                &batch.to_string_lossy(),
+                "--add-headers",
+                "User-Agent:Mozilla/5.0"
+            ]
+        );
+        // File links stay disabled: a manifest's links only reach http(s).
+        assert!(!args.iter().any(|arg| arg.contains("file-urls")));
+        assert_eq!(
+            fs::read_to_string(&batch).await.unwrap(),
+            "data:application/dash+xml,%3CMPD%2F%3E\n"
+        );
+        drop(command);
+        assert!(fs::metadata(&batch).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_data_is_its_link_read_as_a_manifest() {
+        let binary = Path::new(FILE_NAME);
+        let command = YtDlCommandBuilder::for_request(&manifest_request(None), binary)
+            .await
+            .unwrap();
+        assert_eq!(
+            args(&command),
+            [
+                "--force-generic-extractor",
+                "https://www.site.example/p/abc/1.mp4",
+                "--add-headers",
+                "User-Agent:Mozilla/5.0"
+            ]
+        );
+        assert!(command.temp_files.is_empty());
+
+        let plain = RsRequest {
+            url: "https://video.site.example/watch/1".into(),
+            ..Default::default()
+        };
+        let command = YtDlCommandBuilder::for_request(&plain, binary)
+            .await
+            .unwrap();
+        assert_eq!(args(&command), ["https://video.site.example/watch/1"]);
+
+        // Never a file URL or an option, with a manifest or not.
+        for link in ["file:///etc/passwd", "--exec=echo", "/etc/passwd"] {
+            let mut request = manifest_request(None);
+            request.url = link.into();
+            assert!(
+                YtDlCommandBuilder::for_request(&request, binary)
+                    .await
+                    .is_err()
+            );
+            request.manifest = None;
+            assert!(
+                YtDlCommandBuilder::for_request(&request, binary)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    /// Reads a DASH manifest's data with the managed yt-dlp (`REDSEAT_DIR` with
+    /// `tools/yt-dlp`), then one naming a relative file: never read from the disk, its
+    /// fallback instead.
+    #[tokio::test]
+    #[ignore] // requires network + yt-dlp binary
+    async fn live_reads_a_manifest_data_then_its_fallback() -> RsResult<()> {
+        let mpd = |base: &str| {
+            format!(
+                r#"<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT10S" minBufferTime="PT1.5S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011"><Period duration="PT10S"><AdaptationSet mimeType="video/mp4"><Representation id="v1" bandwidth="800000" codecs="avc1.64001e" width="640" height="360"><BaseURL>{base}</BaseURL></Representation></AdaptationSet></Period></MPD>"#
+            )
+        };
+        let ctx = YydlContext::new().await?;
+        let request = manifest_request(Some(&mpd(
+            "https://test-videos.co.uk/vids/bigbuckbunny/mp4/h264/360/Big_Buck_Bunny_360_10s_1MB.mp4",
+        )));
+        let SourceRead::Stream(read) = ctx.request(&request, None).await? else {
+            panic!("the manifest is read");
+        };
+        assert_eq!(read.mime.as_deref(), Some("video/mp4"));
+        assert!(read.size.unwrap_or_default() > 100_000);
+
+        let relative = manifest_request(Some(&mpd("secret.mp4")));
+        let SourceRead::Request(fallback) = ctx.request(&relative, None).await? else {
+            panic!("the fallback is read instead");
+        };
+        assert_eq!(fallback.url, "https://cdn.site.example/720.mp4");
+        assert_eq!(fallback.manifest, None);
+        Ok(())
     }
 
     #[tokio::test]

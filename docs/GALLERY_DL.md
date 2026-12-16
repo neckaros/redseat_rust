@@ -169,6 +169,25 @@ headers, else `finalPrivate`. A video gallery-dl
 leaves to yt-dlp (`ytdl:<link>`) is that link, `finalPrivate`: the readers hand a page
 or a playlist to yt-dlp.
 
+A video left to yt-dlp with a streaming manifest (`_ytdl_manifest`: `dash` or `hls`)
+carries it in the request's `manifest` (`docs/PLUGINS.md`, "A streaming manifest"), so
+yt-dlp reads the manifest, as gallery-dl's own downloader does, never the site's page:
+
+- `_ytdl_manifest_data` (the MPD or M3U8 text) is its `data`; the link is then only a
+  name, never opened (Instagram's is a made-up `.../p/<code>/1.mp4`). Without it, the
+  link is the manifest's own.
+- the manifest's headers (`_ytdl_manifest_headers`) go with the file's
+  (`_http_headers`), over one of the same name; its cookies (`_ytdl_manifest_cookies`,
+  an object or name and value pairs) go to the link's host.
+- the first `_fallback` link is its `fallback`: the plain file read when reading the
+  manifest fails (Instagram's merged 720p MP4 under its DASH 1080p).
+- `_ytdl_manifest_remux` is not read: yt-dlp's output is always remuxed to MP4.
+
+Of gallery-dl's sites, only Instagram gives a manifest's data, a DASH MPD whose links
+are absolute. The others give the manifest's link (HLS mostly, DASH for Reddit). A
+manifest's data must name absolute links: a relative one would have no base (see
+`docs/PLUGINS.md`), and its file is read through the fallback.
+
 ## Credentials
 
 The plugin's credential becomes options for its site only (`extractor.<category>` in

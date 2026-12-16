@@ -18,7 +18,7 @@ use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential, PluginInformation, PluginType, RsFileType,
     domain::gallery_dl::{GalleryDlLogin, GalleryDlSite},
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
-    request::{RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
+    request::{RsCookie, RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
 };
 use serde::Serialize;
 
@@ -380,7 +380,8 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     request.url = link.url;
     request.headers = link.headers;
     request.referer = None;
-    request.cookies = None;
+    request.cookies = link.cookies;
+    request.manifest = link.manifest;
     request.status = if file.ytdl_url().is_some() || request.needs_headers() {
         RsRequestStatus::FinalPrivate
     } else {
@@ -409,12 +410,43 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     Some(request)
 }
 
-/// The file's link with the headers it needs; a video left to yt-dlp, its page.
+/// The file's link with the headers it needs; a video left to yt-dlp, its link (a
+/// page, or the manifest's link). A video with a streaming manifest carries it
+/// ([`GalleryDlFile::manifest`]) with the manifest's headers (over the file's of the
+/// same name) and cookies (for the link's host): yt-dlp reads the manifest, never the
+/// link when the manifest's data is there (the link is then only a name).
 fn file_link(file: &GalleryDlFile) -> RsRequest {
-    let headers = file.headers();
+    let link = file.ytdl_url().unwrap_or(&file.url).to_string();
+    let mut headers = file.headers();
+    let manifest = file.manifest();
+    let mut cookies = vec![];
+    if manifest.is_some() {
+        for (name, value) in file.manifest_headers() {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+            headers.push((name, value));
+        }
+        let host = reqwest::Url::parse(&link)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string));
+        if let Some(host) = host {
+            cookies = file
+                .manifest_cookies()
+                .into_iter()
+                .map(|(name, value)| RsCookie {
+                    domain: host.clone(),
+                    path: "/".into(),
+                    name,
+                    value,
+                    ..Default::default()
+                })
+                .collect();
+        }
+    }
     RsRequest {
-        url: file.ytdl_url().unwrap_or(&file.url).to_string(),
+        url: link,
         headers: (!headers.is_empty()).then_some(headers),
+        cookies: (!cookies.is_empty()).then_some(cookies),
+        manifest,
         ..Default::default()
     }
 }
@@ -639,6 +671,90 @@ mod tests {
         let read = resolve(RsRequest::default(), &[post(vec![video])]).unwrap();
         assert_eq!(read.url, "https://video.example/watch/1");
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(read.manifest, None);
+    }
+
+    #[test]
+    fn a_video_with_a_manifest_carries_it_with_its_headers_and_cookies() {
+        use rs_plugin_common_interfaces::request::{RsManifestKind, RsRequestManifest};
+        // Its data: the link is only a name, the fallback the plain file.
+        let video = GalleryDlFile {
+            url: "ytdl:https://www.site.example/p/abc/1.mp4".into(),
+            fields: json!({
+                "filename": "abc", "extension": "mp4",
+                "_ytdl_manifest": "dash",
+                "_ytdl_manifest_data": "<MPD/>",
+                "_fallback": ["https://cdn.site.example/720.mp4"],
+                "_http_headers": {"User-Agent": "Mozilla/5.0"}
+            }),
+        };
+        let page = RsRequest {
+            url: "https://www.site.example/p/abc/".into(),
+            cookies: Some(vec![RsCookie {
+                name: "session".into(),
+                ..Default::default()
+            }]),
+            // A client's manifest never stays.
+            manifest: Some(RsRequestManifest {
+                kind: RsManifestKind::Hls,
+                data: Some("#EXTM3U".into()),
+                fallback: None,
+            }),
+            ..Default::default()
+        };
+        let read = resolve(page.clone(), &[post(vec![video])]).unwrap();
+        assert_eq!(read.url, "https://www.site.example/p/abc/1.mp4");
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(read.filename.as_deref(), Some("abc.mp4"));
+        assert_eq!(read.kind, Some(RsFileType::Video));
+        assert_eq!(
+            read.manifest,
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: Some("<MPD/>".into()),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            })
+        );
+        assert_eq!(
+            read.headers.as_deref(),
+            Some(&[("User-Agent".to_string(), "Mozilla/5.0".to_string())][..])
+        );
+        // The page's cookies don't go with the file.
+        assert_eq!(read.cookies, None);
+        let fallback = read.manifest_fallback().unwrap();
+        assert_eq!(fallback.url, "https://cdn.site.example/720.mp4");
+        assert_eq!(fallback.headers, read.headers);
+
+        // Its link only: the manifest's headers over the file's, its cookies for the
+        // link's host.
+        let video = GalleryDlFile {
+            url: "ytdl:https://cdn.site.example/v/master.m3u8".into(),
+            fields: json!({
+                "filename": "v", "extension": "mp4",
+                "_ytdl_manifest": "hls",
+                "_http_headers": {"referer": "https://other.example/", "Accept": "*/*"},
+                "_ytdl_manifest_headers": {"Referer": "https://site.example/"},
+                "_ytdl_manifest_cookies": {"Signature": "s"}
+            }),
+        };
+        let read = resolve(page, &[post(vec![video])]).unwrap();
+        assert_eq!(read.url, "https://cdn.site.example/v/master.m3u8");
+        let manifest = read.manifest.unwrap();
+        assert_eq!(manifest.kind, RsManifestKind::Hls);
+        assert_eq!((manifest.data, manifest.fallback), (None, None));
+        assert_eq!(
+            read.headers.unwrap(),
+            [
+                ("Accept".to_string(), "*/*".to_string()),
+                ("Referer".to_string(), "https://site.example/".to_string())
+            ]
+        );
+        let cookies = read.cookies.unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            (cookies[0].domain.as_str(), cookies[0].name.as_str()),
+            ("cdn.site.example", "Signature")
+        );
     }
 
     fn bluesky() -> GalleryDlSite {

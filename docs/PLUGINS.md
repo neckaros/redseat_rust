@@ -184,7 +184,8 @@ and thumbnails.
   it: a plain file (known by what its URL answers to a quick `HEAD`, or by its
   extension) is `finalPublic`, unless it carries a referer, cookies or headers (a
   client can't send them). Anything else is `finalPrivate`, read by the server: a page
-  (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp.
+  (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp. A request with a
+  `manifest` goes to yt-dlp without being opened ("A streaming manifest", below).
 
 The readers never stream a page or a playlist as a file: a final request whose answer is
 `text/html` or a playlist goes to yt-dlp. A request waiting for the user (`requireAdd`,
@@ -192,6 +193,35 @@ The readers never stream a page or a playlist as a file: a final request whose a
 (`docs/MEDIA_FILES.md`, "Virtual libraries: readiness"), and `needFileSelection` without
 `selectedFile` asks for a file. Nothing is added to a service unless the user chooses
 to (`POST .../plugins/requests/add`).
+
+### A streaming manifest
+
+A request with a `manifest` (`{kind: "dash" | "hls", data?, fallback?}`) is a video
+yt-dlp reads from a streaming manifest instead of opening its `url`, with the request's
+headers, cookies and referer. It is final (gallery-dl's sites give it, `finalPrivate`),
+and the readers (`into_reader`, `into_response`) hand it to yt-dlp at once
+(`YydlContext::request`): never streamed as a file, never read by ranges, never
+redirected to. yt-dlp's generic extractor reads it (`--force-generic-extractor`):
+
+- with `data` (the MPD or M3U8 text): the `url` is only a name, never opened. The data
+  goes to yt-dlp as a `data:` URL in a batch file (`--batch-file`) of the server's temp
+  folder, removed with the run.
+- without: the `url` is the manifest's link.
+
+When yt-dlp fails and the manifest has a `fallback` (a plain file link), that link is
+read instead, the same request without the manifest (`RsRequest::manifest_fallback`).
+Downloads skip yt-dlp's infos (`fill_infos`) for a manifest: it names no tags or
+uploader.
+
+**Safety.** Clients send requests too, so a manifest's data is never trusted: yt-dlp
+always runs without `--enable-file-urls`, and is given only `http(s)` links (a `file:`
+URL or an option in a request's `url` is refused, manifest or not). The data is not
+written as a manifest file (`file:` URL): yt-dlp prefixes a relative link with the
+manifest's base, so a relative link in a file manifest (read with file URLs enabled)
+reads a server file. In a `data:` URL, file links stay disabled and a relative link
+resolves against the `data:` URL and fails: a manifest's links only reach `http(s)`, as
+a client's plain `url` already does. So the data must name absolute links; of
+gallery-dl's sites only Instagram gives data, a DASH MPD with absolute links.
 
 ### `permanent`
 
