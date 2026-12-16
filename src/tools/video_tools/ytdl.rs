@@ -356,6 +356,7 @@ pub fn progress_from_ytdl(str: &str) -> Option<RsProgress> {
     if let Some(progress_part) = split.nth(1) {
         let mut parts = progress_part.split("-");
         Some(RsProgress {
+            media: None,
             id: nanoid!(),
             current: parts.next().and_then(|p| p.parse::<u64>().ok()),
             total: parts

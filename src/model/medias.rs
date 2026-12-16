@@ -506,6 +506,7 @@ impl ModelController {
                 if let Some(tx) = tx_progress {
                     let _ = tx
                         .send(RsProgress {
+                            media: None,
                             id: upload_id.to_string(),
                             total: existing.size,
                             current: existing.size,
@@ -544,6 +545,7 @@ impl ModelController {
             if let Some(tx) = tx_progress {
                 let _ = tx
                     .send(RsProgress {
+                        media: None,
                         id: upload_id.to_string(),
                         total: existing.size,
                         current: existing.size,
@@ -1862,11 +1864,12 @@ impl ModelController {
         let m = self.source_for_library(&library_id).await?;
 
         let tx_progress =
-            self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()));
+            self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()), None);
 
         let mut progress_reader = ProgressReader::new(
             reader,
             RsProgress {
+                media: None,
                 id: upload_id.clone(),
                 total: infos.size,
                 current: Some(0),
@@ -1921,6 +1924,7 @@ impl ModelController {
                 m.remove(&source).await?;
                 let _ = tx_progress
                     .send(RsProgress {
+                        media: None,
                         id: upload_id.clone(),
                         total: existing.size,
                         current: existing.size,
@@ -1960,6 +1964,7 @@ impl ModelController {
         let message = UploadProgressMessage {
             library: library_id.to_owned(),
             progress: RsProgress {
+                media: None,
                 id: upload_id,
                 total: infos.size,
                 current: infos.size,
@@ -2022,6 +2027,19 @@ impl ModelController {
     /// waiting (a closed connection, a proxy's time limit) never stops a download half
     /// way. The download reports its progress, its failure included, by its events.
     pub async fn download_library_url(
+        &self,
+        library_id: &str,
+        mut files: RsGroupDownload,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Vec<Media>> {
+        give_media_ids(&mut files);
+        self.download_given(library_id, files, requesting_user)
+            .await
+    }
+
+    /// [`Self::download_library_url`] of a download whose medias already have their ids
+    /// ([`give_media_ids`]).
+    pub async fn download_given(
         &self,
         library_id: &str,
         files: RsGroupDownload,
@@ -2169,7 +2187,7 @@ impl ModelController {
                 ..Default::default()
             };
 
-            let id = nanoid!();
+            let id = request.media_id.clone().unwrap_or_else(|| nanoid!());
             store
                 .add_media(MediaForInsert {
                     id: id.clone(),
@@ -2315,8 +2333,15 @@ impl ModelController {
         }
 
         let upload_id = nanoid!();
-        let tx_progress =
-            self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()));
+        // An album is one media: the id of its first request.
+        let media_id = (files.requests.first())
+            .and_then(|r| r.media_id.clone())
+            .unwrap_or_else(|| nanoid!());
+        let tx_progress = self.create_progress_sender(
+            library_id.to_owned(),
+            Some(upload_id.clone()),
+            Some(media_id.clone()),
+        );
 
         // Check for origin duplicate
         if let Some(origin) = &mut infos.origin {
@@ -2342,7 +2367,7 @@ impl ModelController {
 
         // Create zip file
         let encryption_key = self.get_library_encryption_key(library_id).await;
-        let id = nanoid!();
+        let id = media_id;
         let filename = format!("{}.zip", nanoid!());
         let disk_filename = if encryption_key.is_some() {
             id.clone()
@@ -2410,6 +2435,7 @@ impl ModelController {
                 let estimated = total_size / pages as u64 * len;
                 let _ = tx_progress
                     .send(RsProgress {
+                        media: None,
                         id: upload_id.clone(),
                         total: Some(estimated),
                         current: Some(total_size),
@@ -2500,6 +2526,7 @@ impl ModelController {
             ))?;
         let _ = tx_progress
             .send(RsProgress {
+                media: None,
                 id: upload_id.clone(),
                 total: media.item.size,
                 current: media.item.size,
@@ -2540,8 +2567,11 @@ impl ModelController {
             let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
             let filename = Self::request_progress_filename(&request);
             let request_url = request.url.clone();
-            let tx_progress =
-                self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()));
+            let tx_progress = self.create_progress_sender(
+                library_id.to_owned(),
+                Some(upload_id.clone()),
+                request.media_id.clone(),
+            );
 
             match self
                 .download_individual_request(
@@ -2619,6 +2649,7 @@ impl ModelController {
         tx_progress: mpsc::Sender<RsProgress>,
     ) -> RsResult<Media> {
         let m = self.source_for_library(library_id).await?;
+        let media_id = request.media_id.clone().unwrap_or_else(|| nanoid!());
 
         request.apply_selected_file_info();
         let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
@@ -2695,6 +2726,7 @@ impl ModelController {
         let mut progress_reader = ProgressReader::new(
             reader.stream,
             RsProgress {
+                media: None,
                 id: upload_id.clone(),
                 total: reader.size,
                 current: Some(0),
@@ -2704,7 +2736,7 @@ impl ModelController {
             tx_progress.clone(),
         );
         let encryption_key = self.get_library_encryption_key(library_id).await;
-        let id = nanoid!();
+        let id = media_id;
         let disk_filename = if encryption_key.is_some() {
             id.clone()
         } else {
@@ -2784,6 +2816,7 @@ impl ModelController {
 
         if let Err(error) = tx_progress
             .send(RsProgress {
+                media: None,
                 id: upload_id.clone(),
                 total: infos.size,
                 current: infos.size,
@@ -2835,6 +2868,7 @@ impl ModelController {
             ))?;
         let _ = tx_progress
             .send(RsProgress {
+                media: None,
                 id: upload_id.clone(),
                 total: media.item.size,
                 current: media.item.size,
@@ -2880,6 +2914,7 @@ impl ModelController {
             ),
         );
         let progress = RsProgress {
+            media: None,
             id: upload_id.to_owned(),
             total: Some(1),
             current: Some(1),
@@ -2895,10 +2930,14 @@ impl ModelController {
         }
     }
 
+    /// A sender of a download's or an upload's progress, sent as `upload_progress`
+    /// events: each carries `upload_id`, and `media` (the media it becomes, given up
+    /// front), except a `Duplicate`, which names the media the library has already.
     pub fn create_progress_sender(
         &self,
         library_id: String,
         upload_id: Option<String>,
+        media: Option<String>,
     ) -> mpsc::Sender<RsProgress> {
         //Progress
         let mc_progress = self.clone();
@@ -2927,6 +2966,10 @@ impl ModelController {
                 if let Some(upload_id) = &upload_id {
                     progress.id = upload_id.clone();
                 }
+                progress.media = match &progress.kind {
+                    RsProgressType::Duplicate(existing) => Some(existing.clone()),
+                    _ => media.clone().or(progress.media.take()),
+                };
                 if progress.current == progress.total
                     || last_send == 0
                     || current < last_send
@@ -5102,5 +5145,67 @@ impl ModelController {
         }
 
         Ok(())
+    }
+}
+
+/// Gives each media a download makes its id, up front (`RsRequest::media_id`, a client's
+/// replaced): the media is created under it, and every progress event names it. The
+/// ids of the medias it will add, in order: an album (`group`) is one media, its first
+/// request's id.
+pub fn give_media_ids(files: &mut RsGroupDownload) -> Vec<String> {
+    for request in &mut files.requests {
+        request.media_id = Some(nanoid!());
+    }
+    let ids = files.requests.iter().filter_map(|r| r.media_id.clone());
+    if files.group {
+        ids.take(1).collect()
+    } else {
+        ids.collect()
+    }
+}
+
+#[cfg(test)]
+mod give_media_ids_tests {
+    use super::give_media_ids;
+    use rs_plugin_common_interfaces::request::{RsGroupDownload, RsRequest};
+
+    fn requests() -> Vec<RsRequest> {
+        vec![
+            RsRequest {
+                media_id: Some("chosen-by-a-client".into()),
+                ..RsRequest::from_url("https://files.example/a.jpg")
+            },
+            RsRequest::from_url("https://files.example/b.jpg"),
+        ]
+    }
+
+    #[test]
+    fn each_media_gets_an_id_of_the_server() {
+        let mut files = RsGroupDownload {
+            requests: requests(),
+            ..Default::default()
+        };
+        let ids = give_media_ids(&mut files);
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_ne!(ids[0], "chosen-by-a-client", "a client's id is replaced");
+        let given: Vec<String> = files
+            .requests
+            .iter()
+            .filter_map(|r| r.media_id.clone())
+            .collect();
+        assert_eq!(given, ids);
+    }
+
+    #[test]
+    fn an_album_is_one_media_its_first_request_s_id() {
+        let mut files = RsGroupDownload {
+            group: true,
+            requests: requests(),
+            ..Default::default()
+        };
+        let ids = give_media_ids(&mut files);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(files.requests[0].media_id.as_ref(), Some(&ids[0]));
     }
 }

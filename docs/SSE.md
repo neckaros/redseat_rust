@@ -378,13 +378,20 @@ library, then is `deleted`.
 a title found online (`POST .../movies/{id}/search`,
 `POST .../series/{id}/seasons/{season}/episodes/{number}/search`, an `RsRequest`), run
 each download in a task of its own: a caller that stops waiting (a closed connection, a
-proxy's time limit) never stops it. With `?spawn=true` they answer at once
-(`{"downloading": true}`); without, once done, with what they added.
+proxy's time limit) never stops it. With `?spawn=true` they answer at once:
+`{"downloading": true, "medias": [...]}`. Without, they answer once done, with what they
+added.
+
+The server gives each media a download makes its id when it accepts the download
+(`RsRequest.mediaId`; a client's is replaced), and creates the media under it. `medias`
+lists those ids in the requests' order. An album (`group: true`) is one media, with its
+first request's id.
 
 Either way each request's download is followed by `upload_progress` events carrying its
-`uploadId` (set one on the request to recognize it): its progress, then `Finished`, or
-`Duplicate` (the media already in the library), or `Failed` with its message.
-A spawned download answers nothing else, so a client follows these events.
+`uploadId` (set one on the request to recognize it) and `media`, the id given up front:
+its progress, then `Finished`, or `Duplicate` (whose `media` names the media already in
+the library), or `Failed` with its message. A spawned download answers nothing else, so
+a client follows these events.
 
 ## TypeScript Client Examples
 
