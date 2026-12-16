@@ -712,7 +712,7 @@ async fn handler_lookup_add(
     bind_downloads_to_person(&mut groups, &person.id);
     let group = groups.remove(0);
     if option.spawn {
-        return spawn_download(mc, library_id, group, user);
+        return spawn_download(mc, library_id, group, user).await;
     }
     let added = match mc.download_library_url(&library_id, group, &user).await {
         Ok(added) => added,

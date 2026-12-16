@@ -328,14 +328,14 @@ pub(crate) struct UploadOption {
 /// Starts a download without waiting for it: the answer of a `spawn` request,
 /// `{"downloading": true, "medias": [...]}`, the ids of the medias it will add (an
 /// album one), given up front: the `upload_progress` events of the download name them.
-pub(crate) fn spawn_download(
+pub(crate) async fn spawn_download(
     mc: ModelController,
     library_id: String,
     mut download: RsGroupDownload,
     user: ConnectedUser,
 ) -> Result<Json<Value>> {
     user.check_library_role(&library_id, crate::domain::library::LibraryRole::Write)?;
-    let medias = crate::model::medias::give_media_ids(&mut download);
+    let medias = mc.give_media_ids(&library_id, &mut download).await;
     tokio::spawn(async move {
         if let Err(error) = mc.download_given(&library_id, download, &user).await {
             log_error(
@@ -797,7 +797,7 @@ async fn handler_download(
     Json(download): Json<RsGroupDownload>,
 ) -> Result<Json<Value>> {
     if query.spawn {
-        spawn_download(mc, library_id, download, user)
+        spawn_download(mc, library_id, download, user).await
     } else {
         match mc.download_library_url(&library_id, download, &user).await {
             Ok(body) => Ok(Json(json!(body))),

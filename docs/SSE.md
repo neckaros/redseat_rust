@@ -389,13 +389,15 @@ added.
 The server gives each media a download makes its id when it accepts the download
 (`RsRequest.mediaId`; a client's is replaced), and creates the media under it. `medias`
 lists those ids in the requests' order. An album (`group: true`) is one media, with its
-first request's id.
+first request's id, except in a virtual library, which stores each request as a media of
+its own.
 
 Either way each request's download is followed by `upload_progress` events carrying its
 `uploadId` (set one on the request to recognize it; else the media's id) and `media`, the
 id given up front. A file downloaded sends its progress, then `Finished`, or `Duplicate`
 (whose `media` names the media already in the library), or `Failed` with its message. A
-virtual library stores the link without downloading: its only event is `Finished`. A request of several files with none chosen
+virtual library stores the link without downloading: its only event is its end, `Finished`
+or `Failed`. A request of several files with none chosen
 downloads nothing: its event is `{"needFileSelection": request}`, the request with its
 `files`, which the client sends again with `selectedFile` set. A spawned download answers
 nothing else, so a client follows these events. An album (`group: true`) is the

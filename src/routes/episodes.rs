@@ -398,7 +398,7 @@ async fn handler_lookup_add(
         ..Default::default()
     };
     if option.spawn {
-        return spawn_download(mc, library_id, group, user);
+        return spawn_download(mc, library_id, group, user).await;
     }
     let added = mc.download_library_url(&library_id, group, &user).await?;
     let added = added

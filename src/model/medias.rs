@@ -2175,13 +2175,26 @@ impl ModelController {
         mut files: RsGroupDownload,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Vec<Media>> {
-        give_media_ids(&mut files);
+        self.give_media_ids(library_id, &mut files).await;
         self.download_given(library_id, files, requesting_user)
             .await
     }
 
+    /// [`give_media_ids`] for a download into `library_id`: a virtual library stores each
+    /// request as a media of its own, never an album, so each gets its id.
+    pub async fn give_media_ids(
+        &self,
+        library_id: &str,
+        files: &mut RsGroupDownload,
+    ) -> Vec<String> {
+        if (self.cache_get_library(library_id).await).is_some_and(|library| library.is_virtual()) {
+            files.group = false;
+        }
+        give_media_ids(files)
+    }
+
     /// [`Self::download_library_url`] of a download whose medias already have their ids
-    /// ([`give_media_ids`]).
+    /// ([`Self::give_media_ids`]).
     pub async fn download_given(
         &self,
         library_id: &str,
@@ -2314,137 +2327,176 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Vec<Media>> {
         let mut medias: Vec<Media> = vec![];
+        let mut first_error = None;
 
-        for mut request in files.requests {
-            request.apply_selected_file_info();
-
-            // The link stored is the permanent one, with the file chosen.
-            let permanent = self
-                .exec_permanent(
-                    request.clone(),
-                    Some(library_id.to_string()),
-                    None,
-                    requesting_user,
-                    None,
-                )
-                .await?;
-            let stored = RsRequest {
-                selected_file: request
-                    .selected_file
-                    .clone()
-                    .or(permanent.selected_file.clone()),
-                ..permanent
-            };
-
-            // What reading it takes, for its infos. A link that needs a file and has
-            // none chosen asks for one.
-            let processed_request = self
-                .exec_request(
-                    stored.clone(),
-                    Some(library_id.to_string()),
-                    true,
-                    None,
-                    requesting_user,
-                    None,
-                )
-                .await?;
-            if let Some(processed) = processed_request.request() {
-                if processed.status == RsRequestStatus::NeedFileSelection
-                    && stored.selected_file.is_none()
-                {
-                    let id = request
-                        .upload_id
-                        .clone()
-                        .or(request.media_id.clone())
-                        .unwrap_or_else(|| nanoid!());
-                    self.send_file_selection(
-                        library_id,
-                        &id,
-                        None,
-                        request.media_id.clone(),
-                        processed,
-                        None,
-                    )
-                    .await;
-                    return Err(Error::NeedFileSelection(processed.clone()).into());
-                }
-            }
-
-            let infos = request_infos(&request);
-            let final_infos: MediaForUpdate = (&processed_request).into();
-
-            let mimetype = final_infos
-                .mimetype
-                .or(infos.mimetype.clone())
-                .unwrap_or(DEFAULT_MIME.to_owned());
-            let name = final_infos.name.or(infos.name.clone()).unwrap_or(nanoid!());
-            let new_file = MediaForAdd {
-                kind: file_type_from_mime_or_filename(&mimetype, &name),
-                name,
-                source: if let Some(selected) = stored.selected_file.clone() {
-                    Some(format!("{}|{}", stored.url, selected))
-                } else {
-                    Some(stored.url.clone())
-                },
-                mimetype,
-                size: final_infos.size.or(infos.size),
-                created: Some(
-                    infos
-                        .created
-                        .unwrap_or_else(|| Utc::now().timestamp_millis()),
-                ),
-                ..Default::default()
-            };
-
-            let id = request.media_id.clone().unwrap_or_else(|| nanoid!());
-            store
-                .add_media(MediaForInsert {
-                    id: id.clone(),
-                    media: new_file,
-                })
-                .await?;
-            self.update_media(library_id, id.clone(), infos, false, requesting_user)
-                .await?;
-
-            if !library.crypt.unwrap_or_default() {
-                let _ = self.generate_thumb(library_id, &id, requesting_user).await;
-                self.process_media_spawn(
-                    library_id.to_string(),
-                    id.clone(),
-                    true,
-                    library.kind == LibraryType::Photos,
-                    requesting_user.clone(),
-                );
-            }
-
-            let media = store
-                .get_media(&id, requesting_user.user_id().ok())
-                .await?
-                .ok_or(Error::MediaNotFound(id.to_owned()))?;
-            self.send_media(MediasMessage {
-                library: library_id.to_string(),
-                medias: vec![MediaWithAction {
-                    media: media.clone(),
-                    action: ElementAction::Added,
-                }],
-            });
-            // Its download's end, like a file downloaded: what a caller follows.
-            self.send_upload_progress(UploadProgressMessage {
+        // Each request ends with an event a caller follows, like a file downloaded.
+        for request in files.requests {
+            let media_id = request.media_id.clone();
+            let upload_id = (request.upload_id.clone())
+                .or(media_id.clone())
+                .unwrap_or_else(|| nanoid!());
+            let filename = Self::request_progress_filename(&request);
+            let request_url = request.url.clone();
+            let ended = |kind: RsProgressType, filename: Option<String>| UploadProgressMessage {
                 library: library_id.to_owned(),
                 progress: RsProgress {
-                    id: request.upload_id.clone().unwrap_or_else(|| id.clone()),
+                    id: upload_id.clone(),
                     total: None,
                     current: None,
-                    filename: Some(media.item.name.clone()),
-                    kind: RsProgressType::Finished,
-                    media: Some(id.clone()),
+                    filename,
+                    kind,
+                    media: media_id.clone(),
                 },
                 ..Default::default()
-            });
-            medias.push(media.item);
+            };
+            match self
+                .add_virtual_request(library_id, library, request, store, requesting_user)
+                .await
+            {
+                Ok(media) => {
+                    let name = Some(media.name.clone());
+                    self.send_upload_progress(ended(RsProgressType::Finished, name));
+                    medias.push(media);
+                }
+                Err(error) => {
+                    if let RsError::Model(Error::NeedFileSelection(asked)) = &error {
+                        self.send_file_selection(
+                            library_id,
+                            &upload_id,
+                            filename,
+                            media_id.clone(),
+                            asked,
+                            None,
+                        )
+                        .await;
+                    } else {
+                        let message = format!("{:#}", error);
+                        log_error(
+                            LogServiceType::Source,
+                            format!("Unable to add the link {}: {}", request_url, message),
+                        );
+                        self.send_upload_progress(ended(RsProgressType::Failed(message), filename));
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
         }
 
-        Ok(medias)
+        match first_error {
+            Some(error) if medias.is_empty() => Err(error),
+            _ => Ok(medias),
+        }
+    }
+
+    /// One request of [`Self::download_virtual_library`]: its permanent link stored as a
+    /// media, under the id given up front.
+    async fn add_virtual_request(
+        &self,
+        library_id: &str,
+        library: &crate::model::libraries::ServerLibraryForRead,
+        mut request: RsRequest,
+        store: &crate::model::store::sql::library::SqliteLibraryStore,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
+        request.apply_selected_file_info();
+
+        // The link stored is the permanent one, with the file chosen.
+        let permanent = self
+            .exec_permanent(
+                request.clone(),
+                Some(library_id.to_string()),
+                None,
+                requesting_user,
+                None,
+            )
+            .await?;
+        let stored = RsRequest {
+            selected_file: request
+                .selected_file
+                .clone()
+                .or(permanent.selected_file.clone()),
+            ..permanent
+        };
+
+        // What reading it takes, for its infos. A link that needs a file and has
+        // none chosen asks for one.
+        let processed_request = self
+            .exec_request(
+                stored.clone(),
+                Some(library_id.to_string()),
+                true,
+                None,
+                requesting_user,
+                None,
+            )
+            .await?;
+        if let Some(processed) = processed_request.request() {
+            if processed.status == RsRequestStatus::NeedFileSelection
+                && stored.selected_file.is_none()
+            {
+                return Err(Error::NeedFileSelection(processed.clone()).into());
+            }
+        }
+
+        let infos = request_infos(&request);
+        let final_infos: MediaForUpdate = (&processed_request).into();
+
+        let mimetype = final_infos
+            .mimetype
+            .or(infos.mimetype.clone())
+            .unwrap_or(DEFAULT_MIME.to_owned());
+        let name = final_infos.name.or(infos.name.clone()).unwrap_or(nanoid!());
+        let new_file = MediaForAdd {
+            kind: file_type_from_mime_or_filename(&mimetype, &name),
+            name,
+            source: if let Some(selected) = stored.selected_file.clone() {
+                Some(format!("{}|{}", stored.url, selected))
+            } else {
+                Some(stored.url.clone())
+            },
+            mimetype,
+            size: final_infos.size.or(infos.size),
+            created: Some(
+                infos
+                    .created
+                    .unwrap_or_else(|| Utc::now().timestamp_millis()),
+            ),
+            ..Default::default()
+        };
+
+        let id = request.media_id.clone().unwrap_or_else(|| nanoid!());
+        store
+            .add_media(MediaForInsert {
+                id: id.clone(),
+                media: new_file,
+            })
+            .await?;
+        self.update_media(library_id, id.clone(), infos, false, requesting_user)
+            .await?;
+
+        if !library.crypt.unwrap_or_default() {
+            let _ = self.generate_thumb(library_id, &id, requesting_user).await;
+            self.process_media_spawn(
+                library_id.to_string(),
+                id.clone(),
+                true,
+                library.kind == LibraryType::Photos,
+                requesting_user.clone(),
+            );
+        }
+
+        let media = store
+            .get_media(&id, requesting_user.user_id().ok())
+            .await?
+            .ok_or(Error::MediaNotFound(id.to_owned()))?;
+        self.send_media(MediasMessage {
+            library: library_id.to_string(),
+            medias: vec![MediaWithAction {
+                media: media.clone(),
+                action: ElementAction::Added,
+            }],
+        });
+        Ok(media.item)
     }
 
     /// Whether a media can be read now (`GET .../medias/{id}/readiness`). Only a virtual
