@@ -177,6 +177,49 @@ fn video_processing_times(duration_seconds: f64) -> Vec<f64> {
 
 /// What a downloaded request gives its new media: its book too (a file found for a
 /// book joins it).
+/// The people (ids) an add names: those of its requests and of the group.
+fn asked_people(files: &RsGroupDownload) -> Vec<String> {
+    let requests = files
+        .requests
+        .iter()
+        .flat_map(|r| r.people.iter().flatten());
+    let group = (files.infos.iter())
+        .flat_map(|infos| infos.add_people.iter().flatten())
+        .map(|person| &person.id);
+    let mut people: Vec<String> = vec![];
+    for id in requests.chain(group) {
+        if !people.contains(id) {
+            people.push(id.clone());
+        }
+    }
+    people
+}
+
+/// Of `people`, those the media is not tagged with yet, to add to it.
+async fn people_to_tag(
+    store: &crate::model::store::sql::library::SqliteLibraryStore,
+    media_id: &str,
+    people: &[String],
+) -> RsResult<Vec<MediaItemReference>> {
+    let tagged: Vec<String> = (store.get_media(media_id, None).await?)
+        .and_then(|media| media.relations)
+        .and_then(|relations| relations.people)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|person| person.id)
+        .collect();
+    let mut missing: Vec<MediaItemReference> = vec![];
+    for id in people {
+        if !tagged.contains(id) && !missing.iter().any(|person| &person.id == id) {
+            missing.push(MediaItemReference {
+                id: id.clone(),
+                conf: Some(100),
+            });
+        }
+    }
+    Ok(missing)
+}
+
 fn request_infos(request: &RsRequest) -> MediaForUpdate {
     let mut infos: MediaForUpdate = request.clone().into();
     if infos.book.is_none() {
@@ -204,6 +247,80 @@ mod request_infos_tests {
         };
         assert_eq!(request_infos(&request).book.as_deref(), Some("book"));
         assert_eq!(request_infos(&RsRequest::default()).book, None);
+    }
+}
+
+#[cfg(test)]
+mod already_added_tests {
+    use super::*;
+    use crate::domain::people::PersonForAdd;
+    use crate::model::people::PersonForInsert;
+    use crate::model::store::sql::library::SqliteLibraryStore;
+
+    #[test]
+    fn an_add_names_the_people_of_its_requests_and_group_once() {
+        let request = |people: &[&str]| RsRequest {
+            people: Some(people.iter().map(|p| p.to_string()).collect()),
+            ..Default::default()
+        };
+        let files = RsGroupDownload {
+            requests: vec![request(&["alice"]), request(&["alice", "bob"])],
+            infos: Some(MediaForUpdate {
+                add_people: Some(vec![MediaItemReference {
+                    id: "carol".into(),
+                    conf: Some(100),
+                }]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(asked_people(&files), ["alice", "bob", "carol"]);
+        assert!(asked_people(&RsGroupDownload::default()).is_empty());
+    }
+
+    /// A media already in the library that a person's add finds gets the person once:
+    /// a second add finds them already there.
+    #[tokio::test]
+    async fn a_media_already_there_is_tagged_with_the_person_once() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let media = MediaForAdd {
+            name: "post.jpg".into(),
+            kind: FileType::Photo,
+            ..Default::default()
+        };
+        store
+            .add_media(media.into_insert_with_id("m1".into()))
+            .await
+            .unwrap();
+        store
+            .add_person(PersonForInsert {
+                id: "alice".into(),
+                person: PersonForAdd {
+                    name: "Alice".into(),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        let people = ["alice".to_string()];
+
+        let missing = people_to_tag(&store, "m1", &people).await.unwrap();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].id, "alice");
+        let update = MediaForUpdate {
+            add_people: Some(missing),
+            ..Default::default()
+        };
+        store.update_media("m1", update, None).await.unwrap();
+
+        assert!(
+            people_to_tag(&store, "m1", &people)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(people_to_tag(&store, "m1", &[]).await.unwrap().is_empty());
     }
 }
 
@@ -1842,6 +1959,29 @@ impl ModelController {
         Ok(())
     }
 
+    /// An upload or copy into a library: a file already there (same hash) answers its
+    /// media, as an add of a link does (`download_library_url`). `add_library_file`
+    /// keeps answering the duplicate, which the download flows need.
+    pub async fn upload_library_file<T: Sized + AsyncRead + Send + Unpin>(
+        &self,
+        library_id: &str,
+        filename: &str,
+        infos: Option<MediaForUpdate>,
+        reader: T,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
+        match self
+            .add_library_file(library_id, filename, infos, reader, requesting_user)
+            .await
+        {
+            Err(error) => {
+                self.already_added(library_id, error, &[], requesting_user)
+                    .await
+            }
+            added => added,
+        }
+    }
+
     pub async fn add_library_file<T: Sized + AsyncRead + Send + Unpin>(
         &self,
         library_id: &str,
@@ -2018,7 +2158,62 @@ impl ModelController {
         Ok(media.item)
     }
 
+    /// Adds what the requests point to. Adding what is already in the library (the same
+    /// origin or the same file) is not an error: it answers the media already there, with
+    /// the people the add names that it lacks (a person's lookup add tags it).
     pub async fn download_library_url(
+        &self,
+        library_id: &str,
+        files: RsGroupDownload,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Vec<Media>> {
+        let people = asked_people(&files);
+        match self
+            .download_library_url_new(library_id, files, requesting_user)
+            .await
+        {
+            Err(error) => Ok(vec![
+                self.already_added(library_id, error, &people, requesting_user)
+                    .await?,
+            ]),
+            added => added,
+        }
+    }
+
+    /// The media already in the library that an add answers when `error` is a duplicate
+    /// of a media, given the `people` it lacks. Any other error stays one.
+    async fn already_added(
+        &self,
+        library_id: &str,
+        error: RsError,
+        people: &[String],
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
+        let RsError::Model(Error::Duplicate(_, MediaElement::Media(existing))) = error else {
+            return Err(error);
+        };
+        let store = self.store.get_library_store(library_id)?;
+        let missing = people_to_tag(&store, &existing.id, people).await?;
+        if missing.is_empty() {
+            // The duplicate's media was read without a user: read it again with the
+            // requesting user's rating and progress, as a new add answers.
+            let media = store
+                .get_media(&existing.id, requesting_user.user_id().ok())
+                .await?
+                .map(|m| m.item)
+                .unwrap_or(existing);
+            return Ok(media);
+        }
+        let update = MediaForUpdate {
+            add_people: Some(missing),
+            ..Default::default()
+        };
+        self.update_media(library_id, existing.id, update, true, requesting_user)
+            .await
+    }
+
+    /// Adds what the requests point to; one already in the library is a duplicate.
+    async fn download_library_url_new(
         &self,
         library_id: &str,
         files: RsGroupDownload,
@@ -2528,8 +2723,9 @@ impl ModelController {
             let request_url = request.url.clone();
             let tx_progress =
                 self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()));
+            let people = request.people.clone().unwrap_or_default();
 
-            match self
+            let result = match self
                 .download_individual_request(
                     library_id,
                     library,
@@ -2541,23 +2737,21 @@ impl ModelController {
                 )
                 .await
             {
+                Err(error) => {
+                    self.already_added(library_id, error, &people, requesting_user)
+                        .await
+                }
+                added => added,
+            };
+            match result {
                 Ok(media) => medias.push(media),
                 Err(error) => {
-                    let is_duplicate = matches!(&error, RsError::Model(Error::Duplicate(_, _)));
                     // A post of several files is a question to the caller, not a failure:
                     // nothing was downloaded yet, and the caller resends a file chosen.
                     let needs_file = matches!(&error, RsError::Model(Error::NeedFileSelection(_)));
                     let error_message = format!("{:#}", error);
 
-                    if is_duplicate {
-                        log_warn(
-                            LogServiceType::Source,
-                            format!(
-                                "Skipping duplicate individual download {}: {}",
-                                request_url, error_message
-                            ),
-                        );
-                    } else if !needs_file {
+                    if !needs_file {
                         self.send_individual_download_failure(
                             library_id,
                             &upload_id,
