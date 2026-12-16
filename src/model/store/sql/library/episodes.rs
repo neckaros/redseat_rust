@@ -333,8 +333,13 @@ ORDER BY airdate ASC
 
     pub async fn add_episode(&self, episode: Episode) -> Result<()> {
         self.connection.call( move |conn| {
-            //println!("oo {} {} {}", episode.serie_ref, episode.season, episode.number);
-            conn.execute("INSERT INTO episodes (serie_ref, season, number, abs, name, overview, airdate, duration, alt, params, imdb, slug, tmdb, trakt, tvdb, otherids, imdb_rating, imdb_votes, trakt_rating, trakt_votes)
+            let tx = conn.transaction()?;
+            // Back after a deletion: it no longer holds.
+            tx.execute(
+                "DELETE FROM deleted WHERE id = ? AND type = 'episode'",
+                [episode_id(&episode.serie, (episode.season, episode.number))],
+            )?;
+            tx.execute("INSERT INTO episodes (serie_ref, season, number, abs, name, overview, airdate, duration, alt, params, imdb, slug, tmdb, trakt, tvdb, otherids, imdb_rating, imdb_votes, trakt_rating, trakt_votes)
             VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
                 episode.serie,
                 episode.season,
@@ -357,6 +362,7 @@ ORDER BY airdate ASC
                 episode.trakt_rating,
                 episode.trakt_votes
             ])?;
+            tx.commit()?;
             Ok(())
         }).await?;
         Ok(())
@@ -736,6 +742,24 @@ mod tests {
             .sync_serie_episodes("serie-1", vec![episode(1, "One"), episode(2, "Two")])
             .await
             .unwrap();
+        assert!(
+            store
+                .get_deleted(Default::default())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Added back by hand after a refresh removed it.
+        store
+            .sync_serie_episodes("serie-1", vec![episode(1, "One")])
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_deleted(Default::default()).await.unwrap().len(),
+            1
+        );
+        store.add_episode(episode(2, "Two")).await.unwrap();
         assert!(
             store
                 .get_deleted(Default::default())
