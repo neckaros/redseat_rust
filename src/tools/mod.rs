@@ -14,6 +14,7 @@ pub mod prediction;
 pub mod recognition;
 pub mod scheduler;
 pub mod serialization;
+pub mod shared_runs;
 pub mod video_tools;
 
 pub mod text_tools;

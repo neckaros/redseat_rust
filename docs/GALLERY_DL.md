@@ -88,6 +88,14 @@ link tried; nothing read: the last failure.
 - One run at a time per site (the site's turn, which also guards its cookies file); a
   call waits for it at most 2 minutes (504), and a run lasts at most 2 minutes (504),
   the wait for the process's exit included.
+- A link is read at most once every 5 minutes (`run_in_turn`, every site, in memory):
+  a call made while the same run goes on (same site, link, posts asked and credential
+  value) waits for that run instead of starting another, and a run's posts answer the
+  same run for 5 minutes (file links stay valid for hours; a player asks for a video
+  several times). At most 64 runs kept, the oldest first. A failure is never kept: it
+  answers only the calls that waited for that run (a 401 refuses the credential once, a
+  429 is seen by each of them), the next call runs again. A run lasts while a call
+  waits for it: once none does, it is stopped (`tools::shared_runs`).
 - The gdl-org builds are one-file executables whose bootloader starts gallery-dl as a
   child process: every stop (the time limit, a rate limit, the run dropped or
   cancelled) kills the whole tree, the run's process group on unix, its job object on
