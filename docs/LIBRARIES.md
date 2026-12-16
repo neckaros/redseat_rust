@@ -60,8 +60,9 @@ Nothing is changed when a request is refused.
 
 ## Plugins to sign in again (`signIn`)
 
-A library as `GET /libraries`, `GET /libraries/:id` and the `library` event give it
-(`ServerLibraryForRead`) lists in `signIn` the plugins of the library whose
+A library as `GET /libraries`, `GET /libraries/:id`, the answers of `POST /libraries`
+and `PATCH /libraries/:id` and the `library` event give it (`ServerLibraryForRead`)
+lists in `signIn` the plugins of the library whose
 credential a plugin refused (it answered 401, see `docs/PLUGINS.md` "A refused
 credential"):
 
@@ -72,7 +73,9 @@ credential"):
 It is left out when there is none. Every user who can read the library sees it, so
 a client can tell them that an admin has to sign in again; it carries nothing of the
 credential. The plugins of a library are those enabled for it (the plugin's
-`libraries`). The server keeps the list in memory (`LibrarySignIns`,
-`src/model/credentials.rs`) and reads it again when a credential is refused,
-changed or removed and when a plugin is added, changed or removed; each library
+`libraries`, with the plugin's credential) and the plugin storing its files (the
+library's `plugin`, with the library's `credentials`), each listed once. The server
+keeps the list in memory (`LibrarySignIns`, `src/model/credentials.rs`) and reads
+it again when a credential is refused, changed or removed, when a plugin is added,
+changed or removed, and when a library is added, changed or removed; each library
 whose list changed gets a `library` event (`updated`).

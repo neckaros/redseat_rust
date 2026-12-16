@@ -355,8 +355,11 @@ impl ModelController {
                 action: crate::domain::ElementAction::Updated,
                 library: library.clone(),
             });
+            // Its storage plugin or credential may have changed.
+            self.refresh_library_sign_ins().await;
 
-            Ok(map_library_for_user(library, &requesting_user))
+            Ok(map_library_for_user(library, &requesting_user)
+                .map(|library| self.with_sign_in(library)))
         } else {
             Ok(None)
         }
@@ -633,7 +636,8 @@ impl ModelController {
             action: crate::domain::ElementAction::Added,
             library: library.clone(),
         });
-        Ok(Some(ServerLibraryForRead::from(library)))
+        self.refresh_library_sign_ins().await;
+        Ok(Some(self.with_sign_in(ServerLibraryForRead::from(library))))
     }
 
     pub async fn remove_library(
@@ -661,6 +665,7 @@ impl ModelController {
             action: crate::domain::ElementAction::Deleted,
             library: library.clone(),
         });
+        self.refresh_library_sign_ins().await;
         Ok(ServerLibraryForRead::from(library))
     }
 
@@ -751,6 +756,7 @@ impl ModelController {
             action: crate::domain::ElementAction::Deleted,
             library,
         });
+        self.refresh_library_sign_ins().await;
         self.send_library_status(LibraryStatusMessage {
             message: "delete-completed".to_string(),
             library: library_id.to_string(),

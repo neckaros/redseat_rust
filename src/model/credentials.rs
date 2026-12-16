@@ -13,7 +13,7 @@ use crate::{
     domain::{
         ElementAction,
         credential::Credential,
-        library::{LibraryMessage, LibrarySignIn, ServerLibraryForRead},
+        library::{LibraryMessage, LibrarySignIn, ServerLibrary, ServerLibraryForRead},
         plugin::Plugin,
     },
     plugins::{
@@ -69,30 +69,49 @@ impl LibrarySignIns {
     }
 }
 
-/// For each library, its plugins whose credential was refused.
+/// For each library, its plugins whose credential was refused: those enabled for it
+/// (the plugin's credential), and the plugin storing its files (the library's).
 fn library_sign_ins(
     plugins: &[Plugin],
     credentials: &[Credential],
+    libraries: &[ServerLibrary],
 ) -> HashMap<String, Vec<LibrarySignIn>> {
-    let mut sign_ins: HashMap<String, Vec<LibrarySignIn>> = HashMap::new();
-    for plugin in plugins {
-        let Some(since) = credentials
+    let refused_since = |credential: Option<&String>| {
+        credentials
             .iter()
-            .find(|credential| Some(&credential.id) == plugin.credential.as_ref())
-            .and_then(|credential| credential.refused)
-        else {
+            .find(|found| Some(&found.id) == credential)
+            .and_then(|found| found.refused)
+    };
+    let mut sign_ins: HashMap<String, Vec<LibrarySignIn>> = HashMap::new();
+    let mut add = |library: &str, plugin: &str, name: &str, since: i64| {
+        let list = sign_ins.entry(library.to_string()).or_default();
+        if !list.iter().any(|sign_in| sign_in.plugin == plugin) {
+            list.push(LibrarySignIn {
+                plugin: plugin.to_string(),
+                name: name.to_string(),
+                since,
+            });
+        }
+    };
+    for plugin in plugins {
+        if let Some(since) = refused_since(plugin.credential.as_ref()) {
+            for library in &plugin.libraries {
+                add(library, &plugin.id, &plugin.name, since);
+            }
+        }
+    }
+    for library in libraries {
+        let (Some(plugin), Some(since)) = (
+            library.plugin.as_ref(),
+            refused_since(library.credentials.as_ref()),
+        ) else {
             continue;
         };
-        for library in &plugin.libraries {
-            sign_ins
-                .entry(library.clone())
-                .or_default()
-                .push(LibrarySignIn {
-                    plugin: plugin.id.clone(),
-                    name: plugin.name.clone(),
-                    since,
-                });
-        }
+        let name = plugins
+            .iter()
+            .find(|found| &found.id == plugin)
+            .map_or(plugin.as_str(), |found| found.name.as_str());
+        add(&library.id, plugin, name, since);
     }
     for plugins in sign_ins.values_mut() {
         plugins.sort_by(|a, b| a.plugin.cmp(&b.plugin));
@@ -196,9 +215,10 @@ impl ModelController {
         requesting_user.check_role(&UserRole::Admin)?;
         {
             let _changes = self.library_sign_ins.changes.lock().await;
-            // Changed, so signed in again: the store clears the refusal too.
-            self.store.update_credentials(credential_id, update).await?;
+            // Changed, so signed in again: the store clears the refusal too. Cleared in
+            // memory first, so a call already made with the new value and refused stays so.
             self.plugin_manager.credential_refusals.clear(credential_id);
+            self.store.update_credentials(credential_id, update).await?;
             self.refresh_library_sign_ins_locked().await;
         }
         self.clear_plugin_convert_concurrency_limit_cache(None)
@@ -230,10 +250,10 @@ impl ModelController {
 
         {
             let _changes = self.library_sign_ins.changes.lock().await;
+            self.plugin_manager.credential_refusals.clear(credential_id);
             self.store
                 .remove_credential(credential_id.to_string())
                 .await?;
-            self.plugin_manager.credential_refusals.clear(credential_id);
             self.refresh_library_sign_ins_locked().await;
         }
         self.clear_plugin_convert_concurrency_limit_cache(None)
@@ -265,9 +285,12 @@ impl ModelController {
     /// Stores a refusal and tells the libraries' readers (`library` event).
     async fn record_credential_refusal(&self, refusal: CredentialRefusal) {
         let _changes = self.library_sign_ins.changes.lock().await;
-        // Changed meanwhile (signed in again already): the refusal was of the old value.
+        // Changed meanwhile (signed in again already): cleared in memory, or the refusal
+        // was of an older value than the one stored.
         let current = self.store.get_credential(&refusal.credential).await;
-        let still = matches!(&current, Ok(Some(credential)) if fingerprint(credential) == refusal.fingerprint);
+        let still = matches!(&current, Ok(Some(credential)) if fingerprint(credential) == refusal.fingerprint)
+            && (self.plugin_manager.credential_refusals)
+                .is_refused(&refusal.credential, refusal.fingerprint);
         if !still {
             return;
         }
@@ -299,7 +322,8 @@ impl ModelController {
         let read = async {
             let plugins = self.store.get_plugins(PluginQuery::default()).await?;
             let credentials = self.store.get_credentials().await?;
-            Result::Ok(library_sign_ins(&plugins, &credentials))
+            let libraries = self.store.get_libraries().await?;
+            Result::Ok(library_sign_ins(&plugins, &credentials, &libraries))
         };
         let sign_ins = match read.await {
             Ok(sign_ins) => sign_ins,
@@ -370,13 +394,25 @@ mod tests {
             plugin("c", Some("fine"), &["photos"]),
             plugin("d", None, &["photos"]),
         ];
-        let sign_ins = library_sign_ins(&plugins, &credentials);
+        // A library storing its files with a plugin: its credential is the library's.
+        let mut stored = ServerLibrary::default();
+        stored.id = "cloud".into();
+        stored.plugin = Some("c".into());
+        stored.credentials = Some("refused".into());
+        let mut photos = ServerLibrary::default();
+        photos.id = "photos".into();
+        photos.plugin = Some("a".into());
+        photos.credentials = Some("refused".into());
+        let sign_ins = library_sign_ins(&plugins, &credentials, &[stored, photos]);
         let ids = |library: &str| -> Vec<String> {
             sign_ins[library].iter().map(|s| s.plugin.clone()).collect()
         };
+        // Listed once when it is both enabled for the library and storing its files.
         assert_eq!(ids("photos"), ["a", "b"]);
         assert_eq!(ids("movies"), ["b"]);
-        assert_eq!(sign_ins.len(), 2);
+        assert_eq!(ids("cloud"), ["c"]);
+        assert_eq!(sign_ins["cloud"][0].name, "c name");
+        assert_eq!(sign_ins.len(), 3);
         assert_eq!(
             sign_ins["movies"][0],
             LibrarySignIn {
@@ -393,6 +429,7 @@ mod tests {
         let refused = library_sign_ins(
             &[plugin("a", Some("c"), &["photos", "movies"])],
             &[credential("c", Some(1))],
+            &[],
         );
         assert_eq!(sign_ins.replace(refused.clone()), ["movies", "photos"]);
         assert_eq!(sign_ins.of("photos").len(), 1);

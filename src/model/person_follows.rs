@@ -66,7 +66,7 @@ use super::{
 use crate::{
     domain::{library::LibraryRole, plugin::PluginWithCredential},
     error::{RsError, RsResult},
-    plugins::credentials::CREDENTIAL_REFUSED,
+    plugins::credentials::{CREDENTIAL_REFUSED, fingerprint},
     routes::{bind_downloads_to_person, sse::SseEvent},
     tools::{
         get_time,
@@ -528,6 +528,31 @@ impl ModelController {
         Ok((found, source))
     }
 
+    /// Whether a credential an import of the follow uses is refused: its plugin's, or
+    /// the library's (a library storing its files with a plugin).
+    async fn follow_credential_refused(&self, library_id: &str, follow: &PersonFollow) -> bool {
+        let mut credentials = vec![];
+        if let Ok(search) = self.follow_search(library_id).await {
+            if let Ok((plugin, _)) = self
+                .follow_plugin(library_id, &search, &follow.plugin)
+                .await
+            {
+                credentials.extend(plugin.credential);
+            }
+        }
+        if let Ok(Some(library)) = self.store.get_library(library_id).await {
+            if let Some(id) = library.credentials {
+                if let Ok(Some(credential)) = self.store.get_credential(&id).await {
+                    credentials.push(credential);
+                }
+            }
+        }
+        let refusals = &self.plugin_manager.credential_refusals;
+        credentials
+            .iter()
+            .any(|credential| refusals.is_refused(&credential.id, fingerprint(credential)))
+    }
+
     /// What the plugin finds of the person, newest first; the plugin's error and its
     /// code (429: rate limited).
     async fn find_for_follow(
@@ -855,8 +880,11 @@ impl ModelController {
                         pause_plugin(&follow.plugin);
                         break;
                     }
-                    // Credential refused: the rest waits for a new sign-in.
-                    if code == CREDENTIAL_REFUSED {
+                    // Credential refused: the rest waits for a new sign-in. A download
+                    // doesn't always answer the plugin's 401, so its credentials are read.
+                    if code == CREDENTIAL_REFUSED
+                        || self.follow_credential_refused(library_id, follow).await
+                    {
                         refused = true;
                         break;
                     }

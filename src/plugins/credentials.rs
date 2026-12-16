@@ -40,6 +40,7 @@ pub fn fingerprint(credential: &Credential) -> u64 {
         credential.settings,
         credential.user_ref,
         credential.refresh_token,
+        credential.expires,
     ]);
     let mut hasher = DefaultHasher::new();
     value.to_string().hash(&mut hasher);
