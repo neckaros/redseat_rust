@@ -153,12 +153,23 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     site_has_url(site, &url).then_some(url)
 }
 
-/// The person's profile link on the site: their social link whose platform is the
-/// site's category (`x` is `twitter`), post links aside.
-pub fn profile_link<'a>(site: &GalleryDlSite, socials: &'a [RsLink]) -> Option<&'a RsLink> {
-    socials.iter().find(|link| {
-        link.kind != Some(RsLinkType::Post) && platform_category(&link.platform) == site.category
-    })
+/// The person's profiles on the site, one for each of their accounts ([`profile_url`]):
+/// their social links whose platform is the site's category (`x` is `twitter`), post
+/// links aside.
+pub fn profile_urls(site: &GalleryDlSite, socials: &[RsLink]) -> Vec<String> {
+    let mut urls = vec![];
+    for link in socials {
+        if link.kind == Some(RsLinkType::Post) || platform_category(&link.platform) != site.category
+        {
+            continue;
+        }
+        if let Some(url) = profile_url(site, &link.id)
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+    }
+    urls
 }
 
 /// The gallery-dl category of a social link's platform.
@@ -542,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_profile_link_of_a_person() {
+    fn finds_the_profiles_of_a_person() {
         let socials = vec![
             RsLink {
                 platform: "X".into(),
@@ -560,16 +571,36 @@ mod tests {
                 id: "someone".into(),
                 ..Default::default()
             },
+            // Not a profile, the same account again, then another one.
+            RsLink {
+                platform: "instagram".into(),
+                id: "some one".into(),
+                ..Default::default()
+            },
+            RsLink {
+                platform: "Instagram".into(),
+                id: "@someone".into(),
+                ..Default::default()
+            },
+            RsLink {
+                platform: "instagram".into(),
+                id: "someone.else".into(),
+                ..Default::default()
+            },
         ];
-        assert_eq!(
-            profile_link(&parsed("twitter"), &socials).unwrap().id,
-            "someone"
-        );
-        assert_eq!(
-            profile_link(&parsed("instagram"), &socials).unwrap().id,
-            "someone"
-        );
-        assert!(profile_link(&parsed("bluesky"), &socials).is_none());
+        let urls = |category: &str| {
+            let site = parsed(category);
+            let expected = |id: &str| profile_url(&site, id).unwrap();
+            (
+                profile_urls(&site, &socials),
+                [expected("someone"), expected("someone.else")],
+            )
+        };
+        let (found, [first, _]) = urls("twitter");
+        assert_eq!(found, [first]);
+        let (found, both) = urls("instagram");
+        assert_eq!(found, both);
+        assert!(profile_urls(&parsed("bluesky"), &socials).is_empty());
     }
 
     #[test]

@@ -127,18 +127,26 @@ the failure is the `[-1, {"error", "message"}]` message.
 
 ## Lookup
 
-`RsLookupQuery::Person` only (else not applicable): the person's social link whose
-platform is the site's category (case aside; `x` is `twitter`), post links aside. The
-profile link is the site's "User Profiles" example (else "Creators", else "Media
-Files") with the link's id in place of its one placeholder (`USER`, `USERNAME`,
+`RsLookupQuery::Person` only (else not applicable): the person's social links whose
+platform is the site's category (case aside; `x` is `twitter`), post links aside, one
+for each of their accounts on the site. The profile link is the site's "User Profiles"
+example (else "Creators", else "Media Files") with the link's id in place of its one
+placeholder (`USER`, `USERNAME`,
 `HANDLE`, `NAME`, `MODEL`, `BLOG` or `12345`; a page with two, like `SERVICE`, is
 skipped); an id that is already a link is used as it is. The profile link must be on
 the site (see Process): an id that is a link elsewhere, or that has `/ ? # @ : \` or a
-space (a leading `@` aside), is not applicable. No link: not applicable.
+space (a leading `@` aside), is left out. No link: not applicable.
 
 12 posts a page (`--post-range`); the page key is the first post of the next page,
 given while a page is full (`--post-range 13-24` reads the first pages again; fine). A
 key that isn't a number from 1, or would overflow, reads the first page.
+
+Several accounts are read one after the other (the site's turn), a run each: up to 12
+posts a page of each, in one list, newest first, a post of two accounts once. The page
+key is `13` while each of them has more, else it names those that do (`13:0,2`, places
+among the person's accounts): the others are not read again. An account that fails
+(renamed, private) is logged and the others answer; a 401, 429 or 504 fails the lookup
+at once, and so does a failure when no account gives a post.
 
 One request per post, newest first:
 

@@ -292,7 +292,8 @@ Write access, a person saved in the library; following again answers the same fo
 in the mode asked), and `DELETE .../follows/:followId` stops. The server then checks
 each follow once a day (see `src/model/person_follows.rs`): it reads the plugin's first
 page and takes what it has not seen yet; what the plugin found when the person was
-followed counts as seen. By the follow's `mode`:
+followed counts as seen, and so does a post published (`created`) more than a day before
+that (an account added to the person's links later). By the follow's `mode`:
 
 - `queue` ("Follow"): it waits in the library's import queue (below) for the user;
 - `import` ("Auto import", what a follow made before the modes does): it is added at
