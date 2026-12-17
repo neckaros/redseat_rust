@@ -481,15 +481,16 @@ pub async fn count_zip_pages_from_request(request: &RsRequest, file_size: u64) -
     Ok(count_pages(&entries))
 }
 
-/// The link to read by ranges in what a source gave: `None` for a stream or a request
-/// still to resolve. Keep `read` until done: it holds the source's maintenance guard.
+/// The link to read by ranges in what a source gave: `None` for a stream, a request
+/// still to resolve, or a streaming manifest (read by yt-dlp). Keep `read` until done: it
+/// holds the source's maintenance guard.
 pub fn ranged_link(read: &SourceRead) -> Option<RsRequest> {
     read.request()
         .filter(|request| {
             matches!(
                 request.status,
                 RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
-            )
+            ) && request.manifest.is_none()
         })
         .cloned()
 }

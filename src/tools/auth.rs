@@ -37,6 +37,9 @@ pub struct ClaimsLocal {
 pub enum ClaimsLocalType {
     File(String, String),
     RequestUrl(String),
+    /// A processed request the server keeps (`model::shared_requests`): its library and
+    /// its id.
+    SharedRequest(String, String),
     UserRole(UserRole),
     Admin,
 }

@@ -88,10 +88,19 @@ link tried; nothing read: the last failure.
 - One run at a time per site (the site's turn, which also guards its cookies file); a
   call waits for it at most 2 minutes (504), and a run lasts at most 2 minutes (504),
   the wait for the process's exit included.
+- A link is read at most once every 5 minutes (`run_in_turn`, every site, in memory):
+  a call made while the same run goes on (same site, link, posts asked and credential
+  value) waits for that run instead of starting another, and a run's posts answer the
+  same run for 5 minutes (file links stay valid for hours; a player asks for a video
+  several times). At most 64 runs kept, the oldest first. A failure is never kept: it
+  answers only the calls that waited for that run (a 401 refuses the credential once, a
+  429 is seen by each of them), the next call runs again. A run lasts while a call
+  waits for it: once none does, it is stopped (`tools::shared_runs`).
 - The gdl-org builds are one-file executables whose bootloader starts gallery-dl as a
   child process: every stop (the time limit, a rate limit, the run dropped or
   cancelled) kills the whole tree, the run's process group on unix, its job object on
-  Windows (`KILL_ON_JOB_CLOSE`; no console window either).
+  Windows (`KILL_ON_JOB_CLOSE`; no console window either). `tools::process_tree`,
+  shared with yt-dlp's downloads (its one-file build does the same).
 - gallery-dl's own sleeps between requests (Instagram 6 to 12 s) are kept.
 - `-o retries=0 -o sleep-429=0 -o extractor.twitter.ratelimit=abort`: a rate limit is
   answered at once. A run whose error output says it waits for a rate limit
@@ -168,6 +177,29 @@ permanent; the page's referer and cookies dropped; `finalPublic` when it needs n
 headers, else `finalPrivate`. A video gallery-dl
 leaves to yt-dlp (`ytdl:<link>`) is that link, `finalPrivate`: the readers hand a page
 or a playlist to yt-dlp.
+
+A video left to yt-dlp with a streaming manifest (`_ytdl_manifest`: `dash` or `hls`)
+carries it in the request's `manifest` (`docs/PLUGINS.md`, "A streaming manifest"), so
+yt-dlp reads the manifest, as gallery-dl's own downloader does, never the site's page:
+
+- `_ytdl_manifest_data` (the MPD or M3U8 text) is its `data`; the link is then only a
+  name, never opened (Instagram's is a made-up `.../p/<code>/1.mp4`). Without it, the
+  link is the manifest's own.
+- the manifest's headers (`_ytdl_manifest_headers`) go with the file's
+  (`_http_headers`), over one of the same name; its cookies (`_ytdl_manifest_cookies`,
+  an object or name and value pairs) go to the link's host, and only there: the
+  server sends a cookie only to its domain, so the fallback, on another host, reads
+  without them.
+- the first `_fallback` link is its `fallback`: the plain file read when reading the
+  manifest fails (Instagram's merged 720p MP4 under its DASH 1080p).
+- `_ytdl_manifest_remux` is not read: yt-dlp's output is always remuxed to MP4.
+
+Of gallery-dl's sites, only Instagram gives a manifest's data, a DASH MPD whose links
+are absolute. The others give the manifest's link (HLS mostly, DASH for Reddit). A
+manifest's data must name absolute links: a relative one would have no base (see
+`docs/PLUGINS.md`), and its file is read through the fallback. Data naming a link of
+another scheme (`file:`…), or over 512 KiB, is refused before yt-dlp runs
+(`docs/PLUGINS.md`, "Safety"): the fallback is read.
 
 ## Credentials
 

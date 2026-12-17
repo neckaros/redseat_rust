@@ -12,13 +12,16 @@
 //!
 //! [`PluginRuntime::GalleryDl`]: crate::domain::plugin::PluginRuntime
 
-use std::time::Instant;
+use std::{
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
+};
 
 use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential, PluginInformation, PluginType, RsFileType,
     domain::gallery_dl::{GalleryDlLogin, GalleryDlSite},
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
-    request::{RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
+    request::{RsCookie, RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
 };
 use serde::Serialize;
 
@@ -31,6 +34,7 @@ use crate::tools::{
         sites,
     },
     log::{LogServiceType, log_error},
+    shared_runs::{SharedRuns, key_of},
 };
 
 /// The path of a gallery-dl site's plugin: `gallery-dl:<category>`.
@@ -132,41 +136,107 @@ fn json_answer<T: Serialize>(
     (result, started)
 }
 
-/// Runs gallery-dl in the site's turn, with the credential.
+/// How long a run's posts answer the same run again (same site, link, posts and
+/// credential): file links stay valid for hours, and a player asks for a video several
+/// times.
+const RUN_KEEP: Duration = Duration::from_secs(5 * 60);
+/// At most this many runs' posts kept.
+const RUNS_KEPT: usize = 64;
+
+/// What a run answers (shared by its callers), with when it had its site's turn.
+type RunOutput = (Arc<GalleryDlOutput>, Instant);
+type RunError = (GalleryDlError, Instant);
+
+/// The runs of gallery-dl, shared: see [`run_in_turn`].
+static RUNS: LazyLock<SharedRuns<String, RunOutput, RunError>> =
+    LazyLock::new(|| SharedRuns::new(RUN_KEEP, RUNS_KEPT));
+
+/// What tells a run from another: the site, the link, the posts asked and the
+/// credential (its value, hashed with the rest).
+fn run_key(
+    site: &GalleryDlSite,
+    call: &GalleryDlRun,
+    credential: Option<&PluginCredential>,
+    gate: Option<&CredentialGate>,
+) -> String {
+    key_of(&serde_json::json!([
+        site.category,
+        call.url,
+        call.posts,
+        call.options,
+        credential,
+        gate.map(|gate| (&gate.credential, gate.fingerprint)),
+    ]))
+}
+
+/// Runs gallery-dl in the site's turn, with the credential. A link is read at most
+/// once every few minutes: a call made while the same run (see [`run_key`]) goes on
+/// waits for it, and its posts answer the same run for [`RUN_KEEP`]. A failure goes
+/// only to the calls that waited for it (a 401 refuses the credential once).
 async fn run_in_turn(
     site: &GalleryDlSite,
-    mut call: GalleryDlRun,
+    call: GalleryDlRun,
     credential: Option<&PluginCredential>,
     gate: Option<&CredentialGate>,
     plugin: &str,
-) -> (Result<GalleryDlOutput, CallError>, Instant) {
+) -> (Result<Arc<GalleryDlOutput>, CallError>, Instant) {
+    let called = Instant::now();
+    let key = run_key(site, &call, credential, gate);
+    let (site, credential, gate, plugin) = (
+        site.clone(),
+        credential.cloned(),
+        gate.cloned(),
+        plugin.to_string(),
+    );
+    let answer = RUNS
+        .run(key, move || run_once(site, call, credential, gate, plugin))
+        .await;
+    // A kept run answers at once.
+    match answer {
+        Ok((output, started)) => (Ok(output), started.max(called)),
+        Err((error, started)) => (Err(call_error(error)), started.max(called)),
+    }
+}
+
+async fn run_once(
+    site: GalleryDlSite,
+    mut call: GalleryDlRun,
+    credential: Option<PluginCredential>,
+    gate: Option<CredentialGate>,
+    plugin: String,
+) -> Result<RunOutput, RunError> {
     let Some(turn) = run::site_turn(&site.category, RUN_TIMEOUT).await else {
         log_error(
             LogServiceType::Plugin,
             format!("Plugin {plugin} timed out waiting for its turn"),
         );
-        return (Err((extism::Error::msg("timeout"), 504)), Instant::now());
+        return Err((GalleryDlError::new(504, "timeout"), Instant::now()));
     };
     let started = Instant::now();
     // A refused credential is never sent: see `credentials`.
-    if let Some(refused) = gate.and_then(|gate| gate.refused_error(plugin)) {
-        return (Err(refused), started);
+    if let Some((error, code)) = gate.as_ref().and_then(|gate| gate.refused_error(&plugin)) {
+        return Err((GalleryDlError::new(code, error.to_string()), started));
     }
     let file_id = gate
+        .as_ref()
         .map(|gate| gate.credential.clone())
         .unwrap_or_else(|| site.category.clone());
     let result = async {
-        call.options =
-            crate::tools::gallery_dl::credentials::credential_options(site, credential, &file_id)
-                .await?;
+        call.options = crate::tools::gallery_dl::credentials::credential_options(
+            &site,
+            credential.as_ref(),
+            &file_id,
+        )
+        .await?;
         run::run(&turn, &call).await
     }
-    .await
-    .map_err(call_error);
-    if let (Err(error), Some(gate)) = (&result, gate) {
-        gate.after_call(plugin, error);
+    .await;
+    if let (Err(error), Some(gate)) = (&result, &gate) {
+        gate.after_call(&plugin, &call_error(error.clone()));
     }
-    (result, started)
+    result
+        .map(|output| (Arc::new(output), started))
+        .map_err(|error| (error, started))
 }
 
 // region: lookup
@@ -380,7 +450,8 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     request.url = link.url;
     request.headers = link.headers;
     request.referer = None;
-    request.cookies = None;
+    request.cookies = link.cookies;
+    request.manifest = link.manifest;
     request.status = if file.ytdl_url().is_some() || request.needs_headers() {
         RsRequestStatus::FinalPrivate
     } else {
@@ -409,12 +480,43 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     Some(request)
 }
 
-/// The file's link with the headers it needs; a video left to yt-dlp, its page.
+/// The file's link with the headers it needs; a video left to yt-dlp, its link (a
+/// page, or the manifest's link). A video with a streaming manifest carries it
+/// ([`GalleryDlFile::manifest`]) with the manifest's headers (over the file's of the
+/// same name) and cookies (for the link's host): yt-dlp reads the manifest, never the
+/// link when the manifest's data is there (the link is then only a name).
 fn file_link(file: &GalleryDlFile) -> RsRequest {
-    let headers = file.headers();
+    let link = file.ytdl_url().unwrap_or(&file.url).to_string();
+    let mut headers = file.headers();
+    let manifest = file.manifest();
+    let mut cookies = vec![];
+    if manifest.is_some() {
+        for (name, value) in file.manifest_headers() {
+            headers.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+            headers.push((name, value));
+        }
+        let host = reqwest::Url::parse(&link)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_string));
+        if let Some(host) = host {
+            cookies = file
+                .manifest_cookies()
+                .into_iter()
+                .map(|(name, value)| RsCookie {
+                    domain: host.clone(),
+                    path: "/".into(),
+                    name,
+                    value,
+                    ..Default::default()
+                })
+                .collect();
+        }
+    }
     RsRequest {
-        url: file.ytdl_url().unwrap_or(&file.url).to_string(),
+        url: link,
         headers: (!headers.is_empty()).then_some(headers),
+        cookies: (!cookies.is_empty()).then_some(cookies),
+        manifest,
         ..Default::default()
     }
 }
@@ -639,6 +741,90 @@ mod tests {
         let read = resolve(RsRequest::default(), &[post(vec![video])]).unwrap();
         assert_eq!(read.url, "https://video.example/watch/1");
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(read.manifest, None);
+    }
+
+    #[test]
+    fn a_video_with_a_manifest_carries_it_with_its_headers_and_cookies() {
+        use rs_plugin_common_interfaces::request::{RsManifestKind, RsRequestManifest};
+        // Its data: the link is only a name, the fallback the plain file.
+        let video = GalleryDlFile {
+            url: "ytdl:https://www.site.example/p/abc/1.mp4".into(),
+            fields: json!({
+                "filename": "abc", "extension": "mp4",
+                "_ytdl_manifest": "dash",
+                "_ytdl_manifest_data": "<MPD/>",
+                "_fallback": ["https://cdn.site.example/720.mp4"],
+                "_http_headers": {"User-Agent": "Mozilla/5.0"}
+            }),
+        };
+        let page = RsRequest {
+            url: "https://www.site.example/p/abc/".into(),
+            cookies: Some(vec![RsCookie {
+                name: "session".into(),
+                ..Default::default()
+            }]),
+            // A client's manifest never stays.
+            manifest: Some(RsRequestManifest {
+                kind: RsManifestKind::Hls,
+                data: Some("#EXTM3U".into()),
+                fallback: None,
+            }),
+            ..Default::default()
+        };
+        let read = resolve(page.clone(), &[post(vec![video])]).unwrap();
+        assert_eq!(read.url, "https://www.site.example/p/abc/1.mp4");
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+        assert_eq!(read.filename.as_deref(), Some("abc.mp4"));
+        assert_eq!(read.kind, Some(RsFileType::Video));
+        assert_eq!(
+            read.manifest,
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: Some("<MPD/>".into()),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            })
+        );
+        assert_eq!(
+            read.headers.as_deref(),
+            Some(&[("User-Agent".to_string(), "Mozilla/5.0".to_string())][..])
+        );
+        // The page's cookies don't go with the file.
+        assert_eq!(read.cookies, None);
+        let fallback = read.manifest_fallback().unwrap();
+        assert_eq!(fallback.url, "https://cdn.site.example/720.mp4");
+        assert_eq!(fallback.headers, read.headers);
+
+        // Its link only: the manifest's headers over the file's, its cookies for the
+        // link's host.
+        let video = GalleryDlFile {
+            url: "ytdl:https://cdn.site.example/v/master.m3u8".into(),
+            fields: json!({
+                "filename": "v", "extension": "mp4",
+                "_ytdl_manifest": "hls",
+                "_http_headers": {"referer": "https://other.example/", "Accept": "*/*"},
+                "_ytdl_manifest_headers": {"Referer": "https://site.example/"},
+                "_ytdl_manifest_cookies": {"Signature": "s"}
+            }),
+        };
+        let read = resolve(page, &[post(vec![video])]).unwrap();
+        assert_eq!(read.url, "https://cdn.site.example/v/master.m3u8");
+        let manifest = read.manifest.unwrap();
+        assert_eq!(manifest.kind, RsManifestKind::Hls);
+        assert_eq!((manifest.data, manifest.fallback), (None, None));
+        assert_eq!(
+            read.headers.unwrap(),
+            [
+                ("Accept".to_string(), "*/*".to_string()),
+                ("Referer".to_string(), "https://site.example/".to_string())
+            ]
+        );
+        let cookies = read.cookies.unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(
+            (cookies[0].domain.as_str(), cookies[0].name.as_str()),
+            ("cdn.site.example", "Signature")
+        );
     }
 
     fn bluesky() -> GalleryDlSite {
@@ -735,6 +921,57 @@ mod tests {
             .unwrap_err();
         assert_eq!(code, 401);
         assert!(error.to_string().starts_with("sign in again"));
+    }
+
+    #[test]
+    fn a_run_is_shared_only_with_the_same_link_posts_and_credential() {
+        let site = bluesky();
+        let call = |url: &str, posts| GalleryDlRun {
+            url: url.into(),
+            posts,
+            ..Default::default()
+        };
+        let post = "https://bsky.app/profile/bsky.app/post/3abc";
+        let credential = |password: &str| PluginCredential {
+            kind: CredentialType::Password,
+            login: Some("me".into()),
+            password: Some(password.into()),
+            ..Default::default()
+        };
+        let key = run_key(&site, &call(post, None), Some(&credential("a")), None);
+        assert_eq!(
+            key,
+            run_key(&site, &call(post, None), Some(&credential("a")), None)
+        );
+        // Its value is not in the key.
+        assert!(!key.contains("me"));
+        for other in [
+            run_key(&site, &call(post, None), Some(&credential("b")), None),
+            run_key(&site, &call(post, None), None, None),
+            run_key(
+                &site,
+                &call(post, Some((1, 12))),
+                Some(&credential("a")),
+                None,
+            ),
+            run_key(
+                &site,
+                &call("https://bsky.app/profile/bsky.app/post/3abd", None),
+                Some(&credential("a")),
+                None,
+            ),
+            run_key(
+                &GalleryDlSite {
+                    category: "other".into(),
+                    ..bluesky()
+                },
+                &call(post, None),
+                Some(&credential("a")),
+                None,
+            ),
+        ] {
+            assert_ne!(key, other);
+        }
     }
 
     #[test]

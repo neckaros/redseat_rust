@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     response::Response,
     routing::{delete, get, patch, post},
 };
@@ -25,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::mw_range::RangeDefinition;
+
+/// The largest body these routes take: a request as JSON (its manifest's data at most
+/// `ytdl::MANIFEST_DATA_MAX`) is far smaller. The server takes any size elsewhere
+/// (uploads).
+pub const BODY_LIMIT: usize = 1024 * 1024;
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
@@ -40,6 +45,11 @@ pub fn routes(mc: ModelController) -> Router {
         .route(
             "/requests/url/sharetoken",
             get(handler_request_url_sharetoken),
+        )
+        .route("/requests/sharetoken", post(handler_request_sharetoken))
+        .route(
+            "/requests/shared/stream",
+            get(handler_shared_request_stream),
         )
         .route("/requests/thumbnail", get(handler_request_thumbnail))
         // Request processing routes
@@ -69,6 +79,7 @@ pub fn routes(mc: ModelController) -> Router {
             "/videoconvert/jobs/:id",
             delete(handler_remove_video_convert_job),
         )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(mc)
 }
 
@@ -159,6 +170,35 @@ async fn handler_request_url_sharetoken(
         .get_request_share_token(&library_id, &request, 6 * 60 * 60, &user)
         .await?;
     Ok(sharetoken)
+}
+
+/// A share token for a processed request (its body): see `model::shared_requests`.
+async fn handler_request_sharetoken(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(request): Json<RsRequest>,
+) -> Result<String> {
+    let sharetoken = mc
+        .share_request(&library_id, request, 6 * 60 * 60, &user)
+        .await?;
+    Ok(sharetoken)
+}
+
+/// Streams the request a share token of `/requests/sharetoken` names, as it is: no
+/// plugin runs (it is processed).
+async fn handler_shared_request_stream(
+    Path(library_id): Path<String>,
+    range: Option<RangeDefinition>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Response> {
+    let request = mc.shared_request(&library_id, &user)?;
+    let wasm = mc
+        .exec_request(request, Some(library_id.clone()), false, None, &user, None)
+        .await?;
+    wasm.into_response(&library_id, range, None, Some((mc.clone(), &user)))
+        .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -384,4 +424,37 @@ async fn handler_remove_processing(
 ) -> Result<Json<Value>> {
     mc.remove_processing(&library_id, &id, &user).await?;
     Ok(Json(json!({"status": "ok"})))
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    /// These routes take at most [`BODY_LIMIT`], even under the server's layer that
+    /// lifts the limit (uploads).
+    #[tokio::test]
+    async fn a_request_body_is_at_most_the_limit() {
+        let plugins = Router::new()
+            .route(
+                "/requests/sharetoken",
+                post(|Json(_): Json<Value>| async { "ok" }),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT));
+        let app = Router::new()
+            .nest("/libraries/:libraryid/plugins", plugins)
+            .layer(DefaultBodyLimit::disable());
+        let post_json = |size: usize| {
+            let body = format!("\"{}\"", "a".repeat(size));
+            Request::post("/libraries/lib/plugins/requests/sharetoken")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let small = app.clone().oneshot(post_json(1000)).await.unwrap();
+        assert_eq!(small.status(), 200);
+        let big = app.oneshot(post_json(BODY_LIMIT + 1)).await.unwrap();
+        assert_eq!(big.status(), 413);
+    }
 }

@@ -112,6 +112,7 @@ impl ConnectedUser {
             match &claims.kind {
                 ClaimsLocalType::File(_, _) => Ok(()),
                 ClaimsLocalType::RequestUrl(_) => Err(Error::ShareTokenInsufficient),
+                ClaimsLocalType::SharedRequest(..) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::UserRole(_) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::Admin => Ok(()),
             }
@@ -226,6 +227,16 @@ impl ConnectedUser {
                 }
                 ClaimsLocalType::RequestUrl(url) => {
                     if *url == request.url {
+                        Ok(())
+                    } else {
+                        Err(Error::ShareTokenInsufficient)
+                    }
+                }
+                // Only the request it names, in its library.
+                ClaimsLocalType::SharedRequest(library, id) => {
+                    if library == library_id
+                        && super::shared_requests::SHARED_REQUESTS.is(library, id, request)
+                    {
                         Ok(())
                     } else {
                         Err(Error::ShareTokenInsufficient)

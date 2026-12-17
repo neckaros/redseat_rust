@@ -37,6 +37,7 @@ use crate::{
         sources::{AsyncReadPinBox, SourceRead, error::SourcesError},
         url::{self, LookupSourceResults, PluginTarget},
     },
+    routes::mw_range::RangeDefinition,
     tools::{
         file_tools::extract_zip,
         gallery_dl::sites as gallery_dl_sites,
@@ -574,15 +575,16 @@ impl ModelController {
             .await
     }
 
+    /// The request read by yt-dlp: `range` of its video, or the request to read
+    /// instead (a manifest's fallback). See [`YydlContext::request`].
     pub async fn parse_request(
         &self,
         request: RsRequest,
+        range: Option<RangeDefinition>,
         progress: RsProgressCallback,
     ) -> RsResult<SourceRead> {
         let ctx = YydlContext::new().await?;
-        let result = ctx.request(&request, progress).await?;
-
-        return Ok(result);
+        ctx.request(&request, range, progress).await
     }
 
     /// The permanent form of a link to store (a virtual library): the request itself

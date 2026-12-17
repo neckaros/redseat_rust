@@ -10,7 +10,7 @@ use nanoid::nanoid;
 use path_provider::PathProvider;
 use reqwest::RequestBuilder;
 use rs_plugin_common_interfaces::domain::request_processing::MediaReadiness;
-use rs_plugin_common_interfaces::request::{RsCookies, RsRequest, RsRequestStatus};
+use rs_plugin_common_interfaces::request::{RsCookie, RsCookies, RsRequest, RsRequestStatus};
 use serde::{Deserialize, Serialize};
 use std::{
     fmt::{self, Debug},
@@ -40,7 +40,10 @@ use crate::{
     model::{ModelController, error::Error, users::ConnectedUser},
     routes::mw_range::RangeDefinition,
     server::get_server_file_path_array,
-    tools::{file_tools::get_mime_from_filename, video_tools::ytdl::ProgressStreamItem},
+    tools::{
+        file_tools::get_mime_from_filename,
+        video_tools::ytdl::{ProgressStreamItem, download_kept},
+    },
 };
 use tokio_util::io::{ReaderStream, StreamReader};
 
@@ -301,7 +304,17 @@ impl RsRequestHeader for RequestBuilder {
         range: &Option<RangeDefinition>,
     ) -> RsResult<Self> {
         let mut headers = reqwest::header::HeaderMap::new();
-        if let Some(cookies) = &request.cookies {
+        // Only the cookies of the request's link (a manifest's fallback can be on
+        // another host).
+        let target = reqwest::Url::parse(&request.url).ok();
+        let cookies: Option<Vec<RsCookie>> = request.cookies.as_ref().map(|cookies| {
+            cookies
+                .iter()
+                .filter(|cookie| cookie_goes_to(cookie, target.as_ref()))
+                .cloned()
+                .collect()
+        });
+        if let Some(cookies) = cookies.filter(|cookies| !cookies.is_empty()) {
             let (key, value) = cookies.headers();
             headers.insert(
                 reqwest::header::HeaderName::from_lowercase(key.to_lowercase().as_bytes())
@@ -339,6 +352,89 @@ impl RsRequestHeader for RequestBuilder {
     }
 }
 
+/// Whether the cookie is sent to `url`: one without a domain always (a plugin's cookies
+/// for its links), one with a domain only to that host and its subdomains (a leading dot
+/// changes nothing), a secure one only over https.
+pub fn cookie_goes_to(cookie: &RsCookie, url: Option<&reqwest::Url>) -> bool {
+    let domain = cookie
+        .domain
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    if domain.is_empty() {
+        return true;
+    }
+    let Some(url) = url else {
+        return false;
+    };
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host_matches = host == domain || host.ends_with(&format!(".{domain}"));
+    host_matches && (!cookie.secure || url.scheme() == "https")
+}
+
+/// What reading a private request takes: yt-dlp (a page, a playlist), or the answer of
+/// its link (a file, or the host's error).
+enum PrivateRead {
+    Ytdlp,
+    Answer(reqwest::Response),
+}
+
+/// Whether yt-dlp reads what the link answered: a page or a playlist
+/// ([`read_by_ytdlp`]), never an error page (the host's answer, forwarded).
+fn answered_for_ytdlp(url: &str, status: reqwest::StatusCode, content_type: Option<&str>) -> bool {
+    status.is_success() && read_by_ytdlp(url, content_type)
+}
+
+/// Whether a ranged answer that isn't a success is asked again without the range: a
+/// page or a playlist can't answer a range of the video yt-dlp reads from it (a 416).
+/// Not a 429: asking again would only add to it.
+fn asks_again_without_range(range: &Option<RangeDefinition>, status: reqwest::StatusCode) -> bool {
+    range.is_some() && !status.is_success() && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
+/// What reading a private request (`finalPrivate`, no manifest) takes. The client's
+/// range is of the file it reads: a download of the request going on or kept answers it
+/// (no link opened), and a ranged answer that isn't a success is asked again without
+/// the range to know what the link is ([`asks_again_without_range`]).
+async fn private_read(
+    request: &RsRequest,
+    range: &Option<RangeDefinition>,
+) -> RsResult<PrivateRead> {
+    if range.is_some() && download_kept(request) {
+        return Ok(PrivateRead::Ytdlp);
+    }
+    let for_ytdlp = |answer: &reqwest::Response| {
+        answered_for_ytdlp(
+            &request.url,
+            answer.status(),
+            answer
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|h| h.to_str().ok()),
+        )
+    };
+    let client = streaming_http_client()?;
+    let answer = client
+        .get(request.url.clone())
+        .add_request_headers(request, range)?
+        .send()
+        .await?;
+    if for_ytdlp(&answer) {
+        return Ok(PrivateRead::Ytdlp);
+    }
+    if asks_again_without_range(range, answer.status()) {
+        let whole = client
+            .get(request.url.clone())
+            .add_request_headers(request, &None)?
+            .send()
+            .await?;
+        if for_ytdlp(&whole) {
+            return Ok(PrivateRead::Ytdlp);
+        }
+    }
+    Ok(PrivateRead::Answer(answer))
+}
+
 impl SourceRead {
     #[async_recursion]
     pub async fn into_reader(
@@ -365,13 +461,44 @@ impl SourceRead {
             SourceRead::Request(request) => {
                 //println!("into_reader req {:?}", request);
                 match request.status {
+                    // A streaming manifest: yt-dlp reads it, its link is never opened here.
+                    RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+                        if request.manifest.is_some() =>
+                    {
+                        let Some((mc, user)) = mc else {
+                            return Err(
+                                Error::RequestNeedsModelControllerForResolution(request).into()
+                            );
+                        };
+                        mc.parse_request(request, range.clone(), progress.clone())
+                            .await?
+                            .into_reader(library_id, range, progress, Some((mc, user)), None)
+                            .await
+                    }
                     RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic => {
-                        let client = streaming_http_client()?;
-                        let r = client
-                            .get(request.url.clone())
-                            .add_request_headers(&request, &range)?
-                            .send()
-                            .await?;
+                        // A page or a playlist: yt-dlp reads it, never streamed as a file.
+                        let r = match private_read(&request, &range).await? {
+                            PrivateRead::Answer(r) => r,
+                            PrivateRead::Ytdlp => {
+                                let Some((mc, user)) = mc else {
+                                    return Err(Error::RequestNeedsModelControllerForResolution(
+                                        request,
+                                    )
+                                    .into());
+                                };
+                                return mc
+                                    .parse_request(request, range.clone(), progress.clone())
+                                    .await?
+                                    .into_reader(
+                                        library_id,
+                                        range,
+                                        progress,
+                                        Some((mc, user)),
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        };
                         if !r.status().is_success() {
                             if r.status().as_u16() == 429 && retry.unwrap_or_default() < 5 {
                                 sleep(Duration::from_millis((retry.unwrap_or(1) as u64) * 1000))
@@ -397,26 +524,6 @@ impl SourceRead {
                             .into());
                         }
                         let result_headers: &reqwest::header::HeaderMap = r.headers();
-                        // A page or a playlist: yt-dlp reads it, never streamed as a file.
-                        if read_by_ytdlp(
-                            &request.url,
-                            result_headers
-                                .get(reqwest::header::CONTENT_TYPE)
-                                .and_then(|h| h.to_str().ok()),
-                        ) {
-                            drop(r);
-                            let Some((mc, user)) = mc else {
-                                return Err(Error::RequestNeedsModelControllerForResolution(
-                                    request,
-                                )
-                                .into());
-                            };
-                            return mc
-                                .parse_request(request, progress.clone())
-                                .await?
-                                .into_reader(library_id, range, progress, Some((mc, user)), None)
-                                .await;
-                        }
                         let accept_range =
                             result_headers.get(reqwest::header::ACCEPT_RANGES).is_some();
                         let range_response = if let Some(range) =
@@ -540,7 +647,12 @@ impl SourceRead {
                 let headers = reader
                     .hearders()
                     .map_err(|_| Error::UnableToFormatHeaders)?;
-                let stream = ReaderStream::with_capacity(reader.stream, STREAM_BUFFER_SIZE);
+                // Its cleanup (temp files) waits for the end of the body.
+                let stream: AsyncReadPinBox = Box::pin(CleanupAfterRead {
+                    inner: reader.stream,
+                    _cleanup: std::sync::Mutex::new(reader.cleanup),
+                });
+                let stream = ReaderStream::with_capacity(stream, STREAM_BUFFER_SIZE);
                 let body = Body::from_stream(stream);
                 let status = if reader.range.is_some() {
                     axum::http::StatusCode::PARTIAL_CONTENT
@@ -550,38 +662,39 @@ impl SourceRead {
                 Ok((status, headers, body).into_response())
             }
             SourceRead::Request(request) => match request.status {
+                // A streaming manifest: yt-dlp reads it, its link is never opened here.
+                RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+                    if request.manifest.is_some() =>
+                {
+                    let Some((mc, user)) = mc else {
+                        return Err(Error::RequestNeedsModelControllerForResolution(request).into());
+                    };
+                    mc.parse_request(request, range.clone(), progress)
+                        .await?
+                        .into_response(library_id, range, None, Some((mc, user)))
+                        .await
+                }
                 RsRequestStatus::FinalPrivate => {
                     // The request's headers, cookies and referer, as a download sends them.
-                    let client = streaming_http_client()?;
-                    let r = client
-                        .get(request.url.clone())
-                        .add_request_headers(&request, &range)?
-                        .send()
-                        .await?;
-
-                    let result_headers: &reqwest::header::HeaderMap = r.headers();
                     // A page or a playlist: yt-dlp reads it, never streamed as a file. An
-                    // error page (403, 404…) is the host's answer: forwarded as it is.
-                    if r.status().is_success()
-                        && read_by_ytdlp(
-                            &request.url,
-                            result_headers
-                                .get(reqwest::header::CONTENT_TYPE)
-                                .and_then(|h| h.to_str().ok()),
-                        )
-                    {
-                        drop(r);
-                        let Some((mc, user)) = mc else {
-                            return Err(
-                                Error::RequestNeedsModelControllerForResolution(request).into()
-                            );
-                        };
-                        return mc
-                            .parse_request(request, progress)
-                            .await?
-                            .into_response(library_id, range, None, Some((mc, user)))
-                            .await;
-                    }
+                    // error page (403, 404…) is the host's answer: forwarded as it is.
+                    let r = match private_read(&request, &range).await? {
+                        PrivateRead::Answer(r) => r,
+                        PrivateRead::Ytdlp => {
+                            let Some((mc, user)) = mc else {
+                                return Err(Error::RequestNeedsModelControllerForResolution(
+                                    request,
+                                )
+                                .into());
+                            };
+                            return mc
+                                .parse_request(request, range.clone(), progress)
+                                .await?
+                                .into_response(library_id, range, None, Some((mc, user)))
+                                .await;
+                        }
+                    };
+                    let result_headers: &reqwest::header::HeaderMap = r.headers();
                     let mut response_headers = axum::http::HeaderMap::new();
 
                     if let Some(accept) = result_headers.get(reqwest::header::ACCEPT_RANGES) {
@@ -687,6 +800,23 @@ fn still_needs_file(processed: &SourceRead) -> RsResult<()> {
             Err(Error::NeedFileSelection(still.clone()).into())
         }
         _ => Ok(()),
+    }
+}
+
+/// A reader whose cleanup (temp files) happens once it is dropped, not before.
+struct CleanupAfterRead {
+    inner: AsyncReadPinBox,
+    /// Only dropped (a mutex: a reader is `Sync`, a cleanup is not).
+    _cleanup: std::sync::Mutex<Option<Box<dyn Cleanup>>>,
+}
+
+impl AsyncRead for CleanupAfterRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.get_mut().inner.as_mut().poll_read(cx, buf)
     }
 }
 
@@ -1001,6 +1131,162 @@ mod tests {
         assert_eq!(parsed.start, Some(0), "test start parsing");
         assert_eq!(parsed.end, Some(1023), "test end parsing");
         Ok(())
+    }
+
+    #[test]
+    fn cookies_go_only_to_their_domain() {
+        let cookie = |domain: &str, secure: bool| RsCookie {
+            domain: domain.into(),
+            secure,
+            name: "session".into(),
+            value: "s".into(),
+            ..Default::default()
+        };
+        let url = |link: &str| reqwest::Url::parse(link).ok();
+        let https = url("https://cdn.site.example/v/1.mp4");
+        // No domain: always.
+        assert!(cookie_goes_to(&cookie("", false), https.as_ref()));
+        assert!(cookie_goes_to(
+            &cookie("", true),
+            url("http://other.example/").as_ref()
+        ));
+        // Its host and subdomains, with or without a leading dot, any case.
+        for domain in [
+            "cdn.site.example",
+            "site.example",
+            ".site.example",
+            "Site.Example",
+        ] {
+            assert!(
+                cookie_goes_to(&cookie(domain, false), https.as_ref()),
+                "{domain}"
+            );
+        }
+        for domain in [
+            "other.example",
+            "ite.example",
+            "cdn.site.example.other",
+            "v.cdn.site.example",
+        ] {
+            assert!(
+                !cookie_goes_to(&cookie(domain, false), https.as_ref()),
+                "{domain}"
+            );
+        }
+        // Secure: https only.
+        assert!(cookie_goes_to(
+            &cookie("site.example", true),
+            https.as_ref()
+        ));
+        assert!(!cookie_goes_to(
+            &cookie("site.example", true),
+            url("http://cdn.site.example/").as_ref()
+        ));
+        // A link that isn't a URL: only cookies without a domain.
+        assert!(!cookie_goes_to(&cookie("site.example", false), None));
+    }
+
+    #[test]
+    fn a_ranged_failure_is_asked_again_without_its_range() {
+        use reqwest::StatusCode;
+        let range = Some(RangeDefinition {
+            start: Some(9_500_000),
+            end: None,
+        });
+        assert!(asks_again_without_range(
+            &range,
+            StatusCode::RANGE_NOT_SATISFIABLE
+        ));
+        assert!(asks_again_without_range(&range, StatusCode::FORBIDDEN));
+        assert!(!asks_again_without_range(
+            &range,
+            StatusCode::PARTIAL_CONTENT
+        ));
+        assert!(!asks_again_without_range(
+            &range,
+            StatusCode::TOO_MANY_REQUESTS
+        ));
+        assert!(!asks_again_without_range(
+            &None,
+            StatusCode::RANGE_NOT_SATISFIABLE
+        ));
+        // yt-dlp reads a page or a playlist that answered, never an error page.
+        assert!(answered_for_ytdlp(
+            "https://site.example/w/1",
+            StatusCode::OK,
+            Some("text/html")
+        ));
+        assert!(answered_for_ytdlp(
+            "https://site.example/v.m3u8",
+            StatusCode::PARTIAL_CONTENT,
+            None
+        ));
+        assert!(!answered_for_ytdlp(
+            "https://site.example/w/1",
+            StatusCode::NOT_FOUND,
+            Some("text/html")
+        ));
+        assert!(!answered_for_ytdlp(
+            "https://site.example/v.mp4",
+            StatusCode::OK,
+            Some("video/mp4")
+        ));
+    }
+
+    /// A range past the end of a page (a range of the video yt-dlp reads from it) is
+    /// still read by yt-dlp; past the end of a file, the host's 416 is the answer.
+    #[tokio::test]
+    async fn a_range_of_a_page_goes_to_ytdlp_not_to_the_page() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        fn answer(headers: HeaderMap, content_type: &'static str) -> axum::response::Response {
+            let body = "0123456789";
+            let past_end = headers
+                .get("range")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes="))
+                .and_then(|v| v.split('-').next())
+                .and_then(|start| start.parse::<usize>().ok())
+                .is_some_and(|start| start >= body.len());
+            if past_end {
+                (StatusCode::RANGE_NOT_SATISFIABLE, "").into_response()
+            } else {
+                ([(axum::http::header::CONTENT_TYPE, content_type)], body).into_response()
+            }
+        }
+        let router = Router::new()
+            .route(
+                "/page",
+                get(|h: HeaderMap| async move { answer(h, "text/html") }),
+            )
+            .route(
+                "/file",
+                get(|h: HeaderMap| async move { answer(h, "video/mp4") }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let range = Some(RangeDefinition {
+            start: Some(9_500_000),
+            end: None,
+        });
+        let request = |path: &str| RsRequest {
+            url: format!("{base}{path}"),
+            status: RsRequestStatus::FinalPrivate,
+            ..Default::default()
+        };
+        assert!(matches!(
+            private_read(&request("/page"), &range).await.unwrap(),
+            PrivateRead::Ytdlp
+        ));
+        assert!(matches!(
+            private_read(&request("/page"), &None).await.unwrap(),
+            PrivateRead::Ytdlp
+        ));
+        let PrivateRead::Answer(answer) = private_read(&request("/file"), &range).await.unwrap()
+        else {
+            panic!("a file is the host's answer");
+        };
+        assert_eq!(answer.status(), 416);
     }
 
     /// A private request streamed to a client keeps its referer and cookies: hosts

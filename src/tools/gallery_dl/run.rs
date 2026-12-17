@@ -19,6 +19,7 @@ use std::{
 };
 
 use nanoid::nanoid;
+use rs_plugin_common_interfaces::request::{RsManifestKind, RsRequestManifest};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, BufReader},
@@ -27,7 +28,7 @@ use tokio::{
 };
 
 use super::{GalleryDlError, GalleryDlResult, binary};
-use crate::server::get_server_file_path_array;
+use crate::{server::get_server_file_path_array, tools::process_tree::ProcessTree};
 
 /// The longest a run lasts, and a call waits for its site's turn.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -171,21 +172,47 @@ impl GalleryDlFile {
 
     /// The headers its download needs (`_http_headers`).
     pub fn headers(&self) -> Vec<(String, String)> {
-        self.fields
-            .get("_http_headers")
-            .and_then(Value::as_object)
-            .map(|headers| {
-                headers
-                    .iter()
-                    .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
-                    .collect()
-            })
-            .unwrap_or_default()
+        string_pairs(self.fields.get("_http_headers"))
     }
 
     /// A video gallery-dl leaves to yt-dlp (`ytdl:<link>`): that link.
     pub fn ytdl_url(&self) -> Option<&str> {
         self.url.strip_prefix("ytdl:")
+    }
+
+    /// The streaming manifest of a video left to yt-dlp, when gallery-dl gives one
+    /// (`_ytdl_manifest`, `dash` or `hls`): read instead of opening the link, as
+    /// gallery-dl's own downloader does. Its data (`_ytdl_manifest_data`), else the link
+    /// is the manifest's; the first of its `_fallback` links.
+    pub fn manifest(&self) -> Option<RsRequestManifest> {
+        self.ytdl_url()?;
+        let kind = match str_field(&self.fields, "_ytdl_manifest")? {
+            "dash" => RsManifestKind::Dash,
+            "hls" => RsManifestKind::Hls,
+            _ => return None,
+        };
+        let fallback = self
+            .fields
+            .get("_fallback")
+            .and_then(Value::as_array)
+            .and_then(|links| links.iter().filter_map(Value::as_str).next())
+            .map(str::to_string);
+        Some(RsRequestManifest {
+            kind,
+            data: str_field(&self.fields, "_ytdl_manifest_data").map(str::to_string),
+            fallback,
+        })
+    }
+
+    /// The headers reading its manifest needs (`_ytdl_manifest_headers`).
+    pub fn manifest_headers(&self) -> Vec<(String, String)> {
+        string_pairs(self.fields.get("_ytdl_manifest_headers"))
+    }
+
+    /// The cookies reading its manifest needs (`_ytdl_manifest_cookies`, an object or a
+    /// list of name and value pairs), as name and value.
+    pub fn manifest_cookies(&self) -> Vec<(String, String)> {
+        string_pairs(self.fields.get("_ytdl_manifest_cookies"))
     }
 
     pub fn created(&self) -> Option<i64> {
@@ -199,6 +226,24 @@ impl GalleryDlFile {
 
 fn str_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
     value.get(field)?.as_str()
+}
+
+/// Names and string values: of an object, or of a list of `[name, value]` pairs.
+fn string_pairs(value: Option<&Value>) -> Vec<(String, String)> {
+    match value {
+        Some(Value::Object(pairs)) => pairs
+            .iter()
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+            .collect(),
+        Some(Value::Array(pairs)) => pairs
+            .iter()
+            .filter_map(|pair| match pair.as_array()?.as_slice() {
+                [name, value] => Some((name.as_str()?.to_string(), value.as_str()?.to_string())),
+                _ => None,
+            })
+            .collect(),
+        _ => vec![],
+    }
 }
 
 /// An id, a string or a number.
@@ -485,122 +530,6 @@ where
     }
 }
 
-/// The process tree of a run. The gdl-org builds are one-file executables whose
-/// bootloader starts gallery-dl as a child process: killing the bootloader alone would
-/// leave gallery-dl running (still reading the site, holding its cache, and on Windows
-/// the executable). So every stop (the time limit, a rate limit, the run dropped)
-/// kills the whole tree: on unix the run's process group, on Windows its job object.
-struct ProcessTree {
-    #[cfg(unix)]
-    group: Option<i32>,
-    /// The job's handle, as an integer (a handle is not `Send`).
-    #[cfg(windows)]
-    job: Option<isize>,
-}
-
-impl ProcessTree {
-    /// Spawns the command with its tree tracked: its own process group on unix, a job
-    /// object on Windows (no console window either).
-    fn spawn(command: &mut Command) -> std::io::Result<(tokio::process::Child, Self)> {
-        #[cfg(unix)]
-        {
-            command.process_group(0);
-            let child = command.spawn()?;
-            // The group's id is the child's: it can't be reused while the child isn't
-            // reaped.
-            let group = child.id().and_then(|id| i32::try_from(id).ok());
-            Ok((child, Self { group }))
-        }
-        #[cfg(windows)]
-        {
-            command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-            let child = command.spawn()?;
-            let job = child
-                .raw_handle()
-                .and_then(|process| windows_job(process as _));
-            Ok((child, Self { job }))
-        }
-        #[cfg(not(any(unix, windows)))]
-        {
-            Ok((command.spawn()?, Self {}))
-        }
-    }
-
-    /// Kills every process of the tree (the bootloader too).
-    fn kill(&mut self) {
-        #[cfg(unix)]
-        if let Some(group) = self.group.take() {
-            // SAFETY: kill(2) on a process group id; no memory is involved.
-            unsafe {
-                libc::kill(-group, libc::SIGKILL);
-            }
-        }
-        #[cfg(windows)]
-        if let Some(job) = self.job.take() {
-            use windows_sys::Win32::{
-                Foundation::CloseHandle, System::JobObjects::TerminateJobObject,
-            };
-            // SAFETY: `job` is a job handle this tree owns, closed only here.
-            unsafe {
-                TerminateJobObject(job as _, 1);
-                CloseHandle(job as _);
-            }
-        }
-    }
-
-    /// The run ended by itself and was reaped: nothing is left to kill (on unix its
-    /// group id may now be reused). On Windows, closing the job kills any leftover.
-    fn finished(&mut self) {
-        #[cfg(unix)]
-        {
-            self.group = None;
-        }
-        #[cfg(windows)]
-        self.kill();
-    }
-}
-
-impl Drop for ProcessTree {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-/// A job object killing its processes when closed, with `process` in it (its children
-/// join it as they start). `None` when Windows refused: the bootloader is still killed.
-#[cfg(windows)]
-fn windows_job(process: windows_sys::Win32::Foundation::HANDLE) -> Option<isize> {
-    use windows_sys::Win32::{
-        Foundation::CloseHandle,
-        System::JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-            SetInformationJobObject,
-        },
-    };
-    // SAFETY: plain Win32 calls on a job created here and the child's process handle,
-    // valid while the child is alive; the job is closed on failure.
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return None;
-        }
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        let configured = SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        ) != 0;
-        if !configured || AssignProcessToJobObject(job, process) == 0 {
-            CloseHandle(job);
-            return None;
-        }
-        Some(job as isize)
-    }
-}
-
 /// The next line of a pipe, invalid UTF-8 replaced (a line never stops the reading).
 /// `None` at the end of the pipe. Cancel safe: a line partly read stays in `buffer`
 /// for the next call.
@@ -762,6 +691,60 @@ mod tests {
             second.headers(),
             [("Referer".to_string(), "https://bsky.app/".to_string())]
         );
+        assert_eq!(second.manifest(), None);
+    }
+
+    /// Videos with a streaming manifest: its data (an MPD naming the CDN's files) with a
+    /// fallback file, as Instagram gives; its link only, with cookies as pairs.
+    const MANIFESTS: &str = r#"[2,{"category":"instagram","post_id":"1","count":2}]
+[3,"ytdl:https://www.site.example/p/abc/1.mp4",{"filename":"1","extension":"mp4","_ytdl_manifest":"dash","_ytdl_manifest_data":"<MPD><Period><AdaptationSet><Representation id=\"v\"><BaseURL>https://cdn.site.example/v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>","_fallback":["https://cdn.site.example/720.mp4"],"_http_headers":{"User-Agent":"Mozilla/5.0"}}]
+[3,"ytdl:https://cdn.site.example/v/master.m3u8",{"filename":"2","extension":"mp4","_ytdl_manifest":"hls","_ytdl_manifest_headers":{"Referer":"https://site.example/"},"_ytdl_manifest_cookies":[["Key-Pair-Id","k"],["Signature","s"]]}]
+"#;
+
+    #[test]
+    fn reads_the_streaming_manifest_of_a_video() {
+        let output = read(MANIFESTS).finish(None).unwrap();
+        let files = &output.posts[0].files;
+        assert_eq!(
+            files[0].manifest(),
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Dash,
+                data: Some("<MPD><Period><AdaptationSet><Representation id=\"v\"><BaseURL>https://cdn.site.example/v.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>".into()),
+                fallback: Some("https://cdn.site.example/720.mp4".into()),
+            })
+        );
+        assert!(files[0].manifest_headers().is_empty());
+        assert_eq!(
+            files[1].manifest(),
+            Some(RsRequestManifest {
+                kind: RsManifestKind::Hls,
+                data: None,
+                fallback: None,
+            })
+        );
+        assert_eq!(
+            files[1].manifest_headers(),
+            [("Referer".to_string(), "https://site.example/".to_string())]
+        );
+        assert_eq!(
+            files[1].manifest_cookies(),
+            [
+                ("Key-Pair-Id".to_string(), "k".to_string()),
+                ("Signature".to_string(), "s".to_string())
+            ]
+        );
+
+        // Only a link left to yt-dlp, of a kind yt-dlp's manifests have.
+        let plain = GalleryDlFile {
+            url: "https://cdn.site.example/v.mp4".into(),
+            fields: serde_json::json!({"_ytdl_manifest": "dash"}),
+        };
+        assert_eq!(plain.manifest(), None);
+        let other = GalleryDlFile {
+            url: "ytdl:https://cdn.site.example/v.ism".into(),
+            fields: serde_json::json!({"_ytdl_manifest": "ism"}),
+        };
+        assert_eq!(other.manifest(), None);
     }
 
     #[test]

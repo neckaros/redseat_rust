@@ -425,18 +425,21 @@ pub async fn cleanup_stale_sessions(
     released
 }
 
-/// Clean up orphaned HLS directories from previous crashes
+/// Clean up orphaned HLS directories from previous crashes, and yt-dlp download folders
+/// (`ytdl::DOWNLOAD_FOLDER_PREFIX`) left by a crash or kept busy by Windows.
 pub async fn cleanup_orphaned_dirs() {
     if let Ok(cache_dir) = get_server_folder_path_array(vec![".cache"]).await {
         if let Ok(mut entries) = tokio::fs::read_dir(&cache_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("hls_") {
+                if name.starts_with("hls_")
+                    || name.starts_with(crate::tools::video_tools::ytdl::DOWNLOAD_FOLDER_PREFIX)
+                {
                     if let Ok(file_type) = entry.file_type().await {
                         if file_type.is_dir() {
                             log_info(
                                 LogServiceType::Other,
-                                format!("Cleaning up orphaned HLS directory: {}", name),
+                                format!("Cleaning up orphaned directory: {}", name),
                             );
                             let _ = tokio::fs::remove_dir_all(entry.path()).await;
                         }

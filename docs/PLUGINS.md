@@ -184,14 +184,106 @@ and thumbnails.
   it: a plain file (known by what its URL answers to a quick `HEAD`, or by its
   extension) is `finalPublic`, unless it carries a referer, cookies or headers (a
   client can't send them). Anything else is `finalPrivate`, read by the server: a page
-  (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp.
+  (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp. A request with a
+  `manifest` goes to yt-dlp without being opened ("A streaming manifest", below).
 
 The readers never stream a page or a playlist as a file: a final request whose answer is
-`text/html` or a playlist goes to yt-dlp. A request waiting for the user (`requireAdd`,
+`text/html` or a playlist goes to yt-dlp. A client's range is of the video it plays, not
+of the page: with a range, a download of the request going on or kept ("A yt-dlp read")
+answers it without opening the link, and a ranged answer that isn't a success (a page's
+`416`) is asked again without the range to know what the link is; a file's error stays
+the answer. The cookies sent with a link are only those of its host: a cookie with a
+domain goes to that host and its subdomains (a leading dot changes nothing), a secure
+one only over https, one without a domain everywhere. A request waiting for the user (`requireAdd`,
 `requireUser`) is never read: the read answers 409 with a `MediaReadiness` body
 (`docs/MEDIA_FILES.md`, "Virtual libraries: readiness"), and `needFileSelection` without
 `selectedFile` asks for a file. Nothing is added to a service unless the user chooses
 to (`POST .../plugins/requests/add`).
+
+### A streaming manifest
+
+A request with a `manifest` (`{kind: "dash" | "hls", data?, fallback?}`) is a video
+yt-dlp reads from a streaming manifest instead of opening its `url`, with the request's
+headers, cookies and referer. It is final (gallery-dl's sites give it, `finalPrivate`),
+and the readers (`into_reader`, `into_response`) hand it to yt-dlp at once
+(`YydlContext::request`): never streamed from its link, never redirected to. yt-dlp's generic extractor reads it (`--force-generic-extractor`):
+
+- with `data` (the MPD or M3U8 text): the `url` is only a name, never opened. The data
+  goes to yt-dlp as a `data:` URL in a batch file (`--batch-file`) of the server's temp
+  folder, removed with the run.
+- without: the `url` is the manifest's link.
+
+When yt-dlp fails and the manifest has a `fallback` (a plain file link), that link is
+read instead, the same request without the manifest (`RsRequest::manifest_fallback`).
+Downloads skip yt-dlp's infos (`fill_infos`) for a manifest: it names no tags or
+uploader.
+
+**Safety.** Clients send requests too, so a manifest's data is never trusted: yt-dlp
+always runs without `--enable-file-urls`, and is given only `http(s)` links (a `file:`
+URL or an option in a request's `url` is refused, manifest or not). The data is not
+written as a manifest file (`file:` URL): yt-dlp prefixes a relative link with the
+manifest's base, so a relative link in a file manifest (read with file URLs enabled)
+reads a server file. In a `data:` URL, file links stay disabled and a relative link
+resolves against the `data:` URL and fails: a manifest's links only reach `http(s)`, as
+a client's plain `url` already does. So the data must name absolute links; of
+gallery-dl's sites only Instagram gives data, a DASH MPD with absolute links.
+
+The data is also checked before yt-dlp gets it (`ytdl::check_manifest`; a refused
+manifest is a failure: its fallback is read, or the read fails): at most 512 KiB, and
+every link it names is `http(s)` or relative (an `http(s)` link once resolved against
+one): an HLS playlist's lines that aren't tags and its `URI` attributes (variables,
+`EXT-X-DEFINE`, are refused); a DASH manifest's `BaseURL`, `Location` and
+`PatchLocation`, its `media`, `initialization`, `sourceURL`, `index`,
+`bitstreamSwitching` and `xlink:href` attributes, a `UTCTiming`'s `value` and its
+`Representation` ids (a `$RepresentationID$` template puts them in a link); a DASH
+manifest with a document type, or that isn't XML, is refused. And yt-dlp's ffmpeg
+downloader (an HLS stream yt-dlp can't read itself, a live one…) opens only network
+links: `--downloader-args "ffmpeg_i:-protocol_whitelist
+http,https,tls,tcp,crypto,httpproxy,data"` on every yt-dlp command, so a playlist (in
+the data or on a host) naming a `file:` segment never reads a server file. ffmpeg
+merging the downloaded files is not concerned.
+
+### A yt-dlp read
+
+yt-dlp downloads the video (a page, a playlist, a manifest) into a folder of the
+server's temp folder (`YydlContext::request`); the reader then reads that file, by
+ranges (`206`, `Accept-Ranges: bytes`) when asked. One download per video at a time,
+whatever asks (a player, a download, a thumbnail): a read of the same request (its
+link, manifest, headers, cookies and referer, hashed: `download_key`) while it
+downloads waits for that download, and the file answers the same request for 5 minutes
+(the range requests of one playback). At most 8 files kept, the oldest first; a file is
+removed once it is no longer kept and its last reader is dropped (each reader holds the
+download, however it is used). The folder (`.cache/ytdl_*`) is removed off the async
+threads, tried again for a few seconds on Windows (a file just closed can stay busy);
+what is left goes at the next start (`cleanup_orphaned_dirs`). A failure is never kept.
+A download lasts while a read waits for it: once none does, yt-dlp is stopped, its whole
+process tree (`tools::process_tree`: yt-dlp's one-file build runs a worker process, and
+ffmpeg), so nothing keeps writing into the folder. A read that follows its progress (a
+download into a library) downloads on its own, its progress sent as before.
+
+### Sharing a request with a player
+
+A player can't send the user's token: it opens a share URL, usable by anyone for 6
+hours.
+
+- `GET .../plugins/requests/url/sharetoken?url=` then
+  `.../requests/url/stream?url=&sharetoken=`: the link only, bound to it; the stream
+  runs the plugins on it again.
+- `POST .../plugins/requests/sharetoken` with a processed request (its JSON body) then
+  `GET .../plugins/requests/shared/stream?sharetoken=`: the server keeps the request as
+  it is (url, headers, cookies, manifest) and reads that request, no plugin run again
+  (`model::shared_requests`). The token (`ClaimsLocalType::SharedRequest`, library and
+  id) reads only that request, only in its library, nothing else of it; a share token
+  can't make one. A client's request is untrusted: only a final one (`finalPrivate`,
+  `finalPublic`) whose `url` and manifest `fallback` are `http(s)` and whose manifest
+  passes yt-dlp's check ("Safety") is kept (400 otherwise), and yt-dlp's rules apply
+  when it is read. Kept in memory while its token is valid, at most 256 (the least
+  recently read goes first: a playback reading it stays): after a restart its token
+  answers 404 and the client shares it again.
+
+The request routes (`/libraries/:id/plugins/...`) take a body of at most 1 MiB (413
+otherwise): a request as JSON is far smaller. The server's other routes take any size
+(uploads).
 
 ### `permanent`
 
