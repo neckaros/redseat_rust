@@ -176,34 +176,15 @@ fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest>
     named.into_values().collect()
 }
 
-/// How many files a download has, as far as its source says: an album has two at least.
-fn file_count(download: &RsGroupDownload) -> usize {
-    let files = |request: &RsRequest| {
-        let listed = || request.files.as_ref().map(Vec::len);
-        let known = match request.selected_file {
-            Some(_) => Some(1),
-            None => (request.file_count.map(|count| count as usize)).or_else(listed),
-        };
-        let least = if request.kind == Some(RsFileType::Album) {
-            2
-        } else {
-            1
-        };
-        known.filter(|count| *count > 0).unwrap_or(least)
-    };
-    download.requests.iter().map(files).sum()
-}
-
-/// Whether `medias` (their file's name and kind) are all the files of the download of
-/// this page: as many files, one added twice counting once, or the page as one album.
-fn has_all(download: &RsGroupDownload, page: &str, medias: &[(Option<&str>, &FileType)]) -> bool {
-    let whole = filename_from_path(page);
-    let is_album = |(file, kind): &(Option<&str>, &FileType)| {
-        **kind == FileType::Album && (file.is_none() || *file == whole.as_deref())
-    };
-    let names: HashSet<&str> = medias.iter().filter_map(|(file, _)| *file).collect();
-    let unnamed = medias.iter().filter(|(file, _)| file.is_none()).count();
-    medias.iter().any(is_album) || names.len() + unnamed >= file_count(download).max(1)
+/// How many files a request has, as far as its source says: an album has two at least.
+fn file_count(request: &RsRequest) -> usize {
+    if request.selected_file.is_some() {
+        return 1;
+    }
+    let listed = || request.files.as_ref().map(Vec::len);
+    let known = (request.file_count.map(|count| count as usize)).or_else(listed);
+    let is_album = request.kind == Some(RsFileType::Album);
+    (known.filter(|count| *count > 0)).unwrap_or(if is_album { 2 } else { 1 })
 }
 
 /// Marks the downloads the library has ([`RsGroupDownload::in_library`]). `links` is
@@ -219,40 +200,57 @@ fn mark_downloads(
     }
 }
 
-/// A download of a page (its link is the page's) is known by it: every file of it is
-/// there ([`has_all`]). One that is a file of a page (a forum post, whose files are found
-/// one by one) is known by its file's name, whichever others are found with it. In doubt
-/// it is not in the library: it could not be added anymore.
+/// Whether the library has every file of the download, or one album of them all. A
+/// request that is one file of its page (a forum post, whose files are found one by one)
+/// is known by its file's name, whichever others are found with it; one that is the page
+/// itself, by how many of its files there are. In doubt it is not in the library: it
+/// could not be added anymore.
 fn is_in_library(
     download: &RsGroupDownload,
     link: Option<&RsLink>,
     medias: &[(RsLink, FileType)],
 ) -> bool {
-    let Some(request) = download.requests.first() else {
+    let Some(page) = download.requests.first().map(seen_key) else {
         return false;
     };
     // A profile is no post: many of them may have it.
     if link.is_some_and(|link| link.kind == Some(RsLinkType::Profile)) {
         return false;
     }
-    let page = seen_key(request);
-    let of_origin = |platform: &str, id: &str| -> Vec<(Option<&str>, &FileType)> {
-        (medias.iter())
-            .filter(|(link, _)| link.platform == platform && link.id == id)
-            .map(|(link, kind)| (link.file.as_deref().filter(|f| !f.is_empty()), kind))
-            .collect()
+    let is_of_page = |origin: &RsLink| {
+        (origin.platform == "link" && origin.id == page)
+            || link.is_some_and(|link| origin.platform == link.platform && origin.id == link.id)
     };
-    let as_it_is = of_origin("link", &page);
-    let parsed = link.map_or(vec![], |link| of_origin(&link.platform, &link.id));
+    let medias: Vec<(Option<&str>, &FileType)> = (medias.iter())
+        .filter(|(origin, _)| is_of_page(origin))
+        .map(|(origin, kind)| (origin.file.as_deref().filter(|f| !f.is_empty()), kind))
+        .collect();
+    // One file added twice counts once.
+    let names: HashSet<&str> = medias.iter().filter_map(|(file, _)| *file).collect();
+    let unnamed = medias.iter().filter(|(file, _)| file.is_none()).count();
+
     // The parsers drop a fragment: what is left is the page of other files too.
-    let is_file = request.selected_file.is_some() || request.url != page || page.contains('#');
-    if is_file && file_count(download) == 1 {
-        let name = origin_file(request).filter(|name| !name.is_empty());
-        let mut names = as_it_is.iter().chain(&parsed).map(|(name, _)| *name);
-        return name.is_some() && names.any(|other| other == name.as_deref());
-    }
-    has_all(download, &page, &as_it_is)
-        || (!page.contains('#') && has_all(download, &page, &parsed))
+    let is_file = |request: &RsRequest| {
+        request.selected_file.is_some()
+            || page.contains('#')
+            || (request.url != page && file_count(request) == 1)
+    };
+    let has_file = |request: &RsRequest| {
+        origin_file(request).is_some_and(|name| names.contains(name.as_str()))
+    };
+    let (files, pages): (Vec<&RsRequest>, Vec<&RsRequest>) = download
+        .requests
+        .iter()
+        .partition(|request| is_file(request));
+    let whole = filename_from_path(&page);
+    let one_album = (!pages.is_empty() || files.len() > 1)
+        && !page.contains('#')
+        && (medias.iter()).any(|(file, kind)| {
+            **kind == FileType::Album && (file.is_none() || *file == whole.as_deref())
+        });
+    let all_files = files.iter().all(|request| has_file(request));
+    let count: usize = (download.requests.iter()).map(file_count).sum();
+    one_album || (all_files && (pages.is_empty() || names.len() + unnamed >= count))
 }
 
 /// The picture ids the server gives: a SHA-256 in lowercase hexadecimal. Anything else
@@ -803,7 +801,10 @@ mod tests {
         assert!(!marked(listed, &[photo("1.jpg")]));
         // Added before a plugin read the site's links.
         let as_it_is = (link("link", page, None), FileType::Photo);
-        assert!(marked(post(None), &[as_it_is]));
+        assert!(marked(post(None), &[as_it_is.clone()]));
+        // One file before it, the other after.
+        assert!(!marked(post(Some(2)), &[as_it_is.clone()]));
+        assert!(marked(post(Some(2)), &[as_it_is, photo("2.jpg")]));
         // Another post, another site.
         let others = [link("site", "b", None), link("other", "a", None)];
         assert!(!marked(
@@ -823,6 +824,19 @@ mod tests {
         mark_downloads(&mut downloads, &[None], &[photo("1.jpg")]);
         assert!(!downloads[0].in_library);
         mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("2.jpg")]);
+        assert!(downloads[0].in_library);
+
+        // Files chosen among those of the page: these ones.
+        for (request, file) in downloads[0].requests.iter_mut().zip(["1.jpg", "2.jpg"]) {
+            request.selected_file = Some(file.into());
+        }
+        mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("3.jpg")]);
+        assert!(!downloads[0].in_library);
+        mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("2.jpg")]);
+        assert!(downloads[0].in_library);
+        // Added as one album.
+        let album = (link("link", page, Some("a")), FileType::Album);
+        mark_downloads(&mut downloads, &[None], &[album]);
         assert!(downloads[0].in_library);
     }
 
