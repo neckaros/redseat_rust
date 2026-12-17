@@ -307,7 +307,8 @@ fn page_range(key: Option<&str>) -> (usize, usize) {
 }
 
 /// A post of a lookup: its link (the post key) to process when added, kept (a page
-/// link stays valid), with its first picture as thumbnail. A post without a link is its
+/// link stays valid), with its first photo as thumbnail, else a video's cover
+/// ([`file_picture`]). A post without a link is its
 /// first file (with the headers it needs), not kept.
 pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
     let first = post.files.first()?;
@@ -336,7 +337,9 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             .files
             .iter()
             .find(|file| file_kind(file) == RsFileType::Photo)
-            .map(|file| Box::new(file_link(file))),
+            .or(post.files.iter().find(|file| file.cover_url().is_some()))
+            .and_then(file_picture)
+            .map(Box::new),
         created: post.created(),
         title: post_title(post),
         description: post.text().map(str::to_string),
@@ -474,10 +477,24 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     if request.origin_url.is_none() {
         request.origin_url = post.key().filter(|key| key.starts_with("http"));
     }
-    if request.thumbnail.is_none() && file_kind(file) == RsFileType::Photo {
-        request.thumbnail = Some(Box::new(file_link(file)));
+    if request.thumbnail.is_none() {
+        request.thumbnail = file_picture(file).map(Box::new);
     }
     Some(request)
+}
+
+/// A file's picture: a photo itself, else its cover (a video's), with the headers the
+/// file needs.
+fn file_picture(file: &GalleryDlFile) -> Option<RsRequest> {
+    if file_kind(file) == RsFileType::Photo {
+        return Some(file_link(file));
+    }
+    let headers = file.headers();
+    Some(RsRequest {
+        url: file.cover_url()?.to_string(),
+        headers: (!headers.is_empty()).then_some(headers),
+        ..Default::default()
+    })
 }
 
 /// The file's link with the headers it needs; a video left to yt-dlp, its link (a
@@ -608,6 +625,39 @@ mod tests {
         assert_eq!(single.mime.as_deref(), Some("video/mp4"));
         assert!(single.thumbnail.is_none());
         assert!(post_request(&post(vec![])).is_none());
+    }
+
+    #[test]
+    fn a_video_s_cover_is_its_thumbnail() {
+        let video = GalleryDlFile {
+            url: "ytdl:https://www.site.example/p/abc/1.mp4".into(),
+            fields: json!({
+                "filename": "1",
+                "extension": "mp4",
+                "display_url": "https://cdn.site.example/cover.jpg",
+                "_http_headers": {"User-Agent": "Mozilla/5.0"}
+            }),
+        };
+        let request = post_request(&post(vec![video.clone()])).unwrap();
+        let thumbnail = request.thumbnail.unwrap();
+        assert_eq!(thumbnail.url, "https://cdn.site.example/cover.jpg");
+        assert_eq!(
+            thumbnail.headers,
+            Some(vec![("User-Agent".into(), "Mozilla/5.0".into())])
+        );
+        // A photo of the post comes first.
+        let request = post_request(&post(vec![video.clone(), file("a", "jpg")])).unwrap();
+        assert_eq!(
+            request.thumbnail.unwrap().url,
+            "https://cdn.example/a.jpg?sig=1"
+        );
+        // The video resolved: its cover too.
+        let posts = vec![post(vec![video])];
+        let resolved = resolve(RsRequest::default(), &posts).unwrap();
+        assert_eq!(
+            resolved.thumbnail.unwrap().url,
+            "https://cdn.site.example/cover.jpg"
+        );
     }
 
     #[test]
