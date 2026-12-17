@@ -325,7 +325,7 @@ impl ModelController {
     ) -> RsResult<()> {
         let store = self.store.get_library_store(library_id)?;
         if found.is_some_and(|found| may_expire(&found.results)) {
-            store.remove_person_lookup(&lookup.id).await?;
+            store.remove_person_lookup(lookup, first).await?;
             return Ok(());
         }
         lookup.results = serde_json::to_string(&found)?;

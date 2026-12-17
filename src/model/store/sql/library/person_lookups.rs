@@ -73,11 +73,19 @@ impl SqliteLibraryStore {
         Ok(())
     }
 
-    pub async fn remove_person_lookup(&self, id: &str) -> Result<()> {
-        let id = id.to_string();
+    /// Drops what is kept of results read again that can't be kept: as
+    /// [`Self::save_person_lookup`], the plugin's other pages too for a `first` page.
+    pub async fn remove_person_lookup(
+        &self,
+        lookup: StoredPersonLookup,
+        first: bool,
+    ) -> Result<()> {
         self.connection
             .call(move |conn| {
-                conn.execute("DELETE FROM person_lookups WHERE id = ?", params![id])?;
+                conn.execute(
+                    "DELETE FROM person_lookups WHERE id = ?1 OR (?2 AND person = ?3 AND plugin = ?4)",
+                    params![lookup.id, first, lookup.person, lookup.plugin],
+                )?;
                 Ok(())
             })
             .await?;
@@ -179,6 +187,30 @@ mod tests {
         assert!(kept("other", 0).await.is_none());
         store.remove_person("p1".into()).await.unwrap();
         assert!(kept("page1", 0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_first_page_that_can_t_be_kept_drops_the_others_too() {
+        let store = store().await;
+        for (id, plugin) in [
+            ("page1", "a"),
+            ("page2", "a"),
+            ("page3", "a"),
+            ("other", "b"),
+        ] {
+            let lookup = lookup(id, plugin, 100);
+            store.save_person_lookup(lookup, false).await.unwrap();
+        }
+        let kept = async |id: &str| store.get_person_lookup(id, 0).await.unwrap().is_some();
+        let page3 = lookup("page3", "a", 200);
+        store.remove_person_lookup(page3, false).await.unwrap();
+        assert!(!kept("page3").await);
+        assert!(kept("page1").await && kept("page2").await);
+
+        let page1 = lookup("page1", "a", 200);
+        store.remove_person_lookup(page1, true).await.unwrap();
+        assert!(!kept("page1").await && !kept("page2").await);
+        assert!(kept("other").await);
     }
 
     #[tokio::test]
