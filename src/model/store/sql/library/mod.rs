@@ -11,6 +11,7 @@ use tokio_rusqlite::Connection;
 
 use super::Result;
 
+pub mod account_people;
 pub mod books;
 pub mod channels;
 pub mod deleted;
@@ -533,6 +534,17 @@ impl SqliteLibraryStore {
                         format!("Update Library Database to version: {}", version),
                     );
                 }
+                if version < 69 {
+                    conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "069 - ORIGIN USER NAME.sql"
+                    )))?;
+                    version = 69;
+                    conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
 
                 // VACUUM is expensive on large media libraries; schema startup
                 // should be read-only once the database is current.
@@ -571,6 +583,18 @@ impl SqliteLibraryStore {
             log_info(
                 LogServiceType::Database,
                 format!("Update Library Database adding tag paths / Done"),
+            );
+        }
+
+        // The medias of an account a person had before they were tagged by it.
+        if initial_version < 69 && version >= 69 {
+            let tagged = self.link_account_medias(None).await?;
+            log_info(
+                LogServiceType::Database,
+                format!(
+                    "Update Library Database: {} medias tagged with the people of their account",
+                    tagged.len()
+                ),
             );
         }
 

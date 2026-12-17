@@ -215,6 +215,7 @@ impl ModelController {
             }
         }
         if !changed.is_empty() {
+            self.link_account_medias(library_id, changed.clone());
             log_info(
                 LogServiceType::Plugin,
                 format!(

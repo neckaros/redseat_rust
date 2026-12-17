@@ -548,28 +548,25 @@ impl PluginManager {
         }
     }
 
-    pub async fn fill_infos(&self, request: &mut RsRequest) {
+    /// Fills the request's tags and description from what yt-dlp reads of its link, and
+    /// answers the name the account that posted it shows. That name is no person id:
+    /// it goes in the media's origin (`user_name`), where it finds a person of that name.
+    pub async fn fill_infos(&self, request: &mut RsRequest) -> Option<String> {
         // A manifest names no tags, uploader or description.
         if request.manifest.is_some() {
-            return;
+            return None;
         }
-        let ctx = YydlContext::new().await;
-        if let Ok(ctx) = ctx {
-            let video = ctx.request_infos(request).await;
-            if let Ok(Some(video)) = video {
-                if let Some(tags) = video.tags {
-                    request.tags.add_or_set(tags);
-                }
-                if let Some(person) = video.uploader {
-                    request.people.add_or_set(vec![person]);
-                }
-                if let Some(description) = video.description {
-                    if request.description.is_none() {
-                        request.description = Some(description);
-                    }
-                }
+        let ctx = YydlContext::new().await.ok()?;
+        let video = ctx.request_infos(request).await.ok()??;
+        if let Some(tags) = video.tags {
+            request.tags.add_or_set(tags);
+        }
+        if let Some(description) = video.description {
+            if request.description.is_none() {
+                request.description = Some(description);
             }
         }
+        video.uploader.filter(|name| !name.trim().is_empty())
     }
 
     /// What reading a request takes next, the one place every path asks (process, the

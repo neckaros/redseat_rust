@@ -34,7 +34,7 @@ use crate::{
     plugins::sources::{AsyncReadPinBox, FileStreamResult, Source, error::SourcesError},
     tools::{
         image_tools::{ImageSize, convert_image_reader},
-        log::log_info,
+        log::{LogServiceType, log_error, log_info},
         recognition::{BBox, DetectedFace, FaceRecognitionService},
         video_tools::VideoTime,
     },
@@ -223,7 +223,11 @@ impl ModelController {
             let link = self.read_person_link(library_id, origin).await?;
             update.add_socials.get_or_insert_default().push(link);
         }
+        let new_accounts = update.socials.is_some() || update.add_socials.is_some();
         store.update_person(&tag_id, update).await?;
+        if new_accounts {
+            self.link_account_medias(library_id, vec![tag_id.clone()]);
+        }
         let person = store
             .get_person(&tag_id)
             .await?
@@ -266,7 +270,11 @@ impl ModelController {
             id: nanoid!(),
             person: new_person,
         };
+        let new_accounts = backup.person.socials.is_some();
         store.add_person(backup.clone()).await?;
+        if new_accounts {
+            self.link_account_medias(library_id, vec![backup.id.clone()]);
+        }
         let new_person = self
             .get_person(library_id, backup.id.clone(), requesting_user)
             .await?
@@ -283,6 +291,29 @@ impl ModelController {
             }],
         });
         Ok(new_person)
+    }
+
+    /// In the background: tags the medias posted by an account of these people with
+    /// them, those they are not tagged with yet, and tells of the medias changed.
+    pub(crate) fn link_account_medias(&self, library_id: &str, people: Vec<String>) {
+        let (mc, library_id) = (self.clone(), library_id.to_string());
+        tokio::spawn(async move {
+            let tagged = match mc.store.get_library_store(&library_id) {
+                Ok(store) => (store.link_account_medias(Some(people)).await)
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            match tagged {
+                Ok(tagged) => {
+                    mc.send_media_update_events(&library_id, &tagged, &ConnectedUser::ServerAdmin)
+                        .await
+                }
+                Err(error) => log_error(
+                    LogServiceType::Other,
+                    format!("Tagging the medias of people's accounts failed: {error}"),
+                ),
+            }
+        });
     }
 
     pub async fn remove_person(

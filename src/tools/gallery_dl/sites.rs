@@ -319,14 +319,19 @@ pub fn account_url(link: &RsLink) -> Option<String> {
 /// Whether two links are one account, whichever way each is written: the case, `x` for
 /// `twitter`, a leading `@`, its address for its id.
 pub fn same_account(a: &RsLink, b: &RsLink) -> bool {
-    let id = |link: &RsLink| {
-        let id = account_link(&link.id).map_or_else(|| link.id.clone(), |account| account.id);
-        id.trim().trim_start_matches('@').to_lowercase()
-    };
-    is_account(a)
-        && is_account(b)
-        && platform_category(&a.platform) == platform_category(&b.platform)
-        && id(a) == id(b)
+    account_key(a).is_some_and(|key| account_key(b) == Some(key))
+}
+
+/// What one account's links all have, whichever way each is written ([`same_account`]):
+/// its site's category and its id in lower case. `None` for a link of a post or a file,
+/// or without an id.
+pub fn account_key(link: &RsLink) -> Option<(String, String)> {
+    if !is_account(link) {
+        return None;
+    }
+    let id = account_link(&link.id).map_or_else(|| link.id.clone(), |account| account.id);
+    let id = id.trim().trim_start_matches('@').to_lowercase();
+    (!id.is_empty()).then(|| (platform_category(&link.platform), id))
 }
 
 /// The person's profiles on the site, one for each of their accounts ([`profile_url`]):

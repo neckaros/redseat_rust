@@ -2980,7 +2980,7 @@ impl ModelController {
 
         request.apply_selected_file_info();
         let upload_id = request.upload_id.clone().unwrap_or_else(|| nanoid!());
-        self.plugin_manager.fill_infos(&mut request).await;
+        let user_name = self.plugin_manager.fill_infos(&mut request).await;
 
         let mut infos = request_infos(&request);
         infos.origin = origin.or_else(|| {
@@ -2991,6 +2991,9 @@ impl ModelController {
                 ..Default::default()
             })
         });
+        if let Some(origin) = infos.origin.as_mut().filter(|o| o.user_name.is_none()) {
+            origin.user_name = user_name;
+        }
 
         // Check for origin duplicate
         if let Some(origin) = &mut infos.origin {

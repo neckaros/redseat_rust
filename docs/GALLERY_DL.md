@@ -166,8 +166,9 @@ list of sites, or the library's URL plugins (added, removed, another version). I
 every minute, and reads them once the change is the same at two looks (plugins load one
 after the other); also once after the server starts; an hour later after a failure. A link
 that is now a profile is replaced, at its place, by its account, on the person's links as
-they are then; `people` events tell of it, up to 100 people each. Libraries encrypted by
-their clients (`crypt`) are left alone.
+they are then; `people` events tell of it, up to 100 people each, and the person is tagged
+on the medias the account posted (`docs/MEDIA_FILES.md` "The account a media comes
+from"). Libraries encrypted by their clients (`crypt`) are left alone.
 
 An account no URL plugin gives the address of opens on its profile link.
 
