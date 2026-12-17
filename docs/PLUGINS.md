@@ -349,10 +349,11 @@ a person again doesn't read the sites again:
   file link that may expire is not kept: a request not `permanent` that is final, or
   that has no `origin_url`. So give a post's page link, and its `origin_url`.
 - The picture shown for each post (the group's thumbnail, and the first of its
-  requests') is fetched at once, made small, and kept in
+  requests') is fetched at once (4 at a time for each plugin), made small, and kept in
   `.cache/lookup_pictures/{library}`, named after the plugin, the post's `origin_url`
   (else its `url`) and the path of the picture's link (not its host or query, which
-  change from read to read): the next read of the same posts fetches only the new ones. Its id is the thumbnail's `savedPicture`.
+  change from read to read): the next read of the same posts fetches only the new ones.
+  Its id is the thumbnail's `savedPicture`.
 - An hourly task drops what is past 26 hours, then the pictures that neither the results
   kept nor the import queue use.
 - Nothing is kept for a library encrypted by its clients (`crypt`). For a

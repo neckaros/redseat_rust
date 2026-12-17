@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
 use nanoid::nanoid;
@@ -71,7 +71,7 @@ pub const RESULTS_KEPT: i64 = 26 * 3600 * 1000;
 
 /// A picture's longest side, as the resized copies of the library's images.
 const PICTURE_SIZE: u32 = 512;
-/// Pictures fetched at the same time, over all the libraries.
+/// Pictures of one plugin fetched at the same time, over all the libraries.
 const PICTURES_AT_ONCE: usize = 4;
 const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A picture's file is left alone this long, used or not: the results or the queued
@@ -79,7 +79,16 @@ const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 const PICTURE_MIN_AGE: Duration = Duration::from_secs(3600);
 const PICTURES_FOLDER: &str = "lookup_pictures";
 
-static PICTURE_PERMITS: Semaphore = Semaphore::const_new(PICTURES_AT_ONCE);
+/// By plugin: the pictures of a slow site never hold up those of another.
+static PICTURE_PERMITS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
+    LazyLock::new(Default::default);
+
+fn picture_permits(plugin: &str) -> Arc<Semaphore> {
+    let mut permits = (PICTURE_PERMITS.lock()).unwrap_or_else(PoisonError::into_inner);
+    (permits.entry(plugin.to_string()))
+        .or_insert_with(|| Arc::new(Semaphore::new(PICTURES_AT_ONCE)))
+        .clone()
+}
 
 /// The pictures being fetched, by library and id: who asks for one waits for it.
 static FETCHES: LazyLock<SharedRuns<(String, String), (), String>> =
@@ -339,6 +348,7 @@ impl ModelController {
             Some(found) => name_pictures(&lookup.plugin, &mut found.results),
             None => vec![],
         };
+        let permits = picture_permits(&lookup.plugin);
         lookup.pictures = (pictures.iter())
             .filter_map(|picture| picture.saved_picture.clone())
             .collect();
@@ -351,7 +361,7 @@ impl ModelController {
                 format!("Keeping the results of a person failed: {error:#}"),
             );
         }
-        self.fetch_pictures(library_id, pictures);
+        self.fetch_pictures(library_id, pictures, permits);
         Ok(found)
     }
 
@@ -372,18 +382,19 @@ impl ModelController {
         Ok(())
     }
 
-    /// Fetches the pictures not kept yet, in the background.
-    fn fetch_pictures(&self, library_id: &str, pictures: Vec<RsRequest>) {
+    /// Fetches the pictures not kept yet, in the background, as `permits` allow.
+    fn fetch_pictures(&self, library_id: &str, pictures: Vec<RsRequest>, permits: Arc<Semaphore>) {
         for picture in pictures {
             let Some(id) = picture.saved_picture.clone() else {
                 continue;
             };
             let (mc, library_id) = (self.clone(), library_id.to_string());
+            let permits = permits.clone();
             tokio::spawn(async move {
                 let key = (library_id.clone(), id.clone());
                 let fetched = FETCHES
                     .run(key, || async move {
-                        let fetch = mc.fetch_picture(&library_id, &id, picture);
+                        let fetch = mc.fetch_picture(&library_id, &id, picture, &permits);
                         fetch.await.map_err(|error| format!("{error:#}"))
                     })
                     .await;
@@ -397,13 +408,19 @@ impl ModelController {
         }
     }
 
-    async fn fetch_picture(&self, library_id: &str, id: &str, picture: RsRequest) -> RsResult<()> {
+    async fn fetch_picture(
+        &self,
+        library_id: &str,
+        id: &str,
+        picture: RsRequest,
+        permits: &Semaphore,
+    ) -> RsResult<()> {
         let folder = pictures_folder(library_id).await?;
         let path = folder.join(picture_file(id));
         if keep_again(&path).await? {
             return Ok(());
         }
-        let _permit = PICTURE_PERMITS.acquire().await;
+        let _permit = permits.acquire().await;
         // Read as it is, with its headers: no plugin runs.
         let request = RsRequest {
             status: RsRequestStatus::FinalPrivate,
@@ -584,6 +601,14 @@ mod tests {
             ["1", "2"].map(|id| post("a", &format!("https://cdn.example/thumbnail?id={id}")));
         assert_eq!(name_pictures("plugin", &mut groups).len(), 1);
         assert_eq!(picture_of(&groups[1]), None);
+    }
+
+    #[test]
+    fn a_plugin_s_pictures_never_wait_for_another_s() {
+        let slow = picture_permits("slow");
+        let _taken = slow.try_acquire_many(PICTURES_AT_ONCE as u32).unwrap();
+        assert!(picture_permits("slow").try_acquire().is_err());
+        assert!(picture_permits("quick").try_acquire().is_ok());
     }
 
     #[test]
