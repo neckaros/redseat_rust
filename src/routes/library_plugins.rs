@@ -11,7 +11,7 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     response::Response,
     routing::{delete, get, patch, post},
 };
@@ -25,6 +25,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use super::mw_range::RangeDefinition;
+
+/// The largest body these routes take: a request as JSON (its manifest's data at most
+/// `ytdl::MANIFEST_DATA_MAX`) is far smaller. The server takes any size elsewhere
+/// (uploads).
+pub const BODY_LIMIT: usize = 1024 * 1024;
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
@@ -74,6 +79,7 @@ pub fn routes(mc: ModelController) -> Router {
             "/videoconvert/jobs/:id",
             delete(handler_remove_video_convert_job),
         )
+        .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .with_state(mc)
 }
 
@@ -418,4 +424,37 @@ async fn handler_remove_processing(
 ) -> Result<Json<Value>> {
     mc.remove_processing(&library_id, &id, &user).await?;
     Ok(Json(json!({"status": "ok"})))
+}
+
+#[cfg(test)]
+mod body_limit_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    /// These routes take at most [`BODY_LIMIT`], even under the server's layer that
+    /// lifts the limit (uploads).
+    #[tokio::test]
+    async fn a_request_body_is_at_most_the_limit() {
+        let plugins = Router::new()
+            .route(
+                "/requests/sharetoken",
+                post(|Json(_): Json<Value>| async { "ok" }),
+            )
+            .layer(DefaultBodyLimit::max(BODY_LIMIT));
+        let app = Router::new()
+            .nest("/libraries/:libraryid/plugins", plugins)
+            .layer(DefaultBodyLimit::disable());
+        let post_json = |size: usize| {
+            let body = format!("\"{}\"", "a".repeat(size));
+            Request::post("/libraries/lib/plugins/requests/sharetoken")
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap()
+        };
+        let small = app.clone().oneshot(post_json(1000)).await.unwrap();
+        assert_eq!(small.status(), 200);
+        let big = app.oneshot(post_json(BODY_LIMIT + 1)).await.unwrap();
+        assert_eq!(big.status(), 413);
+    }
 }

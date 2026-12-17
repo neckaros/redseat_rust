@@ -6,6 +6,8 @@
 
 `Range: bytes=start-end`, `bytes=start-` and `bytes=-count` (the last bytes) are answered `206` with `Content-Range` and the length of the part. A range outside the file is `416`. Without `Range`, the whole file is `200`. The path provider resolves ranges with `RangeDefinition::resolve`.
 
+A link read by yt-dlp (a page, a playlist, a streaming manifest) is downloaded first, then its ranges are those of the downloaded video, a range the page itself could not answer included (`docs/PLUGINS.md`, "Requests" and "A yt-dlp read").
+
 Files and ranges are never compressed: the server compresses only `application/json` answers (`json_compression` in `main.rs`), so `Content-Length` and `Content-Range` stay the file's bytes.
 
 ## Client-encrypted libraries (`crypt`)

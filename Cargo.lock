@@ -5461,6 +5461,7 @@ dependencies = [
  "which",
  "windows-sys 0.61.2",
  "x509-parser",
+ "xml-rs",
  "xz2",
  "youtube_dl",
  "zip",

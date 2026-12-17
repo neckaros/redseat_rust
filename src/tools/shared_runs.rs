@@ -6,7 +6,8 @@
 //! A run lasts as long as a caller waits for it: once all of them are gone, it is
 //! dropped (a process it started is stopped) and the next caller starts it again. In
 //! memory: a kept result is dropped `keep` after its run ended, and at most `capacity`
-//! results are kept (the oldest goes first).
+//! results are kept (the oldest goes first). A result is dropped after the lock is
+//! released (dropping one can remove files).
 
 use std::{
     collections::HashMap,
@@ -83,6 +84,26 @@ where
         entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Whether a run of `key` is going on or its result kept.
+    pub fn has(&self, key: &K) -> bool {
+        let now = Instant::now();
+        Self::lock(&self.entries)
+            .get(key)
+            .is_some_and(|entry| entry.alive(now, self.keep))
+    }
+
+    /// Removes the runs nobody waits for and the results no longer kept: what to drop
+    /// once the lock is released.
+    fn take_dead(&self, entries: &mut HashMap<K, Entry<T, E>>) -> Vec<Entry<T, E>> {
+        let now = Instant::now();
+        let dead: Vec<K> = entries
+            .iter()
+            .filter(|(_, entry)| !entry.alive(now, self.keep))
+            .map(|(key, _)| key.clone())
+            .collect();
+        dead.iter().filter_map(|key| entries.remove(key)).collect()
+    }
+
     /// The result of the run of `key`: kept, the one going on, else the run `start`
     /// makes (called only then).
     pub async fn run<F, Fut>(&self, key: K, start: F) -> Result<T, E>
@@ -90,10 +111,11 @@ where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>> + Send + 'static,
     {
+        // Dropped once the lock is released.
+        let mut removed = vec![];
         let (id, run) = {
             let mut entries = Self::lock(&self.entries);
-            let now = Instant::now();
-            entries.retain(|_, entry| entry.alive(now, self.keep));
+            removed.extend(self.take_dead(&mut entries));
             let existing = entries.get(&key).and_then(|entry| match &entry.state {
                 State::Done { value, .. } => Some(Err(value.clone())),
                 State::Running(run) => run.upgrade().map(|run| Ok((entry.id, run))),
@@ -112,36 +134,44 @@ where
                                 state: State::Running(weak),
                             },
                         );
-                        self.trim(&mut entries);
+                        removed.extend(self.trim(&mut entries));
                     }
                     (id, run)
                 }
             }
         };
+        drop(removed);
         let result = run.await;
-        let mut entries = Self::lock(&self.entries);
-        let current = entries
-            .get_mut(&key)
-            .filter(|entry| entry.id == id && matches!(entry.state, State::Running(_)));
-        if let Some(entry) = current {
-            match &result {
-                Ok(value) => {
-                    entry.state = State::Done {
-                        value: value.clone(),
-                        ended: Instant::now(),
-                    };
-                    self.forget_later(key, id);
-                }
-                Err(_) => {
-                    entries.remove(&key);
+        let mut removed = vec![];
+        {
+            let mut entries = Self::lock(&self.entries);
+            let current = entries
+                .get_mut(&key)
+                .filter(|entry| entry.id == id && matches!(entry.state, State::Running(_)));
+            if let Some(entry) = current {
+                match &result {
+                    Ok(value) => {
+                        entry.state = State::Done {
+                            value: value.clone(),
+                            ended: Instant::now(),
+                        };
+                        removed.extend(self.trim(&mut entries));
+                        self.forget_later(key, id);
+                    }
+                    Err(_) => {
+                        removed.extend(entries.remove(&key));
+                    }
                 }
             }
         }
+        drop(removed);
         result
     }
 
-    /// At most `capacity` results kept: the oldest go first. Runs going on stay.
-    fn trim(&self, entries: &mut HashMap<K, Entry<T, E>>) {
+    /// At most `capacity` results kept: the oldest go first. Runs going on stay. What
+    /// to drop once the lock is released.
+    fn trim(&self, entries: &mut HashMap<K, Entry<T, E>>) -> Vec<Entry<T, E>> {
+        let mut removed = vec![];
         while entries.len() > self.capacity {
             let oldest = entries
                 .iter()
@@ -154,8 +184,9 @@ where
             let Some(oldest) = oldest else {
                 break;
             };
-            entries.remove(&oldest);
+            removed.extend(entries.remove(&oldest));
         }
+        removed
     }
 
     /// Drops the result of this run `keep` from now (its files go with it).
@@ -163,10 +194,15 @@ where
         let (entries, keep) = (Arc::clone(&self.entries), self.keep);
         tokio::spawn(async move {
             tokio::time::sleep(keep).await;
-            let mut entries = Self::lock(&entries);
-            if entries.get(&key).is_some_and(|entry| entry.id == id) {
-                entries.remove(&key);
-            }
+            let removed = {
+                let mut entries = Self::lock(&entries);
+                if entries.get(&key).is_some_and(|entry| entry.id == id) {
+                    entries.remove(&key)
+                } else {
+                    None
+                }
+            };
+            drop(removed);
         });
     }
 
@@ -281,6 +317,62 @@ mod tests {
             runs.run("a", counted(&starts, Duration::ZERO, Ok(2))).await,
             Ok(2)
         );
+    }
+
+    #[tokio::test]
+    async fn results_of_runs_going_on_together_are_trimmed_once_done() {
+        let runs = Runs::new(Duration::from_secs(60), 2);
+        let starts = Arc::new(AtomicUsize::new(0));
+        let wait = Duration::from_millis(20);
+        let (a, b, c) = tokio::join!(
+            runs.run("a", counted(&starts, wait, Ok(0))),
+            runs.run("b", counted(&starts, wait * 2, Ok(0))),
+            runs.run("c", counted(&starts, wait * 3, Ok(0))),
+        );
+        assert!(a.is_ok() && b.is_ok() && c.is_ok());
+        // Three ran together; once done, only `capacity` results stay, the oldest gone.
+        assert_eq!(runs.len(), 2);
+        assert!(!runs.has(&"a"));
+        assert!(runs.has(&"b") && runs.has(&"c"));
+    }
+
+    #[tokio::test]
+    async fn a_result_is_dropped_outside_the_lock() {
+        type Held = Arc<Mutex<HashMap<&'static str, Entry<Probe, String>>>>;
+        /// Counts its drops made while the lock is held (removing files under it would
+        /// hold every caller).
+        struct OnDrop(Held, Arc<AtomicUsize>, Arc<AtomicUsize>);
+        impl Drop for OnDrop {
+            fn drop(&mut self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                if self.0.try_lock().is_err() {
+                    self.2.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        #[derive(Clone)]
+        struct Probe(#[allow(dead_code)] Arc<OnDrop>);
+        let runs: SharedRuns<&'static str, Probe, String> =
+            SharedRuns::new(Duration::from_millis(10), 1);
+        let (dropped, locked) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let probe = {
+            let (entries, dropped, locked) = (
+                Arc::clone(&runs.entries),
+                Arc::clone(&dropped),
+                Arc::clone(&locked),
+            );
+            move || {
+                let value = Probe(Arc::new(OnDrop(entries, dropped, locked)));
+                async move { Ok(value) }
+            }
+        };
+        // "a" trimmed by "b" (capacity 1), "b" forgotten after its time.
+        drop(runs.run("a", probe.clone()).await);
+        drop(runs.run("b", probe.clone()).await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(runs.run("c", probe).await);
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+        assert_eq!(locked.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

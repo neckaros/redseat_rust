@@ -99,7 +99,8 @@ link tried; nothing read: the last failure.
 - The gdl-org builds are one-file executables whose bootloader starts gallery-dl as a
   child process: every stop (the time limit, a rate limit, the run dropped or
   cancelled) kills the whole tree, the run's process group on unix, its job object on
-  Windows (`KILL_ON_JOB_CLOSE`; no console window either).
+  Windows (`KILL_ON_JOB_CLOSE`; no console window either). `tools::process_tree`,
+  shared with yt-dlp's downloads (its one-file build does the same).
 - gallery-dl's own sleeps between requests (Instagram 6 to 12 s) are kept.
 - `-o retries=0 -o sleep-429=0 -o extractor.twitter.ratelimit=abort`: a rate limit is
   answered at once. A run whose error output says it waits for a rate limit
@@ -186,7 +187,9 @@ yt-dlp reads the manifest, as gallery-dl's own downloader does, never the site's
   link is the manifest's own.
 - the manifest's headers (`_ytdl_manifest_headers`) go with the file's
   (`_http_headers`), over one of the same name; its cookies (`_ytdl_manifest_cookies`,
-  an object or name and value pairs) go to the link's host.
+  an object or name and value pairs) go to the link's host, and only there: the
+  server sends a cookie only to its domain, so the fallback, on another host, reads
+  without them.
 - the first `_fallback` link is its `fallback`: the plain file read when reading the
   manifest fails (Instagram's merged 720p MP4 under its DASH 1080p).
 - `_ytdl_manifest_remux` is not read: yt-dlp's output is always remuxed to MP4.
@@ -194,7 +197,9 @@ yt-dlp reads the manifest, as gallery-dl's own downloader does, never the site's
 Of gallery-dl's sites, only Instagram gives a manifest's data, a DASH MPD whose links
 are absolute. The others give the manifest's link (HLS mostly, DASH for Reddit). A
 manifest's data must name absolute links: a relative one would have no base (see
-`docs/PLUGINS.md`), and its file is read through the fallback.
+`docs/PLUGINS.md`), and its file is read through the fallback. Data naming a link of
+another scheme (`file:`…), or over 512 KiB, is refused before yt-dlp runs
+(`docs/PLUGINS.md`, "Safety"): the fallback is read.
 
 ## Credentials
 

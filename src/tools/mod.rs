@@ -11,6 +11,7 @@ pub mod image_tools;
 pub mod log;
 pub mod onnx;
 pub mod prediction;
+pub mod process_tree;
 pub mod recognition;
 pub mod scheduler;
 pub mod serialization;

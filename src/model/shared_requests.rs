@@ -5,11 +5,12 @@
 //! that request as it is (url, headers, cookies, manifest), no plugin run again.
 //!
 //! A client's request is untrusted: only a processed one (`finalPrivate`,
-//! `finalPublic`) whose link, and its manifest's fallback, are `http(s)` is kept
+//! `finalPublic`) whose link, and its manifest's fallback, are `http(s)` and whose
+//! manifest yt-dlp may read (`check_manifest`: its size, its links) is kept
 //! ([`check_shareable`]); yt-dlp's own rules (http(s) links only, a manifest's data as
 //! a `data:` URL) apply when it is read. In memory, as long as its token is valid, at
-//! most [`CAPACITY`] requests (the first to expire goes first): a restart forgets them,
-//! their tokens then answer 404.
+//! most [`CAPACITY`] requests (the least recently read goes first): a restart forgets
+//! them, their tokens then answer 404.
 
 use std::{
     collections::HashMap,
@@ -20,7 +21,7 @@ use std::{
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
 
-use crate::tools::video_tools::ytdl::is_http_link;
+use crate::tools::video_tools::ytdl::{check_manifest, is_http_link};
 
 use super::error::{Error, Result};
 
@@ -35,6 +36,8 @@ struct SharedRequest {
     library: String,
     request: RsRequest,
     expires: Instant,
+    /// When it was last read (or kept): the least recently read goes first.
+    used: Instant,
 }
 
 pub struct SharedRequests {
@@ -44,7 +47,8 @@ pub struct SharedRequests {
 
 /// Whether a client's request may be shared: processed (`finalPrivate`,
 /// `finalPublic`: no plugin runs when it is read), its link and its manifest's fallback
-/// `http(s)` (never a `file:` URL or a server path).
+/// `http(s)` (never a `file:` URL or a server path), its manifest one yt-dlp reads
+/// (`check_manifest`).
 pub fn check_shareable(request: &RsRequest) -> Result<()> {
     if !matches!(
         request.status,
@@ -65,6 +69,13 @@ pub fn check_shareable(request: &RsRequest) -> Result<()> {
                 "Only http(s) links can be shared, not {link}"
             )));
         }
+    }
+    if let Some(manifest) = &request.manifest {
+        check_manifest(manifest).map_err(|reason| {
+            Error::RequestNotShareable(format!(
+                "Only a readable manifest can be shared, not {reason}"
+            ))
+        })?;
     }
     Ok(())
 }
@@ -90,7 +101,7 @@ impl SharedRequests {
         while entries.len() >= self.capacity {
             let first = entries
                 .iter()
-                .min_by_key(|(_, entry)| entry.expires)
+                .min_by_key(|(_, entry)| entry.used)
                 .map(|(id, _)| id.clone());
             let Some(first) = first else {
                 break;
@@ -103,24 +114,32 @@ impl SharedRequests {
                 library: library.to_string(),
                 request,
                 expires: now + valid,
+                used: now,
             },
         );
         id
     }
 
+    /// The request `id` of the library while it is valid, marked as read.
+    fn read<R>(&self, library: &str, id: &str, read: impl FnOnce(&RsRequest) -> R) -> Option<R> {
+        let now = Instant::now();
+        let mut entries = self.lock();
+        let entry = entries
+            .get_mut(id)
+            .filter(|entry| entry.library == library && entry.expires > now)?;
+        entry.used = now;
+        Some(read(&entry.request))
+    }
+
     /// Whether `request` is the request `id` of the library, valid.
     pub fn is(&self, library: &str, id: &str, request: &RsRequest) -> bool {
-        self.lock().get(id).is_some_and(|entry| {
-            entry.library == library && entry.expires > Instant::now() && entry.request == *request
-        })
+        self.read(library, id, |kept| kept == request)
+            .unwrap_or(false)
     }
 
     /// The request `id` of the library, while it is valid.
     pub fn get(&self, library: &str, id: &str) -> Option<RsRequest> {
-        self.lock()
-            .get(id)
-            .filter(|entry| entry.library == library && entry.expires > Instant::now())
-            .map(|entry| entry.request.clone())
+        self.read(library, id, RsRequest::clone)
     }
 }
 
@@ -213,12 +232,25 @@ mod tests {
     fn at_most_capacity_requests_are_kept() {
         let shared = SharedRequests::new(2);
         let request = processed("https://www.site.example/p/abc/1.mp4");
-        let first = shared.insert("lib", request.clone(), Duration::from_secs(10));
+        let first = shared.insert("lib", request.clone(), Duration::from_secs(60));
         let second = shared.insert("lib", request.clone(), Duration::from_secs(60));
+        // The first is being played: read again, it stays.
+        assert!(shared.get("lib", &first).is_some());
         let third = shared.insert("lib", request, Duration::from_secs(60));
-        // The first to expire went first.
-        assert_eq!(shared.get("lib", &first), None);
-        assert!(shared.get("lib", &second).is_some());
+        // The least recently read went first.
+        assert_eq!(shared.get("lib", &second), None);
+        assert!(shared.get("lib", &first).is_some());
         assert!(shared.get("lib", &third).is_some());
+    }
+
+    #[test]
+    fn a_manifest_yt_dlp_would_refuse_is_not_shared() {
+        let mut request = processed("https://www.site.example/p/abc/1.mp4");
+        request.manifest.as_mut().unwrap().data =
+            Some(r#"<MPD><BaseURL>file:///etc/passwd</BaseURL></MPD>"#.into());
+        assert!(check_shareable(&request).is_err());
+        request.manifest.as_mut().unwrap().data =
+            Some("x".repeat(crate::tools::video_tools::ytdl::MANIFEST_DATA_MAX + 1));
+        assert!(check_shareable(&request).is_err());
     }
 }
