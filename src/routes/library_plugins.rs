@@ -97,7 +97,8 @@ async fn handler_parse(
     Query(query): Query<ExpandQuery>,
 ) -> Result<Json<Value>> {
     user.check_role(&crate::model::users::UserRole::Read)?;
-    let wasm = mc.exec_parse(Some(library_id), query.url, &user).await?;
+    user.check_library_role(&library_id, crate::domain::library::LibraryRole::Read)?;
+    let wasm = mc.read_person_link(&library_id, &query.url).await?;
     let body = Json(json!(wasm));
     Ok(body)
 }

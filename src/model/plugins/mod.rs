@@ -548,6 +548,7 @@ impl ModelController {
             .plugin_manager
             .expand(link.clone(), plugins)
             .await
+            .or_else(|| gallery_dl_sites::account_url(&link))
             .ok_or(Error::NotFound(format!("Unable to expand link {:?}", link)))?)
     }
 

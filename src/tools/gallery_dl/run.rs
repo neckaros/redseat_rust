@@ -79,7 +79,8 @@ pub struct GalleryDlRun {
     /// Options of the site by name (its credential), written to the run's config file
     /// under `extractor.<category>`.
     pub options: Vec<(String, String)>,
-    /// Only these posts, counted from 1 (`--post-range`).
+    /// Only these posts, counted from 1 (`--post-range`, or the
+    /// site's own).
     pub posts: Option<(usize, usize)>,
 }
 
@@ -122,7 +123,7 @@ pub struct GalleryDlFile {
 impl GalleryDlPost {
     /// What tells this post from another, day after day: its link (`post_url`, `url`,
     /// `permalink`), else one the server builds for the sites it knows (Bluesky,
-    /// Twitter), else `{category}:{id}`.
+    /// Twitter, TikTok), else `{category}:{id}`.
     pub fn key(&self) -> Option<String> {
         let link = ["post_url", "url", "permalink"]
             .iter()
@@ -144,6 +145,11 @@ impl GalleryDlPost {
                     return Some(format!("https://x.com/{name}/status/{id}"));
                 }
             }
+            "tiktok" => {
+                if let (Some(name), Some(id)) = (author("uniqueId"), self.id()) {
+                    return Some(format!("https://www.tiktok.com/@{name}/video/{id}"));
+                }
+            }
             _ => {}
         }
         self.id().map(|id| format!("{}:{}", self.category, id))
@@ -154,9 +160,9 @@ impl GalleryDlPost {
     }
 
     /// The post's text: its first field among `content`, `text`, `description`,
-    /// `caption`.
+    /// `caption`, `desc`.
     pub fn text(&self) -> Option<&str> {
-        ["content", "text", "description", "caption"]
+        ["content", "text", "description", "caption", "desc"]
             .iter()
             .filter_map(|field| str_field(&self.fields, field))
             .find(|text| !text.trim().is_empty())
@@ -433,7 +439,12 @@ pub fn is_rate_limit_wait(line: &str) -> bool {
 
 /// The arguments of a run: fixed flags (no secret) on the command line; the site's
 /// options, when any, in the run's config file (`config_file`).
-fn arguments(run: &GalleryDlRun, cache_file: &str, config_file: Option<&str>) -> Vec<String> {
+fn arguments(
+    category: &str,
+    run: &GalleryDlRun,
+    cache_file: &str,
+    config_file: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         // Default config files are not read; the run's own is (`--config-json`).
         "--config-ignore",
@@ -457,6 +468,11 @@ fn arguments(run: &GalleryDlRun, cache_file: &str, config_file: Option<&str>) ->
         "extractor.twitter.previews=true",
         "-o",
         "extractor.tiktok.covers=true",
+        // A profile is its posts: not its picture, nor the music of photos.
+        "-o",
+        "extractor.tiktok.include=posts",
+        "-o",
+        "extractor.tiktok.audio=false",
     ]
     .into_iter()
     .map(String::from)
@@ -466,7 +482,15 @@ fn arguments(run: &GalleryDlRun, cache_file: &str, config_file: Option<&str>) ->
         args.extend(["--config-json".to_string(), config_file.to_string()]);
     }
     if let Some((first, last)) = run.posts {
-        args.extend(["--post-range".to_string(), format!("{first}-{last}")]);
+        let range = format!("{first}-{last}");
+        // Its own range: with the other it lists the whole profile first.
+        args.extend(match category {
+            "tiktok" => [
+                "-o".to_string(),
+                format!("extractor.tiktok.tiktok-range={range}"),
+            ],
+            _ => ["--post-range".to_string(), range],
+        });
     }
     args.push("--".to_string());
     args.push(run.url.clone());
@@ -614,7 +638,7 @@ async fn run_once(
 ) -> GalleryDlResult<GalleryDlOutput> {
     let mut command = Command::new(binary);
     command
-        .args(arguments(run, cache_file, config_file))
+        .args(arguments(category, run, cache_file, config_file))
         // gallery-dl's output in UTF-8 whatever the system's code page.
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -969,15 +993,12 @@ mod tests {
 
     #[test]
     fn arguments_put_the_config_and_the_range_before_the_link() {
-        let args = arguments(
-            &GalleryDlRun {
-                url: "https://bsky.app/profile/bsky.app".into(),
-                options: vec![("password".into(), "secret".into())],
-                posts: Some((13, 24)),
-            },
-            "cache.sqlite3",
-            Some("run.json"),
-        );
+        let run = GalleryDlRun {
+            url: "https://bsky.app/profile/bsky.app".into(),
+            options: vec![("password".into(), "secret".into())],
+            posts: Some((13, 24)),
+        };
+        let args = arguments("bluesky", &run, "cache.sqlite3", Some("run.json"));
         let joined = args.join(" ");
         assert!(joined.contains("--post-range 13-24"));
         assert!(joined.contains("--config-json run.json"));
@@ -985,6 +1006,24 @@ mod tests {
         // Options (secrets) never on the command line.
         assert!(!joined.contains("secret"));
         assert_eq!(args.last().unwrap(), "https://bsky.app/profile/bsky.app");
+
+        let joined = arguments("tiktok", &run, "cache.sqlite3", None).join(" ");
+        assert!(joined.contains("-o extractor.tiktok.tiktok-range=13-24"));
+        assert!(!joined.contains("--post-range"));
+    }
+
+    #[test]
+    fn a_tiktok_post_has_its_link_and_text() {
+        let post = GalleryDlPost {
+            category: "tiktok".into(),
+            fields: serde_json::json!({
+                "id": "123", "author": {"uniqueId": "some.one"}, "desc": "Some text"
+            }),
+            files: vec![],
+        };
+        let link = "https://www.tiktok.com/@some.one/video/123";
+        assert_eq!(post.key().as_deref(), Some(link));
+        assert_eq!(post.text(), Some("Some text"));
     }
 
     #[test]

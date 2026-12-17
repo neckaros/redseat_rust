@@ -32,6 +32,7 @@ pub mod encrypt_library;
 pub mod face_recognition;
 pub mod iptv_refresh;
 pub mod person_follows;
+pub mod person_links;
 pub mod person_lookups;
 pub mod refresh;
 pub mod request_progress;
@@ -327,6 +328,7 @@ pub enum RsTaskType {
     WebpImages,
     PersonFollows,
     PersonLookups,
+    PersonLinks,
 }
 
 #[derive(Debug)]
@@ -381,6 +383,10 @@ impl RsSchedulerItem {
             RsTaskType::PersonLookups => {
                 let deserialized: person_lookups::PersonLookupsTask =
                     serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::PersonLinks => {
+                let deserialized: person_links::PersonLinksTask = serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
         }

@@ -2,7 +2,9 @@
 //! parsed into [`GalleryDlSite`]s, kept in memory for the server, and what the server
 //! builds from a site: the link of a person's profile, the site of a link.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::Regex;
@@ -134,24 +136,197 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     {
         return None;
     }
-    let url = PROFILE_PAGES.iter().find_map(|label| {
-        let example = &site
-            .capabilities
-            .iter()
+    let (before, _, after) = profile_page(site, &PROFILE_PAGES)?;
+    let url = format!("{before}{id}{after}");
+    site_has_url(site, &url).then_some(url)
+}
+
+/// What comes before the id in the link of a profile, its placeholder, and what comes
+/// after: the example of the first of these pages the site has with a single placeholder.
+fn profile_page<'a>(
+    site: &'a GalleryDlSite,
+    pages: &[&str],
+) -> Option<(&'a str, &'a str, &'a str)> {
+    pages.iter().find_map(|label| {
+        let example = &(site.capabilities.iter())
             .find(|capability| capability.label == *label)?
             .example;
         let placeholders: Vec<_> = PLACEHOLDER.find_iter(example).collect();
         match placeholders.as_slice() {
-            [one] if PROFILE_PLACEHOLDERS.contains(&one.as_str()) => Some(format!(
-                "{}{}{}",
-                &example[..one.start()],
-                id,
-                &example[one.end()..]
-            )),
+            [one] if PROFILE_PLACEHOLDERS.contains(&one.as_str()) => {
+                Some((&example[..one.start()], one.as_str(), &example[one.end()..]))
+            }
             _ => None,
         }
-    })?;
-    site_has_url(site, &url).then_some(url)
+    })
+}
+
+/// Pages of a site at the place of a profile that its examples don't name.
+const NOT_PROFILES: [&str; 24] = [
+    "about",
+    "account",
+    "accounts",
+    "categories",
+    "contact",
+    "explore",
+    "groups",
+    "hashtag",
+    "help",
+    "home",
+    "login",
+    "messages",
+    "notifications",
+    "photo",
+    "photos",
+    "register",
+    "search",
+    "settings",
+    "share",
+    "signup",
+    "tag",
+    "tags",
+    "video",
+    "watch",
+];
+
+/// The parameters apps add to the link of a profile they share. A link with another one
+/// may be a page that isn't what its path says.
+const SHARING_PARAMETERS: [&str; 20] = [
+    "_d",
+    "_r",
+    "_t",
+    "fbclid",
+    "hl",
+    "igsh",
+    "igshid",
+    "is_from_webapp",
+    "lang",
+    "mibextid",
+    "ref",
+    "ref_src",
+    "ref_url",
+    "s",
+    "sender_device",
+    "share_id",
+    "si",
+    "t",
+    "web_id",
+    "xmt",
+];
+
+/// The id in the link of a profile on the site, the reverse of [`profile_url`]: the link
+/// is on the host and has the path of the site's "User Profiles" example (else
+/// "Creators"). It takes the place of the link, so in doubt it is none: an id of other
+/// characters than letters, digits, `.`, `_`, `-` and `~`, or not a number where the
+/// example has one, another page of the site, a parameter that isn't for sharing.
+fn profile_id(site: &GalleryDlSite, url: &str) -> Option<String> {
+    let (before, placeholder, after) = profile_page(site, &PROFILE_PAGES[..2])?;
+    let before = reqwest::Url::parse(before).ok()?;
+    let url = reqwest::Url::parse(url).ok()?;
+    let is_shared = |(name, _): (Cow<str>, Cow<str>)| {
+        name.starts_with("utm_") || SHARING_PARAMETERS.contains(&name.as_ref())
+    };
+    if before.query().is_some()
+        || profile_host(&web_host(&url)?) != profile_host(&web_host(&before)?)
+        || !url.query_pairs().all(is_shared)
+    {
+        return None;
+    }
+    let id = (url.path().trim_end_matches('/'))
+        .strip_prefix(before.path())?
+        .strip_suffix(after.trim_end_matches('/'))?;
+    let is_id = match placeholder {
+        "12345" => id.bytes().all(|b| b.is_ascii_digit()),
+        _ => (id.bytes()).all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b)),
+    };
+    let lower = id.to_lowercase();
+    let is_file = [".php", ".jsp", ".asp", ".aspx", ".htm", ".html"]
+        .iter()
+        .any(|extension| lower.ends_with(extension));
+    let is_page =
+        is_file || NOT_PROFILES.contains(&lower.as_str()) || is_other_page(site, &before, &lower);
+    (!id.is_empty() && is_id && !is_page).then(|| id.to_string())
+}
+
+/// The host of a site's profiles: Twitter's old one is the same site.
+fn profile_host(host: &str) -> &str {
+    match base_host(host) {
+        "twitter.com" => "x.com",
+        host => host,
+    }
+}
+
+/// Whether an example of the site has another page at the place of a profile's id
+/// (`/photos`, `/photo_12345`), `before` being what comes before it.
+fn is_other_page(site: &GalleryDlSite, before: &reqwest::Url, id: &str) -> bool {
+    site.capabilities.iter().any(|capability| {
+        let Ok(example) = reqwest::Url::parse(&capability.example) else {
+            return false;
+        };
+        let Some(rest) = example.path().strip_prefix(before.path()) else {
+            return false;
+        };
+        let page = rest.split('/').next().unwrap_or_default();
+        match PLACEHOLDER.find(page) {
+            Some(placeholder) if placeholder.start() > 0 => {
+                id.starts_with(&page[..placeholder.start()].to_lowercase())
+            }
+            Some(_) => false,
+            None => page.to_lowercase() == id,
+        }
+    })
+}
+
+/// The account a link is the profile of, on a site gallery-dl reads.
+pub fn account_link(url: &str) -> Option<RsLink> {
+    account_link_in(&sites()?, url)
+}
+
+fn account_link_in(sites: &[GalleryDlSite], url: &str) -> Option<RsLink> {
+    let site = site_in(sites, url)?;
+    Some(RsLink {
+        platform: site.category.clone(),
+        kind: Some(RsLinkType::Profile),
+        id: profile_id(site, url)?,
+        ..Default::default()
+    })
+}
+
+/// Hashes what [`account_link`] reads: each site's domains and examples.
+pub fn hash_profile_pages(hasher: &mut impl Hasher) {
+    for site in sites().iter().flat_map(|sites| sites.iter()) {
+        (&site.category, &site.domains).hash(hasher);
+        for capability in &site.capabilities {
+            (&capability.label, &capability.example).hash(hasher);
+        }
+    }
+}
+
+/// Whether a link is an account, not a post or a file.
+fn is_account(link: &RsLink) -> bool {
+    matches!(
+        link.kind,
+        None | Some(RsLinkType::Profile | RsLinkType::Other)
+    )
+}
+
+/// The address of an account on a site gallery-dl reads.
+pub fn account_url(link: &RsLink) -> Option<String> {
+    let site = site(&platform_category(&link.platform)).filter(|_| is_account(link))?;
+    profile_url(&site, &link.id)
+}
+
+/// Whether two links are one account, whichever way each is written: the case, `x` for
+/// `twitter`, a leading `@`, its address for its id.
+pub fn same_account(a: &RsLink, b: &RsLink) -> bool {
+    let id = |link: &RsLink| {
+        let id = account_link(&link.id).map_or_else(|| link.id.clone(), |account| account.id);
+        id.trim().trim_start_matches('@').to_lowercase()
+    };
+    is_account(a)
+        && is_account(b)
+        && platform_category(&a.platform) == platform_category(&b.platform)
+        && id(a) == id(b)
 }
 
 /// The person's profiles on the site, one for each of their accounts ([`profile_url`]):
@@ -160,13 +335,7 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
 pub fn profile_urls(site: &GalleryDlSite, socials: &[RsLink]) -> Vec<String> {
     let mut accounts = HashSet::new();
     (socials.iter())
-        .filter(|link| {
-            let is_profile = matches!(
-                link.kind,
-                None | Some(RsLinkType::Profile | RsLinkType::Other)
-            );
-            is_profile && platform_category(&link.platform) == site.category
-        })
+        .filter(|link| is_account(link) && platform_category(&link.platform) == site.category)
         .filter_map(|link| profile_url(site, &link.id))
         .filter(|url| accounts.insert(account_of(site, url)))
         .collect()
@@ -179,13 +348,18 @@ fn account_of(site: &GalleryDlSite, url: &str) -> String {
         return url.to_string();
     };
     let host = web_host(&parsed).unwrap_or_default();
+    let is_site = is_site_host(site, &host);
     let host = base_host(&host);
-    let is_site = (site.domains.iter())
-        .filter_map(|domain| url_host(domain))
-        .any(|domain| base_host(&domain) == host);
     let path = parsed.path().trim_end_matches('/').to_lowercase();
     let query = parsed.query().unwrap_or_default();
     format!("{}{path}?{query}", if is_site { "" } else { host })
+}
+
+/// Whether a host is one of the site's domains itself (`www.` aside), not under it.
+fn is_site_host(site: &GalleryDlSite, host: &str) -> bool {
+    (site.domains.iter())
+        .filter_map(|domain| url_host(domain))
+        .any(|domain| base_host(&domain) == base_host(host))
 }
 
 /// The gallery-dl category of a social link's platform.
@@ -642,6 +816,110 @@ mod tests {
             account_of(&site, "https://b.tumblr.com/")
         );
         assert!(profile_urls(&parsed("bluesky"), &socials).is_empty());
+    }
+
+    #[test]
+    fn a_plain_link_to_a_profile_is_an_account() {
+        let mut sites = parse_supported_sites(FRAGMENT);
+        let mut tiktok = parsed("twitter");
+        tiktok.category = "tiktok".into();
+        tiktok.domains = vec!["https://www.tiktok.com/".into()];
+        tiktok.capabilities = vec![GalleryDlCapability {
+            label: "User Profiles".into(),
+            example: "https://www.tiktok.com/@USER".into(),
+        }];
+        sites.push(tiktok);
+        let account = |url: &str| account_link_in(&sites, url).map(|l| (l.platform, l.id));
+        let found = |platform: &str, id: &str| Some((platform.to_string(), id.to_string()));
+        for url in [
+            "https://www.tiktok.com/@some.one",
+            "https://tiktok.com/@some.one/",
+            "https://www.tiktok.com/@some.one?_t=8pM&_r=1",
+        ] {
+            assert_eq!(account(url), found("tiktok", "some.one"), "{url}");
+        }
+        assert_eq!(account("https://twitter.com/one"), found("twitter", "one"));
+        let instagram = "https://www.instagram.com/one/?igsh=a";
+        assert_eq!(account(instagram), found("instagram", "one"));
+        for url in [
+            "https://www.tiktok.com/@some.one/video/123",
+            "https://www.tiktok.com/explore",
+            "https://vm.tiktok.com/@some.one",
+            "https://x.com/",
+            "https://x.com/one/status/1",
+            "https://x.com/profile.php?id=1",
+            "https://x.com/Search.jsp",
+            // A parameter that isn't for sharing, another page of the site.
+            "https://x.com/photo/?fbid=1",
+            "https://x.com/one?page=2",
+            "https://x.com/search",
+            // Not an id.
+            "https://x.com/https://x.com/one",
+            "https://x.com/@one",
+            "https://x.com/one%2Fstatus%2F1",
+            "https://site.example/one",
+            "one",
+        ] {
+            assert_eq!(account(url), None, "{url}");
+        }
+
+        // The profiles on another host than the site's, a number for an id, and pages the
+        // examples name.
+        let site = |domains: &[&str], examples: &[(&str, &str)]| GalleryDlSite {
+            domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            capabilities: (examples.iter())
+                .map(|(label, example)| GalleryDlCapability {
+                    label: label.to_string(),
+                    example: example.to_string(),
+                })
+                .collect(),
+            ..parsed("twitter")
+        };
+        let id = |site: &GalleryDlSite, url: &str| profile_id(site, url);
+        let logs = site(
+            &["https://www.site.example/", "https://www.other.example/"],
+            &[("User Profiles", "https://log.site.example/USER")],
+        );
+        let one = Some("one".to_string());
+        assert_eq!(id(&logs, "https://log.site.example/one"), one);
+        assert_eq!(id(&logs, "https://www.site.example/one"), None);
+        assert_eq!(id(&logs, "https://www.other.example/one"), None);
+        let root = "https://site.example/";
+        let numbers = site(&[root], &[("User Profiles", "https://site.example/12345/")]);
+        assert_eq!(id(&numbers, "https://site.example/7/"), Some("7".into()));
+        assert_eq!(id(&numbers, "https://site.example/one/"), None);
+        let pages = [
+            ("Genres", "https://site.example/genre_12345/"),
+            ("Artworks", "https://site.example/artwork/ABC"),
+            ("Likes", "https://site.example/USER/likes"),
+            ("User Profiles", "https://site.example/USER"),
+        ];
+        let pages = site(&[root], &pages);
+        assert_eq!(id(&pages, "https://site.example/one"), one);
+        assert_eq!(id(&pages, "https://site.example/genre_7/"), None);
+        assert_eq!(id(&pages, "https://site.example/Artwork"), None);
+    }
+
+    #[test]
+    fn an_account_is_one_however_it_is_written() {
+        let link = |platform: &str, id: &str, kind| RsLink {
+            platform: platform.into(),
+            id: id.into(),
+            kind,
+            ..Default::default()
+        };
+        let one = link("twitter", "one", Some(RsLinkType::Profile));
+        assert!(same_account(&one, &link("X", "@One", None)));
+        assert!(same_account(
+            &one,
+            &link("twitter", "one", Some(RsLinkType::Other))
+        ));
+        assert!(!same_account(
+            &one,
+            &link("twitter", "one", Some(RsLinkType::Post))
+        ));
+        assert!(!same_account(&one, &link("twitter", "two", None)));
+        assert!(!same_account(&one, &link("instagram", "one", None)));
     }
 
     #[test]
