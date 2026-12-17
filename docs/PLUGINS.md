@@ -361,7 +361,8 @@ a person again doesn't read the sites again:
   or removed shows at once. A media holds its post's link as its origin, as the URL
   parsers read it or as it is; both count together. A post is marked when the library has
   all its files: as many as its `fileCount`, else its `files`, else two for an album and
-  one for anything else, or one album of them all. A request that is one file of a post (a
+  one for anything else, or one album holding that many (how many an album holds is all
+  it says, so it never stands for a `selectedFile`). A request that is one file of a post (a
   `selectedFile`, a `url` that isn't its `origin_url`, or an `origin_url` with a fragment)
   needs that very file, known by its name: the `selectedFile`, else the last part of its
   `url`. An item of several requests needs them all. A link the

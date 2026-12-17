@@ -59,7 +59,7 @@ use super::{
     users::ConnectedUser,
 };
 use crate::{
-    domain::{library::LibraryRole, media::FileType, plugin::PluginWithCredential},
+    domain::{library::LibraryRole, plugin::PluginWithCredential},
     error::RsResult,
     plugins::url::LookupSourceResults,
     server::{get_server_folder_path_array, get_server_local_path},
@@ -188,12 +188,12 @@ fn file_count(request: &RsRequest) -> usize {
 }
 
 /// Marks the downloads the library has ([`RsGroupDownload::in_library`]). `links` is
-/// what the url parsers read each one's page link as, and `medias` the origin and kind
-/// of the medias that may come from them.
+/// what the url parsers read each one's page link as, and `medias` the origin of the
+/// medias that may come from them, with how many files an album holds.
 fn mark_downloads(
     downloads: &mut [RsGroupDownload],
     links: &[Option<RsLink>],
-    medias: &[(RsLink, FileType)],
+    medias: &[(RsLink, Option<usize>)],
 ) {
     for (download, link) in downloads.iter_mut().zip(links) {
         download.in_library = is_in_library(download, link.as_ref(), medias);
@@ -203,12 +203,13 @@ fn mark_downloads(
 /// Whether the library has every file of the download, or one album of them all. A
 /// request that is one file of its page (a forum post, whose files are found one by one)
 /// is known by its file's name, whichever others are found with it; one that is the page
-/// itself, by how many of its files there are. In doubt it is not in the library: it
-/// could not be added anymore.
+/// itself, by how many of its files there are. An album doesn't say which files it
+/// holds, only how many: it may lack some. In doubt it is not in the library: it could
+/// not be added anymore.
 fn is_in_library(
     download: &RsGroupDownload,
     link: Option<&RsLink>,
-    medias: &[(RsLink, FileType)],
+    medias: &[(RsLink, Option<usize>)],
 ) -> bool {
     let Some(page) = download.requests.first().map(seen_key) else {
         return false;
@@ -221,9 +222,9 @@ fn is_in_library(
         (origin.platform == "link" && origin.id == page)
             || link.is_some_and(|link| origin.platform == link.platform && origin.id == link.id)
     };
-    let medias: Vec<(Option<&str>, &FileType)> = (medias.iter())
+    let medias: Vec<(Option<&str>, Option<usize>)> = (medias.iter())
         .filter(|(origin, _)| is_of_page(origin))
-        .map(|(origin, kind)| (origin.file.as_deref().filter(|f| !f.is_empty()), kind))
+        .map(|(origin, held)| (origin.file.as_deref().filter(|f| !f.is_empty()), *held))
         .collect();
     // One file added twice counts once.
     let names: HashSet<&str> = medias.iter().filter_map(|(file, _)| *file).collect();
@@ -242,14 +243,16 @@ fn is_in_library(
         .requests
         .iter()
         .partition(|request| is_file(request));
+    let count: usize = (download.requests.iter()).map(file_count).sum();
     let whole = filename_from_path(&page);
+    let chosen = (download.requests.iter()).any(|request| request.selected_file.is_some());
     let one_album = (!pages.is_empty() || files.len() > 1)
+        && !chosen
         && !page.contains('#')
-        && (medias.iter()).any(|(file, kind)| {
-            **kind == FileType::Album && (file.is_none() || *file == whole.as_deref())
+        && (medias.iter()).any(|(file, held)| {
+            held.is_some_and(|held| held >= count) && (file.is_none() || *file == whole.as_deref())
         });
     let all_files = files.iter().all(|request| has_file(request));
-    let count: usize = (download.requests.iter()).map(file_count).sum();
     one_album || (all_files && (pages.is_empty() || names.len() + unnamed >= count))
 }
 
@@ -760,7 +763,7 @@ mod tests {
     #[test]
     fn a_post_is_in_the_library_with_all_its_files() {
         let page = "https://site.example/p/a";
-        let marked = |request: RsRequest, medias: &[(RsLink, FileType)]| {
+        let marked = |request: RsRequest, medias: &[(RsLink, Option<usize>)]| {
             let mut downloads = [RsGroupDownload {
                 requests: vec![request],
                 ..Default::default()
@@ -772,19 +775,19 @@ mod tests {
             file_count,
             ..RsRequest::from_url(page)
         };
-        let photo = |name| (link("site", "a", Some(name)), FileType::Photo);
+        let photo = |name| (link("site", "a", Some(name)), None);
         // How many files it has isn't known: any media.
         assert!(!marked(post(None), &[]));
         assert!(marked(post(None), &[photo("1.jpg")]));
         assert!(!marked(post(Some(2)), &[photo("1.jpg")]));
         assert!(marked(post(Some(2)), &[photo("1.jpg"), photo("2.jpg")]));
-        assert!(marked(
-            post(Some(2)),
-            &[(link("site", "a", None), FileType::Album)]
-        ));
+        // One album of them all, or of those that could be read.
+        let album_of = |held| (link("site", "a", None), Some(held));
+        assert!(marked(post(Some(2)), &[album_of(2)]));
+        assert!(!marked(post(Some(2)), &[album_of(1)]));
         // One of them twice, or an archive that is one of them.
         assert!(!marked(post(Some(2)), &[photo("1.jpg"), photo("1.jpg")]));
-        let archive = (link("site", "a", Some("pack.zip")), FileType::Album);
+        let archive = (link("site", "a", Some("pack.zip")), Some(9));
         assert!(!marked(post(Some(2)), &[archive]));
         // An album of which nothing else is known has two files at least.
         let mut album = post(None);
@@ -800,17 +803,14 @@ mod tests {
         listed.files = Some(vec![Default::default(); 2]);
         assert!(!marked(listed, &[photo("1.jpg")]));
         // Added before a plugin read the site's links.
-        let as_it_is = (link("link", page, None), FileType::Photo);
+        let as_it_is = (link("link", page, None), None);
         assert!(marked(post(None), &[as_it_is.clone()]));
         // One file before it, the other after.
         assert!(!marked(post(Some(2)), &[as_it_is.clone()]));
         assert!(marked(post(Some(2)), &[as_it_is, photo("2.jpg")]));
         // Another post, another site.
         let others = [link("site", "b", None), link("other", "a", None)];
-        assert!(!marked(
-            post(None),
-            &others.map(|link| (link, FileType::Photo))
-        ));
+        assert!(!marked(post(None), &others.map(|link| (link, None))));
     }
 
     #[test]
@@ -820,10 +820,16 @@ mod tests {
             requests: vec![RsRequest::from_url(page); 2],
             ..Default::default()
         }];
-        let photo = |name| (link("link", page, Some(name)), FileType::Photo);
+        let photo = |name| (link("link", page, Some(name)), None);
         mark_downloads(&mut downloads, &[None], &[photo("1.jpg")]);
         assert!(!downloads[0].in_library);
         mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("2.jpg")]);
+        assert!(downloads[0].in_library);
+        // Added as one album.
+        let album = |held| (link("link", page, Some("a")), Some(held));
+        mark_downloads(&mut downloads, &[None], &[album(1)]);
+        assert!(!downloads[0].in_library);
+        mark_downloads(&mut downloads, &[None], &[album(2)]);
         assert!(downloads[0].in_library);
 
         // Files chosen among those of the page: these ones.
@@ -834,15 +840,14 @@ mod tests {
         assert!(!downloads[0].in_library);
         mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("2.jpg")]);
         assert!(downloads[0].in_library);
-        // Added as one album.
-        let album = (link("link", page, Some("a")), FileType::Album);
-        mark_downloads(&mut downloads, &[None], &[album]);
-        assert!(downloads[0].in_library);
+        // An album may hold others.
+        mark_downloads(&mut downloads, &[None], &[album(2)]);
+        assert!(!downloads[0].in_library);
     }
 
     #[test]
     fn a_file_of_a_post_is_not_taken_for_another() {
-        let marks = |pages: &[&str], parsed: Option<RsLink>, medias: &[(RsLink, FileType)]| {
+        let marks = |pages: &[&str], parsed: Option<RsLink>, medias: &[(RsLink, Option<usize>)]| {
             // An image, an attachment (a link without a file's name) and an archive.
             let urls = ["files/1.jpg?v=1", "attachments/a-jpg.2/", "files/pack.zip"];
             let mut downloads: Vec<_> = (pages.iter().zip(urls))
@@ -861,8 +866,8 @@ mod tests {
         let pages = ["1", "2", "3"].map(|id| format!("https://forum.example/posts/7/#media-{id}"));
         let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
         let post = || Some(link("forum", "7", None));
-        let media = |name| (link("forum", "7", Some(name)), FileType::Photo);
-        let zip = (link("forum", "7", Some("pack.zip")), FileType::Album);
+        let media = |name| (link("forum", "7", Some(name)), None);
+        let zip = (link("forum", "7", Some("pack.zip")), Some(9));
         assert_eq!(marks(&pages, post(), &[]), [false; 3]);
         assert_eq!(
             marks(&pages, post(), &[media("1.jpg")]),
@@ -880,7 +885,7 @@ mod tests {
 
         // The same page link for all of them, read by no parser.
         let same = ["https://forum.example/posts/7/"; 3];
-        let as_it_is = (link("link", same[0], Some("1.jpg")), FileType::Photo);
+        let as_it_is = (link("link", same[0], Some("1.jpg")), None);
         assert_eq!(
             marks(&same, None, &[as_it_is.clone()]),
             [true, false, false]

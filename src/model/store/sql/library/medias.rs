@@ -759,25 +759,28 @@ impl SqliteLibraryStore {
         row.ok()
     }
 
-    /// The origin and kind of each media of the person whose origin has one of these ids.
+    /// The origin of each media of the person whose origin has one of these ids, with how
+    /// many files it holds when it is an album.
     pub async fn get_media_origins(
         &self,
         person: &str,
         ids: Vec<String>,
-    ) -> Result<Vec<(RsLink, FileType)>> {
+    ) -> Result<Vec<(RsLink, Option<usize>)>> {
         let person = person.to_string();
         let ids = serde_json::to_string(&ids)?;
         let origins = self
             .connection
             .call(move |conn| {
                 let mut query = conn.prepare(
-                    "SELECT origin, type
+                    "SELECT origin, CASE WHEN type = ? THEN pages END
                     FROM medias
                     WHERE id IN (SELECT media_ref FROM media_people_mapping WHERE people_ref = ?)
                     AND json_valid(origin)
                     AND json_extract(origin, '$.id') IN (SELECT value FROM json_each(?))",
                 )?;
-                let rows = query.query_map([person, ids], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let rows = query.query_map(params![FileType::Album, person, ids], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
@@ -1572,7 +1575,12 @@ mod tests {
         ] {
             let add = MediaForAdd {
                 name: "photo.jpg".to_string(),
-                kind: FileType::Photo,
+                kind: if media == "m2" {
+                    FileType::Album
+                } else {
+                    FileType::Photo
+                },
+                pages: Some(3),
                 origin,
                 ..Default::default()
             };
@@ -1603,8 +1611,8 @@ mod tests {
             .await
             .unwrap();
         found.sort_by_key(|(origin, _)| origin.file.clone());
-        let expected = ["1.jpg", "2.jpg"]
-            .map(|file| (origin("https://site.example/a", file), FileType::Photo));
+        let expected = [("1.jpg", None), ("2.jpg", Some(3))]
+            .map(|(file, held)| (origin("https://site.example/a", file), held));
         assert_eq!(found, expected);
         for (person, ids) in [("alice", vec![]), ("bob", ids.to_vec())] {
             let found = store.get_media_origins(person, ids).await.unwrap();
