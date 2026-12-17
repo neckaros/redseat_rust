@@ -2438,7 +2438,14 @@ impl ModelController {
             }
         }
 
-        let infos = request_infos(&request);
+        let mut infos = request_infos(&request);
+        // Its page, as a file downloaded keeps it: what tells it was added.
+        if let Some(page) = &request.origin_url {
+            let library_id = Some(library_id.to_owned());
+            let mut origin = (self.exec_parse(library_id, page.clone(), requesting_user)).await?;
+            origin.file = (request.selected_file.clone()).or(filename_from_path(&request.url));
+            infos.origin = Some(origin);
+        }
         let final_infos: MediaForUpdate = (&processed_request).into();
 
         let mimetype = final_infos

@@ -160,7 +160,7 @@ One request per post, newest first:
 - `url` and `origin_url`: the post key (below), `permanent`, `unprocessed`: adding it
   processes it;
 - `kind` Album when it has several files, else Photo or Video (with `filename` and
-  `mime`);
+  `mime`); `file_count`: how many it has;
 - `thumbnail`: its first photo, else a video's cover (`display_url`: Instagram,
   Twitter, TikTok), with the file's headers (a file read alone too); `created` from `date`;
   `title`: the post's title, else the first line of its text; `description`: its text

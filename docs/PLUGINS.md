@@ -356,6 +356,15 @@ a person again doesn't read the sites again:
   Its id is the thumbnail's `savedPicture`.
 - An hourly task drops what is past 26 hours, then the pictures that neither the results
   kept nor the import queue use.
+- Each answer marks the posts the library already has (`RsGroupDownload`'s `inLibrary`):
+  worked out every time, never kept, so a media added or removed shows at once. A media
+  holds its post's link as its origin, as the URL parsers read it: the post is marked when
+  the library has as many medias of that origin as the post has files (`fileCount`, else
+  its `files`, else one), or one album of them. Posts found as several items, a file each,
+  with an `origin_url` the parsers read as the same post (a fragment apart): an item is
+  marked by its file's name, else once the library has as many medias of the post as
+  there are items. A link the parsers read as a profile marks nothing. Parsers too busy to
+  answer within 2 seconds a page are not waited for.
 - Nothing is kept for a library encrypted by its clients (`crypt`). For a
   password-encrypted library, results and pictures are kept unencrypted: its password
   hides files from their storage provider, and these never leave the server's folder.

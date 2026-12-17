@@ -759,6 +759,26 @@ impl SqliteLibraryStore {
         row.ok()
     }
 
+    /// The origin and kind of each media whose origin has one of these ids: one read of
+    /// the table, however many ids.
+    pub async fn get_media_origins(&self, ids: Vec<String>) -> Result<Vec<(RsLink, FileType)>> {
+        let ids = serde_json::to_string(&ids)?;
+        let origins = self
+            .connection
+            .call(move |conn| {
+                let mut query = conn.prepare(
+                    "SELECT origin, type
+                    FROM medias
+                    WHERE origin IS NOT NULL
+                    AND json_extract(origin, '$.id') IN (SELECT value FROM json_each(?))",
+                )?;
+                let rows = query.query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        Ok(origins)
+    }
+
     pub async fn get_media_source(&self, media_id: &str) -> Result<Option<MediaSource>> {
         let media_id = media_id.to_string();
         let row = self
@@ -1527,6 +1547,42 @@ mod tests {
         assert_eq!(backups[0].name, "backup.jpg");
         assert_eq!(backups[0].size, Some(123));
         assert_eq!(backups[0].source_hash.as_deref(), Some("source-hash"));
+    }
+
+    #[tokio::test]
+    async fn the_medias_of_some_origins_are_found_at_once() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let origin = |id: &str, file: &str| rs_plugin_common_interfaces::url::RsLink {
+            platform: "link".to_string(),
+            id: id.to_string(),
+            file: Some(file.to_string()),
+            ..Default::default()
+        };
+        for (media, origin) in [
+            ("m1", Some(origin("https://site.example/a", "1.jpg"))),
+            ("m2", Some(origin("https://site.example/a", "2.jpg"))),
+            ("m3", Some(origin("https://site.example/b", "1.jpg"))),
+            ("m4", None),
+        ] {
+            let add = MediaForAdd {
+                name: "photo.jpg".to_string(),
+                kind: FileType::Photo,
+                origin,
+                ..Default::default()
+            };
+            store
+                .add_media(add.into_insert_with_id(media.to_string()))
+                .await
+                .unwrap();
+        }
+        let ids = ["https://site.example/a", "it's \"none\""].map(String::from);
+        let mut found = store.get_media_origins(ids.to_vec()).await.unwrap();
+        found.sort_by_key(|(origin, _)| origin.file.clone());
+        let expected = ["1.jpg", "2.jpg"]
+            .map(|file| (origin("https://site.example/a", file), FileType::Photo));
+        assert_eq!(found, expected);
+        assert!(store.get_media_origins(vec![]).await.unwrap().is_empty());
     }
 
     #[tokio::test]

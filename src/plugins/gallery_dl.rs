@@ -447,6 +447,7 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             Some(file) => file_kind(file),
             None => RsFileType::Album,
         }),
+        file_count: u32::try_from(post.files.len()).ok(),
         filename: single.and_then(GalleryDlFile::filename),
         mime: single.and_then(file_mime),
         thumbnail: post
@@ -727,6 +728,7 @@ mod tests {
         assert!(request.permanent);
         assert_eq!(request.status, RsRequestStatus::Unprocessed);
         assert_eq!(request.kind, Some(RsFileType::Album));
+        assert_eq!(request.file_count, Some(2));
         assert_eq!(request.filename, None);
         assert_eq!(request.title.as_deref(), Some("A first line"));
         assert_eq!(request.created, Some(1_797_354_064_000));

@@ -126,6 +126,7 @@ accept these optional query parameters:
 The medias of a person are kept by the server for 26 hours (`docs/PLUGINS.md`, "Medias of
 a person, kept"): each source's results then have `checked`, when the source was read
 (ms), in the stream's events and in `/search`. `refresh=true` reads the sources again.
+Each of their `downloads` the library already has says so (`inLibrary`).
 
 For example, the next page of movie results from one lookup plugin can be
 requested with:
@@ -194,6 +195,7 @@ interface RsGroupDownload {
   requests: RsRequest[];
   infos?: MediaForUpdate;
   matchType?: RsLookupMatchType;
+  inLibrary?: boolean; // already in the library, medias of a person only
 }
 ```
 
