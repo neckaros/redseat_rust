@@ -146,8 +146,9 @@ One request per post, newest first:
   processes it;
 - `kind` Album when it has several files, else Photo or Video (with `filename` and
   `mime`);
-- `thumbnail`: its first picture (with its headers); `created` from `date`; `title`:
-  the post's title, else the first line of its text; `description`: its text
+- `thumbnail`: its first photo, else a video's cover (`display_url`, given by
+  Instagram), with the file's headers (a file read alone too); `created` from `date`;
+  `title`: the post's title, else the first line of its text; `description`: its text
   (`content`, `text`, `description` or `caption`).
 
 A post without a link (its key isn't one) is its first file, with the headers it

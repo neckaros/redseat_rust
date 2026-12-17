@@ -175,6 +175,12 @@ impl GalleryDlFile {
         string_pairs(self.fields.get("_http_headers"))
     }
 
+    /// The cover picture a site gives a file (`display_url`: a video's, on Instagram),
+    /// when it is a link.
+    pub fn cover_url(&self) -> Option<&str> {
+        str_field(&self.fields, "display_url").filter(|url| url.starts_with("http"))
+    }
+
     /// A video gallery-dl leaves to yt-dlp (`ytdl:<link>`): that link.
     pub fn ytdl_url(&self) -> Option<&str> {
         self.url.strip_prefix("ytdl:")
