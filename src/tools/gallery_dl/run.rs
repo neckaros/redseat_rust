@@ -89,6 +89,15 @@ pub struct GalleryDlOutput {
     pub listed: usize,
     /// The links gallery-dl answered to read instead (Queue messages).
     pub queued: Vec<String>,
+    /// What cut the list after the posts read, when the site must be left alone
+    /// ([`ends_reads`]).
+    pub stopped: Option<GalleryDlError>,
+}
+
+/// Whether nothing else is asked of the site after a failure of this code: a refused
+/// credential, a rate limit or the time limit.
+pub fn ends_reads(code: i32) -> bool {
+    matches!(code, 401 | 429 | 504)
 }
 
 /// A post: the fields of its Directory message and its files.
@@ -262,7 +271,7 @@ fn id_field(value: &Value, field: &str) -> Option<String> {
 }
 
 fn date_millis(date: &str) -> Option<i64> {
-    chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S")
+    chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M:%S%.f")
         .ok()
         .map(|date| date.and_utc().timestamp_millis())
 }
@@ -338,13 +347,15 @@ impl MessageReader {
     }
 
     /// What the run read: its posts when it read some (a failure after them only cuts
-    /// the list), else its failure.
+    /// the list, see [`GalleryDlOutput::stopped`]), else its failure.
     pub fn finish(mut self, failure: Option<GalleryDlError>) -> GalleryDlResult<GalleryDlOutput> {
         self.output.posts.retain(|post| !post.files.is_empty());
+        let failure = failure.or(self.error);
         if !self.output.posts.is_empty() {
+            self.output.stopped = failure.filter(|error| ends_reads(error.code));
             return Ok(self.output);
         }
-        match failure.or(self.error) {
+        match failure {
             Some(error) => Err(error),
             None => Ok(self.output),
         }
@@ -524,7 +535,7 @@ where
                     next_level.listed += next.listed;
                     next_level.queued.extend(next.queued);
                 }
-                Err(error) if matches!(error.code, 401 | 429 | 504) => return Err(error),
+                Err(error) if ends_reads(error.code) => return Err(error),
                 Err(error) => failure = Some(error),
             }
         }
@@ -768,7 +779,11 @@ mod tests {
         reader.push_line(
             r#"[-1,{"error":"HttpError","message":"'429 Too Many Requests' for 'https://x'"}]"#,
         );
-        assert_eq!(reader.finish(None).unwrap().posts.len(), 1);
+        let output = reader.finish(None).unwrap();
+        assert_eq!(output.posts.len(), 1);
+        assert_eq!(output.stopped.unwrap().code, 429);
+        let broken = Some(GalleryDlError::new(500, "broken"));
+        assert!(read(BLUESKY).finish(broken).unwrap().stopped.is_none());
 
         // A stopped run (rate limit, timeout) that read nothing.
         let error = read("")
@@ -777,6 +792,13 @@ mod tests {
         assert_eq!(error.code, 429);
         // Nothing and no failure: nothing found.
         assert!(read("").finish(None).unwrap().posts.is_empty());
+    }
+
+    #[test]
+    fn reads_a_date_with_or_without_a_fraction() {
+        let date = date_millis("2026-12-15 17:01:04").unwrap();
+        assert_eq!(date_millis("2026-12-15 17:01:04.250000"), Some(date + 250));
+        assert_eq!(date_millis("yesterday"), None);
     }
 
     #[test]

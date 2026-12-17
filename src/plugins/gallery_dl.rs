@@ -2,7 +2,7 @@
 //! run by the server, not by a wasm module ([`PluginRuntime::GalleryDl`]). Its calls
 //! take and answer the JSON a wasm plugin's do:
 //!
-//! - `lookup` (a person's latest posts, from their link on the site), one request per
+//! - `lookup` (a person's latest posts, from their links on the site), one request per
 //!   post, its link to process later;
 //! - `process` (a link of the site): its file, or the choice of its files.
 //!
@@ -13,6 +13,8 @@
 //! [`PluginRuntime::GalleryDl`]: crate::domain::plugin::PluginRuntime
 
 use std::{
+    cmp::Reverse,
+    collections::HashSet,
     sync::{Arc, LazyLock},
     time::{Duration, Instant},
 };
@@ -231,7 +233,11 @@ async fn run_once(
         run::run(&turn, &call).await
     }
     .await;
-    if let (Err(error), Some(gate)) = (&result, &gate) {
+    let failure = match &result {
+        Ok(output) => output.stopped.as_ref(),
+        Err(error) => Some(error),
+    };
+    if let (Some(error), Some(gate)) = (failure, &gate) {
         gate.after_call(&plugin, &call_error(error.clone()));
     }
     result
@@ -250,8 +256,8 @@ struct LookupAnswer {
     next_page_key: Option<String>,
 }
 
-/// A person's latest posts on the site, [`PAGE_SIZE`] a page, from their link on it
-/// (see [`sites::profile_link`]); the page key is the first post of the next page.
+/// A person's latest posts on the site, [`PAGE_SIZE`] a page for each of their accounts
+/// on it (see [`sites::profile_urls`]), read one after the other.
 async fn lookup(
     site: &GalleryDlSite,
     input: RsLookupWrapper,
@@ -265,28 +271,24 @@ async fn lookup(
     let RsLookupQuery::Person(person) = input.query else {
         return (Ok(not_applicable()), Instant::now());
     };
-    let profile = person
-        .socials
-        .as_deref()
-        .and_then(|socials| sites::profile_link(site, socials))
-        .and_then(|link| sites::profile_url(site, &link.id));
-    let Some(url) = profile else {
+    let accounts = sites::profile_urls(site, person.socials.as_deref().unwrap_or_default());
+    if accounts.is_empty() {
         return (Ok(not_applicable()), Instant::now());
-    };
-    let (first, last) = page_range(person.page_key.as_deref());
-    let call = GalleryDlRun {
-        url,
-        posts: Some((first, last)),
-        ..Default::default()
-    };
-    let (output, started) = run_in_turn(site, call, input.credential.as_ref(), gate, plugin).await;
-    let answer = output.map(|output| {
-        let requests: Vec<RsRequest> = output.posts.iter().filter_map(post_request).collect();
+    }
+    let (posts, read) = page_of(person.page_key.as_deref(), &accounts);
+    let (outputs, started) = read_accounts(&read, |account| {
+        let call = GalleryDlRun {
+            url: accounts[account].clone(),
+            posts: Some(posts),
+            ..Default::default()
+        };
+        run_in_turn(site, call, input.credential.as_ref(), gate, plugin)
+    })
+    .await;
+    let answer = outputs.map(|outputs| {
+        let requests = posts_of(outputs.iter().map(|(_, output)| output.as_ref()));
         LookupAnswer {
-            next_page_key: (output.listed >= PAGE_SIZE)
-                .then(|| last.checked_add(1))
-                .flatten()
-                .map(|next| next.to_string()),
+            next_page_key: next_page_key(posts, &outputs, &accounts),
             result: if requests.is_empty() {
                 RsLookupSourceResult::NotFound
             } else {
@@ -297,8 +299,122 @@ async fn lookup(
     (answer, started)
 }
 
-/// The posts of a page (counted from 1, both included) from its key, the first post:
-/// an invalid key (not a number, 0, too large) is the first page.
+/// What each account answers, with its place among the person's, and when the first was
+/// read. A refused credential, a rate limit or the time limit ([`run::ends_reads`]) ends
+/// it at once, also one met after a few posts when an account is left to read; another
+/// failure (an account renamed, private) is logged and the others read. No post read: the
+/// failure, rather one that isn't a 404 (nothing found, kept as such).
+async fn read_accounts<F, Fut>(
+    accounts: &[usize],
+    mut read: F,
+) -> (
+    Result<Vec<(usize, Arc<GalleryDlOutput>)>, CallError>,
+    Instant,
+)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: Future<Output = (Result<Arc<GalleryDlOutput>, CallError>, Instant)>,
+{
+    let mut first_started = None;
+    let mut outputs = vec![];
+    let mut failure: Option<CallError> = None;
+    for (ix, account) in accounts.iter().enumerate() {
+        let (output, started) = read(*account).await;
+        let first_started = *first_started.get_or_insert(started);
+        match output {
+            Ok(output) => {
+                if let Some(stopped) = &output.stopped
+                    && ix + 1 < accounts.len()
+                {
+                    return (Err(call_error(stopped.clone())), first_started);
+                }
+                outputs.push((*account, output));
+            }
+            Err(error) if run::ends_reads(error.1) => return (Err(error), first_started),
+            Err(error) => {
+                if accounts.len() > 1 {
+                    let (message, code) = &error;
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("Reading an account of a person failed: {code} {message:#}"),
+                    );
+                }
+                if failure.as_ref().is_none_or(|(_, code)| *code == 404) {
+                    failure = Some(error);
+                }
+            }
+        }
+    }
+    let read = match failure {
+        Some(error) if outputs.iter().all(|(_, output)| output.posts.is_empty()) => Err(error),
+        _ => Ok(outputs),
+    };
+    (read, first_started.unwrap_or_else(Instant::now))
+}
+
+/// The posts read of each account: as the site lists them for one; of several, newest
+/// first, a post of two accounts (made together) once.
+fn posts_of<'a>(outputs: impl ExactSizeIterator<Item = &'a GalleryDlOutput>) -> Vec<RsRequest> {
+    let several = outputs.len() > 1;
+    let mut posts: Vec<RsRequest> = outputs
+        .flat_map(|output| output.posts.iter().filter_map(post_request))
+        .collect();
+    if several {
+        let mut links = HashSet::new();
+        posts.retain(|post| links.insert(post.origin_url.clone().unwrap_or(post.url.clone())));
+        posts.sort_by_key(|post| Reverse(post.created));
+    }
+    posts
+}
+
+/// The key of the page after `posts`: its first post (`13`), then, when some of the
+/// `accounts` have no more, the ids of those that do (`13:5f3a9c01,c2d47e80`). `None`
+/// when no account filled its page.
+fn next_page_key(
+    posts: (usize, usize),
+    outputs: &[(usize, Arc<GalleryDlOutput>)],
+    accounts: &[String],
+) -> Option<String> {
+    let more: Vec<String> = (outputs.iter())
+        .filter(|(_, output)| output.listed >= PAGE_SIZE)
+        .map(|(account, _)| account_id(&accounts[*account]))
+        .collect();
+    let first = posts.1.checked_add(1).filter(|_| !more.is_empty())?;
+    Some(match more.len() == accounts.len() {
+        true => first.to_string(),
+        false => format!("{first}:{}", more.join(",")),
+    })
+}
+
+/// An account in a page key, whatever its place among the person's links.
+fn account_id(url: &str) -> String {
+    let mut id = key_of(&url);
+    id.truncate(8);
+    id
+}
+
+/// The posts of a page and the places of the `accounts` to read for it, from its key
+/// ([`next_page_key`]): all of them for a first page or a key that names none, those
+/// the person still has otherwise.
+fn page_of(key: Option<&str>, accounts: &[String]) -> ((usize, usize), Vec<usize>) {
+    let (first, named) = match key.and_then(|key| key.split_once(':')) {
+        Some((first, named)) => (Some(first), Some(named)),
+        None => (key, None),
+    };
+    let posts = page_range(first);
+    let named = named.filter(|_| posts.0 > 1);
+    let read = (accounts.iter().enumerate())
+        .filter(|(_, url)| {
+            let id = account_id(url);
+            named.is_none_or(|named| named.split(',').any(|name| name.trim() == id))
+        })
+        .map(|(account, _)| account)
+        .collect();
+    (posts, read)
+}
+
+/// The posts of a page (counted from 1, both included) from its first post: an invalid
+/// one (not a number, 0, too large) is the first page.
 fn page_range(key: Option<&str>) -> (usize, usize) {
     key.and_then(|key| key.trim().parse::<usize>().ok())
         .filter(|first| *first >= 1)
@@ -340,7 +456,7 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             .or(post.files.iter().find(|file| file.cover_url().is_some()))
             .and_then(file_picture)
             .map(Box::new),
-        created: post.created(),
+        created: post.created().or_else(|| first.created()),
         title: post_title(post),
         description: post.text().map(str::to_string),
         ..Default::default()
@@ -773,6 +889,117 @@ mod tests {
         assert_eq!(page_range(Some("99999999999999999999999")), (1, 12));
     }
 
+    /// `count` posts listed, the first ones with a file, each made a day before the
+    /// one before from `day`.
+    fn listed(name: &str, day: usize, posts: usize, count: usize) -> Arc<GalleryDlOutput> {
+        let posts = (0..posts).map(|ix| GalleryDlPost {
+            fields: json!({
+                "post_id": format!("{name}{ix}"),
+                "author": {"handle": "bsky.app"},
+                "date": format!("2026-12-{:02} 12:00:00", day - ix),
+            }),
+            ..post(vec![file("a", "jpg")])
+        });
+        Arc::new(GalleryDlOutput {
+            posts: posts.collect(),
+            listed: count,
+            ..Default::default()
+        })
+    }
+
+    fn post_ids(requests: &[RsRequest]) -> Vec<&str> {
+        (requests.iter())
+            .map(|request| request.url.rsplit('/').next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn the_posts_of_several_accounts_are_one_list_newest_first() {
+        let (a, b) = (listed("a", 20, 2, 2), listed("b", 25, 1, 1));
+        let both = posts_of([a.as_ref(), b.as_ref(), a.as_ref()].into_iter());
+        assert_eq!(post_ids(&both), ["b0", "a0", "a1"]);
+        // Of one account, the site's order.
+        let mut pinned = (*a).clone();
+        pinned.posts.reverse();
+        let one = posts_of([&pinned].into_iter());
+        assert_eq!(post_ids(&one), ["a1", "a0"]);
+    }
+
+    #[test]
+    fn the_next_page_is_of_the_accounts_that_have_more() {
+        let (full, over) = (listed("a", 20, 1, 12), listed("b", 20, 1, 3));
+        let links = ["a", "b", "c"].map(|id| format!("https://bsky.app/profile/{id}"));
+        let ids = links.each_ref().map(|link| account_id(link));
+        let key = |outputs: &[&Arc<GalleryDlOutput>]| {
+            let outputs: Vec<_> = (outputs.iter().enumerate())
+                .map(|(account, output)| (account, Arc::clone(output)))
+                .collect();
+            next_page_key((1, 12), &outputs, &links[..outputs.len()])
+        };
+        let of_b = format!("13:{}", ids[1]);
+        assert_eq!(key(&[&full]).as_deref(), Some("13"));
+        assert_eq!(key(&[&full, &full]).as_deref(), Some("13"));
+        assert_eq!(key(&[&over, &full]), Some(of_b.clone()));
+        assert_eq!(key(&[&over, &over]), None);
+
+        let [a, b, c] = links;
+        let two = [a.clone(), b.clone()];
+        assert_eq!(page_of(None, &two), ((1, 12), vec![0, 1]));
+        assert_eq!(page_of(Some("13"), &two), ((13, 24), vec![0, 1]));
+        assert_eq!(page_of(Some(&of_b), &two), ((13, 24), vec![1]));
+        let two_ids = format!(" 13:{}, {} ", ids[0], ids[2]);
+        let all = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(page_of(Some(&two_ids), &all), ((13, 24), vec![0, 2]));
+        // Her links changed since: the same account, or none.
+        assert_eq!(page_of(Some(&of_b), &[b, c.clone(), a.clone()]).1, [0]);
+        assert!(page_of(Some(&of_b), &[a, c]).1.is_empty());
+        // No such page: the first one, of every account.
+        let wrong = format!("x:{}", ids[1]);
+        assert_eq!(page_of(Some(&wrong), &two), ((1, 12), vec![0, 1]));
+    }
+
+    #[tokio::test]
+    async fn an_account_that_fails_leaves_the_others_but_for_a_refusal() {
+        /// What is read, and the accounts asked.
+        async fn read(
+            answers: Vec<Result<Arc<GalleryDlOutput>, i32>>,
+        ) -> (Result<usize, i32>, Vec<usize>) {
+            let mut asked = vec![];
+            let accounts: Vec<usize> = (0..answers.len()).collect();
+            let (outputs, _) = read_accounts(&accounts, |account| {
+                asked.push(account);
+                let output =
+                    (answers[account].clone()).map_err(|code| (extism::Error::msg("failed"), code));
+                std::future::ready((output, Instant::now()))
+            })
+            .await;
+            let outputs = outputs.map(|outputs| outputs.len());
+            (outputs.map_err(|(_, code)| code), asked)
+        }
+        let (some, none) = (listed("b", 20, 1, 1), listed("b", 20, 0, 0));
+        let both = vec![0, 1];
+        let answers = vec![Err(404), Ok(some.clone())];
+        assert_eq!(read(answers).await, (Ok(1), both.clone()));
+        let answers = vec![Err(404), Ok(none)];
+        assert_eq!(read(answers).await, (Err(404), both.clone()));
+        // A 404 is kept as nothing found: never in place of another failure.
+        for answers in [vec![Err(500), Err(404)], vec![Err(404), Err(500)]] {
+            assert_eq!(read(answers).await, (Err(500), both.clone()));
+        }
+        for code in [401, 429, 504] {
+            let answers = vec![Err(code), Ok(some.clone())];
+            assert_eq!(read(answers).await, (Err(code), vec![0]));
+            // Met after a post: no other account is asked.
+            let mut cut = (*some).clone();
+            cut.stopped = Some(GalleryDlError::new(code, "stop"));
+            let cut = Arc::new(cut);
+            let answers = vec![Ok(cut.clone()), Ok(some.clone())];
+            assert_eq!(read(answers).await, (Err(code), vec![0]));
+            let answers = vec![Ok(some.clone()), Ok(cut)];
+            assert_eq!(read(answers).await, (Ok(2), both.clone()));
+        }
+    }
+
     #[test]
     fn a_file_needing_headers_or_yt_dlp_is_read_by_the_server() {
         let mut with_headers = file("a", "jpg");
@@ -1044,6 +1271,53 @@ mod tests {
         site.login = GalleryDlLogin::OAuth;
         assert_eq!(plugin_infos(&site).credential_kind, None);
         assert_eq!(path_category(&plugin_path("bluesky")), Some("bluesky"));
+    }
+
+    /// Two public Bluesky accounts of a person, two pages: `cargo test -- --ignored
+    /// live`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_two_accounts_of_a_person() {
+        let site = bluesky();
+        let accounts = ["bsky.app", "atproto.com"];
+        let page = async |page_key: Option<String>| {
+            let socials = accounts.map(|id| RsLink {
+                platform: "bluesky".into(),
+                id: format!("https://bsky.app/profile/{id}"),
+                ..Default::default()
+            });
+            let input = RsLookupWrapper {
+                query: RsLookupQuery::Person(RsLookupPerson {
+                    socials: Some(socials.into()),
+                    page_key,
+                    ..Default::default()
+                }),
+                credential: None,
+                params: None,
+            };
+            let (answer, _) = lookup(&site, input, None, "Bluesky").await;
+            let answer = answer.unwrap();
+            let RsLookupSourceResult::Requests(posts) = answer.result else {
+                panic!("no post");
+            };
+            println!(
+                "{} posts, next page {:?}",
+                posts.len(),
+                answer.next_page_key
+            );
+            assert!(posts.is_sorted_by_key(|post| Reverse(post.created)));
+            for id in accounts {
+                let of_account = |post: &&RsRequest| post.url.contains(&format!("/profile/{id}/"));
+                println!("{id}: {}", posts.iter().filter(of_account).count());
+            }
+            (posts, answer.next_page_key)
+        };
+        let (posts, next) = page(None).await;
+        for id in accounts {
+            let profile = format!("/profile/{id}/");
+            assert!(posts.iter().any(|post| post.url.contains(&profile)), "{id}");
+        }
+        page(Some(next.expect("a second page"))).await;
     }
 
     /// A live run on public Bluesky (a few requests): `cargo test -- --ignored live`.

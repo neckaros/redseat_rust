@@ -10,7 +10,9 @@
 //!
 //! Its first check records what the plugin finds as seen and adds nothing: what the
 //! user saw when following is theirs to add by hand. Each later check reads the
-//! plugin's first page and takes every item it has not seen, oldest first. Queued, it
+//! plugin's first page and takes every item it has not seen, oldest first, but the posts
+//! published before the person was followed ([`is_older`]): an account added to their
+//! links later brings none of those. Queued, an item
 //! is seen at once; dismissing it later keeps it seen. Imported (at once or from the
 //! queue), a post is added as the person's lookup add does (`download_library_url`, a
 //! post of several files adding them all, tagged with the person), a title as a
@@ -419,11 +421,20 @@ fn title_items(results: Vec<RsLookupMetadataResultWrapper>) -> Vec<Item> {
         .collect()
 }
 
-/// What the plugin found (newest first) that the follow has not seen, oldest first.
-fn unseen(found: Vec<Item>, seen: &HashSet<String>) -> Vec<Item> {
+/// Whether the item is a post published before its person was `followed` (ms): two days
+/// before, as some sites give only a day, in a local time (36 hours off at most). A
+/// title's date is its release, it says nothing of when it was found.
+fn is_older(item: &Item, followed: i64) -> bool {
+    matches!(item.content, PersonQueuedContent::Requests { .. })
+        && item.date.is_some_and(|date| date < followed - 48 * HOUR)
+}
+
+/// What the plugin found (newest first) that is new for a person `followed` then (ms):
+/// not seen and not older, oldest first.
+fn unseen(found: Vec<Item>, seen: &HashSet<String>, followed: i64) -> Vec<Item> {
     let mut unseen: Vec<Item> = found
         .into_iter()
-        .filter(|item| !seen.contains(&item.key))
+        .filter(|item| !seen.contains(&item.key) && !is_older(item, followed))
         .collect();
     unseen.reverse();
     unseen
@@ -786,7 +797,7 @@ impl ModelController {
         }
 
         let seen = store.get_person_follow_seen(&follow.id, keys).await?;
-        let unseen = unseen(found, &seen);
+        let unseen = unseen(found, &seen, follow.created);
         let (count, added, last_error, refused) = match follow.mode {
             PersonFollowMode::Queue => {
                 let queued = self.queue_found(library_id, &follow, unseen, now).await?;
@@ -1229,13 +1240,39 @@ mod tests {
     fn what_is_not_seen_is_added_oldest_first() {
         let seen = HashSet::from([seen_key(&post("B"))]);
         let found = ["D", "C", "B", "A"].map(|code| group(vec![post(code)]));
-        let keys: Vec<String> = unseen(items(found.into()), &seen)
+        let keys: Vec<String> = unseen(items(found.into()), &seen, 0)
             .into_iter()
             .map(|item| item.key)
             .collect();
         assert_eq!(
             keys,
             [post("A"), post("C"), post("D")].map(|p| seen_key(&p))
+        );
+    }
+
+    #[test]
+    fn a_post_older_than_the_follow_is_not_new() {
+        let followed = 100 * 24 * HOUR;
+        let dated = |code: &str, created| {
+            group(vec![RsRequest {
+                created,
+                ..post(code)
+            }])
+        };
+        let found = vec![
+            dated("new", Some(followed + HOUR)),
+            // Maybe new: a site's local day.
+            dated("same day", Some(followed - 36 * HOUR)),
+            dated("old", Some(followed - 49 * HOUR)),
+            dated("no date", None),
+        ];
+        let keys: Vec<String> = unseen(items(found), &HashSet::new(), followed)
+            .into_iter()
+            .map(|item| item.key)
+            .collect();
+        assert_eq!(
+            keys,
+            ["no date", "same day", "new"].map(|code| seen_key(&post(code)))
         );
     }
 
