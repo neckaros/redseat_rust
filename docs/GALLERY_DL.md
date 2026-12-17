@@ -112,6 +112,8 @@ link tried; nothing read: the last failure.
   videos, off by default. Each comes as a file of its own after its video (`type`
   `preview` or `cover`): it is put on the video as its `display_url`, never counted as a
   file of the post (a post of one video stays a video, not an album).
+- `-o extractor.tiktok.include=posts -o extractor.tiktok.audio=false`: a TikTok profile is
+  its posts, not its picture first; the music of a post of photos is left out.
 - A run that read posts answers them, even when it failed after them; a run that read
   nothing answers its failure.
 
@@ -142,7 +144,27 @@ skipped); an id that is already a link is used as it is. The profile link must b
 the site (see Process): an id that is a link elsewhere, or that has `/ ? # @ : \` or a
 space (a leading `@` aside), is left out. No link: not applicable.
 
-12 posts a page (`--post-range`); the page key is the first post of the next page,
+### Links of people
+
+A link pasted on a person (`add_social_url`) is read by the library's URL plugins, else
+as an account of a site of the list, whether it is added as a plugin or not (`platform`
+its category, `type` profile): the link has the path of the site's "User Profiles"
+example (else "Creators"), on a domain of the site itself; what follows its `?` is left
+out. Else it is kept as it is (`platform` `link`), and no lookup reads it.
+
+`src/model/person_links.rs` reads those plain links again when what reads them changes:
+the list of sites, or the library's URL plugins (added, removed, another version). It
+looks every minute, and reads nothing when they are the same; also once after the
+server starts. A link that is now a profile is replaced by its account, an ordinary
+update of the person (a `people` event). Libraries encrypted by their clients (`crypt`)
+are left alone.
+
+An account no URL plugin gives the address of opens on its profile link.
+
+### Pages
+
+12 posts a page (`--post-range`; for TikTok its own `tiktok-range`, as with the other it
+lists the whole profile before its first post); the page key is the first post of the next page,
 given while a page is full (`--post-range 13-24` reads the first pages again; fine). A
 key that isn't a number from 1, or would overflow, reads the first page.
 
@@ -164,7 +186,7 @@ One request per post, newest first:
 - `thumbnail`: its first photo, else a video's cover (`display_url`: Instagram,
   Twitter, TikTok), with the file's headers (a file read alone too); `created` from `date`;
   `title`: the post's title, else the first line of its text; `description`: its text
-  (`content`, `text`, `description` or `caption`).
+  (`content`, `text`, `description`, `caption` or `desc`).
 
 A post without a link (its key isn't one) is its first file, with the headers it
 needs, not permanent.
@@ -174,7 +196,8 @@ needs, not permanent.
 What tells a post from another, day after day (a follow's "seen"): its first link
 among `post_url`, `url`, `permalink`; else for Bluesky
 `https://bsky.app/profile/{author.handle}/post/{post_id}`, for Twitter
-`https://x.com/{author.name}/status/{tweet_id}`; else `{category}:{post_id or id}`.
+`https://x.com/{author.name}/status/{tweet_id}`, for TikTok
+`https://www.tiktok.com/@{author.uniqueId}/video/{id}`; else `{category}:{post_id or id}`.
 Instagram's is `https://www.instagram.com/p/{code}/`, the key of the Instagram wasm
 plugin too.
 

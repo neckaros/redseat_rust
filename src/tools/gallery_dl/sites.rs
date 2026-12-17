@@ -3,6 +3,7 @@
 //! builds from a site: the link of a person's profile, the site of a link.
 
 use std::collections::HashSet;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::Regex;
@@ -134,24 +135,74 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     {
         return None;
     }
-    let url = PROFILE_PAGES.iter().find_map(|label| {
-        let example = &site
-            .capabilities
-            .iter()
+    let (before, after) = profile_page(site, &PROFILE_PAGES)?;
+    let url = format!("{before}{id}{after}");
+    site_has_url(site, &url).then_some(url)
+}
+
+/// What comes before and after the id in the link of a profile: the example of the first
+/// of these pages the site has with a single placeholder.
+fn profile_page<'a>(site: &'a GalleryDlSite, pages: &[&str]) -> Option<(&'a str, &'a str)> {
+    pages.iter().find_map(|label| {
+        let example = &(site.capabilities.iter())
             .find(|capability| capability.label == *label)?
             .example;
         let placeholders: Vec<_> = PLACEHOLDER.find_iter(example).collect();
         match placeholders.as_slice() {
-            [one] if PROFILE_PLACEHOLDERS.contains(&one.as_str()) => Some(format!(
-                "{}{}{}",
-                &example[..one.start()],
-                id,
-                &example[one.end()..]
-            )),
+            [one] if PROFILE_PLACEHOLDERS.contains(&one.as_str()) => {
+                Some((&example[..one.start()], &example[one.end()..]))
+            }
             _ => None,
         }
-    })?;
-    site_has_url(site, &url).then_some(url)
+    })
+}
+
+/// The id in the link of a profile on the site, the reverse of [`profile_url`]: the link
+/// has the path of the site's "User Profiles" example (else "Creators"), on one of its
+/// domains itself. What follows `?` or `#` is left out (a shared link's tracking).
+fn profile_id(site: &GalleryDlSite, url: &str) -> Option<String> {
+    let (before, after) = profile_page(site, &PROFILE_PAGES[..2])?;
+    let before = reqwest::Url::parse(before).ok()?;
+    let url = reqwest::Url::parse(url).ok()?;
+    if before.query().is_some() || !is_site_host(site, &web_host(&url)?) {
+        return None;
+    }
+    let id = (url.path().trim_end_matches('/'))
+        .strip_prefix(before.path())?
+        .strip_suffix(after.trim_end_matches('/'))?;
+    // `profile.php?id=1`: a page that takes its profile from the query.
+    (!id.ends_with(".php") && profile_url(site, id).is_some()).then(|| id.to_string())
+}
+
+/// The account a link is the profile of, on a site gallery-dl reads.
+pub fn account_link(url: &str) -> Option<RsLink> {
+    account_link_in(&sites()?, url)
+}
+
+fn account_link_in(sites: &[GalleryDlSite], url: &str) -> Option<RsLink> {
+    let site = site_in(sites, url)?;
+    Some(RsLink {
+        platform: site.category.clone(),
+        kind: Some(RsLinkType::Profile),
+        id: profile_id(site, url)?,
+        ..Default::default()
+    })
+}
+
+/// Hashes what [`account_link`] reads: each site's domains and profile page.
+pub fn hash_profile_pages(hasher: &mut impl Hasher) {
+    for site in sites().iter().flat_map(|sites| sites.iter()) {
+        let page = profile_page(site, &PROFILE_PAGES[..2]);
+        (&site.category, &site.domains, page).hash(hasher);
+    }
+}
+
+/// The address of an account on a site gallery-dl reads.
+pub fn account_url(link: &RsLink) -> Option<String> {
+    if !matches!(link.kind, None | Some(RsLinkType::Profile)) {
+        return None;
+    }
+    profile_url(&site(&platform_category(&link.platform))?, &link.id)
 }
 
 /// The person's profiles on the site, one for each of their accounts ([`profile_url`]):
@@ -179,13 +230,18 @@ fn account_of(site: &GalleryDlSite, url: &str) -> String {
         return url.to_string();
     };
     let host = web_host(&parsed).unwrap_or_default();
+    let is_site = is_site_host(site, &host);
     let host = base_host(&host);
-    let is_site = (site.domains.iter())
-        .filter_map(|domain| url_host(domain))
-        .any(|domain| base_host(&domain) == host);
     let path = parsed.path().trim_end_matches('/').to_lowercase();
     let query = parsed.query().unwrap_or_default();
     format!("{}{path}?{query}", if is_site { "" } else { host })
+}
+
+/// Whether a host is one of the site's domains itself (`www.` aside), not under it.
+fn is_site_host(site: &GalleryDlSite, host: &str) -> bool {
+    (site.domains.iter())
+        .filter_map(|domain| url_host(domain))
+        .any(|domain| base_host(&domain) == base_host(host))
 }
 
 /// The gallery-dl category of a social link's platform.
@@ -642,6 +698,43 @@ mod tests {
             account_of(&site, "https://b.tumblr.com/")
         );
         assert!(profile_urls(&parsed("bluesky"), &socials).is_empty());
+    }
+
+    #[test]
+    fn a_plain_link_to_a_profile_is_an_account() {
+        let mut sites = parse_supported_sites(FRAGMENT);
+        let mut tiktok = parsed("twitter");
+        tiktok.category = "tiktok".into();
+        tiktok.domains = vec!["https://www.tiktok.com/".into()];
+        tiktok.capabilities = vec![GalleryDlCapability {
+            label: "User Profiles".into(),
+            example: "https://www.tiktok.com/@USER".into(),
+        }];
+        sites.push(tiktok);
+        let account = |url: &str| account_link_in(&sites, url).map(|l| (l.platform, l.id));
+        let found = |platform: &str, id: &str| Some((platform.to_string(), id.to_string()));
+        for url in [
+            "https://www.tiktok.com/@some.one",
+            "https://tiktok.com/@some.one/",
+            "https://www.tiktok.com/@some.one?_t=8pM&_r=1",
+        ] {
+            assert_eq!(account(url), found("tiktok", "some.one"), "{url}");
+        }
+        assert_eq!(account("https://twitter.com/one"), found("twitter", "one"));
+        let instagram = "https://www.instagram.com/one/?igsh=a";
+        assert_eq!(account(instagram), found("instagram", "one"));
+        for url in [
+            "https://www.tiktok.com/@some.one/video/123",
+            "https://www.tiktok.com/explore",
+            "https://vm.tiktok.com/@some.one",
+            "https://x.com/",
+            "https://x.com/one/status/1",
+            "https://x.com/profile.php?id=1",
+            "https://site.example/one",
+            "one",
+        ] {
+            assert_eq!(account(url), None, "{url}");
+        }
     }
 
     #[test]

@@ -25,6 +25,7 @@ pub mod medias;
 pub mod movies;
 pub mod people;
 pub mod person_follows;
+pub mod person_links;
 pub mod person_lookups;
 pub mod series;
 pub mod shared_requests;
@@ -282,6 +283,14 @@ impl ModelController {
                 RsTaskType::PersonFollows,
                 scheduler::RsSchedulerWhen::Every(person_follows::FOLLOWS_TASK_INTERVAL),
                 scheduler::person_follows::PersonFollowsTask {},
+            )
+            .await?;
+        // Links of people no plugin read: again when the plugins or the sites change.
+        scheduler
+            .add(
+                RsTaskType::PersonLinks,
+                scheduler::RsSchedulerWhen::Every(person_links::LINKS_TASK_INTERVAL),
+                scheduler::person_links::PersonLinksTask {},
             )
             .await?;
         // What was found online of people, kept for a day: what is past it, dropped.

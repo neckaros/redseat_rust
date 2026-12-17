@@ -1362,6 +1362,34 @@ mod tests {
         }
     }
 
+    /// Live runs on a public TikTok profile, two pages of its posts, with their links.
+    #[tokio::test]
+    #[ignore]
+    async fn live_tiktok_profile() {
+        let turn = run::site_turn("tiktok", RUN_TIMEOUT).await.unwrap();
+        let mut links = std::collections::HashSet::new();
+        for posts in [(1, 3), (4, 6)] {
+            let call = GalleryDlRun {
+                url: "https://www.tiktok.com/@tiktok".into(),
+                posts: Some(posts),
+                ..Default::default()
+            };
+            let output = run::run(&turn, &call).await.unwrap();
+            assert_eq!(output.listed, 3);
+            for post in &output.posts {
+                let request = post_request(post).unwrap();
+                assert!(request.permanent && request.thumbnail.is_some());
+                assert!(
+                    request
+                        .url
+                        .starts_with("https://www.tiktok.com/@tiktok/video/")
+                );
+                links.insert(request.url);
+            }
+        }
+        assert_eq!(links.len(), 6);
+    }
+
     /// A live run on public Bluesky (a few requests): `cargo test -- --ignored live`.
     #[tokio::test]
     #[ignore]
