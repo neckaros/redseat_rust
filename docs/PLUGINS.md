@@ -361,9 +361,9 @@ a person again doesn't read the sites again:
   or removed shows at once. A media holds its post's link as its origin, as the URL
   parsers read it or as it is. A post is marked when the library has all its files: as
   many as its `fileCount`, else its `files`, else two for an album and one for anything
-  else, or one album of them all. An item that is a file of a post other items are of too
-  (the same page link, or an `origin_url` with a fragment the parsers drop) is marked by
-  its file's name only: the `selectedFile`, else the last part of its `url`. A link the
+  else, or one album of them all. An item that is one file of a post (a `selectedFile`, a
+  `url` that isn't its `origin_url`, or an `origin_url` with a fragment) is marked by its
+  file's name only: the `selectedFile`, else the last part of its `url`. A link the
   parsers read as a profile marks nothing. In doubt an item is not marked. When the
   parsers take more than 2 seconds for a page of results, only the links as they are
   count.

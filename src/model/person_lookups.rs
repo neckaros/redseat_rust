@@ -209,60 +209,50 @@ fn has_all(download: &RsGroupDownload, page: &str, medias: &[(Option<&str>, &Fil
 /// Marks the downloads the library has ([`RsGroupDownload::in_library`]). `links` is
 /// what the url parsers read each one's page link as, and `medias` the origin and kind
 /// of the medias that may come from them.
-///
-/// A download is known by its page: every file of it is there ([`has_all`]). One that is
-/// a file of a page others are of too (a forum post, whose files are found one by one,
-/// each with a fragment the parsers drop) is known by its file's name only. In doubt, it
-/// is not marked: it could not be added anymore.
 fn mark_downloads(
     downloads: &mut [RsGroupDownload],
     links: &[Option<RsLink>],
     medias: &[(RsLink, FileType)],
 ) {
-    /// A page's platform and id, and whether it was read without the link's fragment.
-    type Origin = (String, String, bool);
-    let origins: Vec<Vec<Origin>> = (downloads.iter().zip(links))
-        .map(|(download, link)| {
-            let Some(page) = download.requests.first().map(seen_key) else {
-                return vec![];
-            };
-            match link {
-                // A profile is no post: many of them may have it.
-                Some(link) if link.kind == Some(RsLinkType::Profile) => vec![],
-                link => {
-                    let parsed = (link.as_ref())
-                        .map(|link| (link.platform.clone(), link.id.clone(), page.contains('#')));
-                    let as_it_is = ("link".to_string(), page, false);
-                    parsed.into_iter().chain([as_it_is]).collect()
-                }
-            }
-        })
-        .collect();
-    let mut pages: HashMap<(&str, &str), usize> = HashMap::new();
-    for origins in &origins {
-        let of_one: HashSet<_> = origins.iter().map(|(p, id, _)| (&**p, &**id)).collect();
-        for page in of_one {
-            *pages.entry(page).or_default() += 1;
-        }
+    for (download, link) in downloads.iter_mut().zip(links) {
+        download.in_library = is_in_library(download, link.as_ref(), medias);
     }
-    for (download, origins) in downloads.iter_mut().zip(&origins) {
-        download.in_library = origins.iter().any(|(platform, id, part)| {
-            let medias: Vec<(Option<&str>, &FileType)> = (medias.iter())
-                .filter(|(link, _)| link.platform == *platform && link.id == *id)
-                .map(|(link, kind)| (link.file.as_deref().filter(|f| !f.is_empty()), kind))
-                .collect();
-            if *part || pages[&(&**platform, &**id)] > 1 {
-                let file = download.requests.first().and_then(origin_file);
-                let file = file.as_deref().filter(|file| !file.is_empty());
-                file_count(download) == 1
-                    && file.is_some()
-                    && medias.iter().any(|(name, _)| *name == file)
-            } else {
-                let page = download.requests.first().map(seen_key).unwrap_or_default();
-                has_all(download, &page, &medias)
-            }
-        });
+}
+
+/// A download of a page (its link is the page's) is known by it: every file of it is
+/// there ([`has_all`]). One that is a file of a page (a forum post, whose files are found
+/// one by one) is known by its file's name, whichever others are found with it. In doubt
+/// it is not in the library: it could not be added anymore.
+fn is_in_library(
+    download: &RsGroupDownload,
+    link: Option<&RsLink>,
+    medias: &[(RsLink, FileType)],
+) -> bool {
+    let Some(request) = download.requests.first() else {
+        return false;
+    };
+    // A profile is no post: many of them may have it.
+    if link.is_some_and(|link| link.kind == Some(RsLinkType::Profile)) {
+        return false;
     }
+    let page = seen_key(request);
+    let of_origin = |platform: &str, id: &str| -> Vec<(Option<&str>, &FileType)> {
+        (medias.iter())
+            .filter(|(link, _)| link.platform == platform && link.id == id)
+            .map(|(link, kind)| (link.file.as_deref().filter(|f| !f.is_empty()), kind))
+            .collect()
+    };
+    let as_it_is = of_origin("link", &page);
+    let parsed = link.map_or(vec![], |link| of_origin(&link.platform, &link.id));
+    // The parsers drop a fragment: what is left is the page of other files too.
+    let is_file = request.selected_file.is_some() || request.url != page || page.contains('#');
+    if is_file && file_count(download) == 1 {
+        let name = origin_file(request).filter(|name| !name.is_empty());
+        let mut names = as_it_is.iter().chain(&parsed).map(|(name, _)| *name);
+        return name.is_some() && names.any(|other| other == name.as_deref());
+    }
+    has_all(download, &page, &as_it_is)
+        || (!page.contains('#') && has_all(download, &page, &parsed))
 }
 
 /// The picture ids the server gives: a SHA-256 in lowercase hexadecimal. Anything else
@@ -805,6 +795,7 @@ mod tests {
         assert!(marked(album.clone(), &[photo("1.jpg"), photo("2.jpg")]));
         // One file chosen among them.
         album.selected_file = Some("1.jpg".into());
+        assert!(!marked(album.clone(), &[photo("2.jpg")]));
         assert!(marked(album, &[photo("1.jpg")]));
         // Its source lists them.
         let mut listed = post(None);
@@ -879,6 +870,11 @@ mod tests {
         assert_eq!(
             marks(&same, None, &[as_it_is.clone()]),
             [true, false, false]
+        );
+        // Alone on its page of results, the file before it added.
+        assert_eq!(
+            marks(&same[..1], post(), &[media("0.jpg"), media("x.jpg")]),
+            [false]
         );
         // A link read as a profile says nothing of its posts.
         let profile = RsLink {
