@@ -108,6 +108,10 @@ link tried; nothing read: the last failure.
   `Waiting until 12:00:00 for rate limit reset`; Bluesky waits as long as the site
   says) is stopped and answers 429.
 - `-o extractor.instagram.pinned=false`: the latest posts first.
+- `-o extractor.twitter.previews=true -o extractor.tiktok.covers=true`: the covers of
+  videos, off by default. Each comes as a file of its own after its video (`type`
+  `preview` or `cover`): it is put on the video as its `display_url`, never counted as a
+  file of the post (a post of one video stays a video, not an album).
 - A run that read posts answers them, even when it failed after them; a run that read
   nothing answers its failure.
 
@@ -157,8 +161,8 @@ One request per post, newest first:
   processes it;
 - `kind` Album when it has several files, else Photo or Video (with `filename` and
   `mime`);
-- `thumbnail`: its first photo, else a video's cover (`display_url`, given by
-  Instagram), with the file's headers (a file read alone too); `created` from `date`;
+- `thumbnail`: its first photo, else a video's cover (`display_url`: Instagram,
+  Twitter, TikTok), with the file's headers (a file read alone too); `created` from `date`;
   `title`: the post's title, else the first line of its text; `description`: its text
   (`content`, `text`, `description` or `caption`).
 

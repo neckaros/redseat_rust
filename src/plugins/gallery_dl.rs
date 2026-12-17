@@ -1320,6 +1320,32 @@ mod tests {
         page(Some(next.expect("a second page"))).await;
     }
 
+    /// Live runs on a public video of Twitter and of TikTok: one file, with its cover.
+    #[tokio::test]
+    #[ignore]
+    async fn live_video_covers() {
+        for (category, url) in [
+            ("twitter", "https://x.com/SpaceX/status/1732824684683784516"),
+            (
+                "tiktok",
+                "https://www.tiktok.com/@tiktok/video/7106594312292453675",
+            ),
+        ] {
+            let turn = run::site_turn(category, RUN_TIMEOUT).await.unwrap();
+            let call = GalleryDlRun {
+                url: url.into(),
+                ..Default::default()
+            };
+            let output = run::run(&turn, &call).await.unwrap();
+            let request = post_request(&output.posts[0]).unwrap();
+            assert_eq!(request.kind, Some(RsFileType::Video), "{category}");
+            let cover = reqwest::get(request.thumbnail.expect("a cover").url).await;
+            let cover = cover.unwrap().error_for_status().unwrap();
+            let mime = cover.headers()["content-type"].to_str().unwrap();
+            assert!(mime.starts_with("image/"), "{category}: {mime}");
+        }
+    }
+
     /// A live run on public Bluesky (a few requests): `cargo test -- --ignored live`.
     #[tokio::test]
     #[ignore]
