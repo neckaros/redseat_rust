@@ -5,3 +5,7 @@
 # Rust build output
 target
 debug
+
+# Local models and test fixtures
+models
+test_data

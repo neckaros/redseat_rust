@@ -36,12 +36,14 @@ WORKDIR /usr/src/redseat-daemon
 # The placeholder build is cleaned with `cargo clean -p`, not by path: where Cargo
 # keeps its artifacts and fingerprints depends on its version (build-dir layout).
 COPY Cargo.toml Cargo.lock build.rs ./
-RUN --mount=type=secret,id=sccache_gha_token \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=secret,id=sccache_gha_token \
     --mount=type=secret,id=sccache_gha_url \
     set -eu; \
     if [ -s /run/secrets/sccache_gha_token ] && [ -s /run/secrets/sccache_gha_url ]; then \
       export ACTIONS_RUNTIME_TOKEN="$(cat /run/secrets/sccache_gha_token)"; \
       export ACTIONS_RESULTS_URL="$(cat /run/secrets/sccache_gha_url)"; \
+      export ACTIONS_CACHE_SERVICE_V2=true; \
       export SCCACHE_GHA_ENABLED=on; \
       export SCCACHE_GHA_VERSION=redseat-rust-docker-v1; \
       export RUSTC_WRAPPER=sccache; \
@@ -55,22 +57,10 @@ RUN --mount=type=secret,id=sccache_gha_token \
     fi; \
     cargo clean --release -p redseat-rust
 
-# Copy real source and rebuild only your code
+# Copy real source and rebuild only the application binaries (binary crates are not cacheable by sccache)
 COPY src/ src/
-RUN --mount=type=secret,id=sccache_gha_token \
-    --mount=type=secret,id=sccache_gha_url \
-    set -eu; \
-    if [ -s /run/secrets/sccache_gha_token ] && [ -s /run/secrets/sccache_gha_url ]; then \
-      export ACTIONS_RUNTIME_TOKEN="$(cat /run/secrets/sccache_gha_token)"; \
-      export ACTIONS_RESULTS_URL="$(cat /run/secrets/sccache_gha_url)"; \
-      export SCCACHE_GHA_ENABLED=on; \
-      export SCCACHE_GHA_VERSION=redseat-rust-docker-v1; \
-      export RUSTC_WRAPPER=sccache; \
-    fi; \
-    cargo build --release; \
-    if [ "${SCCACHE_GHA_ENABLED:-}" = on ]; then \
-      sccache --stop-server; \
-    fi
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --release
 
 
 # Run stage

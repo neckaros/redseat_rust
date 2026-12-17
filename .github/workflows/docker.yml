@@ -13,9 +13,6 @@ jobs:
         name: Checkout
         uses: actions/checkout@v4
       -
-        name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-      -
         name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
       -
@@ -38,8 +35,8 @@ jobs:
           context: .
           push: true
           tags: neckaros/redseat-rust:latest
-          cache-from: type=registry,ref=neckaros/redseat-rust:buildcache
-          cache-to: type=registry,ref=neckaros/redseat-rust:buildcache,mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
           secrets: |
             sccache_gha_token=${{ env.ACTIONS_RUNTIME_TOKEN }}
             sccache_gha_url=${{ env.ACTIONS_RESULTS_URL }}

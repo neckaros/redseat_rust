@@ -2,6 +2,10 @@ on:
   release:
     types: [created]
 
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
 jobs:
   release:
     name: release ${{ matrix.target }}
@@ -23,34 +27,62 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
+        run: rustup show active-toolchain
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v1-rust
           key: ${{ matrix.target }}
+
+      - name: Cache native libheif (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        id: libheif-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/redseat-native
+          key: libheif-${{ runner.os }}-${{ matrix.target }}-${{ hashFiles('scripts/install-libheif.sh') }}
+
+      - name: Configure native libheif pkg-config path (Linux/macOS)
+        if: matrix.os != 'windows-latest'
+        run: echo "PKG_CONFIG_PATH=${HOME}/.local/redseat-native/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}" >> "$GITHUB_ENV"
 
       - name: Install Linux dependencies
         if: matrix.os == 'ubuntu-latest'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y cmake curl pkg-config
-          sudo bash scripts/install-libheif.sh
+          if [ "${{ steps.libheif-cache.outputs.cache-hit }}" != "true" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends cmake curl pkg-config
+            REDSEAT_NATIVE_PREFIX="${HOME}/.local/redseat-native" bash scripts/install-libheif.sh
+          elif ! command -v pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends pkg-config
+          fi
 
       - name: Install macOS dependencies
         if: startsWith(matrix.os, 'macos-')
         run: |
-          brew install cmake pkg-config
-          REDSEAT_NATIVE_PREFIX="$(brew --prefix)" bash scripts/install-libheif.sh
+          if [ "${{ steps.libheif-cache.outputs.cache-hit }}" != "true" ]; then
+            brew install cmake pkg-config
+            REDSEAT_NATIVE_PREFIX="${HOME}/.local/redseat-native" bash scripts/install-libheif.sh
+          elif ! command -v pkg-config >/dev/null 2>&1; then
+            brew install pkg-config
+          fi
+
+      - name: Cache vcpkg dependencies (Windows)
+        if: matrix.os == 'windows-latest'
+        id: vcpkg-cache
+        uses: actions/cache@v4
+        with:
+          path: target/vcpkg
+          key: vcpkg-${{ matrix.target }}-${{ hashFiles('Cargo.toml', 'support/vcpkg-overlays/**') }}
 
       - name: Install cargo-vcpkg (Windows)
-        if: matrix.os == 'windows-latest'
-        run: cargo install cargo-vcpkg
+        if: matrix.os == 'windows-latest' && steps.vcpkg-cache.outputs.cache-hit != 'true'
+        uses: taiki-e/install-action@cargo-vcpkg
 
       - name: Build vcpkg dependencies (Windows)
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && steps.vcpkg-cache.outputs.cache-hit != 'true'
         env:
           VCPKG_OVERLAY_PORTS: ${{ github.workspace }}/support/vcpkg-overlays
         run: cargo vcpkg build
@@ -100,3 +132,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: ${{ env.ASSET }}
+
+      - name: Clean crate artifacts from cache
+        shell: bash
+        run: rm -rf target/${{ matrix.target }}/release/build/redseat-rust
