@@ -37,8 +37,13 @@ fn is_plain(link: &RsLink) -> bool {
     link.platform == "link"
 }
 
-fn same_account(a: &RsLink, b: &RsLink) -> bool {
-    a.platform == b.platform && a.id.eq_ignore_ascii_case(&b.id)
+/// Whether a link they have is this account: a post may have the same id.
+fn is_account(known: &RsLink, account: &RsLink) -> bool {
+    matches!(
+        known.kind,
+        None | Some(RsLinkType::Profile | RsLinkType::Other)
+    ) && known.platform == account.platform
+        && known.id.eq_ignore_ascii_case(&account.id)
 }
 
 /// The change that puts accounts in place of a person's plain links: `accounts` is what
@@ -53,7 +58,7 @@ fn with_accounts(
             continue;
         };
         removed.push(link.clone());
-        if !(socials.iter().chain(&added)).any(|known| same_account(known, account)) {
+        if !(socials.iter().chain(&added)).any(|known| is_account(known, account)) {
             added.push(account.clone());
         }
     }
@@ -106,7 +111,8 @@ impl ModelController {
 
     /// Reads the plain links of people again, in each library whose url plugins or the
     /// sites gallery-dl knows changed since they were last read: those that are now an
-    /// account take its form. A library encrypted by its clients is left alone.
+    /// account take its form. A library encrypted by its clients is left alone; one that
+    /// failed is read again the next time.
     pub async fn read_plain_links(&self) -> RsResult<()> {
         for library in self.store.get_libraries().await? {
             if library.crypt == Some(true) {
@@ -125,6 +131,7 @@ impl ModelController {
                     LogServiceType::Plugin,
                     format!("Reading the links of people again failed: {error:#}"),
                 );
+                continue;
             }
             let mut read_by = READ_BY.lock().unwrap_or_else(|e| e.into_inner());
             read_by.insert(library.id, readers);
@@ -138,6 +145,7 @@ impl ModelController {
             .get_people(library_id, PeopleQuery::default(), user)
             .await?;
         let mut changed = 0;
+        let mut failure = None;
         for person in people {
             let socials = person.socials.unwrap_or_default();
             let mut accounts = HashMap::new();
@@ -149,9 +157,14 @@ impl ModelController {
                 }
             }
             if let Some(update) = with_accounts(&socials, &accounts) {
-                self.update_person(library_id, person.id, update, user)
-                    .await?;
-                changed += 1;
+                // The others are changed all the same.
+                match self
+                    .update_person(library_id, person.id, update, user)
+                    .await
+                {
+                    Ok(_) => changed += 1,
+                    Err(error) => failure = Some(error),
+                }
             }
         }
         if changed > 0 {
@@ -160,7 +173,7 @@ impl ModelController {
                 format!("Links of {changed} people are now accounts of their site"),
             );
         }
-        Ok(())
+        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -198,6 +211,14 @@ mod tests {
         let update = with_accounts(&[known, link("link", plain)], &accounts).unwrap();
         assert_eq!(update.add_socials, Some(vec![]));
         assert_eq!(update.remove_socials, Some(vec![link("link", plain)]));
+
+        // A post with the id of the account is not it.
+        let post = RsLink {
+            kind: Some(RsLinkType::Post),
+            ..link("site", "a")
+        };
+        let update = with_accounts(&[post, link("link", plain)], &accounts).unwrap();
+        assert_eq!(update.add_socials, Some(vec![link("site", "a")]));
 
         assert!(with_accounts(&[other, link("site", "a")], &accounts).is_none());
     }
