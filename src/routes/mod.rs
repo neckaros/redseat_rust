@@ -115,6 +115,10 @@ pub struct LookupPagination {
     pub name: Option<String>,
     pub page_key: Option<String>,
     pub source: Option<String>,
+    /// Reads the plugins whatever results the server keeps (the medias of a person,
+    /// `model::person_lookups`): no other lookup keeps any.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 impl LookupPagination {
@@ -374,6 +378,7 @@ mod tests {
             name: Some("   ".to_string()),
             page_key: Some("   ".to_string()),
             source: None,
+            refresh: false,
         };
 
         let (page_key, sources) = pagination.resolve().expect("resolve pagination");
@@ -389,6 +394,7 @@ mod tests {
                 name: None,
                 page_key: Some("cursor-2".to_string()),
                 source,
+                refresh: false,
             };
 
             assert!(matches!(

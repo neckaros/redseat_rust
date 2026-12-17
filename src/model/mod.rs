@@ -25,6 +25,7 @@ pub mod medias;
 pub mod movies;
 pub mod people;
 pub mod person_follows;
+pub mod person_lookups;
 pub mod series;
 pub mod shared_requests;
 pub mod tags;
@@ -281,6 +282,14 @@ impl ModelController {
                 RsTaskType::PersonFollows,
                 scheduler::RsSchedulerWhen::Every(person_follows::FOLLOWS_TASK_INTERVAL),
                 scheduler::person_follows::PersonFollowsTask {},
+            )
+            .await?;
+        // What was found online of people, kept for a day: what is past it, dropped.
+        scheduler
+            .add(
+                RsTaskType::PersonLookups,
+                scheduler::RsSchedulerWhen::Every(SECONDS_IN_HOUR),
+                scheduler::person_lookups::PersonLookupsTask {},
             )
             .await?;
         scheduler

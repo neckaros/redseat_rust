@@ -63,7 +63,10 @@ pub struct PluginQuery {
     pub library: Option<String>,
 }
 
-fn plugin_matches_sources(plugin: &PluginWithCredential, sources: Option<&[String]>) -> bool {
+pub(super) fn plugin_matches_sources(
+    plugin: &PluginWithCredential,
+    sources: Option<&[String]>,
+) -> bool {
     sources.map_or(true, |sources| {
         sources
             .iter()
