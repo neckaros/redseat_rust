@@ -28,7 +28,10 @@ use tokio::{
 };
 
 use super::{GalleryDlError, GalleryDlResult, binary};
-use crate::{server::get_server_file_path_array, tools::process_tree::ProcessTree};
+use crate::{
+    server::get_server_file_path_array,
+    tools::{file_tools::get_mime_from_filename, process_tree::ProcessTree},
+};
 
 /// The longest a run lasts, and a call waits for its site's turn.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -170,12 +173,16 @@ impl GalleryDlPost {
 }
 
 impl GalleryDlFile {
-    /// `{filename}.{extension}`.
+    /// `{filename}.{extension}`, the post's id in place of an empty name (TikTok's
+    /// videos).
     pub fn filename(&self) -> Option<String> {
-        let name = str_field(&self.fields, "filename")?;
+        let name = match str_field(&self.fields, "filename")? {
+            "" => id_field(&self.fields, "id")?,
+            name => name.to_string(),
+        };
         Some(match str_field(&self.fields, "extension") {
             Some(extension) if !extension.is_empty() => format!("{name}.{extension}"),
-            _ => name.to_string(),
+            _ => name,
         })
     }
 
@@ -184,10 +191,27 @@ impl GalleryDlFile {
         string_pairs(self.fields.get("_http_headers"))
     }
 
-    /// The cover picture a site gives a file (`display_url`: a video's, on Instagram),
-    /// when it is a link.
+    /// The cover picture a site gives a file (`display_url`: a video's, on Instagram; a
+    /// cover given as a file of its own is put there, see [`Self::is_cover`]), when it is
+    /// a link.
     pub fn cover_url(&self) -> Option<&str> {
         str_field(&self.fields, "display_url").filter(|url| url.starts_with("http"))
+    }
+
+    /// Whether this file is only the cover of the video before it (a `type` of `preview`
+    /// on Twitter, `cover` on TikTok).
+    fn is_cover(&self) -> bool {
+        matches!(
+            str_field(&self.fields, "type"),
+            Some("preview") | Some("cover")
+        )
+    }
+
+    fn is_video(&self) -> bool {
+        self.ytdl_url().is_some()
+            || (self.filename())
+                .and_then(|name| get_mime_from_filename(&name))
+                .is_some_and(|mime| mime.starts_with("video/"))
     }
 
     /// A video gallery-dl leaves to yt-dlp (`ytdl:<link>`): that link.
@@ -323,10 +347,19 @@ impl MessageReader {
                 ) else {
                     return;
                 };
-                post.files.push(GalleryDlFile {
+                let file = GalleryDlFile {
                     url: url.to_string(),
                     fields: message.get(2).cloned().unwrap_or_default(),
-                });
+                };
+                // A video's cover is no file of the post: it goes with its video.
+                if file.is_cover()
+                    && let Some(video) = post.files.last_mut().filter(|file| file.is_video())
+                    && let Some(fields) = video.fields.as_object_mut()
+                {
+                    fields.insert("display_url".to_string(), Value::String(file.url));
+                    return;
+                }
+                post.files.push(file);
             }
             Some(6) => {
                 if let Some(url) = message.get(1).and_then(Value::as_str) {
@@ -419,6 +452,11 @@ fn arguments(run: &GalleryDlRun, cache_file: &str, config_file: Option<&str>) ->
         "extractor.twitter.ratelimit=abort",
         "-o",
         "extractor.instagram.pinned=false",
+        // The covers of videos, each given as a file after its video (`is_cover`).
+        "-o",
+        "extractor.twitter.previews=true",
+        "-o",
+        "extractor.tiktok.covers=true",
     ]
     .into_iter()
     .map(String::from)
@@ -680,6 +718,44 @@ mod tests {
             reader.push_line(line);
         }
         reader
+    }
+
+    #[test]
+    fn a_cover_given_as_a_file_goes_with_its_video() {
+        let output = read(
+            r#"[2,{"category":"twitter","tweet_id":1,"count":5}]
+[3,"https://video.example/a.mp4?tag=14",{"type":"video","filename":"a","extension":"mp4"}]
+[3,"https://img.example/a?format=jpg",{"type":"preview","filename":"a","extension":"jpg"}]
+[3,"https://img.example/b?format=jpg",{"type":"photo","filename":"b","extension":"jpg"}]
+[3,"https://video.example/c.mp4",{"type":"animated_gif","filename":"c","extension":"mp4"}]
+[3,"https://img.example/c?format=jpg",{"type":"preview","filename":"c","extension":"jpg"}]
+[2,{"category":"tiktok","id":2}]
+[3,"https://img.example/d.jpg",{"type":"cover","filename":"d","extension":"jpg"}]
+[2,{"category":"tiktok","id":"3"}]
+[3,"https://video.example/e/?a=1",{"type":"video","id":"3","filename":"","extension":"mp4"}]
+[3,"https://img.example/e.jpg",{"type":"cover","id":"3","filename":"e","extension":"jpg"}]
+"#,
+        )
+        .finish(None)
+        .unwrap();
+        let files: Vec<_> = (output.posts[0].files.iter())
+            .map(|file| (file.filename().unwrap(), file.cover_url()))
+            .collect();
+        assert_eq!(
+            files,
+            vec![
+                ("a.mp4".into(), Some("https://img.example/a?format=jpg")),
+                ("b.jpg".into(), None),
+                ("c.mp4".into(), Some("https://img.example/c?format=jpg")),
+            ]
+        );
+        // Without its video, the cover is all there is.
+        assert_eq!(output.posts[1].files.len(), 1);
+        // A video without a name takes the post's id.
+        let files = &output.posts[2].files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename().as_deref(), Some("3.mp4"));
+        assert_eq!(files[0].cover_url(), Some("https://img.example/e.jpg"));
     }
 
     #[test]
