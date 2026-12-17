@@ -220,7 +220,7 @@ impl ModelController {
             Error::LibraryStoreNotFoundFor(library_id.to_string(), "update_person".to_string()),
         )?;
         if let Some(origin) = &update.add_social_url {
-            let link = (self.read_person_link(library_id, origin, requesting_user)).await?;
+            let link = self.read_person_link(library_id, origin).await?;
             update.add_socials.get_or_insert_default().push(link);
         }
         store.update_person(&tag_id, update).await?;

@@ -1,4 +1,7 @@
-use rs_plugin_common_interfaces::domain::{other_ids::OtherIds, rs_ids::RsIds};
+use rs_plugin_common_interfaces::{
+    domain::{other_ids::OtherIds, rs_ids::RsIds},
+    url::RsLink,
+};
 use rusqlite::{OptionalExtension, Row, params, params_from_iter, types::FromSqlError};
 
 use super::{Result, SqliteLibraryStore};
@@ -195,6 +198,37 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
             .await?;
 
         Ok(())
+    }
+
+    /// Changes a person's links as they are now, `None` when `change` leaves them as they
+    /// are or the person is gone. Whether they changed.
+    pub async fn change_socials(
+        &self,
+        person_id: &str,
+        change: impl FnOnce(&[RsLink]) -> Option<Vec<RsLink>> + Send + 'static,
+    ) -> Result<bool> {
+        let id = person_id.to_string();
+        let changed = self
+            .connection
+            .call(move |conn| {
+                let mut query = conn.prepare("SELECT socials FROM people WHERE id = ?")?;
+                let socials: Option<Vec<RsLink>> = query
+                    .query_row([&id], |row| Ok(deserialize_from_row(row, 0)?))
+                    .optional()?
+                    .flatten();
+                let Some(socials) = change(&socials.unwrap_or_default()) else {
+                    return Ok(false);
+                };
+                let socials = serde_json::to_string(&socials)
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                conn.execute(
+                    "UPDATE people SET socials = ? WHERE id = ?",
+                    [&socials, &id],
+                )?;
+                Ok(true)
+            })
+            .await?;
+        Ok(changed)
     }
 
     pub async fn update_person_portrait(&self, id: String) -> Result<()> {

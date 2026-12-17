@@ -79,7 +79,8 @@ pub struct GalleryDlRun {
     /// Options of the site by name (its credential), written to the run's config file
     /// under `extractor.<category>`.
     pub options: Vec<(String, String)>,
-    /// Only these posts, counted from 1 (`--post-range`).
+    /// Only these posts, counted from 1 (`--post-range`, or the
+    /// site's own).
     pub posts: Option<(usize, usize)>,
 }
 
