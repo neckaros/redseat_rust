@@ -421,12 +421,12 @@ fn title_items(results: Vec<RsLookupMetadataResultWrapper>) -> Vec<Item> {
         .collect()
 }
 
-/// Whether the item is a post published before its person was `followed` (ms): a day
-/// before, as some sites give a day or a local time. A title's date is its release, it
-/// says nothing of when it was found.
+/// Whether the item is a post published before its person was `followed` (ms): two days
+/// before, as some sites give only a day, in a local time (36 hours off at most). A
+/// title's date is its release, it says nothing of when it was found.
 fn is_older(item: &Item, followed: i64) -> bool {
     matches!(item.content, PersonQueuedContent::Requests { .. })
-        && item.date.is_some_and(|date| date < followed - 24 * HOUR)
+        && item.date.is_some_and(|date| date < followed - 48 * HOUR)
 }
 
 /// What the plugin found (newest first) that is new for a person `followed` then (ms):
@@ -1261,9 +1261,9 @@ mod tests {
         };
         let found = vec![
             dated("new", Some(followed + HOUR)),
-            // Maybe new: a site's local time.
-            dated("same day", Some(followed - HOUR)),
-            dated("old", Some(followed - 25 * HOUR)),
+            // Maybe new: a site's local day.
+            dated("same day", Some(followed - 36 * HOUR)),
+            dated("old", Some(followed - 49 * HOUR)),
             dated("no date", None),
         ];
         let keys: Vec<String> = unseen(items(found), &HashSet::new(), followed)

@@ -2,6 +2,7 @@
 //! parsed into [`GalleryDlSite`]s, kept in memory for the server, and what the server
 //! builds from a site: the link of a person's profile, the site of a link.
 
+use std::collections::HashSet;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use regex::Regex;
@@ -154,22 +155,37 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
 }
 
 /// The person's profiles on the site, one for each of their accounts ([`profile_url`]):
-/// their social links whose platform is the site's category (`x` is `twitter`), post
-/// links aside.
+/// their social links whose platform is the site's category (`x` is `twitter`), links of
+/// a post or a file aside. An account written in two ways (its name, its link) is one.
 pub fn profile_urls(site: &GalleryDlSite, socials: &[RsLink]) -> Vec<String> {
-    let mut urls = vec![];
-    for link in socials {
-        if link.kind == Some(RsLinkType::Post) || platform_category(&link.platform) != site.category
-        {
-            continue;
-        }
-        if let Some(url) = profile_url(site, &link.id)
-            && !urls.contains(&url)
-        {
-            urls.push(url);
-        }
-    }
-    urls
+    let mut accounts = HashSet::new();
+    (socials.iter())
+        .filter(|link| {
+            let is_profile = matches!(
+                link.kind,
+                None | Some(RsLinkType::Profile | RsLinkType::Other)
+            );
+            is_profile && platform_category(&link.platform) == site.category
+        })
+        .filter_map(|link| profile_url(site, &link.id))
+        .filter(|url| accounts.insert(account_of(site, url)))
+        .collect()
+}
+
+/// What tells an account's link from another's: its path, after its host when that isn't
+/// one of the site's domains itself (a blog at `name.site.example`).
+fn account_of(site: &GalleryDlSite, url: &str) -> String {
+    let Ok(parsed) = reqwest::Url::parse(url) else {
+        return url.to_string();
+    };
+    let host = web_host(&parsed).unwrap_or_default();
+    let host = base_host(&host);
+    let is_site = (site.domains.iter())
+        .filter_map(|domain| url_host(domain))
+        .any(|domain| base_host(&domain) == host);
+    let path = parsed.path().trim_end_matches('/').to_lowercase();
+    let query = parsed.query().unwrap_or_default();
+    format!("{}{path}?{query}", if is_site { "" } else { host })
 }
 
 /// The gallery-dl category of a social link's platform.
@@ -600,6 +616,31 @@ mod tests {
         assert_eq!(found, [first]);
         let (found, both) = urls("instagram");
         assert_eq!(found, both);
+
+        // One account written in several ways, and a video: not read again.
+        let link = |id: &str, kind| RsLink {
+            platform: "twitter".into(),
+            kind,
+            id: id.into(),
+            ..Default::default()
+        };
+        let links = [
+            link("someone", Some(RsLinkType::Profile)),
+            link("https://twitter.com/Someone/", None),
+            link("https://www.x.com/someone", Some(RsLinkType::Other)),
+            link("https://x.com/someone/status/1", Some(RsLinkType::Video)),
+            link("https://x.com/else", None),
+        ];
+        let site = parsed("twitter");
+        let someone = profile_url(&site, "someone").unwrap();
+        let expected = [someone, "https://x.com/else".to_string()];
+        assert_eq!(profile_urls(&site, &links), expected);
+        // Blogs at their own host.
+        let site = parsed("tumblr");
+        assert_ne!(
+            account_of(&site, "https://a.tumblr.com/"),
+            account_of(&site, "https://b.tumblr.com/")
+        );
         assert!(profile_urls(&parsed("bluesky"), &socials).is_empty());
     }
 

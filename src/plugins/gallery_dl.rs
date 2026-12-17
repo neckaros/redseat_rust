@@ -233,7 +233,11 @@ async fn run_once(
         run::run(&turn, &call).await
     }
     .await;
-    if let (Err(error), Some(gate)) = (&result, &gate) {
+    let failure = match &result {
+        Ok(output) => output.stopped.as_ref(),
+        Err(error) => Some(error),
+    };
+    if let (Some(error), Some(gate)) = (failure, &gate) {
         gate.after_call(&plugin, &call_error(error.clone()));
     }
     result
@@ -271,7 +275,7 @@ async fn lookup(
     if accounts.is_empty() {
         return (Ok(not_applicable()), Instant::now());
     }
-    let (posts, read) = page_of(person.page_key.as_deref(), accounts.len());
+    let (posts, read) = page_of(person.page_key.as_deref(), &accounts);
     let (outputs, started) = read_accounts(&read, |account| {
         let call = GalleryDlRun {
             url: accounts[account].clone(),
@@ -284,7 +288,7 @@ async fn lookup(
     let answer = outputs.map(|outputs| {
         let requests = posts_of(outputs.iter().map(|(_, output)| output.as_ref()));
         LookupAnswer {
-            next_page_key: next_page_key(posts, &outputs, accounts.len()),
+            next_page_key: next_page_key(posts, &outputs, &accounts),
             result: if requests.is_empty() {
                 RsLookupSourceResult::NotFound
             } else {
@@ -296,9 +300,10 @@ async fn lookup(
 }
 
 /// What each account answers, with its place among the person's, and when the first was
-/// read. A refused credential, a rate limit or the time limit (401, 429, 504) ends it at
-/// once; another account's failure (renamed, private) is logged and the others read. No
-/// post read: the last failure.
+/// read. A refused credential, a rate limit or the time limit ([`run::ends_reads`]) ends
+/// it at once, also one met after a few posts when an account is left to read; another
+/// failure (an account renamed, private) is logged and the others read. No post read: the
+/// failure, rather one that isn't a 404 (nothing found, kept as such).
 async fn read_accounts<F, Fut>(
     accounts: &[usize],
     mut read: F,
@@ -312,13 +317,20 @@ where
 {
     let mut first_started = None;
     let mut outputs = vec![];
-    let mut failure = None;
-    for account in accounts {
+    let mut failure: Option<CallError> = None;
+    for (ix, account) in accounts.iter().enumerate() {
         let (output, started) = read(*account).await;
         let first_started = *first_started.get_or_insert(started);
         match output {
-            Ok(output) => outputs.push((*account, output)),
-            Err(error) if matches!(error.1, 401 | 429 | 504) => return (Err(error), first_started),
+            Ok(output) => {
+                if let Some(stopped) = &output.stopped
+                    && ix + 1 < accounts.len()
+                {
+                    return (Err(call_error(stopped.clone())), first_started);
+                }
+                outputs.push((*account, output));
+            }
+            Err(error) if run::ends_reads(error.1) => return (Err(error), first_started),
             Err(error) => {
                 if accounts.len() > 1 {
                     let (message, code) = &error;
@@ -327,7 +339,9 @@ where
                         format!("Reading an account of a person failed: {code} {message:#}"),
                     );
                 }
-                failure = Some(error);
+                if failure.as_ref().is_none_or(|(_, code)| *code == 404) {
+                    failure = Some(error);
+                }
             }
         }
     }
@@ -354,39 +368,49 @@ fn posts_of<'a>(outputs: impl ExactSizeIterator<Item = &'a GalleryDlOutput>) -> 
 }
 
 /// The key of the page after `posts`: its first post (`13`), then, when some of the
-/// `accounts` have no more, the places of those that do (`13:0,2`). `None` when no
-/// account filled its page.
+/// `accounts` have no more, the ids of those that do (`13:5f3a9c01,c2d47e80`). `None`
+/// when no account filled its page.
 fn next_page_key(
     posts: (usize, usize),
     outputs: &[(usize, Arc<GalleryDlOutput>)],
-    accounts: usize,
+    accounts: &[String],
 ) -> Option<String> {
     let more: Vec<String> = (outputs.iter())
         .filter(|(_, output)| output.listed >= PAGE_SIZE)
-        .map(|(account, _)| account.to_string())
+        .map(|(account, _)| account_id(&accounts[*account]))
         .collect();
     let first = posts.1.checked_add(1).filter(|_| !more.is_empty())?;
-    Some(match more.len() == accounts {
+    Some(match more.len() == accounts.len() {
         true => first.to_string(),
         false => format!("{first}:{}", more.join(",")),
     })
 }
 
-/// The posts of a page and the accounts to read for it, from its key
-/// ([`next_page_key`]), all of them when it names none of the person's.
-fn page_of(key: Option<&str>, accounts: usize) -> ((usize, usize), Vec<usize>) {
+/// An account in a page key, whatever its place among the person's links.
+fn account_id(url: &str) -> String {
+    let mut id = key_of(&url);
+    id.truncate(8);
+    id
+}
+
+/// The posts of a page and the places of the `accounts` to read for it, from its key
+/// ([`next_page_key`]): all of them for a first page or a key that names none, those
+/// the person still has otherwise.
+fn page_of(key: Option<&str>, accounts: &[String]) -> ((usize, usize), Vec<usize>) {
     let (first, named) = match key.and_then(|key| key.split_once(':')) {
-        Some((first, named)) => (Some(first), named),
-        None => (key, ""),
+        Some((first, named)) => (Some(first), Some(named)),
+        None => (key, None),
     };
-    let named: Vec<usize> = (0..accounts)
-        .filter(|account| named.split(',').any(|place| place.parse() == Ok(*account)))
+    let posts = page_range(first);
+    let named = named.filter(|_| posts.0 > 1);
+    let read = (accounts.iter().enumerate())
+        .filter(|(_, url)| {
+            let id = account_id(url);
+            named.is_none_or(|named| named.split(',').any(|name| name.trim() == id))
+        })
+        .map(|(account, _)| account)
         .collect();
-    let read = match named.is_empty() {
-        true => (0..accounts).collect(),
-        false => named,
-    };
-    (page_range(first), read)
+    (posts, read)
 }
 
 /// The posts of a page (counted from 1, both included) from its first post: an invalid
@@ -432,7 +456,7 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             .or(post.files.iter().find(|file| file.cover_url().is_some()))
             .and_then(file_picture)
             .map(Box::new),
-        created: post.created(),
+        created: post.created().or_else(|| first.created()),
         title: post_title(post),
         description: post.text().map(str::to_string),
         ..Default::default()
@@ -904,47 +928,75 @@ mod tests {
     #[test]
     fn the_next_page_is_of_the_accounts_that_have_more() {
         let (full, over) = (listed("a", 20, 1, 12), listed("b", 20, 1, 3));
+        let links = ["a", "b", "c"].map(|id| format!("https://bsky.app/profile/{id}"));
+        let ids = links.each_ref().map(|link| account_id(link));
         let key = |outputs: &[&Arc<GalleryDlOutput>]| {
             let outputs: Vec<_> = (outputs.iter().enumerate())
                 .map(|(account, output)| (account, Arc::clone(output)))
                 .collect();
-            next_page_key((1, 12), &outputs, outputs.len())
+            next_page_key((1, 12), &outputs, &links[..outputs.len()])
         };
+        let of_b = format!("13:{}", ids[1]);
         assert_eq!(key(&[&full]).as_deref(), Some("13"));
         assert_eq!(key(&[&full, &full]).as_deref(), Some("13"));
-        assert_eq!(key(&[&over, &full]).as_deref(), Some("13:1"));
+        assert_eq!(key(&[&over, &full]), Some(of_b.clone()));
         assert_eq!(key(&[&over, &over]), None);
 
-        assert_eq!(page_of(None, 2), ((1, 12), vec![0, 1]));
-        assert_eq!(page_of(Some("13"), 2), ((13, 24), vec![0, 1]));
-        assert_eq!(page_of(Some("13:1"), 2), ((13, 24), vec![1]));
-        assert_eq!(page_of(Some("13:0,2"), 3), ((13, 24), vec![0, 2]));
-        // Accounts the person no longer has.
-        assert_eq!(page_of(Some("13:4"), 2), ((13, 24), vec![0, 1]));
-        assert_eq!(page_of(Some("x:1"), 2), ((1, 12), vec![1]));
+        let [a, b, c] = links;
+        let two = [a.clone(), b.clone()];
+        assert_eq!(page_of(None, &two), ((1, 12), vec![0, 1]));
+        assert_eq!(page_of(Some("13"), &two), ((13, 24), vec![0, 1]));
+        assert_eq!(page_of(Some(&of_b), &two), ((13, 24), vec![1]));
+        let two_ids = format!(" 13:{}, {} ", ids[0], ids[2]);
+        let all = [a.clone(), b.clone(), c.clone()];
+        assert_eq!(page_of(Some(&two_ids), &all), ((13, 24), vec![0, 2]));
+        // Her links changed since: the same account, or none.
+        assert_eq!(page_of(Some(&of_b), &[b, c.clone(), a.clone()]).1, [0]);
+        assert!(page_of(Some(&of_b), &[a, c]).1.is_empty());
+        // No such page: the first one, of every account.
+        let wrong = format!("x:{}", ids[1]);
+        assert_eq!(page_of(Some(&wrong), &two), ((1, 12), vec![0, 1]));
     }
 
     #[tokio::test]
     async fn an_account_that_fails_leaves_the_others_but_for_a_refusal() {
-        // Account 0 fails with `code`, account 1 reads `posts`.
-        async fn read(code: i32, posts: usize) -> (Result<usize, i32>, Vec<usize>) {
+        /// What is read, and the accounts asked.
+        async fn read(
+            answers: Vec<Result<Arc<GalleryDlOutput>, i32>>,
+        ) -> (Result<usize, i32>, Vec<usize>) {
             let mut asked = vec![];
-            let (outputs, _) = read_accounts(&[0, 1], |account| {
+            let accounts: Vec<usize> = (0..answers.len()).collect();
+            let (outputs, _) = read_accounts(&accounts, |account| {
                 asked.push(account);
-                let output = match account {
-                    0 => Err((extism::Error::msg("failed"), code)),
-                    _ => Ok(listed("b", 20, posts, posts)),
-                };
+                let output =
+                    (answers[account].clone()).map_err(|code| (extism::Error::msg("failed"), code));
                 std::future::ready((output, Instant::now()))
             })
             .await;
             let outputs = outputs.map(|outputs| outputs.len());
             (outputs.map_err(|(_, code)| code), asked)
         }
-        assert_eq!(read(404, 1).await, (Ok(1), vec![0, 1]));
-        assert_eq!(read(404, 0).await, (Err(404), vec![0, 1]));
+        let (some, none) = (listed("b", 20, 1, 1), listed("b", 20, 0, 0));
+        let both = vec![0, 1];
+        let answers = vec![Err(404), Ok(some.clone())];
+        assert_eq!(read(answers).await, (Ok(1), both.clone()));
+        let answers = vec![Err(404), Ok(none)];
+        assert_eq!(read(answers).await, (Err(404), both.clone()));
+        // A 404 is kept as nothing found: never in place of another failure.
+        for answers in [vec![Err(500), Err(404)], vec![Err(404), Err(500)]] {
+            assert_eq!(read(answers).await, (Err(500), both.clone()));
+        }
         for code in [401, 429, 504] {
-            assert_eq!(read(code, 1).await, (Err(code), vec![0]));
+            let answers = vec![Err(code), Ok(some.clone())];
+            assert_eq!(read(answers).await, (Err(code), vec![0]));
+            // Met after a post: no other account is asked.
+            let mut cut = (*some).clone();
+            cut.stopped = Some(GalleryDlError::new(code, "stop"));
+            let cut = Arc::new(cut);
+            let answers = vec![Ok(cut.clone()), Ok(some.clone())];
+            assert_eq!(read(answers).await, (Err(code), vec![0]));
+            let answers = vec![Ok(some.clone()), Ok(cut)];
+            assert_eq!(read(answers).await, (Ok(2), both.clone()));
         }
     }
 
