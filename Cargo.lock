@@ -5678,9 +5678,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.63.0"
+version = "0.64.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddc4ba9e810c1e3488190e4b942df2a614905c76f7a821d972dd42e2e296c60a"
+checksum = "54ca54549369c2c34a218092fef8520e339410b83a9e3c2b6fce70aa5fc61b57"
 dependencies = [
  "base64 0.22.1",
  "regex",
