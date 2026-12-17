@@ -8,11 +8,13 @@ use crate::{
         plugin_convert_queue::PluginConvertQueueStatus,
     },
     model::{plugins::PluginQuery, users::ConnectedUser},
+    tools::image_tools::image_mime,
 };
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
-    response::Response,
+    http::header,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post},
 };
 use rs_plugin_common_interfaces::{
@@ -207,6 +209,12 @@ struct ThumbnailQuery {
     request: String,
 }
 
+/// The server's copy of a thumbnail (`RsRequest::saved_picture`).
+fn saved_picture_response(picture: Vec<u8>) -> Response {
+    let mime = image_mime(&picture).unwrap_or("application/octet-stream");
+    ([(header::CONTENT_TYPE, mime)], picture).into_response()
+}
+
 /// A thumbnail that loads only with headers (`RsRequest::thumbnail_request`): fetched
 /// as it is, with its headers, cookies and referer (no plugin runs), so a client can
 /// show it as an image.
@@ -219,6 +227,9 @@ async fn handler_request_thumbnail(
     let request: RsRequest = serde_json::from_str(&query.request).map_err(|error| {
         crate::Error::InvalidParams(format!("Invalid thumbnail request: {error}"))
     })?;
+    if let Some(picture) = mc.saved_picture(&library_id, &request, &user).await {
+        return Ok(saved_picture_response(picture));
+    }
     let request = RsRequest {
         status: RsRequestStatus::FinalPrivate,
         ..request
@@ -257,6 +268,9 @@ async fn handler_request_process_stream(
     user: ConnectedUser,
     Json(request): Json<RsRequest>,
 ) -> Result<Response> {
+    if let Some(picture) = mc.saved_picture(&library_id, &request, &user).await {
+        return Ok(saved_picture_response(picture));
+    }
     let wasm = mc
         .exec_request(request, Some(library_id.clone()), false, None, &user, None)
         .await?;

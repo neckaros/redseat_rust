@@ -7,6 +7,7 @@ use crate::{
     model::{
         ModelController,
         people::{PeopleQuery, PersonForAdd, PersonForUpdate},
+        person_lookups::PersonMediaSearch,
         users::ConnectedUser,
     },
     plugins::sources::error::SourcesError,
@@ -555,14 +556,15 @@ async fn found_person(
         ))?)
 }
 
-/// The query lookup plugins get for media of a person, `name` searched in place of
-/// theirs.
-fn person_media_query(
-    person: Person,
-    pagination: &LookupPagination,
-    page_key: Option<String>,
-) -> RsLookupQuery {
-    crate::model::person_follows::person_media_query(person, pagination.name(), page_key)
+/// What a lookup of the medias of a person asks for.
+fn person_media_search(pagination: &LookupPagination) -> Result<PersonMediaSearch> {
+    let (page_key, sources) = pagination.resolve()?;
+    Ok(PersonMediaSearch {
+        name: pagination.name(),
+        page_key,
+        sources,
+        refresh: pagination.refresh,
+    })
 }
 
 /// The plugins the person is followed on.
@@ -633,21 +635,23 @@ async fn handler_unfollow(
     Ok(Json(json!(follow)))
 }
 
-/// Media of the person found by lookup plugins (photos they posted, ...).
+/// Media of the person found by lookup plugins (photos they posted, ...), kept for a
+/// while: see `model::person_lookups`.
 async fn handler_lookup(
     Path((library_id, person_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
     Query(pagination): Query<LookupPagination>,
 ) -> Result<Json<Value>> {
-    let (page_key, sources) = pagination.resolve()?;
+    let search = person_media_search(&pagination)?;
     let person = found_person(&mc, &library_id, &person_id, &user, "handler_lookup").await?;
-    let query = person_media_query(person, &pagination, page_key);
-    let mut results = mc
-        .exec_lookup(query, Some(library_id), &user, None, sources.as_deref())
+    let mut rx = mc
+        .find_person_media(&library_id, person, search, &user)
         .await?;
-    for source in results.iter_mut() {
+    let mut results = vec![];
+    while let Some(mut source) = rx.recv().await {
         bind_downloads_to_person(&mut source.results, &person_id);
+        results.push(source);
     }
     Ok(Json(json!(results)))
 }
@@ -658,22 +662,22 @@ async fn handler_lookup_stream(
     user: ConnectedUser,
     Query(pagination): Query<LookupPagination>,
 ) -> Result<Sse<impl Stream<Item = std::result::Result<Event, Infallible>>>> {
-    let (page_key, sources) = pagination.resolve()?;
+    let search = person_media_search(&pagination)?;
     let person = found_person(&mc, &library_id, &person_id, &user, "handler_lookup_stream").await?;
-    let query = person_media_query(person, &pagination, page_key);
     let mut rx = mc
-        .exec_lookup_stream_grouped(query, Some(library_id), &user, None, sources.as_deref())
+        .find_person_media(&library_id, person, search, &user)
         .await?;
 
     let stream = async_stream::stream! {
         while let Some(mut batch) = rx.recv().await {
             bind_downloads_to_person(&mut batch.results, &person_id);
-            let event = SseLookupSearchEvent::new(
+            let mut event = SseLookupSearchEvent::new(
                 batch.source_id,
                 batch.source_name,
                 batch.results,
                 batch.next_page_key,
             );
+            event.checked = batch.checked;
             if let Ok(data) = serde_json::to_string(&event) {
                 yield Ok(Event::default().event("results").data(data));
             }

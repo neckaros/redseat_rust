@@ -23,6 +23,7 @@ pub mod medias;
 pub mod movie;
 pub mod people;
 pub mod person_follows;
+pub mod person_lookups;
 pub mod request_processing;
 pub mod series;
 pub mod stats;
@@ -514,6 +515,18 @@ impl SqliteLibraryStore {
                         "067 - CHANNEL REAL CHANGES.sql"
                     )))?;
                     version = 67;
+                    conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 68 {
+                    conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "068 - PERSON LOOKUPS.sql"
+                    )))?;
+                    version = 68;
                     conn.pragma_update(None, "user_version", version)?;
                     log_info(
                         LogServiceType::Database,

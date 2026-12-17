@@ -192,7 +192,7 @@ fn next_check(now: i64, failures: u32) -> i64 {
 }
 
 /// What a follow remembers of an item found: its link.
-fn seen_key(request: &RsRequest) -> String {
+pub(super) fn seen_key(request: &RsRequest) -> String {
     request
         .origin_url
         .clone()
@@ -571,9 +571,11 @@ impl ModelController {
             .map_err(|error| (format!("{error:#}"), 404))?;
         match search {
             FollowSearch::Media => {
+                // Read now, and kept for the person's page: see `person_lookups`.
+                let person_id = person.id.clone();
+                let query = person_media_query(person, None, None);
                 let found = self
-                    .plugin_manager
-                    .lookup_one(person_media_query(person, None, None), plugin)
+                    .read_person_media(library_id, &person_id, query, plugin)
                     .await?;
                 Ok(items(found.map(|found| found.results).unwrap_or_default()))
             }

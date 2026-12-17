@@ -41,14 +41,18 @@ use super::{
 /// One provider's downloadable lookup results and its optional continuation
 /// cursor. `source_id` and request-level `plugin_id` both use the unique stored
 /// plugin identifier for lookup filtering and later request processing.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LookupSourceResults {
     pub source_id: String,
     pub source_name: String,
     pub results: Vec<RsGroupDownload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_page_key: Option<String>,
+    /// When the provider was read (ms), for results the server keeps for a while
+    /// (`model::person_lookups`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<i64>,
 }
 
 /// New lookup plugins can return this envelope to advertise a next page.
@@ -108,6 +112,7 @@ fn prepare_lookup_source_results(
         source_name,
         results,
         next_page_key,
+        checked: None,
     })
 }
 

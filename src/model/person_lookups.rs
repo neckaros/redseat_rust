@@ -1,0 +1,782 @@
+//! The medias of a person found online (their posts, `/people/:id/search`), kept by
+//! the server: a lookup plugin is read at most once in [`RESULTS_KEPT`] for the same
+//! page of the same person, unless the user asks to read it again (`refresh`). A read
+//! of a site is slow and, with an account, counts against it.
+//!
+//! What is kept is a page of one plugin's results, "nothing found" included, in the
+//! library's database (`person_lookups`), whoever asked for it: a person's page or the
+//! daily check of a follow (`person_follows`), which always reads the plugin. A read
+//! that fails is not kept, and a refresh that fails answers what was kept. A page
+//! holding a file link that may expire is not kept either ([`may_expire`]). Its key is
+//! the plugin, its credential and the query: a person whose name, ids or links change
+//! is read again.
+//!
+//! The pictures shown for the results are kept too, small, in files of the server
+//! (`.cache/lookup_pictures/{library}`): their links on the sites expire. Each is named
+//! after its post and its link's path, so a later read of the same posts fetches only
+//! the new ones. They are fetched as soon as the results are read; their thumbnail
+//! requests hold their id (`RsRequest::saved_picture`), by which the thumbnail routes
+//! answer them ([`ModelController::saved_picture`]). Without the file, a thumbnail is
+//! read from its link as any other.
+//!
+//! An hourly pass drops the results past [`RESULTS_KEPT`] and the pictures neither
+//! they nor the import queue use. Nothing is kept for a library encrypted by its
+//! clients (`crypt`). For one encrypted by the server they are kept as they are: its
+//! password hides files from their storage, and these stay with the server, as the
+//! password does.
+
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::{Duration, SystemTime};
+
+use nanoid::nanoid;
+use rs_plugin_common_interfaces::{
+    PluginType, RsRequest,
+    domain::person::Person,
+    lookup::RsLookupQuery,
+    request::{RsGroupDownload, RsRequestStatus},
+};
+use tokio::{
+    fs,
+    io::AsyncReadExt,
+    sync::{Semaphore, mpsc},
+};
+
+use super::{
+    ModelController,
+    image_files::{IMAGE_EXTENSION, MAX_IMAGE_BYTES},
+    person_follows::{person_media_query, seen_key},
+    plugins::{PluginQuery, plugin_matches_sources},
+    store::sql::library::person_lookups::StoredPersonLookup,
+    users::ConnectedUser,
+};
+use crate::{
+    domain::{library::LibraryRole, plugin::PluginWithCredential},
+    error::RsResult,
+    plugins::url::LookupSourceResults,
+    server::{get_server_folder_path_array, get_server_local_path},
+    tools::{
+        get_time,
+        image_tools::{STORED_IMAGE_FORMAT, THUMB_QUALITY, resize_image_reader},
+        log::{LogServiceType, log_error},
+        shared_runs::{SharedRuns, key_of},
+    },
+};
+
+/// How long results are kept (ms): a little more than a day, so the daily check of a
+/// follow (up to an hour late) replaces them before they go.
+pub const RESULTS_KEPT: i64 = 26 * 3600 * 1000;
+
+/// A picture's longest side, as the resized copies of the library's images.
+const PICTURE_SIZE: u32 = 512;
+/// Pictures of one plugin fetched at the same time, over all the libraries.
+const PICTURES_AT_ONCE: usize = 4;
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// A picture's file is left alone this long, used or not: the results or the queued
+/// item using it may not be stored yet.
+const PICTURE_MIN_AGE: Duration = Duration::from_secs(3600);
+const PICTURES_FOLDER: &str = "lookup_pictures";
+
+/// By plugin: the pictures of a slow site never hold up those of another.
+static PICTURE_PERMITS: LazyLock<Mutex<HashMap<String, Arc<Semaphore>>>> =
+    LazyLock::new(Default::default);
+
+fn picture_permits(plugin: &str) -> Arc<Semaphore> {
+    let mut permits = (PICTURE_PERMITS.lock()).unwrap_or_else(PoisonError::into_inner);
+    (permits.entry(plugin.to_string()))
+        .or_insert_with(|| Arc::new(Semaphore::new(PICTURES_AT_ONCE)))
+        .clone()
+}
+
+/// The pictures being fetched, by library and id: who asks for one waits for it.
+static FETCHES: LazyLock<SharedRuns<(String, String), (), String>> =
+    LazyLock::new(|| SharedRuns::new(Duration::ZERO, 1));
+
+fn now() -> i64 {
+    get_time().as_millis() as i64
+}
+
+/// What is asked of a person's medias found online.
+#[derive(Debug, Clone, Default)]
+pub struct PersonMediaSearch {
+    /// Searched in place of their name.
+    pub name: Option<String>,
+    pub page_key: Option<String>,
+    /// The plugins asked (ids or paths), all of them by default.
+    pub sources: Option<Vec<String>>,
+    /// Reads the plugins, whatever is kept.
+    pub refresh: bool,
+}
+
+/// The id results are kept by. The credential's id only: never a secret, even hashed.
+fn lookup_id(plugin: &PluginWithCredential, query: &RsLookupQuery) -> String {
+    let credential = plugin.credential.as_ref().map(|credential| &credential.id);
+    key_of(&(&plugin.plugin.id, credential, query))
+}
+
+fn is_first_page(query: &RsLookupQuery) -> bool {
+    !matches!(query, RsLookupQuery::Person(person) if person.page_key.is_some())
+}
+
+/// Whether the results hold a file link that may stop working (signed, for one): a
+/// file read as it is, or an item with no page of its own. A page link read by the
+/// plugins when it is used gives a new file link each time.
+fn may_expire(groups: &[RsGroupDownload]) -> bool {
+    groups.iter().flat_map(|group| &group.requests).any(|r| {
+        let is_final = matches!(
+            r.status,
+            RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+        );
+        !r.permanent && (is_final || r.origin_url.is_none())
+    })
+}
+
+/// The path of a picture's link, without what changes from read to read (its host, its
+/// signature).
+fn picture_path(url: &str) -> &str {
+    let link = url.split(['?', '#']).next().unwrap_or_default();
+    let address = link.split_once("://").map_or(link, |(_, address)| address);
+    address.split_once('/').map_or("", |(_, path)| path)
+}
+
+/// Gives the pictures shown for the results the id of their copy, named after their
+/// post (what a follow knows it by) and their path: those to fetch. Posts of a same
+/// link, on one page or two, so keep their own. Two different pictures of a page never
+/// share an id: one left without is read from its link.
+fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest> {
+    let mut named: HashMap<String, RsRequest> = HashMap::new();
+    for group in groups {
+        let Some(key) = group.requests.first().map(seen_key) else {
+            continue;
+        };
+        // The group's picture, and the first of its requests': clients show either.
+        let request = (group.requests.iter_mut()).find_map(|r| r.thumbnail.as_deref_mut());
+        for thumbnail in group.group_thumbnail.iter_mut().chain(request) {
+            let id = key_of(&(plugin, &key, picture_path(&thumbnail.url)));
+            thumbnail.saved_picture = (named.get(&id))
+                .is_none_or(|other| other.url == thumbnail.url)
+                .then(|| id.clone());
+            if thumbnail.saved_picture.is_some() {
+                named.entry(id).or_insert_with(|| thumbnail.clone());
+            }
+        }
+    }
+    named.into_values().collect()
+}
+
+/// The picture ids the server gives: a SHA-256 in lowercase hexadecimal. Anything else
+/// is never looked for among its files.
+fn is_picture_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn picture_file(id: &str) -> String {
+    format!("{id}.{IMAGE_EXTENSION}")
+}
+
+/// Where the pictures of a library are; made when the first is kept.
+async fn pictures_folder(library_id: &str) -> RsResult<PathBuf> {
+    let folder = get_server_local_path().await?;
+    Ok(folder.join(".cache").join(PICTURES_FOLDER).join(library_id))
+}
+
+/// `None` for a file or a folder that isn't there.
+fn existing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the picture is kept; used again, it is as recent as a new one: the results
+/// using it may have been stored after a sweep listed those in use.
+async fn keep_again(path: &Path) -> std::io::Result<bool> {
+    let file = fs::OpenOptions::new().write(true).open(path).await;
+    let Some(file) = existing(file)? else {
+        return Ok(false);
+    };
+    file.into_std().await.set_modified(SystemTime::now())?;
+    Ok(true)
+}
+
+/// Removes the files of `folder` no id of `used` names, but the recent ones. A file
+/// gone meanwhile (a picture being written gets its name) is no error.
+async fn sweep_pictures(folder: &Path, used: &HashSet<String>, min_age: Duration) -> RsResult<()> {
+    let used: HashSet<String> = used.iter().map(|id| picture_file(id)).collect();
+    let Some(mut entries) = existing(fs::read_dir(folder).await)? else {
+        return Ok(());
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if used.contains(entry.file_name().to_string_lossy().as_ref()) {
+            continue;
+        }
+        // Read now: on Windows an entry holds what it was when listed.
+        let Some(metadata) = existing(fs::metadata(entry.path()).await)? else {
+            continue;
+        };
+        let age = SystemTime::now().duration_since(metadata.modified()?);
+        if age.unwrap_or_default() >= min_age {
+            existing(fs::remove_file(entry.path()).await)?;
+        }
+    }
+    Ok(())
+}
+
+impl ModelController {
+    /// The person's medias the library's lookup plugins find, each plugin's as it
+    /// comes: kept ([`RESULTS_KEPT`]) or read now. A plugin read goes on, and is kept,
+    /// when nobody waits for it anymore.
+    pub async fn find_person_media(
+        &self,
+        library_id: &str,
+        person: Person,
+        search: PersonMediaSearch,
+        user: &ConnectedUser,
+    ) -> RsResult<mpsc::Receiver<LookupSourceResults>> {
+        user.check_library_role(library_id, LibraryRole::Read)?;
+        let plugins = self
+            .get_plugins_with_credential(PluginQuery {
+                kind: Some(PluginType::Lookup),
+                library: Some(library_id.to_string()),
+                ..Default::default()
+            })
+            .await?
+            .filter(|plugin| plugin_matches_sources(plugin, search.sources.as_deref()));
+        let person_id = person.id.clone();
+        let query = person_media_query(person, search.name.clone(), search.page_key.clone());
+        let (tx, rx) = mpsc::channel(16);
+        for plugin in plugins {
+            let (mc, tx, query) = (self.clone(), tx.clone(), query.clone());
+            let (library_id, person_id) = (library_id.to_string(), person_id.clone());
+            let refresh = search.refresh;
+            tokio::spawn(async move {
+                let found = mc
+                    .kept_person_media(&library_id, &person_id, query, plugin, refresh)
+                    .await;
+                if let Some(found) = found {
+                    // Nobody waits anymore: kept all the same.
+                    tx.send(found).await.ok();
+                }
+            });
+        }
+        Ok(rx)
+    }
+
+    /// What is kept of one plugin's results, else what it answers now.
+    async fn kept_person_media(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        query: RsLookupQuery,
+        plugin: PluginWithCredential,
+        refresh: bool,
+    ) -> Option<LookupSourceResults> {
+        let kept = self
+            .stored_person_media(library_id, &lookup_id(&plugin, &query))
+            .await
+            .unwrap_or_else(|error| {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Reading the results kept of a person failed: {error:#}"),
+                );
+                None
+            });
+        let kept = match kept {
+            Some(kept) if !refresh => return kept,
+            kept => kept.flatten(),
+        };
+        let name = plugin.plugin.name.clone();
+        match self
+            .read_person_media(library_id, person_id, query, plugin)
+            .await
+        {
+            Ok(found) => found,
+            Err((error, code)) => {
+                if code != 404 {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("Lookup of a person's medias by {name} failed: {code} {error}"),
+                    );
+                }
+                kept
+            }
+        }
+    }
+
+    /// The results kept as `id`, `None` inside when the plugin found nothing. Kept by
+    /// another version of the server, in a form this one can't read: none.
+    async fn stored_person_media(
+        &self,
+        library_id: &str,
+        id: &str,
+    ) -> RsResult<Option<Option<LookupSourceResults>>> {
+        let store = self.store.get_library_store(library_id)?;
+        let kept = store.get_person_lookup(id, now() - RESULTS_KEPT).await?;
+        Ok(kept.and_then(|kept| serde_json::from_str(&kept).ok()))
+    }
+
+    /// Reads one plugin's results and keeps them, with their pictures (fetched in the
+    /// background); the plugin's error and its code (429: rate limited).
+    pub(super) async fn read_person_media(
+        &self,
+        library_id: &str,
+        person_id: &str,
+        query: RsLookupQuery,
+        plugin: PluginWithCredential,
+    ) -> std::result::Result<Option<LookupSourceResults>, (String, i32)> {
+        let mut lookup = StoredPersonLookup {
+            id: lookup_id(&plugin, &query),
+            person: person_id.to_string(),
+            plugin: plugin.plugin.id.clone(),
+            asked: now(),
+            ..Default::default()
+        };
+        let first = is_first_page(&query);
+        let mut found = self.plugin_manager.lookup_one(query, plugin).await?;
+        lookup.checked = now();
+        if let Some(found) = &mut found {
+            found.checked = Some(lookup.checked);
+        }
+        match self.store.get_library(library_id).await {
+            Ok(Some(library)) if library.crypt != Some(true) => {}
+            _ => return Ok(found),
+        }
+        let pictures = match &mut found {
+            Some(found) => name_pictures(&lookup.plugin, &mut found.results),
+            None => vec![],
+        };
+        let permits = picture_permits(&lookup.plugin);
+        lookup.pictures = (pictures.iter())
+            .filter_map(|picture| picture.saved_picture.clone())
+            .collect();
+        if let Err(error) = self
+            .keep_person_media(library_id, lookup, first, found.as_ref())
+            .await
+        {
+            log_error(
+                LogServiceType::Plugin,
+                format!("Keeping the results of a person failed: {error:#}"),
+            );
+        }
+        self.fetch_pictures(library_id, pictures, permits);
+        Ok(found)
+    }
+
+    async fn keep_person_media(
+        &self,
+        library_id: &str,
+        mut lookup: StoredPersonLookup,
+        first: bool,
+        found: Option<&LookupSourceResults>,
+    ) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        if found.is_some_and(|found| may_expire(&found.results)) {
+            store.remove_person_lookup(lookup, first).await?;
+            return Ok(());
+        }
+        lookup.results = serde_json::to_string(&found)?;
+        store.save_person_lookup(lookup, first).await?;
+        Ok(())
+    }
+
+    /// Fetches the pictures not kept yet, in the background, as `permits` allow.
+    fn fetch_pictures(&self, library_id: &str, pictures: Vec<RsRequest>, permits: Arc<Semaphore>) {
+        for picture in pictures {
+            let Some(id) = picture.saved_picture.clone() else {
+                continue;
+            };
+            let (mc, library_id) = (self.clone(), library_id.to_string());
+            let permits = permits.clone();
+            tokio::spawn(async move {
+                let key = (library_id.clone(), id.clone());
+                let fetched = FETCHES
+                    .run(key, || async move {
+                        let fetch = mc.fetch_picture(&library_id, &id, picture, &permits);
+                        fetch.await.map_err(|error| format!("{error:#}"))
+                    })
+                    .await;
+                if let Err(error) = fetched {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("Keeping the picture of a post failed: {error}"),
+                    );
+                }
+            });
+        }
+    }
+
+    async fn fetch_picture(
+        &self,
+        library_id: &str,
+        id: &str,
+        picture: RsRequest,
+        permits: &Semaphore,
+    ) -> RsResult<()> {
+        let folder = pictures_folder(library_id).await?;
+        let path = folder.join(picture_file(id));
+        if keep_again(&path).await? {
+            return Ok(());
+        }
+        let _permit = permits.acquire().await;
+        // Read as it is, with its headers: no plugin runs.
+        let request = RsRequest {
+            status: RsRequestStatus::FinalPrivate,
+            ..picture
+        };
+        let image = tokio::time::timeout(PICTURE_TIMEOUT, async {
+            let reader = self
+                .request_to_reader(library_id, request, &ConnectedUser::ServerAdmin)
+                .await?;
+            let reader = Box::pin(reader.stream.take(MAX_IMAGE_BYTES));
+            let (format, quality) = (STORED_IMAGE_FORMAT, Some(THUMB_QUALITY));
+            resize_image_reader(reader, PICTURE_SIZE, format, quality, false).await
+        })
+        .await
+        .map_err(|_| crate::Error::Error("the picture took too long to load".to_string()))??;
+        // Whole or not at all: it is read by its name. What a stop leaves is swept.
+        fs::create_dir_all(&folder).await?;
+        let part = folder.join(format!("{}.part", nanoid!()));
+        fs::write(&part, image).await?;
+        fs::rename(&part, &path).await?;
+        Ok(())
+    }
+
+    /// The copy kept of the picture `thumbnail` is, waited for while it is being
+    /// fetched; `None` when there is none, or for a user who can't read the library.
+    pub async fn saved_picture(
+        &self,
+        library_id: &str,
+        thumbnail: &RsRequest,
+        user: &ConnectedUser,
+    ) -> Option<Vec<u8>> {
+        let id = (thumbnail.saved_picture.as_deref()).filter(|id| is_picture_id(id))?;
+        user.check_library_role(library_id, LibraryRole::Read)
+            .ok()?;
+        // The library's id comes from the address and names a folder, and an
+        // administrator's role is not checked against the libraries there are.
+        self.store.get_library_store_optional(library_id)?;
+        FETCHES
+            .wait(&(library_id.to_string(), id.to_string()))
+            .await;
+        let folder = pictures_folder(library_id).await.ok()?;
+        fs::read(folder.join(picture_file(id))).await.ok()
+    }
+
+    /// Drops the results kept long enough, then the pictures nothing uses and those of
+    /// the libraries removed.
+    pub async fn clean_person_lookups(&self) -> RsResult<()> {
+        let libraries = self.get_libraries(&ConnectedUser::ServerAdmin).await?;
+        for library in &libraries {
+            if let Err(error) = self.clean_library_lookups(&library.id).await {
+                log_error(
+                    LogServiceType::Scheduler,
+                    format!(
+                        "Cleaning the results kept in {} failed: {error:#}",
+                        library.name
+                    ),
+                );
+            }
+        }
+        let folder = get_server_folder_path_array(vec![".cache", PICTURES_FOLDER]).await?;
+        let mut entries = fs::read_dir(folder).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let known = (libraries.iter()).any(|library| name.to_str() == Some(&library.id));
+            if !known && entry.file_type().await?.is_dir() {
+                fs::remove_dir_all(entry.path()).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn clean_library_lookups(&self, library_id: &str) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        store
+            .remove_person_lookups_before(now() - RESULTS_KEPT)
+            .await?;
+        let used = store.get_person_lookup_pictures().await?;
+        sweep_pictures(&pictures_folder(library_id).await?, &used, PICTURE_MIN_AGE).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_plugin_common_interfaces::lookup::RsLookupPerson;
+
+    fn plugin(id: &str) -> PluginWithCredential {
+        let mut plugin = PluginWithCredential::default();
+        plugin.plugin.id = id.to_owned();
+        plugin
+    }
+
+    fn query(name: &str, page_key: Option<&str>) -> RsLookupQuery {
+        RsLookupQuery::Person(RsLookupPerson {
+            name: Some(name.to_owned()),
+            page_key: page_key.map(str::to_owned),
+            ..Default::default()
+        })
+    }
+
+    /// A post (its page link) showing `picture`.
+    fn post(code: &str, picture: &str) -> RsGroupDownload {
+        let page = format!("https://site.example/p/{code}");
+        RsGroupDownload {
+            requests: vec![RsRequest {
+                permanent: true,
+                origin_url: Some(page.clone()),
+                thumbnail: Some(Box::new(RsRequest::from_url(picture))),
+                ..RsRequest::from_url(page)
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn picture_of(group: &RsGroupDownload) -> Option<String> {
+        (group.requests[0].thumbnail.as_ref()?.saved_picture).clone()
+    }
+
+    #[test]
+    fn results_are_kept_by_plugin_person_and_page() {
+        let id = lookup_id(&plugin("a"), &query("Ann", None));
+        assert_eq!(id, lookup_id(&plugin("a"), &query("Ann", None)));
+        assert_ne!(id, lookup_id(&plugin("b"), &query("Ann", None)));
+        assert_ne!(id, lookup_id(&plugin("a"), &query("Bob", None)));
+        assert_ne!(id, lookup_id(&plugin("a"), &query("Ann", Some("13"))));
+        assert!(is_first_page(&query("Ann", None)));
+        assert!(!is_first_page(&query("Ann", Some("13"))));
+    }
+
+    #[test]
+    fn a_post_keeps_its_picture_when_its_link_changes() {
+        let mut groups = vec![
+            post("a", "https://cdn1.example/a.jpg?sig=1"),
+            post("b", "https://cdn.example/b.jpg?sig=1"),
+        ];
+        let pictures = name_pictures("plugin", &mut groups);
+        assert_eq!(pictures.len(), 2);
+        let (a, b) = (picture_of(&groups[0]), picture_of(&groups[1]));
+        assert!(a.as_deref().is_some_and(is_picture_id));
+        assert_ne!(a, b);
+        assert!(pictures.iter().any(|picture| picture.saved_picture == a));
+
+        let mut again = vec![post("a", "https://cdn2.example/a.jpg?sig=2")];
+        name_pictures("plugin", &mut again);
+        assert_eq!(picture_of(&again[0]), a);
+        name_pictures("another", &mut again);
+        assert_ne!(picture_of(&again[0]), a);
+    }
+
+    #[test]
+    fn different_pictures_never_share_an_id() {
+        // A group's own picture, and its first request's.
+        let mut group = post("a", "https://cdn.example/first.jpg");
+        group.group_thumbnail = Some(RsRequest::from_url("https://cdn.example/cover.jpg"));
+        let mut groups = [group];
+        assert_eq!(name_pictures("plugin", &mut groups).len(), 2);
+        let cover = groups[0].group_thumbnail.as_ref().unwrap();
+        assert_ne!(cover.saved_picture, picture_of(&groups[0]));
+
+        // The same picture twice is one.
+        let mut group = post("a", "https://cdn.example/a.jpg");
+        group.group_thumbnail = Some(RsRequest::from_url("https://cdn.example/a.jpg"));
+        let mut groups = [group];
+        assert_eq!(name_pictures("plugin", &mut groups).len(), 1);
+        let cover = groups[0].group_thumbnail.as_ref().unwrap();
+        assert_eq!(cover.saved_picture, picture_of(&groups[0]));
+
+        // Items of one page link, on a page then on the next: each its own.
+        let item = |folder| post("a", &format!("https://cdn.example/{folder}/thumbnail.jpg"));
+        let (mut page1, mut page2) = ([item("1"), item("2")], [item("3")]);
+        assert_eq!(name_pictures("plugin", &mut page1).len(), 2);
+        name_pictures("plugin", &mut page2);
+        assert_ne!(picture_of(&page1[0]), picture_of(&page1[1]));
+        assert_ne!(picture_of(&page1[0]), picture_of(&page2[0]));
+
+        // Two pictures of one path: the second is read from its link.
+        let mut groups =
+            ["1", "2"].map(|id| post("a", &format!("https://cdn.example/thumbnail?id={id}")));
+        assert_eq!(name_pictures("plugin", &mut groups).len(), 1);
+        assert_eq!(picture_of(&groups[1]), None);
+    }
+
+    #[test]
+    fn a_plugin_s_pictures_never_wait_for_another_s() {
+        let slow = picture_permits("slow");
+        let _taken = slow.try_acquire_many(PICTURES_AT_ONCE as u32).unwrap();
+        assert!(picture_permits("slow").try_acquire().is_err());
+        assert!(picture_permits("quick").try_acquire().is_ok());
+    }
+
+    #[test]
+    fn a_file_link_that_may_expire_is_not_kept() {
+        let mut groups = vec![post("a", "https://cdn.example/a.jpg")];
+        assert!(!may_expire(&groups));
+        // A page link of a plugin that doesn't say it is permanent.
+        groups[0].requests[0].permanent = false;
+        assert!(!may_expire(&groups));
+        groups[0].requests[0].status = RsRequestStatus::FinalPublic;
+        assert!(may_expire(&groups));
+        groups[0].requests[0].permanent = true;
+        assert!(!may_expire(&groups));
+        // A file without a page.
+        groups[0].requests = vec![RsRequest::from_url("https://cdn.example/a.jpg?sig=1")];
+        assert!(may_expire(&groups));
+    }
+
+    #[test]
+    fn only_the_ids_the_server_gives_name_files() {
+        assert!(is_picture_id(&key_of(&"a")));
+        for id in ["", "abc", "../../../secret"] {
+            assert!(!is_picture_id(id));
+        }
+        assert!(!is_picture_id(&key_of(&"a").to_uppercase()));
+        assert!(!is_picture_id(&"/".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn pictures_nothing_uses_are_removed_once_old_enough() {
+        let folder = tempfile::tempdir().unwrap();
+        let files = || {
+            let mut names: Vec<String> = std::fs::read_dir(folder.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        for name in ["old.webp", "stopped.part", "used.webp"] {
+            std::fs::write(folder.path().join(name), "x").unwrap();
+        }
+        let used = HashSet::from(["used".to_owned()]);
+        sweep_pictures(folder.path(), &used, PICTURE_MIN_AGE)
+            .await
+            .unwrap();
+        assert_eq!(files().len(), 3);
+        sweep_pictures(folder.path(), &used, Duration::ZERO)
+            .await
+            .unwrap();
+        assert_eq!(files(), ["used.webp"]);
+        // A library with no picture yet.
+        sweep_pictures(&folder.path().join("none"), &used, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_picture_used_again_outlives_a_sweep_that_didn_t_know() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("again.webp");
+        assert!(!keep_again(&path).await.unwrap());
+        std::fs::write(&path, "x").unwrap();
+        let long_ago = SystemTime::now() - 2 * PICTURE_MIN_AGE;
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+
+        assert!(keep_again(&path).await.unwrap());
+        sweep_pictures(folder.path(), &HashSet::new(), PICTURE_MIN_AGE)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+    }
+
+    /// A public Bluesky profile read through gallery-dl, then answered from what is
+    /// kept: `cargo test -- --ignored live`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore]
+    async fn live_results_and_pictures_are_kept() {
+        use crate::domain::library::{LibraryType, ServerLibrary};
+        use rs_plugin_common_interfaces::{domain::rs_ids::RsIds, url::RsLink};
+
+        let admin = ConnectedUser::ServerAdmin;
+        let store = crate::model::store::SqliteStore::new().await.unwrap();
+        let plugins = crate::plugins::PluginManager::new().await.unwrap();
+        let mc = ModelController::new(store, plugins).await.unwrap();
+        crate::tools::gallery_dl::initialize().await.unwrap();
+        let plugin = mc.add_gallery_dl_site("bluesky", &admin).await.unwrap();
+        let library = ServerLibrary {
+            id: nanoid!(),
+            name: "People".into(),
+            source: "virtual".into(),
+            root: Some(String::new()),
+            kind: LibraryType::Photos,
+            ..Default::default()
+        };
+        let id = library.id.clone();
+        mc.store.add_library(library.clone()).await.unwrap();
+        mc.cache_update_library(library).await;
+        mc.store.add_library_to_store(&id).await.unwrap();
+        let update = serde_json::from_value(serde_json::json!({"libraries": [id]})).unwrap();
+        mc.update_plugin(&plugin.id, update, &admin).await.unwrap();
+
+        let person = Person {
+            id: "p1".into(),
+            name: "Bluesky".into(),
+            socials: Some(vec![RsLink {
+                platform: "bluesky".into(),
+                id: "bsky.app".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let search = async |page_key: Option<String>, refresh| {
+            let search = PersonMediaSearch {
+                page_key,
+                refresh,
+                ..Default::default()
+            };
+            let started = std::time::Instant::now();
+            let found = mc
+                .find_person_media(&id, person.clone(), search, &admin)
+                .await;
+            let found = found.unwrap().recv().await.unwrap();
+            (found, started.elapsed())
+        };
+        let (read, reading) = search(None, false).await;
+        let (kept, answering) = search(None, false).await;
+        println!(
+            "{} posts read in {reading:?}, kept in {answering:?}",
+            read.results.len()
+        );
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            serde_json::to_value(&kept).unwrap()
+        );
+        assert!(read.checked.is_some());
+
+        // Its pictures, waited for while they are fetched; none once nothing is kept.
+        let thumbnails: Vec<&RsRequest> = (kept.results.iter())
+            .filter_map(|group| group.requests[0].thumbnail.as_deref())
+            .collect();
+        assert!(!thumbnails.is_empty());
+        // No library of that name: nothing is read.
+        let elsewhere = mc.saved_picture("../elsewhere", thumbnails[0], &admin);
+        assert!(elsewhere.await.is_none());
+        for thumbnail in &thumbnails {
+            let picture = mc.saved_picture(&id, thumbnail, &admin).await.unwrap();
+            println!("{} bytes", picture.len());
+            assert_eq!(
+                crate::tools::image_tools::image_mime(&picture),
+                Some("image/webp")
+            );
+        }
+        let (page2, _) = search(read.next_page_key.clone(), false).await;
+        assert_ne!(page2.checked, read.checked);
+        let (again, _) = search(None, true).await;
+        assert!(again.checked > read.checked);
+        // The first page read again, the second went with the one before.
+        let (page2_again, _) = search(read.next_page_key.clone(), false).await;
+        assert!(page2_again.checked > page2.checked);
+
+        mc.clean_person_lookups().await.unwrap();
+        assert!(mc.saved_picture(&id, thumbnails[0], &admin).await.is_some());
+        mc.store.remove_library(id.clone()).await.unwrap();
+        mc.store.remove_library_from_store(&id).unwrap();
+        mc.clean_person_lookups().await.unwrap();
+        assert!(mc.saved_picture(&id, thumbnails[0], &admin).await.is_none());
+    }
+}

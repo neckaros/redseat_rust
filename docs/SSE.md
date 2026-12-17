@@ -123,6 +123,10 @@ accept these optional query parameters:
   because page keys are not portable across providers. Non-blank page keys are
   preserved verbatim, including leading or trailing whitespace.
 
+The medias of a person are kept by the server for 26 hours (`docs/PLUGINS.md`, "Medias of
+a person, kept"): each source's results then have `checked`, when the source was read
+(ms), in the stream's events and in `/search`. `refresh=true` reads the sources again.
+
 For example, the next page of movie results from one lookup plugin can be
 requested with:
 
@@ -141,6 +145,7 @@ interface LookupSourceResults {
   sourceName: string;
   results: RsGroupDownload[];
   nextPageKey?: string;
+  checked?: number; // ms, medias of a person only
 }
 
 type LookupResponse = LookupSourceResults[];
@@ -178,6 +183,7 @@ interface LookupSearchEvent {
   // Group-aware view: preserves provider grouping and group metadata.
   downloads: RsGroupDownload[];
   nextPageKey?: string;
+  checked?: number; // ms, medias of a person only
 }
 
 interface RsGroupDownload {
