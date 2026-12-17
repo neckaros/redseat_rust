@@ -228,6 +228,23 @@ fn request_infos(request: &RsRequest) -> MediaForUpdate {
     infos
 }
 
+/// The name a media keeps in its origin: the file chosen, else the last part of the
+/// link. One found as a file of a page (a fragment in `origin_url`) whose link ends with
+/// a `/` (a forum's attachment) has the part before it: the files of one post are told
+/// apart by this name alone.
+pub(super) fn origin_file(request: &RsRequest) -> Option<String> {
+    if let Some(selected) = &request.selected_file {
+        return Some(selected.clone());
+    }
+    let name = filename_from_path(&request.url)?;
+    let is_part = (request.origin_url.as_ref()).is_some_and(|page| page.contains('#'));
+    if !name.is_empty() || !is_part {
+        return Some(name);
+    }
+    let link = request.url.split(['?', '#']).next()?;
+    filename_from_path(link.trim_end_matches('/'))
+}
+
 #[cfg(test)]
 mod request_infos_tests {
     use super::*;
@@ -247,6 +264,27 @@ mod request_infos_tests {
         };
         assert_eq!(request_infos(&request).book.as_deref(), Some("book"));
         assert_eq!(request_infos(&RsRequest::default()).book, None);
+    }
+
+    #[test]
+    fn the_files_of_a_post_have_their_own_name() {
+        let name = |url: &str, page: &str, selected: Option<&str>| {
+            origin_file(&RsRequest {
+                url: url.to_owned(),
+                origin_url: Some(page.to_owned()),
+                selected_file: selected.map(str::to_owned),
+                ..Default::default()
+            })
+        };
+        let post = "https://forum.example/posts/7/#media-1";
+        let attachment = "https://forum.example/attachments/a-jpg.2/?v=1";
+        assert_eq!(name(attachment, post, None).as_deref(), Some("a-jpg.2"));
+        let image = "https://cdn.example/a.jpg?sig=1";
+        assert_eq!(name(image, post, None).as_deref(), Some("a.jpg"));
+        assert_eq!(name(image, post, Some("b.jpg")).as_deref(), Some("b.jpg"));
+        // A post by its own link: as the medias already added have it.
+        let page = "https://site.example/p/a/";
+        assert_eq!(name(page, page, None).as_deref(), Some(""));
     }
 }
 
@@ -2285,20 +2323,9 @@ impl ModelController {
         // Parse origin from first request
         let first_request = files.requests.first();
         let origin_url = first_request.and_then(|r| r.origin_url.clone());
-        let origin = if let Some(url) = &origin_url {
-            Some(
-                self.exec_parse(Some(library_id.to_owned()), url.to_owned(), requesting_user)
-                    .await
-                    .ok()
-                    .unwrap_or(RsLink {
-                        platform: "link".to_owned(),
-                        kind: Some(RsLinkType::Post),
-                        id: url.to_owned(),
-                        ..Default::default()
-                    }),
-            )
-        } else {
-            None
+        let origin = match &origin_url {
+            Some(page) => Some(self.page_origin(library_id, page, requesting_user).await),
+            None => None,
         };
 
         if files.group {
@@ -2315,6 +2342,19 @@ impl ModelController {
             self.download_individual(library_id, &library, files, origin, &store, requesting_user)
                 .await
         }
+    }
+
+    /// The origin of a media added from this page: as the url parsers read it, else the
+    /// link itself.
+    async fn page_origin(&self, library_id: &str, page: &str, user: &ConnectedUser) -> RsLink {
+        self.exec_parse(Some(library_id.to_owned()), page.to_owned(), user)
+            .await
+            .unwrap_or_else(|_| RsLink {
+                platform: "link".to_owned(),
+                kind: Some(RsLinkType::Post),
+                id: page.to_owned(),
+                ..Default::default()
+            })
     }
 
     /// Handle downloads for virtual libraries - stores URL references instead of actual files
@@ -2441,9 +2481,8 @@ impl ModelController {
         let mut infos = request_infos(&request);
         // Its page, as a file downloaded keeps it: what tells it was added.
         if let Some(page) = &request.origin_url {
-            let library_id = Some(library_id.to_owned());
-            let mut origin = (self.exec_parse(library_id, page.clone(), requesting_user)).await?;
-            origin.file = (request.selected_file.clone()).or(filename_from_path(&request.url));
+            let mut origin = self.page_origin(library_id, page, requesting_user).await;
+            origin.file = (stored.selected_file.clone()).or_else(|| origin_file(&request));
             infos.origin = Some(origin);
         }
         let final_infos: MediaForUpdate = (&processed_request).into();
@@ -2955,10 +2994,7 @@ impl ModelController {
 
         // Check for origin duplicate
         if let Some(origin) = &mut infos.origin {
-            let origin_filename = request
-                .selected_file
-                .clone()
-                .or_else(|| filename_from_path(&request.url));
+            let origin_filename = origin_file(&request);
             self.check_origin_duplicate(
                 store,
                 origin,

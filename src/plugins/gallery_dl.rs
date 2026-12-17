@@ -447,7 +447,8 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             Some(file) => file_kind(file),
             None => RsFileType::Album,
         }),
-        file_count: u32::try_from(post.files.len()).ok(),
+        // Without a page, only the first file is added.
+        file_count: permanent.then_some(post.files.len() as u32),
         filename: single.and_then(GalleryDlFile::filename),
         mime: single.and_then(file_mime),
         thumbnail: post

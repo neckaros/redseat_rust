@@ -759,9 +759,13 @@ impl SqliteLibraryStore {
         row.ok()
     }
 
-    /// The origin and kind of each media whose origin has one of these ids: one read of
-    /// the table, however many ids.
-    pub async fn get_media_origins(&self, ids: Vec<String>) -> Result<Vec<(RsLink, FileType)>> {
+    /// The origin and kind of each media of the person whose origin has one of these ids.
+    pub async fn get_media_origins(
+        &self,
+        person: &str,
+        ids: Vec<String>,
+    ) -> Result<Vec<(RsLink, FileType)>> {
+        let person = person.to_string();
         let ids = serde_json::to_string(&ids)?;
         let origins = self
             .connection
@@ -769,10 +773,11 @@ impl SqliteLibraryStore {
                 let mut query = conn.prepare(
                     "SELECT origin, type
                     FROM medias
-                    WHERE origin IS NOT NULL
+                    WHERE id IN (SELECT media_ref FROM media_people_mapping WHERE people_ref = ?)
+                    AND json_valid(origin)
                     AND json_extract(origin, '$.id') IN (SELECT value FROM json_each(?))",
                 )?;
-                let rows = query.query_map([ids], |row| Ok((row.get(0)?, row.get(1)?)))?;
+                let rows = query.query_map([person, ids], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await?;
@@ -1550,7 +1555,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_medias_of_some_origins_are_found_at_once() {
+    async fn the_medias_of_a_person_are_found_by_origin() {
         let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
         let store = SqliteLibraryStore::new(connection).await.unwrap();
         let origin = |id: &str, file: &str| rs_plugin_common_interfaces::url::RsLink {
@@ -1576,13 +1581,35 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let person = crate::model::people::PersonForInsert {
+            id: "alice".to_string(),
+            person: crate::domain::people::PersonForAdd {
+                name: "Alice O'Neill".to_string(),
+                ..Default::default()
+            },
+        };
+        store.add_person(person).await.unwrap();
+        // By their name, quote included.
+        for media in ["m1", "m2", "m3", "m4"] {
+            let update = crate::domain::media::MediaForUpdate {
+                people_lookup: Some(vec!["Alice O'Neill".to_string()]),
+                ..Default::default()
+            };
+            store.update_media(media, update, None).await.unwrap();
+        }
         let ids = ["https://site.example/a", "it's \"none\""].map(String::from);
-        let mut found = store.get_media_origins(ids.to_vec()).await.unwrap();
+        let mut found = store
+            .get_media_origins("alice", ids.to_vec())
+            .await
+            .unwrap();
         found.sort_by_key(|(origin, _)| origin.file.clone());
         let expected = ["1.jpg", "2.jpg"]
             .map(|file| (origin("https://site.example/a", file), FileType::Photo));
         assert_eq!(found, expected);
-        assert!(store.get_media_origins(vec![]).await.unwrap().is_empty());
+        for (person, ids) in [("alice", vec![]), ("bob", ids.to_vec())] {
+            let found = store.get_media_origins(person, ids).await.unwrap();
+            assert!(found.is_empty());
+        }
     }
 
     #[tokio::test]

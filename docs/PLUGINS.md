@@ -356,15 +356,17 @@ a person again doesn't read the sites again:
   Its id is the thumbnail's `savedPicture`.
 - An hourly task drops what is past 26 hours, then the pictures that neither the results
   kept nor the import queue use.
-- Each answer marks the posts the library already has (`RsGroupDownload`'s `inLibrary`):
-  worked out every time, never kept, so a media added or removed shows at once. A media
-  holds its post's link as its origin, as the URL parsers read it: the post is marked when
-  the library has as many medias of that origin as the post has files (`fileCount`, else
-  its `files`, else one), or one album of them. Posts found as several items, a file each,
-  with an `origin_url` the parsers read as the same post (a fragment apart): an item is
-  marked by its file's name, else once the library has as many medias of the post as
-  there are items. A link the parsers read as a profile marks nothing. Parsers too busy to
-  answer within 2 seconds a page are not waited for.
+- Each answer marks the posts the library already has, tagged with the person
+  (`RsGroupDownload`'s `inLibrary`): worked out every time, never kept, so a media added
+  or removed shows at once. A media holds its post's link as its origin, as the URL
+  parsers read it or as it is. A post is marked when the library has all its files: as
+  many as its `fileCount`, else its `files`, else two for an album and one for anything
+  else, or one album of them all. An item that is a file of a post other items are of too
+  (the same page link, or an `origin_url` with a fragment the parsers drop) is marked by
+  its file's name only: the `selectedFile`, else the last part of its `url`. A link the
+  parsers read as a profile marks nothing. In doubt an item is not marked. When the
+  parsers take more than 2 seconds for a page of results, only the links as they are
+  count.
 - Nothing is kept for a library encrypted by its clients (`crypt`). For a
   password-encrypted library, results and pictures are kept unencrypted: its password
   hides files from their storage provider, and these never leave the server's folder.

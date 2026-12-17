@@ -37,7 +37,7 @@ use std::time::{Duration, SystemTime};
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
-    PluginType, RsRequest,
+    PluginType, RsFileType, RsRequest,
     domain::person::Person,
     lookup::RsLookupQuery,
     request::{RsGroupDownload, RsRequestStatus},
@@ -52,6 +52,7 @@ use tokio::{
 use super::{
     ModelController,
     image_files::{IMAGE_EXTENSION, MAX_IMAGE_BYTES},
+    medias::origin_file,
     person_follows::{person_media_query, seen_key},
     plugins::{PluginQuery, plugin_matches_sources},
     store::sql::library::person_lookups::StoredPersonLookup,
@@ -175,61 +176,92 @@ fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest>
     named.into_values().collect()
 }
 
-/// How many files a download has, as far as its source says.
+/// How many files a download has, as far as its source says: an album has two at least.
 fn file_count(download: &RsGroupDownload) -> usize {
-    let files = download.requests.first().map_or(0, |request| {
-        let listed = request.files.as_ref().map_or(0, Vec::len);
-        request.file_count.map_or(listed, |count| count as usize)
-    });
-    files.max(1)
+    let files = |request: &RsRequest| {
+        let listed = || request.files.as_ref().map(Vec::len);
+        let known = match request.selected_file {
+            Some(_) => Some(1),
+            None => (request.file_count.map(|count| count as usize)).or_else(listed),
+        };
+        let least = if request.kind == Some(RsFileType::Album) {
+            2
+        } else {
+            1
+        };
+        known.filter(|count| *count > 0).unwrap_or(least)
+    };
+    download.requests.iter().map(files).sum()
 }
 
-/// Marks the downloads the library has ([`RsGroupDownload::in_library`]): every file of
-/// each, or one album of them all. `links` is what the url parsers read each one's page
-/// link as, and `medias` the origin and kind of the medias that may come from them.
+/// Whether `medias` (their file's name and kind) are all the files of the download of
+/// this page: as many files, one added twice counting once, or the page as one album.
+fn has_all(download: &RsGroupDownload, page: &str, medias: &[(Option<&str>, &FileType)]) -> bool {
+    let whole = filename_from_path(page);
+    let is_album = |(file, kind): &(Option<&str>, &FileType)| {
+        **kind == FileType::Album && (file.is_none() || *file == whole.as_deref())
+    };
+    let names: HashSet<&str> = medias.iter().filter_map(|(file, _)| *file).collect();
+    let unnamed = medias.iter().filter(|(file, _)| file.is_none()).count();
+    medias.iter().any(is_album) || names.len() + unnamed >= file_count(download).max(1)
+}
+
+/// Marks the downloads the library has ([`RsGroupDownload::in_library`]). `links` is
+/// what the url parsers read each one's page link as, and `medias` the origin and kind
+/// of the medias that may come from them.
 ///
-/// Several downloads may be of one post, each a file of it with its own page link (a
-/// fragment the parsers drop): each is then known by its file's name, else only once
-/// the library has as many medias of the post as they have files.
+/// A download is known by its page: every file of it is there ([`has_all`]). One that is
+/// a file of a page others are of too (a forum post, whose files are found one by one,
+/// each with a fragment the parsers drop) is known by its file's name only. In doubt, it
+/// is not marked: it could not be added anymore.
 fn mark_downloads(
     downloads: &mut [RsGroupDownload],
     links: &[Option<RsLink>],
     medias: &[(RsLink, FileType)],
 ) {
-    // A profile is no post: many of them have it.
-    let post = |index: usize| -> Option<(&str, &str)> {
-        let link = links.get(index)?.as_ref()?;
-        (link.kind != Some(RsLinkType::Profile)).then_some((&*link.platform, &*link.id))
-    };
-    let has = |files: usize, origin: (&str, &str)| {
-        let of_origin =
-            || (medias.iter()).filter(|(link, _)| (&*link.platform, &*link.id) == origin);
-        of_origin().count() >= files || of_origin().any(|(_, kind)| *kind == FileType::Album)
-    };
-    let marks: Vec<bool> = (downloads.iter().enumerate())
-        .map(|(index, download)| {
-            let Some(request) = download.requests.first() else {
-                return false;
+    /// A page's platform and id, and whether it was read without the link's fragment.
+    type Origin = (String, String, bool);
+    let origins: Vec<Vec<Origin>> = (downloads.iter().zip(links))
+        .map(|(download, link)| {
+            let Some(page) = download.requests.first().map(seen_key) else {
+                return vec![];
             };
-            if has(file_count(download), ("link", &seen_key(request))) {
-                return true;
+            match link {
+                // A profile is no post: many of them may have it.
+                Some(link) if link.kind == Some(RsLinkType::Profile) => vec![],
+                link => {
+                    let parsed = (link.as_ref())
+                        .map(|link| (link.platform.clone(), link.id.clone(), page.contains('#')));
+                    let as_it_is = ("link".to_string(), page, false);
+                    parsed.into_iter().chain([as_it_is]).collect()
+                }
             }
-            let Some(origin) = post(index) else {
-                return false;
-            };
-            let of_post = || (0..downloads.len()).filter(|other| post(*other) == Some(origin));
-            if has(of_post().map(|i| file_count(&downloads[i])).sum(), origin) {
-                return true;
-            }
-            let name = filename_from_path(&request.url).filter(|name| !name.is_empty());
-            of_post().count() > 1
-                && name.is_some()
-                && (medias.iter())
-                    .any(|(link, _)| (&*link.platform, &*link.id) == origin && link.file == name)
         })
         .collect();
-    for (download, mark) in downloads.iter_mut().zip(marks) {
-        download.in_library = mark;
+    let mut pages: HashMap<(&str, &str), usize> = HashMap::new();
+    for origins in &origins {
+        let of_one: HashSet<_> = origins.iter().map(|(p, id, _)| (&**p, &**id)).collect();
+        for page in of_one {
+            *pages.entry(page).or_default() += 1;
+        }
+    }
+    for (download, origins) in downloads.iter_mut().zip(&origins) {
+        download.in_library = origins.iter().any(|(platform, id, part)| {
+            let medias: Vec<(Option<&str>, &FileType)> = (medias.iter())
+                .filter(|(link, _)| link.platform == *platform && link.id == *id)
+                .map(|(link, kind)| (link.file.as_deref().filter(|f| !f.is_empty()), kind))
+                .collect();
+            if *part || pages[&(&**platform, &**id)] > 1 {
+                let file = download.requests.first().and_then(origin_file);
+                let file = file.as_deref().filter(|file| !file.is_empty());
+                file_count(download) == 1
+                    && file.is_some()
+                    && medias.iter().any(|(name, _)| *name == file)
+            } else {
+                let page = download.requests.first().map(seen_key).unwrap_or_default();
+                has_all(download, &page, &medias)
+            }
+        });
     }
 }
 
@@ -324,7 +356,8 @@ impl ModelController {
                     .kept_person_media(&library_id, &person_id, query, plugin, refresh)
                     .await;
                 if let Some(mut found) = found {
-                    let marked = mc.mark_in_library(&library_id, &mut found.results).await;
+                    let marked =
+                        (mc.mark_in_library(&library_id, &person_id, &mut found.results)).await;
                     if let Err(error) = marked {
                         log_error(
                             LogServiceType::Plugin,
@@ -339,13 +372,15 @@ impl ModelController {
         Ok(rx)
     }
 
-    /// Marks the downloads the library already has ([`mark_downloads`]): a media added
-    /// from one holds its page link as its origin, as the url parsers read it then (a
-    /// plugin may have come since: the link as it is counts too). Parsers too busy to
-    /// answer in [`PARSE_TIMEOUT`] don't hold up the results.
+    /// Marks the downloads the library already has, tagged with the person
+    /// ([`mark_downloads`]): added again, one of another person gets this one too. A media
+    /// added from a download holds its page link as its origin, as the url parsers read it
+    /// then (a plugin may have come since: the link as it is counts too). When the parsers
+    /// are too busy to read them all in [`PARSE_TIMEOUT`], only the links as they are count.
     async fn mark_in_library(
         &self,
         library_id: &str,
+        person_id: &str,
         downloads: &mut [RsGroupDownload],
     ) -> RsResult<()> {
         let parsers: Vec<PluginWithCredential> = self
@@ -356,21 +391,24 @@ impl ModelController {
             })
             .await?
             .collect();
-        let deadline = tokio::time::Instant::now() + PARSE_TIMEOUT;
-        let (mut ids, mut links) = (vec![], vec![]);
-        for download in downloads.iter() {
-            let Some(page) = download.requests.first().map(seen_key) else {
-                links.push(None);
-                continue;
-            };
-            let parsed = (self.plugin_manager).parse(page.clone(), parsers.iter().cloned());
-            let parsed = tokio::time::timeout_at(deadline, parsed).await;
-            let link = parsed.ok().flatten();
-            ids.extend(link.iter().map(|link| link.id.clone()).chain([page]));
-            links.push(link);
-        }
+        let pages: Vec<String> = (downloads.iter())
+            .map(|download| download.requests.first().map(seen_key).unwrap_or_default())
+            .collect();
+        let parse = async {
+            let mut links = vec![];
+            for page in &pages {
+                let parsers = parsers.iter().cloned();
+                links.push(self.plugin_manager.parse(page.clone(), parsers).await);
+            }
+            links
+        };
+        let links = (tokio::time::timeout(PARSE_TIMEOUT, parse).await)
+            .unwrap_or_else(|_| vec![None; pages.len()]);
+        let ids = (links.iter().flatten().map(|link| link.id.clone()))
+            .chain(pages)
+            .collect();
         let store = self.store.get_library_store(library_id)?;
-        let medias = store.get_media_origins(ids).await?;
+        let medias = store.get_media_origins(person_id, ids).await?;
         mark_downloads(downloads, &links, &medias);
         Ok(())
     }
@@ -756,6 +794,18 @@ mod tests {
             post(Some(2)),
             &[(link("site", "a", None), FileType::Album)]
         ));
+        // One of them twice, or an archive that is one of them.
+        assert!(!marked(post(Some(2)), &[photo("1.jpg"), photo("1.jpg")]));
+        let archive = (link("site", "a", Some("pack.zip")), FileType::Album);
+        assert!(!marked(post(Some(2)), &[archive]));
+        // An album of which nothing else is known has two files at least.
+        let mut album = post(None);
+        album.kind = Some(RsFileType::Album);
+        assert!(!marked(album.clone(), &[photo("1.jpg")]));
+        assert!(marked(album.clone(), &[photo("1.jpg"), photo("2.jpg")]));
+        // One file chosen among them.
+        album.selected_file = Some("1.jpg".into());
+        assert!(marked(album, &[photo("1.jpg")]));
         // Its source lists them.
         let mut listed = post(None);
         listed.files = Some(vec![Default::default(); 2]);
@@ -772,46 +822,73 @@ mod tests {
     }
 
     #[test]
+    fn a_download_of_several_requests_needs_them_all() {
+        let page = "https://site.example/p/a";
+        let mut downloads = [RsGroupDownload {
+            requests: vec![RsRequest::from_url(page); 2],
+            ..Default::default()
+        }];
+        let photo = |name| (link("link", page, Some(name)), FileType::Photo);
+        mark_downloads(&mut downloads, &[None], &[photo("1.jpg")]);
+        assert!(!downloads[0].in_library);
+        mark_downloads(&mut downloads, &[None], &[photo("1.jpg"), photo("2.jpg")]);
+        assert!(downloads[0].in_library);
+    }
+
+    #[test]
     fn a_file_of_a_post_is_not_taken_for_another() {
-        // Three files of one post, each found alone; the last one's link is another site's.
-        let downloads = || {
-            ["1.jpg", "2.jpg", "watch"].map(|name| RsGroupDownload {
-                requests: vec![RsRequest {
-                    origin_url: Some(format!("https://forum.example/posts/7/#media-{name}")),
-                    ..RsRequest::from_url(format!("https://files.example/{name}?v=1"))
-                }],
-                ..Default::default()
-            })
-        };
-        let marks = |links: RsLink, medias: &[&str]| {
-            let medias: Vec<_> = (medias.iter())
-                .map(|name| (link("forum", "7", Some(name)), FileType::Photo))
+        let marks = |pages: &[&str], parsed: Option<RsLink>, medias: &[(RsLink, FileType)]| {
+            // An image, an attachment (a link without a file's name) and an archive.
+            let urls = ["files/1.jpg?v=1", "attachments/a-jpg.2/", "files/pack.zip"];
+            let mut downloads: Vec<_> = (pages.iter().zip(urls))
+                .map(|(page, url)| RsGroupDownload {
+                    requests: vec![RsRequest {
+                        origin_url: Some(page.to_string()),
+                        ..RsRequest::from_url(format!("https://forum.example/{url}"))
+                    }],
+                    ..Default::default()
+                })
                 .collect();
-            let mut downloads = downloads();
-            mark_downloads(
-                &mut downloads,
-                &[(); 3].map(|_| Some(links.clone())),
-                &medias,
-            );
-            downloads.map(|download| download.in_library)
+            let links = vec![parsed; pages.len()];
+            mark_downloads(&mut downloads, &links, medias);
+            downloads.iter().map(|d| d.in_library).collect::<Vec<_>>()
         };
-        let post = link("forum", "7", None);
-        assert_eq!(marks(post.clone(), &[]), [false; 3]);
-        assert_eq!(marks(post.clone(), &["2.jpg"]), [false, true, false]);
+        let pages = ["1", "2", "3"].map(|id| format!("https://forum.example/posts/7/#media-{id}"));
+        let pages: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let post = || Some(link("forum", "7", None));
+        let media = |name| (link("forum", "7", Some(name)), FileType::Photo);
+        let zip = (link("forum", "7", Some("pack.zip")), FileType::Album);
+        assert_eq!(marks(&pages, post(), &[]), [false; 3]);
         assert_eq!(
-            marks(post.clone(), &["1.jpg", "other.mp4"]),
+            marks(&pages, post(), &[media("1.jpg")]),
             [true, false, false]
         );
         assert_eq!(
-            marks(post.clone(), &["1.jpg", "2.jpg", "other.mp4"]),
-            [true; 3]
+            marks(&pages, post(), &[media("a-jpg.2")]),
+            [false, true, false]
+        );
+        assert_eq!(marks(&pages, post(), &[zip]), [false, false, true]);
+        // As many medias as they are, but not theirs; or alone on its page of results.
+        let others = ["x.jpg", "y.jpg", "z.jpg", ""].map(media);
+        assert_eq!(marks(&pages, post(), &others), [false; 3]);
+        assert_eq!(marks(&pages[..1], post(), &others), [false]);
+
+        // The same page link for all of them, read by no parser.
+        let same = ["https://forum.example/posts/7/"; 3];
+        let as_it_is = (link("link", same[0], Some("1.jpg")), FileType::Photo);
+        assert_eq!(
+            marks(&same, None, &[as_it_is.clone()]),
+            [true, false, false]
         );
         // A link read as a profile says nothing of its posts.
         let profile = RsLink {
             kind: Some(RsLinkType::Profile),
-            ..post
+            ..link("forum", "7", None)
         };
-        assert_eq!(marks(profile, &["1.jpg", "2.jpg", "3.jpg"]), [false; 3]);
+        assert_eq!(
+            marks(&same[..1], Some(profile), &[as_it_is, media("1.jpg")]),
+            [false]
+        );
     }
 
     #[test]
@@ -893,6 +970,9 @@ mod tests {
     #[ignore]
     async fn live_results_and_pictures_are_kept() {
         use crate::domain::library::{LibraryType, ServerLibrary};
+        use crate::domain::people::PersonForAdd;
+        use crate::model::people::PersonForInsert;
+        use crate::routes::bind_downloads_to_person;
         use rs_plugin_common_interfaces::domain::rs_ids::RsIds;
 
         let admin = ConnectedUser::ServerAdmin;
@@ -980,9 +1060,27 @@ mod tests {
         let index = (again.results.iter())
             .position(|post| post.requests[0].file_count == Some(1))
             .expect("a post of one file");
-        let download = again.results[index].clone();
-        let added = mc.download_library_url(&id, download, &admin).await;
-        let added = added.unwrap();
+        let library_store = mc.store.get_library_store(&id).unwrap();
+        let saved = PersonForInsert {
+            id: person.id.clone(),
+            person: PersonForAdd {
+                name: person.name.clone(),
+                ..Default::default()
+            },
+        };
+        library_store.add_person(saved).await.unwrap();
+        let mut download = [again.results[index].clone()];
+        let add = async |download: &RsGroupDownload| {
+            let added = mc.download_library_url(&id, download.clone(), &admin).await;
+            added.unwrap()
+        };
+        // Added for nobody, it can still be for them.
+        let other = add(&download[0]).await;
+        let (kept, _) = search(None, false).await;
+        assert!(kept.results.iter().all(|post| !post.in_library));
+        mc.remove_media(&id, &other[0].id, &admin).await.unwrap();
+        bind_downloads_to_person(&mut download, &person.id);
+        let added = add(&download[0]).await;
         let (kept, _) = search(None, false).await;
         assert_eq!(kept.checked, again.checked);
         let marks: Vec<bool> = kept.results.iter().map(|post| post.in_library).collect();
