@@ -72,13 +72,13 @@ impl SqliteLibraryStore {
 
             let mut score = "".to_string();
             if let Some(q) = query.name {
-
+                let quoted = q.replace('\'', "''");
                 score = format!(",
 (case
 when name = '{}' then 100
 when socials like '%\"id\":\"{}\"%'  then 20
 when (alt like '%|{}|%' or  alt like '{}|%'  or  alt like '%|{}'  or alt = '{}' COLLATE NOCASE ) then 10
-else 0 end) as score", q, q, q, q, q, q);
+else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 let name_queries = vec![SqlWhereType::EqualWithAlt("name".to_owned(), "alt".to_owned(), "|".to_owned(), Box::new(q.clone())),
                 SqlWhereType::Like("socials".to_owned(), Box::new(format!("%\"id\":\"{}\"%", q)))];
                 where_query.add_where(SqlWhereType::Or(name_queries));

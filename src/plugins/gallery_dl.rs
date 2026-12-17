@@ -447,6 +447,12 @@ pub fn post_request(post: &GalleryDlPost) -> Option<RsRequest> {
             Some(file) => file_kind(file),
             None => RsFileType::Album,
         }),
+        // Without a page, only the first file is added.
+        file_count: Some(if permanent {
+            post.files.len() as u32
+        } else {
+            1
+        }),
         filename: single.and_then(GalleryDlFile::filename),
         mime: single.and_then(file_mime),
         thumbnail: post
@@ -727,6 +733,7 @@ mod tests {
         assert!(request.permanent);
         assert_eq!(request.status, RsRequestStatus::Unprocessed);
         assert_eq!(request.kind, Some(RsFileType::Album));
+        assert_eq!(request.file_count, Some(2));
         assert_eq!(request.filename, None);
         assert_eq!(request.title.as_deref(), Some("A first line"));
         assert_eq!(request.created, Some(1_797_354_064_000));
@@ -741,6 +748,15 @@ mod tests {
         assert_eq!(single.mime.as_deref(), Some("video/mp4"));
         assert!(single.thumbnail.is_none());
         assert!(post_request(&post(vec![])).is_none());
+
+        // Without a page: its first file only.
+        let mut pageless = post(vec![file("a", "jpg"), file("b", "mp4")]);
+        pageless.category = "unknown".into();
+        pageless.fields = json!({});
+        let request = post_request(&pageless).unwrap();
+        assert_eq!(request.url, "https://cdn.example/a.jpg?sig=1");
+        assert!(!request.permanent);
+        assert_eq!(request.file_count, Some(1));
     }
 
     #[test]

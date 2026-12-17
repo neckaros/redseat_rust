@@ -759,6 +759,34 @@ impl SqliteLibraryStore {
         row.ok()
     }
 
+    /// The origin of each media of the person whose origin has one of these ids, with how
+    /// many files it holds when it is an album.
+    pub async fn get_media_origins(
+        &self,
+        person: &str,
+        ids: Vec<String>,
+    ) -> Result<Vec<(RsLink, Option<usize>)>> {
+        let person = person.to_string();
+        let ids = serde_json::to_string(&ids)?;
+        let origins = self
+            .connection
+            .call(move |conn| {
+                let mut query = conn.prepare(
+                    "SELECT origin, CASE WHEN type = ? THEN pages END
+                    FROM medias
+                    WHERE id IN (SELECT media_ref FROM media_people_mapping WHERE people_ref = ?)
+                    AND json_valid(origin)
+                    AND json_extract(origin, '$.id') IN (SELECT value FROM json_each(?))",
+                )?;
+                let rows = query.query_map(params![FileType::Album, person, ids], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        Ok(origins)
+    }
+
     pub async fn get_media_source(&self, media_id: &str) -> Result<Option<MediaSource>> {
         let media_id = media_id.to_string();
         let row = self
@@ -1527,6 +1555,69 @@ mod tests {
         assert_eq!(backups[0].name, "backup.jpg");
         assert_eq!(backups[0].size, Some(123));
         assert_eq!(backups[0].source_hash.as_deref(), Some("source-hash"));
+    }
+
+    #[tokio::test]
+    async fn the_medias_of_a_person_are_found_by_origin() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let origin = |id: &str, file: &str| rs_plugin_common_interfaces::url::RsLink {
+            platform: "link".to_string(),
+            id: id.to_string(),
+            file: Some(file.to_string()),
+            ..Default::default()
+        };
+        for (media, origin) in [
+            ("m1", Some(origin("https://site.example/a", "1.jpg"))),
+            ("m2", Some(origin("https://site.example/a", "2.jpg"))),
+            ("m3", Some(origin("https://site.example/b", "1.jpg"))),
+            ("m4", None),
+        ] {
+            let add = MediaForAdd {
+                name: "photo.jpg".to_string(),
+                kind: if media == "m2" {
+                    FileType::Album
+                } else {
+                    FileType::Photo
+                },
+                pages: Some(3),
+                origin,
+                ..Default::default()
+            };
+            store
+                .add_media(add.into_insert_with_id(media.to_string()))
+                .await
+                .unwrap();
+        }
+        let person = crate::model::people::PersonForInsert {
+            id: "alice".to_string(),
+            person: crate::domain::people::PersonForAdd {
+                name: "Alice O'Neill".to_string(),
+                ..Default::default()
+            },
+        };
+        store.add_person(person).await.unwrap();
+        // By their name, quote included.
+        for media in ["m1", "m2", "m3", "m4"] {
+            let update = crate::domain::media::MediaForUpdate {
+                people_lookup: Some(vec!["Alice O'Neill".to_string()]),
+                ..Default::default()
+            };
+            store.update_media(media, update, None).await.unwrap();
+        }
+        let ids = ["https://site.example/a", "it's \"none\""].map(String::from);
+        let mut found = store
+            .get_media_origins("alice", ids.to_vec())
+            .await
+            .unwrap();
+        found.sort_by_key(|(origin, _)| origin.file.clone());
+        let expected = [("1.jpg", None), ("2.jpg", Some(3))]
+            .map(|(file, held)| (origin("https://site.example/a", file), held));
+        assert_eq!(found, expected);
+        for (person, ids) in [("alice", vec![]), ("bob", ids.to_vec())] {
+            let found = store.get_media_origins(person, ids).await.unwrap();
+            assert!(found.is_empty());
+        }
     }
 
     #[tokio::test]
