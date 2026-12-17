@@ -13,7 +13,7 @@
 //!
 //! The pictures shown for the results are kept too, small, in files of the server
 //! (`.cache/lookup_pictures/{library}`): their links on the sites expire. Each is named
-//! after its post and its own file name, so a later read of the same posts fetches only
+//! after its post and its link's path, so a later read of the same posts fetches only
 //! the new ones. They are fetched as soon as the results are read; their thumbnail
 //! requests hold their id (`RsRequest::saved_picture`), by which the thumbnail routes
 //! answer them ([`ModelController::saved_picture`]). Without the file, a thumbnail is
@@ -21,7 +21,9 @@
 //!
 //! An hourly pass drops the results past [`RESULTS_KEPT`] and the pictures neither
 //! they nor the import queue use. Nothing is kept for a library encrypted by its
-//! clients (`crypt`).
+//! clients (`crypt`). For one encrypted by the server they are kept as they are: its
+//! password hides files from their storage, and these stay with the server, as the
+//! password does.
 
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
@@ -122,15 +124,16 @@ fn may_expire(groups: &[RsGroupDownload]) -> bool {
     })
 }
 
-/// The file a picture's link names, without what changes from read to read (its host,
-/// its signature).
-fn picture_name(url: &str) -> &str {
-    let path = url.split(['?', '#']).next().unwrap_or_default();
-    path.rsplit('/').next().unwrap_or_default()
+/// The path of a picture's link, without what changes from read to read (its host, its
+/// signature).
+fn picture_path(url: &str) -> &str {
+    let link = url.split(['?', '#']).next().unwrap_or_default();
+    let address = link.split_once("://").map_or(link, |(_, address)| address);
+    address.split_once('/').map_or("", |(_, path)| path)
 }
 
 /// Gives the pictures shown for the results the id of their copy, named after their
-/// post (what a follow knows it by) and their file: those to fetch. Posts of a same
+/// post (what a follow knows it by) and their path: those to fetch. Posts of a same
 /// link, on one page or two, so keep their own. Two different pictures of a page never
 /// share an id: one left without is read from its link.
 fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest> {
@@ -142,7 +145,7 @@ fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest>
         // The group's picture, and the first of its requests': clients show either.
         let request = (group.requests.iter_mut()).find_map(|r| r.thumbnail.as_deref_mut());
         for thumbnail in group.group_thumbnail.iter_mut().chain(request) {
-            let id = key_of(&(plugin, &key, picture_name(&thumbnail.url)));
+            let id = key_of(&(plugin, &key, picture_path(&thumbnail.url)));
             thumbnail.saved_picture = (named.get(&id))
                 .is_none_or(|other| other.url == thumbnail.url)
                 .then(|| id.clone());
@@ -533,7 +536,7 @@ mod tests {
     #[test]
     fn a_post_keeps_its_picture_when_its_link_changes() {
         let mut groups = vec![
-            post("a", "https://cdn.example/a.jpg?sig=1"),
+            post("a", "https://cdn1.example/a.jpg?sig=1"),
             post("b", "https://cdn.example/b.jpg?sig=1"),
         ];
         let pictures = name_pictures("plugin", &mut groups);
@@ -543,7 +546,7 @@ mod tests {
         assert_ne!(a, b);
         assert!(pictures.iter().any(|picture| picture.saved_picture == a));
 
-        let mut again = vec![post("a", "https://cdn.example/a.jpg?sig=2")];
+        let mut again = vec![post("a", "https://cdn2.example/a.jpg?sig=2")];
         name_pictures("plugin", &mut again);
         assert_eq!(picture_of(&again[0]), a);
         name_pictures("another", &mut again);
@@ -569,16 +572,16 @@ mod tests {
         assert_eq!(cover.saved_picture, picture_of(&groups[0]));
 
         // Items of one page link, on a page then on the next: each its own.
-        let item = |picture| post("a", &format!("https://cdn.example/{picture}.jpg?sig=1"));
+        let item = |folder| post("a", &format!("https://cdn.example/{folder}/thumbnail.jpg"));
         let (mut page1, mut page2) = ([item("1"), item("2")], [item("3")]);
         assert_eq!(name_pictures("plugin", &mut page1).len(), 2);
         name_pictures("plugin", &mut page2);
         assert_ne!(picture_of(&page1[0]), picture_of(&page1[1]));
         assert_ne!(picture_of(&page1[0]), picture_of(&page2[0]));
 
-        // Two pictures of one name: the second is read from its link.
-        let mut groups = ["1", "2"]
-            .map(|folder| post("a", &format!("https://cdn.example/{folder}/thumbnail.jpg")));
+        // Two pictures of one path: the second is read from its link.
+        let mut groups =
+            ["1", "2"].map(|id| post("a", &format!("https://cdn.example/thumbnail?id={id}")));
         assert_eq!(name_pictures("plugin", &mut groups).len(), 1);
         assert_eq!(picture_of(&groups[1]), None);
     }

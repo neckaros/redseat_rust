@@ -351,11 +351,13 @@ a person again doesn't read the sites again:
 - The picture shown for each post (the group's thumbnail, and the first of its
   requests') is fetched at once, made small, and kept in
   `.cache/lookup_pictures/{library}`, named after the plugin, the post's `origin_url`
-  (else its `url`) and the file name in the picture's link: the next read of the same
-  posts fetches only the new ones. Its id is the thumbnail's `savedPicture`.
+  (else its `url`) and the path of the picture's link (not its host or query, which
+  change from read to read): the next read of the same posts fetches only the new ones. Its id is the thumbnail's `savedPicture`.
 - An hourly task drops what is past 26 hours, then the pictures that neither the results
   kept nor the import queue use.
-- Nothing is kept for a library encrypted by its clients (`crypt`).
+- Nothing is kept for a library encrypted by its clients (`crypt`). For a
+  password-encrypted library, results and pictures are kept unencrypted: its password
+  hides files from their storage provider, and these never leave the server's folder.
 
 The titles of a person (the metadata search of a library of books, movies or shows) are
 not kept.
