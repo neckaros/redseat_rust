@@ -14,6 +14,8 @@ pub struct StoredPersonLookup {
     pub id: String,
     pub person: String,
     pub plugin: String,
+    /// When the read started (ms); not stored.
+    pub asked: i64,
     /// When the plugin was read (ms).
     pub checked: i64,
     /// The results as JSON.
@@ -42,7 +44,9 @@ impl SqliteLibraryStore {
     }
 
     /// Keeps the results in place of those of the same id. A `first` page drops the
-    /// plugin's other pages of the person: they follow the first page there was.
+    /// plugin's other pages of the person: they follow the first page there was. Another
+    /// page isn't kept when the plugin was read again meanwhile: it may follow the
+    /// first page before.
     pub async fn save_person_lookup(&self, lookup: StoredPersonLookup, first: bool) -> Result<()> {
         self.connection
             .call(move |conn| {
@@ -54,6 +58,12 @@ impl SqliteLibraryStore {
                         "DELETE FROM person_lookups WHERE person = ? AND plugin = ?",
                         params![lookup.person, lookup.plugin],
                     )?;
+                } else if tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM person_lookups WHERE person = ? AND plugin = ? AND checked > ?)",
+                    params![lookup.person, lookup.plugin, lookup.asked],
+                    |row| row.get(0),
+                )? {
+                    return Ok(());
                 }
                 tx.execute(
                     "INSERT OR REPLACE INTO person_lookups (id, person, plugin, checked, results, pictures) VALUES (?, ?, ?, ?, ?, ?)",
@@ -155,6 +165,7 @@ mod tests {
             id: id.into(),
             person: "p1".into(),
             plugin: plugin.into(),
+            asked: checked,
             checked,
             results: format!("\"{id} at {checked}\""),
             pictures: vec![format!("picture-{id}")],
@@ -187,6 +198,24 @@ mod tests {
         assert!(kept("other", 0).await.is_none());
         store.remove_person("p1".into()).await.unwrap();
         assert!(kept("page1", 0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_page_read_while_the_first_was_read_again_is_not_kept() {
+        let store = store().await;
+        let first = lookup("page1", "a", 100);
+        store.save_person_lookup(first, true).await.unwrap();
+        let again = lookup("page1", "a", 200);
+        store.save_person_lookup(again, true).await.unwrap();
+        for (asked, kept) in [(150, false), (200, true)] {
+            let page = StoredPersonLookup {
+                asked,
+                ..lookup("page2", "a", 300)
+            };
+            store.save_person_lookup(page, false).await.unwrap();
+            let page2 = store.get_person_lookup("page2", 0).await.unwrap();
+            assert_eq!(page2.is_some(), kept, "asked at {asked}");
+        }
     }
 
     #[tokio::test]

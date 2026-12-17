@@ -13,17 +13,18 @@
 //!
 //! The pictures shown for the results are kept too, small, in files of the server
 //! (`.cache/lookup_pictures/{library}`): their links on the sites expire. Each is named
-//! after its post, so a later read of the same posts fetches only the new ones. They
-//! are fetched as soon as the results are read; their thumbnail requests hold their id
-//! (`RsRequest::saved_picture`), by which the thumbnail routes answer them
-//! ([`ModelController::saved_picture`]). Without the file, a thumbnail is read from its
-//! link as any other.
+//! after its post and its own file name, so a later read of the same posts fetches only
+//! the new ones. They are fetched as soon as the results are read; their thumbnail
+//! requests hold their id (`RsRequest::saved_picture`), by which the thumbnail routes
+//! answer them ([`ModelController::saved_picture`]). Without the file, a thumbnail is
+//! read from its link as any other.
 //!
 //! An hourly pass drops the results past [`RESULTS_KEPT`] and the pictures neither
 //! they nor the import queue use. Nothing is kept for a library encrypted by its
 //! clients (`crypt`).
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
@@ -53,7 +54,7 @@ use crate::{
     domain::{library::LibraryRole, plugin::PluginWithCredential},
     error::RsResult,
     plugins::url::LookupSourceResults,
-    server::get_server_folder_path_array,
+    server::{get_server_folder_path_array, get_server_local_path},
     tools::{
         get_time,
         image_tools::{STORED_IMAGE_FORMAT, THUMB_QUALITY, resize_image_reader},
@@ -121,9 +122,17 @@ fn may_expire(groups: &[RsGroupDownload]) -> bool {
     })
 }
 
+/// The file a picture's link names, without what changes from read to read (its host,
+/// its signature).
+fn picture_name(url: &str) -> &str {
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit('/').next().unwrap_or_default()
+}
+
 /// Gives the pictures shown for the results the id of their copy, named after their
-/// post (what a follow knows it by): those to fetch. Two different pictures of a page
-/// never share an id: one left without is read from its link.
+/// post (what a follow knows it by) and their file: those to fetch. Posts of a same
+/// link, on one page or two, so keep their own. Two different pictures of a page never
+/// share an id: one left without is read from its link.
 fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest> {
     let mut named: HashMap<String, RsRequest> = HashMap::new();
     for group in groups {
@@ -133,13 +142,11 @@ fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest>
         // The group's picture, and the first of its requests': clients show either.
         let request = (group.requests.iter_mut()).find_map(|r| r.thumbnail.as_deref_mut());
         for thumbnail in group.group_thumbnail.iter_mut().chain(request) {
-            let id = [key_of(&(plugin, &key)), key_of(&(plugin, &key, "request"))]
-                .into_iter()
-                .find(|id| {
-                    (named.get(id)).is_none_or(|other: &RsRequest| other.url == thumbnail.url)
-                });
-            thumbnail.saved_picture = id.clone();
-            if let Some(id) = id {
+            let id = key_of(&(plugin, &key, picture_name(&thumbnail.url)));
+            thumbnail.saved_picture = (named.get(&id))
+                .is_none_or(|other| other.url == thumbnail.url)
+                .then(|| id.clone());
+            if thumbnail.saved_picture.is_some() {
                 named.entry(id).or_insert_with(|| thumbnail.clone());
             }
         }
@@ -147,32 +154,60 @@ fn name_pictures(plugin: &str, groups: &mut [RsGroupDownload]) -> Vec<RsRequest>
     named.into_values().collect()
 }
 
-/// The picture ids the server gives: a SHA-256 in hexadecimal. Anything else is never
-/// looked for among its files.
+/// The picture ids the server gives: a SHA-256 in lowercase hexadecimal. Anything else
+/// is never looked for among its files.
 fn is_picture_id(id: &str) -> bool {
-    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn picture_file(id: &str) -> String {
     format!("{id}.{IMAGE_EXTENSION}")
 }
 
+/// Where the pictures of a library are; made when the first is kept.
 async fn pictures_folder(library_id: &str) -> RsResult<PathBuf> {
-    Ok(get_server_folder_path_array(vec![".cache", PICTURES_FOLDER, library_id]).await?)
+    let folder = get_server_local_path().await?;
+    Ok(folder.join(".cache").join(PICTURES_FOLDER).join(library_id))
 }
 
-/// Removes the files of `folder` no id of `used` names, but the recent ones.
+/// `None` for a file or a folder that isn't there.
+fn existing<T>(result: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the picture is kept; used again, it is as recent as a new one: the results
+/// using it may have been stored after a sweep listed those in use.
+async fn keep_again(path: &Path) -> std::io::Result<bool> {
+    let file = fs::OpenOptions::new().write(true).open(path).await;
+    let Some(file) = existing(file)? else {
+        return Ok(false);
+    };
+    file.into_std().await.set_modified(SystemTime::now())?;
+    Ok(true)
+}
+
+/// Removes the files of `folder` no id of `used` names, but the recent ones. A file
+/// gone meanwhile (a picture being written gets its name) is no error.
 async fn sweep_pictures(folder: &Path, used: &HashSet<String>, min_age: Duration) -> RsResult<()> {
     let used: HashSet<String> = used.iter().map(|id| picture_file(id)).collect();
-    let mut entries = fs::read_dir(folder).await?;
+    let Some(mut entries) = existing(fs::read_dir(folder).await)? else {
+        return Ok(());
+    };
     while let Some(entry) = entries.next_entry().await? {
         if used.contains(entry.file_name().to_string_lossy().as_ref()) {
             continue;
         }
-        let modified = entry.metadata().await?.modified()?;
-        let age = SystemTime::now().duration_since(modified);
+        // Read now: on Windows an entry holds what it was when listed.
+        let Some(metadata) = existing(fs::metadata(entry.path()).await)? else {
+            continue;
+        };
+        let age = SystemTime::now().duration_since(metadata.modified()?);
         if age.unwrap_or_default() >= min_age {
-            fs::remove_file(entry.path()).await?;
+            existing(fs::remove_file(entry.path()).await)?;
         }
     }
     Ok(())
@@ -284,6 +319,7 @@ impl ModelController {
             id: lookup_id(&plugin, &query),
             person: person_id.to_string(),
             plugin: plugin.plugin.id.clone(),
+            asked: now(),
             ..Default::default()
         };
         let first = is_first_page(&query);
@@ -361,7 +397,7 @@ impl ModelController {
     async fn fetch_picture(&self, library_id: &str, id: &str, picture: RsRequest) -> RsResult<()> {
         let folder = pictures_folder(library_id).await?;
         let path = folder.join(picture_file(id));
-        if fs::try_exists(&path).await? {
+        if keep_again(&path).await? {
             return Ok(());
         }
         let _permit = PICTURE_PERMITS.acquire().await;
@@ -381,6 +417,7 @@ impl ModelController {
         .await
         .map_err(|_| crate::Error::Error("the picture took too long to load".to_string()))??;
         // Whole or not at all: it is read by its name. What a stop leaves is swept.
+        fs::create_dir_all(&folder).await?;
         let part = folder.join(format!("{}.part", nanoid!()));
         fs::write(&part, image).await?;
         fs::rename(&part, &path).await?;
@@ -398,12 +435,12 @@ impl ModelController {
         let id = (thumbnail.saved_picture.as_deref()).filter(|id| is_picture_id(id))?;
         user.check_library_role(library_id, LibraryRole::Read)
             .ok()?;
-        let key = (library_id.to_string(), id.to_string());
-        if FETCHES.has(&key) {
-            // Over since: its file is there, or never will be.
-            let over = || async { Err("not being fetched".to_string()) };
-            FETCHES.run(key, over).await.ok();
-        }
+        // The library's id comes from the address and names a folder, and an
+        // administrator's role is not checked against the libraries there are.
+        self.store.get_library_store_optional(library_id)?;
+        FETCHES
+            .wait(&(library_id.to_string(), id.to_string()))
+            .await;
         let folder = pictures_folder(library_id).await.ok()?;
         fs::read(folder.join(picture_file(id))).await.ok()
     }
@@ -531,12 +568,19 @@ mod tests {
         let cover = groups[0].group_thumbnail.as_ref().unwrap();
         assert_eq!(cover.saved_picture, picture_of(&groups[0]));
 
-        // Three items of one page link: the third is read from its link.
-        let mut groups =
-            ["1", "2", "3"].map(|picture| post("a", &format!("https://cdn.example/{picture}.jpg")));
-        assert_eq!(name_pictures("plugin", &mut groups).len(), 2);
-        assert_ne!(picture_of(&groups[0]), picture_of(&groups[1]));
-        assert_eq!(picture_of(&groups[2]), None);
+        // Items of one page link, on a page then on the next: each its own.
+        let item = |picture| post("a", &format!("https://cdn.example/{picture}.jpg?sig=1"));
+        let (mut page1, mut page2) = ([item("1"), item("2")], [item("3")]);
+        assert_eq!(name_pictures("plugin", &mut page1).len(), 2);
+        name_pictures("plugin", &mut page2);
+        assert_ne!(picture_of(&page1[0]), picture_of(&page1[1]));
+        assert_ne!(picture_of(&page1[0]), picture_of(&page2[0]));
+
+        // Two pictures of one name: the second is read from its link.
+        let mut groups = ["1", "2"]
+            .map(|folder| post("a", &format!("https://cdn.example/{folder}/thumbnail.jpg")));
+        assert_eq!(name_pictures("plugin", &mut groups).len(), 1);
+        assert_eq!(picture_of(&groups[1]), None);
     }
 
     #[test]
@@ -561,6 +605,7 @@ mod tests {
         for id in ["", "abc", "../../../secret"] {
             assert!(!is_picture_id(id));
         }
+        assert!(!is_picture_id(&key_of(&"a").to_uppercase()));
         assert!(!is_picture_id(&"/".repeat(64)));
     }
 
@@ -587,6 +632,28 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(files(), ["used.webp"]);
+        // A library with no picture yet.
+        sweep_pictures(&folder.path().join("none"), &used, Duration::ZERO)
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_picture_used_again_outlives_a_sweep_that_didn_t_know() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("again.webp");
+        assert!(!keep_again(&path).await.unwrap());
+        std::fs::write(&path, "x").unwrap();
+        let long_ago = SystemTime::now() - 2 * PICTURE_MIN_AGE;
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(long_ago).unwrap();
+        drop(file);
+
+        assert!(keep_again(&path).await.unwrap());
+        sweep_pictures(folder.path(), &HashSet::new(), PICTURE_MIN_AGE)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
     }
 
     /// A public Bluesky profile read through gallery-dl, then answered from what is
@@ -658,6 +725,9 @@ mod tests {
             .filter_map(|group| group.requests[0].thumbnail.as_deref())
             .collect();
         assert!(!thumbnails.is_empty());
+        // No library of that name: nothing is read.
+        let elsewhere = mc.saved_picture("../elsewhere", thumbnails[0], &admin);
+        assert!(elsewhere.await.is_none());
         for thumbnail in &thumbnails {
             let picture = mc.saved_picture(&id, thumbnail, &admin).await.unwrap();
             println!("{} bytes", picture.len());

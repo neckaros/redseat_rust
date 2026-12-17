@@ -183,6 +183,7 @@ interface LookupSearchEvent {
   // Group-aware view: preserves provider grouping and group metadata.
   downloads: RsGroupDownload[];
   nextPageKey?: string;
+  checked?: number; // ms, medias of a person only
 }
 
 interface RsGroupDownload {

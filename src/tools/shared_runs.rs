@@ -84,6 +84,17 @@ where
         entries.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Waits for the run of `key` going on, if there is one; never starts any.
+    pub async fn wait(&self, key: &K) {
+        let run = match Self::lock(&self.entries).get(key).map(|entry| &entry.state) {
+            Some(State::Running(run)) => run.upgrade(),
+            _ => None,
+        };
+        if let Some(run) = run {
+            run.await.ok();
+        }
+    }
+
     /// Whether a run of `key` is going on or its result kept.
     pub fn has(&self, key: &K) -> bool {
         let now = Instant::now();
@@ -253,6 +264,29 @@ mod tests {
         assert_eq!(starts.load(Ordering::SeqCst), 1);
         // Another key runs on its own.
         assert_eq!(runs.run("b", counted(&starts, wait, Ok(4))).await, Ok(104));
+    }
+
+    #[tokio::test]
+    async fn waiting_never_starts_a_run() {
+        let runs = Runs::new(Duration::ZERO, 8);
+        let starts = Arc::new(AtomicUsize::new(0));
+        runs.wait(&"a").await;
+        assert_eq!(runs.len(), 0);
+        let over = AtomicUsize::new(0);
+        let run = async {
+            let wait = Duration::from_millis(50);
+            runs.run("a", counted(&starts, wait, Ok(1))).await.unwrap();
+            over.fetch_add(1, Ordering::SeqCst);
+        };
+        let wait = async {
+            runs.wait(&"a").await;
+            starts.load(Ordering::SeqCst)
+        };
+        // The run starts first (joined in order), then is waited for.
+        let started = std::time::Instant::now();
+        let (_, waited) = tokio::join!(run, wait);
+        assert_eq!((waited, over.load(Ordering::SeqCst)), (1, 1));
+        assert!(started.elapsed() >= Duration::from_millis(50));
     }
 
     #[tokio::test]
