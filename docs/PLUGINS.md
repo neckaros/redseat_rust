@@ -274,14 +274,22 @@ if let Some(error) = response.error {
 let value: serde_json::Value = response.json()?;
 ```
 
-And in its infos, the sites it reads:
+And in its infos, the sites it reads, and how much it needs the user signed in on them
+(`sign_in`: `None` by default, when its domains serve only for the sessions of anti-bot
+checks; `Optional` when the site shows more signed in; `Required` when it is read only
+signed in):
 
 ```rust
 PluginInformation {
     domains: vec!["a.example".to_string()],
+    sign_in: PluginSignIn::Required,
     ..Default::default()
 }
 ```
+
+The server's plugin list (`GET /plugins`, `Plugin`) reports both (`domains`, `signIn`),
+read from the loaded plugin's infos: an app shows the plugin's Sign in by default when it
+is `required`, signing in on the site through a session stored for one of its domains.
 
 A plugin that imports this function only loads on a server that offers it.
 
