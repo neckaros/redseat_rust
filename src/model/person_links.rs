@@ -222,7 +222,6 @@ impl ModelController {
             }
         }
         if !changed.is_empty() {
-            self.link_account_medias(library_id, changed.clone());
             log_info(
                 LogServiceType::Plugin,
                 format!(
@@ -243,6 +242,10 @@ impl ModelController {
                 library: library_id.to_string(),
                 people,
             });
+        }
+        // After the people's events: the medias of their accounts come after them.
+        if !changed.is_empty() {
+            self.link_account_medias(library_id, changed);
         }
         failure.map_or(Ok(()), |error| Err(error.into()))
     }

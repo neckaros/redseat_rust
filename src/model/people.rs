@@ -225,9 +225,6 @@ impl ModelController {
         }
         let new_accounts = update.socials.is_some() || update.add_socials.is_some();
         store.update_person(&tag_id, update).await?;
-        if new_accounts {
-            self.link_account_medias(library_id, vec![tag_id.clone()]);
-        }
         let person = store
             .get_person(&tag_id)
             .await?
@@ -243,6 +240,10 @@ impl ModelController {
                 action: ElementAction::Updated,
             }],
         });
+        // After the person's event: the medias of their accounts come after it.
+        if new_accounts {
+            self.link_account_medias(library_id, vec![tag_id.clone()]);
+        }
         Ok(person)
     }
 
@@ -272,9 +273,6 @@ impl ModelController {
         };
         let new_accounts = backup.person.socials.is_some();
         store.add_person(backup.clone()).await?;
-        if new_accounts {
-            self.link_account_medias(library_id, vec![backup.id.clone()]);
-        }
         let new_person = self
             .get_person(library_id, backup.id.clone(), requesting_user)
             .await?
@@ -290,6 +288,10 @@ impl ModelController {
                 action: ElementAction::Added,
             }],
         });
+        // After the person's event: the medias of their accounts come after it.
+        if new_accounts {
+            self.link_account_medias(library_id, vec![new_person.id.clone()]);
+        }
         Ok(new_person)
     }
 
