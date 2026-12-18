@@ -69,24 +69,59 @@ impl RsSchedulerTask for TaggingTask {
     async fn execute(&self, mc: ModelController) -> RsResult<()> {
         // A manual run and the recurring one must not tag the same medias twice.
         if !mc.try_start_tagging_pass() {
-            log_info(
-                LogServiceType::Scheduler,
-                "Media tagging already running, skipping".to_string(),
-            );
-            return Ok(());
+            // The running pass goes over every library once more when it is done, so
+            // the library asked for now is not left to the recurring pass. Asked, then
+            // tried again: a pass that ended in between has not seen the request.
+            mc.request_tagging_rerun();
+            if !mc.try_start_tagging_pass() {
+                log_info(
+                    LogServiceType::Scheduler,
+                    "Media tagging already running, asked it to run again".to_string(),
+                );
+                return Ok(());
+            }
         }
-        let result = self.tag_libraries(&mc).await;
-        mc.finish_tagging_pass();
-        result
+        let mut specific = self.specific_library.clone();
+        loop {
+            let result = {
+                // Released however the pass ends, a panic included.
+                let _running = TaggingPassRunning(&mc);
+                self.tag_libraries(&mc, specific.as_deref()).await
+            };
+            if !mc.take_tagging_rerun() {
+                return result;
+            }
+            if !mc.try_start_tagging_pass() {
+                // Another pass started meanwhile: the request is now its own.
+                mc.request_tagging_rerun();
+                return result;
+            }
+            if let Err(error) = result {
+                log_error(
+                    LogServiceType::Scheduler,
+                    format!("Media tagging failed: {error:#}"),
+                );
+            }
+            specific = None;
+        }
+    }
+}
+
+/// Marks the tagging pass as over when dropped.
+struct TaggingPassRunning<'a>(&'a ModelController);
+
+impl Drop for TaggingPassRunning<'_> {
+    fn drop(&mut self) {
+        self.0.finish_tagging_pass();
     }
 }
 
 impl TaggingTask {
-    async fn tag_libraries(&self, mc: &ModelController) -> RsResult<()> {
+    async fn tag_libraries(&self, mc: &ModelController, specific: Option<&str>) -> RsResult<()> {
         let libraries = mc.get_libraries(&ConnectedUser::ServerAdmin).await?;
         for library in libraries {
-            if let Some(specific) = &self.specific_library {
-                if &library.id != specific {
+            if let Some(specific) = specific {
+                if library.id != specific {
                     continue;
                 }
             }
@@ -206,10 +241,7 @@ impl TaggingTask {
         let mut consecutive_failures: u32 = 0;
         let mut previous_ids: Vec<String> = Vec::new();
         loop {
-            if !mc
-                .tagging_model_assigned(&pass.library, &pass.plugin.id)
-                .await
-            {
+            if !mc.tagging_model_assigned(&pass.library, &pass.plugin).await {
                 pass.stopped = Some(TaggingPassState::Stopped);
                 return Ok(());
             }
@@ -222,21 +254,27 @@ impl TaggingTask {
                     CHUNK_SIZE,
                 )
                 .await?;
-            // Medias uploaded or deleted since the pass started change what is left.
-            pass.total = pass.processed
-                + store
-                    .count_medias_pending_tagging(
-                        pass.plugin.path.clone(),
-                        pass.version.clone(),
-                        TAGGING_MAX_ATTEMPTS,
-                        pass_started,
-                    )
-                    .await?;
-            // The same chunk twice means nothing in it could be tagged or recorded as
-            // failed (library unreadable): left to a later pass.
-            if media_ids.is_empty() || media_ids == previous_ids {
+            if media_ids.is_empty() {
                 break;
             }
+            // The same chunk twice means nothing in it could be tagged or recorded as
+            // failed (library unreadable): left to a later pass.
+            if media_ids == previous_ids {
+                pass.stopped = Some(TaggingPassState::Interrupted);
+                break;
+            }
+            // Medias uploaded or deleted since the pass started change what is left. At
+            // least the chunk about to be processed: a media of it tagged or deleted
+            // meanwhile is still counted as processed.
+            let remaining = store
+                .count_medias_pending_tagging(
+                    pass.plugin.path.clone(),
+                    pass.version.clone(),
+                    TAGGING_MAX_ATTEMPTS,
+                    pass_started,
+                )
+                .await?;
+            pass.total = pass.processed + remaining.max(media_ids.len() as u64);
 
             // Each read is its own task, started when the media enters the buffer: it
             // goes on while the model works. Stopped with the buffer.
@@ -257,10 +295,7 @@ impl TaggingTask {
                 })
                 .buffered(READ_AHEAD + 1);
             while let Some((media_id, images)) = read.next().await {
-                if !mc
-                    .tagging_model_assigned(&pass.library, &pass.plugin.id)
-                    .await
-                {
+                if !mc.tagging_model_assigned(&pass.library, &pass.plugin).await {
                     pass.stopped = Some(TaggingPassState::Stopped);
                     return Ok(());
                 }
@@ -273,6 +308,9 @@ impl TaggingTask {
                         consecutive_failures = 0;
                         mc.send_media_tagged(&pass.library, &media_id).await;
                     }
+                    // A media deleted while the pass ran says nothing about the model or
+                    // the storage.
+                    Err(_) if matches!(store.get_media_source(&media_id).await, Ok(None)) => {}
                     Err(error) => {
                         log_error(
                             LogServiceType::Scheduler,

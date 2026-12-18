@@ -248,15 +248,20 @@ impl SqliteLibraryStore {
     pub async fn clear_media_tagging_errors(&self, model: String) -> Result<()> {
         self.connection
             .call(move |conn| {
-                conn.execute(
+                let tx = conn.transaction()?;
+                tx.execute(
                     "DELETE FROM media_tagging WHERE model = ?1 AND version IS NULL",
                     params![model],
                 )?;
-                conn.execute(
+                // Only the rows with a failure: the done ones are left untouched.
+                tx.execute(
                     "UPDATE media_tagging SET attempts = 0, attempt_version = NULL, error = NULL,
-                        attempted = NULL WHERE model = ?1",
+                        attempted = NULL WHERE model = ?1 AND (attempts != 0
+                        OR attempt_version IS NOT NULL OR error IS NOT NULL
+                        OR attempted IS NOT NULL)",
                     params![model],
                 )?;
+                tx.commit()?;
                 Ok(())
             })
             .await?;
@@ -449,7 +454,10 @@ mod tests {
         .await;
 
         let store = library_at_version_71().await;
-        server.apply_tagging_legacy("lib", &store).await.unwrap();
+        server
+            .apply_tagging_legacy("lib", false, &store)
+            .await
+            .unwrap();
         // Photos and videos, for the two models assigned to the library, as legacy.
         let rows = store
             .connection
@@ -511,10 +519,30 @@ mod tests {
                 .unwrap(),
             None
         );
-        server.apply_tagging_legacy("lib", &store).await.unwrap();
+        server
+            .apply_tagging_legacy("lib", false, &store)
+            .await
+            .unwrap();
         assert_eq!(
             pending(&store, "late.onnx", "custom").await,
             ["photo", "video"]
+        );
+        // A crypted library was never tagged: no row, the step only marked done.
+        let crypted = library_at_version_71().await;
+        server
+            .apply_tagging_legacy("lib", true, &crypted)
+            .await
+            .unwrap();
+        assert_eq!(
+            pending(&crypted, "wd-v1-4-tags.onnx", "custom").await,
+            ["photo", "video"]
+        );
+        assert_eq!(
+            crypted
+                .apply_tagging_legacy(vec!["wd-v1-4-tags.onnx".into()])
+                .await
+                .unwrap(),
+            None
         );
         // A library created with this version has nothing to record.
         let new = library_store().await;

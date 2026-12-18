@@ -92,7 +92,7 @@ impl SqliteStore {
                     .map_err(|_| Error::CannotOpenDatabase)?;
             let library_connection = Connection::open(server_db_path).await?;
             let library_store = SqliteLibraryStore::new(library_connection).await?;
-            new.apply_tagging_legacy(&library.id, &library_store)
+            new.apply_tagging_legacy(&library.id, library.crypt == Some(true), &library_store)
                 .await?;
             new.libraries_stores
                 .write()
@@ -151,7 +151,7 @@ impl SqliteStore {
             Error::ServiceError("Unable to open database".to_string(), Some(e.to_string()))
         })?;
         let library_store = SqliteLibraryStore::new(library_connection).await?;
-        self.apply_tagging_legacy(&library.id, &library_store)
+        self.apply_tagging_legacy(&library.id, library.crypt == Some(true), &library_store)
             .await?;
         self.libraries_stores
             .write()
@@ -169,13 +169,18 @@ impl SqliteStore {
     /// the medias a library held before it were tagged at import by the image
     /// classification models assigned to it, so they are recorded as done for those
     /// models (`legacy`). Does nothing on a library already past it, or created since.
+    /// The medias of a crypted library were never tagged (the server cannot read
+    /// them): none is recorded, the step is only marked done.
     pub(crate) async fn apply_tagging_legacy(
         &self,
         library_id: &str,
+        crypt: bool,
         library_store: &SqliteLibraryStore,
     ) -> Result<()> {
-        let models: std::collections::BTreeSet<String> = self
-            .get_plugins(crate::model::plugins::PluginQuery {
+        let models: std::collections::BTreeSet<String> = if crypt {
+            Default::default()
+        } else {
+            self.get_plugins(crate::model::plugins::PluginQuery {
                 kind: Some(rs_plugin_common_interfaces::PluginType::ImageClassification),
                 library: Some(library_id.to_string()),
                 ..Default::default()
@@ -183,7 +188,8 @@ impl SqliteStore {
             .await?
             .into_iter()
             .map(|plugin| plugin.path)
-            .collect();
+            .collect()
+        };
         let count = models.len();
         if let Some(written) = library_store
             .apply_tagging_legacy(models.into_iter().collect())

@@ -129,7 +129,8 @@ impl TaggingBackend for OnnxTaggingBackend {
     async fn state(&self, plugin: &Plugin) -> RsResult<TaggingModelState> {
         Ok(match Self::model(plugin).await? {
             TaggingModel::Custom { files, .. } => {
-                if files.model.exists() {
+                // Both are needed to load it.
+                if files.model.exists() && files.tags.exists() {
                     TaggingModelState::Available
                 } else {
                     TaggingModelState::Missing
@@ -172,6 +173,9 @@ impl TaggingBackend for OnnxTaggingBackend {
 /// Shared state of the tagging: whether a pass runs, and the backend.
 pub struct TaggingService {
     running: AtomicBool,
+    /// A pass was asked for while one ran: the running one goes over every library
+    /// once more.
+    rerun: AtomicBool,
     pub backend: Arc<dyn TaggingBackend>,
 }
 
@@ -185,6 +189,7 @@ impl TaggingService {
     pub fn new(backend: Arc<dyn TaggingBackend>) -> Self {
         Self {
             running: AtomicBool::new(false),
+            rerun: AtomicBool::new(false),
             backend,
         }
     }
@@ -207,15 +212,23 @@ impl ModelController {
         Ok(plugins)
     }
 
-    /// Whether the plugin row is still assigned to the library, which still exists.
-    pub async fn tagging_model_assigned(&self, library_id: &str, plugin_id: &str) -> bool {
-        if self.cache_get_library(library_id).await.is_none()
-            && self.store.get_library_store_optional(library_id).is_none()
+    /// Whether the model of a pass is still assigned to the library: the library exists
+    /// and is not being deleted, the plugin row still has it, as an image
+    /// classification model of the same path.
+    pub async fn tagging_model_assigned(&self, library_id: &str, model: &Plugin) -> bool {
+        if self.deleting_libraries.read().await.contains(library_id)
+            || !matches!(self.store.get_library(library_id).await, Ok(Some(_)))
         {
             return false;
         }
-        match self.store.get_plugin(plugin_id).await {
-            Ok(Some(plugin)) => plugin.libraries.iter().any(|library| library == library_id),
+        match self.store.get_plugin(&model.id).await {
+            Ok(Some(plugin)) => {
+                plugin.path == model.path
+                    && plugin
+                        .capabilities
+                        .contains(&PluginType::ImageClassification)
+                    && plugin.libraries.iter().any(|library| library == library_id)
+            }
             _ => false,
         }
     }
@@ -278,6 +291,16 @@ impl ModelController {
 
     pub fn finish_tagging_pass(&self) {
         self.tagging.running.store(false, Ordering::SeqCst);
+    }
+
+    /// Asks the running pass to go over every library once more when it is done.
+    pub fn request_tagging_rerun(&self) {
+        self.tagging.rerun.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a pass was asked for while one ran, forgetting the request.
+    pub fn take_tagging_rerun(&self) -> bool {
+        self.tagging.rerun.swap(false, Ordering::SeqCst)
     }
 
     async fn queue_tagging_pass(&self, library_id: &str) -> RsResult<()> {
@@ -386,8 +409,11 @@ impl ModelController {
         let Some(existing) = self.store.get_plugin(plugin_id).await? else {
             return Ok(None);
         };
-        if !existing
+        // The capabilities after the update.
+        if !update
             .capabilities
+            .as_ref()
+            .unwrap_or(&existing.capabilities)
             .contains(&PluginType::ImageClassification)
         {
             return Ok(None);
@@ -432,6 +458,7 @@ impl ModelController {
         library_id: &str,
         media_id: &str,
     ) -> RsResult<Vec<Vec<u8>>> {
+        self.cache_check_library_notcrypt(library_id).await?;
         let user = &ConnectedUser::ServerAdmin;
         let store = self.store.get_library_store(library_id)?;
         let source =
@@ -611,6 +638,8 @@ mod tests {
         loads: AtomicUsize,
         broken: bool,
         unreadable: Mutex<Vec<String>>,
+        /// No image can be read, as while the encryption of the library changes.
+        locked: std::sync::atomic::AtomicBool,
     }
 
     struct FakeTagger;
@@ -650,6 +679,12 @@ mod tests {
             _library_id: &str,
             media_id: &str,
         ) -> RsResult<Vec<Vec<u8>>> {
+            if self.locked.load(Ordering::SeqCst) {
+                return Err(super::super::error::Error::LibraryEncryptionUnavailable(
+                    LIBRARY.into(),
+                )
+                .into());
+            }
             if self
                 .unreadable
                 .lock()
@@ -928,6 +963,62 @@ mod tests {
         let status = model_status(&mc).await;
         assert!(status.start.is_some());
         assert_eq!(counts(&status), (1, 0, 0, 0, 1));
+    }
+
+    #[tokio::test]
+    async fn a_library_that_cannot_be_read_interrupts_the_pass_and_charges_nothing() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        for id in ["a", "b"] {
+            add_media(&mc, id, FileType::Photo).await;
+        }
+        backend.locked.store(true, Ordering::SeqCst);
+        assign(&mc, false).await;
+        let mut events = mc.sse_tx.subscribe();
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        let mut last = None;
+        while let Ok(event) = events.try_recv() {
+            if let SseEvent::TaggingProgress(message) = event {
+                last = Some(message);
+            }
+        }
+        // Each media tried once: interrupted, never above its total, still pending.
+        let last = last.unwrap();
+        assert_eq!(last.state, TaggingPassState::Interrupted);
+        assert_eq!((last.processed, last.tagged, last.total), (2, 0, 2));
+        assert_eq!(counts(&model_status(&mc).await), (2, 0, 2, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_pass_asked_for_while_one_runs_is_run_by_it_once_done() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        // A pass runs: the one asked for does nothing itself.
+        assert!(mc.try_start_tagging_pass());
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        assert_eq!(counts(&model_status(&mc).await), (1, 0, 1, 0, 0));
+        mc.finish_tagging_pass();
+        // The running pass, here over another library, goes over every library again.
+        TaggingTask {
+            specific_library: Some("another-library".into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        assert_eq!(counts(&model_status(&mc).await), (1, 1, 0, 0, 0));
+        assert!(!mc.take_tagging_rerun());
+        assert!(mc.try_start_tagging_pass());
     }
 
     #[tokio::test]

@@ -3840,6 +3840,9 @@ impl ModelController {
         // nor does the holder of a share link to one file of the library.
         super::embeddings::check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
+        // The server cannot read the files of a crypted library: no model download, no
+        // run on encrypted bytes.
+        self.cache_check_library_notcrypt(library_id).await?;
         let plugins = self.library_tagging_models(library_id).await?;
         if !plugins.is_empty() {
             let mut all_predictions: Vec<PredictionTagResult> = vec![];

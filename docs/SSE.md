@@ -306,8 +306,9 @@ The background tagging pass (see `docs/TAGGING.md` "The tagging pass") has its o
   succeeded (the others failed).
 - A pass sends `started` once, before the model is loaded, then `running` after each
   media, then exactly one of `completed`, `stopped` (the model was taken off the
-  library, or the library removed), `interrupted` (left after repeated failures, a
-  later pass carries on) or `failed` (it could not run, for example the model cannot
+  library, or the library removed or being deleted), `interrupted` (left after
+  repeated failures or on medias it could not read, a later pass carries on) or
+  `failed` (it could not run, for example the model cannot
   be loaded; the reason is in the server log).
 - Nothing is sent for a model with no pending media, nor for a built-in model whose
   files are still downloading (its medias wait for a later pass).

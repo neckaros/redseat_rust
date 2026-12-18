@@ -272,7 +272,9 @@ cannot read: migration 072 only leaves a marker (`tagging_legacy_pending`) in a
 library that held medias before, and `SqliteStore::apply_tagging_legacy` writes the
 rows when the library database is opened (at startup, or when a library is loaded
 again), in one transaction with the removal of the marker. It never runs twice, and
-a library created since has no marker.
+a library created since has no marker. A client-side encrypted library gets no
+rows (its medias were never tagged: the server cannot read them), only the marker
+removed.
 
 ### Pending medias
 
@@ -303,7 +305,9 @@ pass that sees the model on the library always sees its start date too: there is
 moment where the pass starts on the older medias. It applies to the libraries the
 update assigns the model to, never to those it already had. A model taken off a
 library and assigned again makes the choice again. A newly assigned model has a pass
-queued on its libraries at once.
+queued on its libraries at once. A model created with libraries (`POST /plugins`) is
+assigned as without `onlyNewMedias`: a start date left by an earlier row of the same
+path is cleared.
 
 To have the older medias tagged after all, clear the start date (a full pass, queued
 at once):
@@ -317,7 +321,9 @@ Library admin only; it answers the status below.
 ### The pass
 
 The `Tagging` scheduler task runs every 10 minutes, and when queued by the routes.
-One pass runs at a time, over the libraries one after the other (the client-side
+A pass asked for while one runs (another library assigned, the routes below) makes
+the running one go over every library once more when it is done. One pass runs at a
+time, over the libraries one after the other (the client-side
 encrypted ones are skipped: the server cannot read them), and in each library over
 its models one after the other, by plugin path:
 
@@ -330,9 +336,11 @@ its models one after the other, by plugin path:
 - Medias are read 20 at a time from the queue. The images of the next 2 medias are
   read while the model is on the current one; each media is tagged and recorded in
   the order of the queue. Taking the model off the library stops the pass once the
-  media in progress is done (`stopped`).
-- After 5 failures in a row (a file that cannot be decoded does not count, as for the
-  embeddings) the pass leaves the model until the next pass (`interrupted`).
+  media in progress is done (`stopped`), and so does deleting the library.
+- After 5 failures in a row (a file that cannot be decoded, or a media deleted while
+  the pass ran, does not count) the pass leaves the model until the next pass
+  (`interrupted`). So does a chunk that comes back unchanged: nothing in it could be
+  tagged nor recorded as failed (the library briefly unreadable).
 
 A media is tagged from the same images as at import: a photo from its stored
 thumbnail (at most 512 pixels on its long side, larger than the inputs of the
@@ -372,7 +380,7 @@ Under `/libraries/{libraryId}/medias`:
 | --- | --- |
 | `running` | A tagging pass is running on the server, for any library. |
 | `start` | The model's start date in the library (ms); left out when every media is tagged. |
-| `model` | `available` (its files are there), `downloading` (a built-in model downloading), `missing` (a built-in model not downloaded yet, or the file of a model installed by hand gone). |
+| `model` | `available` (its files are there), `downloading` (a built-in model downloading), `missing` (a built-in model not downloaded yet, or the model or tag list file of a model installed by hand gone). |
 | `total` | The photos and videos of the library. |
 | `done` | Tagged by the model in its current version, or recorded at the upgrade. |
 | `skipped` | Not done, added before the start date: left alone. |
@@ -384,7 +392,7 @@ The same models are in the library stats (`processing.tagging`, see
 
 `POST /tagging/process?retryFailed=false` (library admin): queues a pass on the
 library at once. `status` is `started`, or `alreadyRunning` when a pass is running
-(the library is then handled by it, or by the next one). With `retryFailed=true` the
+(it then goes over every library once more when it is done). With `retryFailed=true` the
 failures of the library's models are forgotten first. Refused when no model is
 assigned to the library.
 
