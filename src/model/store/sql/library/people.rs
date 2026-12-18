@@ -124,7 +124,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
             .await?)
     }
 
-    pub async fn update_person(&self, person_id: &str, update: PersonForUpdate) -> Result<()> {
+    pub async fn update_person(&self, person_id: &str, mut update: PersonForUpdate) -> Result<()> {
         let id = person_id.to_string();
 
         let existing = self.get_person(&person_id).await?.ok_or_else(|| {
@@ -134,6 +134,15 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 "update_person".to_string(),
             )
         })?;
+        // A person made from a group of faces is named: no longer generated.
+        if update.generated.is_none()
+            && update
+                .name
+                .as_ref()
+                .is_some_and(|name| *name != existing.name)
+        {
+            update.generated = Some(false);
+        }
 
         self.connection
             .call(move |conn| {
@@ -1230,5 +1239,82 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
             })
             .await?;
         Ok(res)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::people::PersonForAdd;
+
+    async fn store_with(people: &[(&str, &str, bool)]) -> SqliteLibraryStore {
+        let store =
+            SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+                .await
+                .unwrap();
+        for (id, name, generated) in people {
+            store
+                .add_person(PersonForInsert {
+                    id: id.to_string(),
+                    person: PersonForAdd {
+                        name: name.to_string(),
+                        generated: *generated,
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    async fn generated(store: &SqliteLibraryStore, id: &str) -> bool {
+        store.get_person(id).await.unwrap().unwrap().generated
+    }
+
+    #[tokio::test]
+    async fn a_new_name_makes_a_generated_person_named() {
+        let store = store_with(&[("p", "Unknown Person abcde", true)]).await;
+        // Their name sent again with another change: still not named.
+        let same = PersonForUpdate {
+            name: Some("Unknown Person abcde".into()),
+            birthday: Some(1),
+            ..Default::default()
+        };
+        store.update_person("p", same).await.unwrap();
+        assert!(generated(&store, "p").await);
+        let renamed = PersonForUpdate {
+            name: Some("Alice".into()),
+            ..Default::default()
+        };
+        store.update_person("p", renamed).await.unwrap();
+        assert!(!generated(&store, "p").await);
+        // An update saying generated keeps what it says.
+        let back = PersonForUpdate {
+            name: Some("Unknown Person fghij".into()),
+            generated: Some(true),
+            ..Default::default()
+        };
+        store.update_person("p", back).await.unwrap();
+        assert!(generated(&store, "p").await);
+    }
+
+    #[tokio::test]
+    async fn a_version_70_library_names_its_renamed_generated_people() {
+        let store = store_with(&[
+            ("unknown", "Unknown Person abcde", true),
+            ("renamed", "Alice", true),
+            ("added", "Bob", false),
+        ])
+        .await;
+        store
+            .connection
+            .call(|conn| Ok(conn.pragma_update(None, "user_version", 70)?))
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+        assert!(generated(&store, "unknown").await);
+        assert!(!generated(&store, "renamed").await);
+        assert!(!generated(&store, "added").await);
     }
 }
