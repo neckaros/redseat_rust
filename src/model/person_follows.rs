@@ -920,6 +920,51 @@ impl ModelController {
         Ok(blocked)
     }
 
+    /// The rest of a post an automatic import added a part of before meeting `need`:
+    /// queued, seen at once, waiting on the blocker as a queued import does.
+    async fn queue_rest(
+        &self,
+        library_id: &str,
+        follow: &PersonFollow,
+        rest: Item,
+        need: &BlockerNeed,
+        seen: Seen,
+    ) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        let item = PersonQueued {
+            id: nanoid!(),
+            person: follow.person.clone(),
+            follow: follow.id.clone(),
+            plugin: follow.plugin.clone(),
+            key: rest.key.clone(),
+            found: now(),
+            name: rest.name,
+            thumbnail: rest.thumbnail,
+            date: rest.date,
+            content: rest.content,
+            importing: false,
+            last_error: Some(waiting_message(need)),
+        };
+        let queued = store.add_person_queued(vec![item]).await?;
+        store
+            .add_person_follow_seen(&follow.id, vec![rest.key])
+            .await?;
+        for item in &queued {
+            let work = BlockedWork {
+                kind: BlockedWorkKind::QueueImport,
+                library: Some(library_id.to_string()),
+                name: item.name.clone(),
+            };
+            let job = BlockedJob::QueueImport {
+                library: library_id.to_string(),
+                item: item.id.clone(),
+            };
+            self.wait_on(seen, need.clone(), work, job);
+        }
+        self.send_person_queue(library_id, ElementAction::Added, queued);
+        Ok(())
+    }
+
     /// Puts the items in the import queue, seen at once: how many were queued.
     async fn queue_found(
         &self,
@@ -978,9 +1023,10 @@ impl ModelController {
         for item in found {
             // When it starts: a blocker closed since makes what it meets stale.
             let seen = self.blockers.seen();
-            let (ids, failed, _) = self
+            let (ids, failed, rest) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
                 .await;
+            let partly = !ids.is_empty();
             added.extend(ids);
             match failed {
                 None => done.push(item.key),
@@ -990,6 +1036,19 @@ impl ModelController {
                     blocked: Some(need),
                     ..
                 }) => {
+                    // A part of the post added already: the rest of it waits in the
+                    // import queue, the post seen, so the next check doesn't add it again.
+                    if let Some(rest) = rest.filter(|_| partly) {
+                        let rest = Item {
+                            key: item.key.clone(),
+                            name: item.name.clone(),
+                            thumbnail: item.thumbnail.clone(),
+                            date: item.date,
+                            content: rest,
+                        };
+                        self.queue_rest(library_id, follow, rest, &need, seen)
+                            .await?;
+                    }
                     let work = BlockedWork {
                         kind: BlockedWorkKind::AutoImport,
                         library: Some(library_id.to_string()),

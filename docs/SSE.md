@@ -368,7 +368,9 @@ Each change sends a `person_follows` event:
   follow stays due, with no failure and no event, is not checked again meanwhile, and
   is checked as soon as the blocker is solved. A refused credential is also named in
   the library's `signIn`. An auto import meeting one stops there (the items not added
-  stay unseen) and waits on it the same way.
+  stay unseen) and waits on it the same way. When it met it partway through a post,
+  the post is seen and the rest of it is queued (import queue below), waiting on the
+  blocker as a queued import does, so it is not added twice.
 
 ### People import queue
 
