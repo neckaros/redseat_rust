@@ -3835,16 +3835,7 @@ impl ModelController {
         notif: bool,
         video_images: Option<&[VideoProcessingImage]>,
     ) -> crate::Result<Vec<PredictionTagResult>> {
-        let plugins = self
-            .get_plugins(
-                PluginQuery {
-                    kind: Some(PluginType::ImageClassification),
-                    library: Some(library_id.to_string()),
-                    ..Default::default()
-                },
-                &ConnectedUser::ServerAdmin,
-            )
-            .await?;
+        let plugins = self.library_tagging_models(library_id).await?;
         if !plugins.is_empty() {
             let mut all_predictions: Vec<PredictionTagResult> = vec![];
             let media = self
@@ -3859,99 +3850,46 @@ impl ModelController {
 
             // The models that can run now, before reading the media: none while every
             // built-in still downloads its files, and the media is left as it is.
-            let plugins_dir = get_plugin_fodler().await?;
-            let models_dir = get_server_local_path().await?.join("models");
-            let models: Vec<_> = plugins
-                .iter()
-                .filter_map(
-                    |plugin| match TaggingModel::of_plugin(plugin, &plugins_dir) {
-                        // Tags of a custom model at `ai/<name>`, of a built-in one in its folder.
-                        TaggingModel::Custom { files, description } => {
-                            Some((files, description, None))
-                        }
-                        TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
-                            Readiness::Ready => Some((
-                                tagger.tagging_files(&models_dir),
-                                tagger.description(),
-                                Some(tagger.id()),
-                            )),
-                            // Skipped while its files download (logged when it starts).
-                            Readiness::Downloading => None,
-                        },
-                    },
-                )
-                .collect();
-            if models.is_empty() {
+            let backend = self.tagging.backend.clone();
+            let mut ready = Vec::with_capacity(plugins.len());
+            for plugin in &plugins {
+                if backend.prepare(plugin).await? {
+                    ready.push(plugin);
+                }
+            }
+            if ready.is_empty() {
                 return Ok(vec![]);
             }
 
-            let loaded_video_images = if media.kind == FileType::Video && video_images.is_none() {
-                Some(
-                    self.video_processing_images(library_id, media_id, requesting_user)
-                        .await?,
-                )
-            } else {
+            let loaded_images = if media.kind == FileType::Video && video_images.is_some() {
                 None
-            };
-            let photo_image = if media.kind != FileType::Video {
-                let reader_response = self
-                    .media_image(library_id, media_id, None, requesting_user)
-                    .await?;
-                Some(
-                    convert_image_reader(
-                        reader_response.stream,
-                        image::ImageFormat::Png,
-                        None,
-                        true,
-                    )
-                    .await?,
-                )
             } else {
-                None
+                Some(backend.images(self, library_id, media_id).await?)
             };
-            let images: Vec<&[u8]> = if media.kind == FileType::Video {
-                video_images
-                    .or_else(|| loaded_video_images.as_deref())
+            let images: Vec<&[u8]> = match &loaded_images {
+                Some(images) => images.iter().map(Vec::as_slice).collect(),
+                None => video_images
                     .unwrap_or_default()
                     .iter()
                     .map(|image| image.buffer.as_slice())
-                    .collect()
-            } else {
-                vec![photo_image.as_deref().unwrap_or_default()]
+                    .collect(),
             };
-            for (files, description, folder) in models {
+            for plugin in ready {
                 // One model loaded at a time, let go once it tagged the images.
-                let model = Tagger::load_async(files, description).await?;
-                for buffer in &images {
-                    // Highest probability first.
-                    let mut prediction = model.clone().tag_image_async(buffer.to_vec()).await?;
-                    if insert_tags {
-                        for tag in &prediction {
-                            let Some(db_tag) = self
-                                .get_ai_tag(&library_id, tag.tag.clone(), folder, &requesting_user)
-                                .await?
-                            else {
-                                continue;
-                            };
-                            self.update_media(
-                                &library_id,
-                                media_id.to_string(),
-                                MediaForUpdate {
-                                    add_tags: Some(vec![MediaItemReference {
-                                        id: db_tag.id,
-                                        // 1 marks a person's choice: a model scores 2 to 100.
-                                        conf: Some((tag.probability.round() as u16).clamp(2, 100)),
-                                    }]),
-                                    ..Default::default()
-                                },
-                                notif,
-                                &requesting_user,
-                            )
-                            .await?;
-                        }
-                    }
-                    all_predictions.append(&mut prediction);
-                }
+                let model = backend.load(plugin).await?;
+                let mut prediction = self
+                    .tag_media_with_model(
+                        library_id,
+                        media_id,
+                        plugin,
+                        model.as_ref(),
+                        &images,
+                        insert_tags,
+                        notif,
+                        requesting_user,
+                    )
+                    .await?;
+                all_predictions.append(&mut prediction);
             }
 
             Ok(all_predictions)

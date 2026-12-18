@@ -43,6 +43,7 @@ use crate::{
         libraries::LibrarySocketMessage,
         media_progresses::MediasProgressMessage,
         media_ratings::MediasRatingMessage,
+        tagging::TaggingProgressMessage,
         users::{ConnectedUser, UserRole},
     },
 };
@@ -72,6 +73,7 @@ pub enum SseEvent {
     RequestProcessing(RequestProcessingMessage),
     Channels(ChannelMessage),
     EmbeddingProgress(EmbeddingProgressMessage),
+    TaggingProgress(TaggingProgressMessage),
     PersonFollows(PersonFollowsMessage),
     PersonQueue(PersonQueueMessage),
 }
@@ -101,6 +103,7 @@ impl SseEvent {
             SseEvent::RequestProcessing(_) => "request_processing",
             SseEvent::Channels(_) => "channels",
             SseEvent::EmbeddingProgress(_) => "embedding_progress",
+            SseEvent::TaggingProgress(_) => "tagging_progress",
             SseEvent::PersonFollows(_) => "person_follows",
             SseEvent::PersonQueue(_) => "person_queue",
         }
@@ -130,6 +133,7 @@ impl SseEvent {
             SseEvent::RequestProcessing(m) => Some(&m.library),
             SseEvent::Channels(m) => Some(&m.library),
             SseEvent::EmbeddingProgress(m) => Some(&m.library),
+            SseEvent::TaggingProgress(m) => Some(&m.library),
             SseEvent::PersonFollows(m) => Some(&m.library),
             SseEvent::PersonQueue(m) => Some(&m.library),
         }
@@ -190,11 +194,10 @@ impl SseEvent {
 
             // Whole-library activity: read access, but not for a token scoped to a
             // single file, which the role check accepts for its library.
-            SseEvent::EmbeddingProgress(m) => {
+            SseEvent::EmbeddingProgress(EmbeddingProgressMessage { library, .. })
+            | SseEvent::TaggingProgress(TaggingProgressMessage { library, .. }) => {
                 check_library_wide_access(user).is_ok()
-                    && user
-                        .check_library_role(&m.library, LibraryRole::Read)
-                        .is_ok()
+                    && user.check_library_role(library, LibraryRole::Read).is_ok()
             }
 
             // Library-scoped events (read access required)

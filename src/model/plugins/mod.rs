@@ -309,7 +309,19 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // An image classification model newly assigned to libraries gets its start
+        // date there first, so no tagging pass sees it on a library without it.
+        let newly_assigned = self
+            .tagging_libraries_assigned_by(plugin_id, &update)
+            .await?;
+        if let Some((path, libraries)) = &newly_assigned {
+            self.set_tagging_starts_for_assignment(path, libraries, update.only_new_medias)
+                .await?;
+        }
         self.store.update_plugin(plugin_id, update).await?;
+        if let Some((_, libraries)) = &newly_assigned {
+            self.queue_tagging_passes(libraries).await;
+        }
         // Its libraries or its credential may have changed.
         self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))

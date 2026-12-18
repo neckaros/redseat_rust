@@ -48,6 +48,7 @@ pub mod request_processing;
 pub mod rs_link;
 pub mod serie;
 pub mod tag;
+pub mod tagging;
 pub mod view_progress;
 pub mod watched;
 

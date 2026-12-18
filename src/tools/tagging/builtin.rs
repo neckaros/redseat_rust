@@ -175,6 +175,28 @@ impl BuiltinTagger {
         }
     }
 
+    /// The version a media tagged by it is recorded with: its id and a hash of its
+    /// pinned files and of its description, so a change of either has the tagging
+    /// pass tag the medias again. See `docs/TAGGING.md` "The tagging pass".
+    pub fn version(self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        for file in self.files() {
+            hasher.update(file.name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(file.sha256.as_bytes());
+            hasher.update(b"\n");
+        }
+        hasher.update(format!("{:?}", self.description()).as_bytes());
+        let digest = hex::encode(hasher.finalize());
+        format!("{}/{}", self.id(), &digest[..12])
+    }
+
+    /// Whether its files are downloading now. Never starts a download.
+    pub fn downloading(self) -> bool {
+        matches!(DOWNLOADS.lock().get(&self), Some(Download::Running))
+    }
+
     pub fn directory(self, models_dir: &Path) -> PathBuf {
         models_dir.join(self.folder())
     }
@@ -371,6 +393,15 @@ impl From<ModelFileError> for TaggingError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The version a media tagged by a built-in model is recorded with. Changing it has
+    /// the tagging pass tag every media of every library again: it moves only with the
+    /// files or the description of the model, on purpose.
+    #[test]
+    fn versions_are_pinned() {
+        assert_eq!(BuiltinTagger::WdV3.version(), "wd-v3/385e7f992534");
+        assert_eq!(BuiltinTagger::RamPlus.version(), "ram-plus/18597052ff29");
+    }
 
     #[test]
     fn ids_and_paths() {

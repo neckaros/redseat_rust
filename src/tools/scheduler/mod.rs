@@ -37,6 +37,7 @@ pub mod person_lookups;
 pub mod refresh;
 pub mod request_progress;
 pub mod series;
+pub mod tagging;
 pub mod webp_images;
 
 #[derive(Debug, Clone)]
@@ -329,6 +330,7 @@ pub enum RsTaskType {
     PersonFollows,
     PersonLookups,
     PersonLinks,
+    Tagging,
 }
 
 #[derive(Debug)]
@@ -387,6 +389,10 @@ impl RsSchedulerItem {
             }
             RsTaskType::PersonLinks => {
                 let deserialized: person_links::PersonLinksTask = serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::Tagging => {
+                let deserialized: tagging::TaggingTask = serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
         }

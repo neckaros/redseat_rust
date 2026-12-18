@@ -92,6 +92,8 @@ impl SqliteStore {
                     .map_err(|_| Error::CannotOpenDatabase)?;
             let library_connection = Connection::open(server_db_path).await?;
             let library_store = SqliteLibraryStore::new(library_connection).await?;
+            new.apply_tagging_legacy(&library.id, &library_store)
+                .await?;
             new.libraries_stores
                 .write()
                 .map_err(|e| {
@@ -149,6 +151,8 @@ impl SqliteStore {
             Error::ServiceError("Unable to open database".to_string(), Some(e.to_string()))
         })?;
         let library_store = SqliteLibraryStore::new(library_connection).await?;
+        self.apply_tagging_legacy(&library.id, &library_store)
+            .await?;
         self.libraries_stores
             .write()
             .map_err(|e| {
@@ -158,6 +162,40 @@ impl SqliteStore {
                 )
             })?
             .insert(library.id.to_string(), Arc::new(library_store));
+        Ok(())
+    }
+
+    /// The one-time step of library database version 72, which needs both databases:
+    /// the medias a library held before it were tagged at import by the image
+    /// classification models assigned to it, so they are recorded as done for those
+    /// models (`legacy`). Does nothing on a library already past it, or created since.
+    pub(crate) async fn apply_tagging_legacy(
+        &self,
+        library_id: &str,
+        library_store: &SqliteLibraryStore,
+    ) -> Result<()> {
+        let models: std::collections::BTreeSet<String> = self
+            .get_plugins(crate::model::plugins::PluginQuery {
+                kind: Some(rs_plugin_common_interfaces::PluginType::ImageClassification),
+                library: Some(library_id.to_string()),
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .map(|plugin| plugin.path)
+            .collect();
+        let count = models.len();
+        if let Some(written) = library_store
+            .apply_tagging_legacy(models.into_iter().collect())
+            .await?
+        {
+            log_info(
+                LogServiceType::Database,
+                format!(
+                    "Library {library_id}: its medias recorded as tagged by its {count} tagging models ({written} rows)"
+                ),
+            );
+        }
         Ok(())
     }
 

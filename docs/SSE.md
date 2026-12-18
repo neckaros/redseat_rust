@@ -68,6 +68,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `view_progress` | Resume position saved for a movie or episode | User-specific (only progress owner) |
 | `request_processing` | Request processing status updates | Library read access |
 | `embedding_progress` | Progress of a background media embedding pass | Library read access |
+| `tagging_progress` | Progress of a background tagging pass of one model over a library | Library read access |
 | `person_follows` | People followed on a lookup plugin: followed, unfollowed, mode changed, checked (with what a check added) | Library read access |
 | `person_queue` | The people import queue: items queued, being imported or failing to, imported or dismissed | Library read access |
 
@@ -280,6 +281,37 @@ Background media embedding (see `docs/EMBEDDINGS.md`) does not use
 - A stored vector sends no `medias` event, though it moves the media's `modified`
   forward. A client keeping the vectors (`embedding=true` on the media listing, see
   `docs/EMBEDDINGS.md`) syncs by modified date again on these events.
+
+The background tagging pass (see `docs/TAGGING.md` "The tagging pass") has its own
+`tagging_progress` event, one pass per model and library:
+
+```json
+{
+  "taggingProgress": {
+    "library": "<library id>",
+    "model": "tagger:wd-v3",
+    "state": "running",
+    "processed": 12,
+    "tagged": 11,
+    "total": 5400
+  }
+}
+```
+
+- `model` is the plugin path of the model (`tagger:wd-v3`, `tagger:ram-plus`, or the
+  file of a model installed by hand, `wd-v1-4-tags.onnx`).
+- `total` is the number of medias the pass covers: those pending when it started,
+  kept in step with uploads and deletions since, so it is never below `processed`.
+- `processed` is how many were tried so far, and `tagged` how many of those
+  succeeded (the others failed).
+- A pass sends `started` once, before the model is loaded, then `running` after each
+  media, then exactly one of `completed`, `stopped` (the model was taken off the
+  library, or the library removed), `interrupted` (left after repeated failures, a
+  later pass carries on) or `failed` (it could not run, for example the model cannot
+  be loaded; the reason is in the server log).
+- Nothing is sent for a model with no pending media, nor for a built-in model whose
+  files are still downloading (its medias wait for a later pass).
+- Each media tagged also sends one `medias` event (`Updated`) with its new tags.
 
 ### People followed on a lookup plugin
 
@@ -699,6 +731,16 @@ interface EmbeddingProgressMessage {
   total: number;      // Medias the pass covers; follows uploads and deletions
 }
 
+// Background tagging progress, one pass per model and library
+interface TaggingProgressMessage {
+  library: string;
+  model: string;      // Plugin path of the model, e.g. "tagger:wd-v3"
+  state: 'started' | 'running' | 'completed' | 'stopped' | 'interrupted' | 'failed';
+  processed: number;  // Medias tried so far in this pass
+  tagged: number;     // Of which tagged; the others failed
+  total: number;      // Medias the pass covers; follows uploads and deletions
+}
+
 // Wrapper type matching the SSE event structure
 type SseEvent =
   | { Library: LibraryMessage }
@@ -721,6 +763,7 @@ type SseEvent =
   | { viewProgress: ViewProgress }
   | { RequestProcessing: RequestProcessingMessage }
   | { embeddingProgress: EmbeddingProgressMessage }
+  | { taggingProgress: TaggingProgressMessage }
   | { personFollows: PersonFollowsMessage }
   | { personQueue: PersonQueueMessage };
 ```
@@ -859,8 +902,8 @@ class SseClient {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress', 'person_follows',
-      'person_queue'
+      'request_processing', 'embedding_progress', 'tagging_progress',
+      'person_follows', 'person_queue'
     ];
 
     events.forEach(eventName => {
@@ -927,8 +970,8 @@ function useSse(options: UseSseOptions = {}) {
       'convert_progress', 'episodes', 'series', 'movies', 'books',
       'people', 'tags', 'backups', 'backups-files', 'media_progress',
       'media_rating', 'watched', 'unwatched', 'view_progress',
-      'request_processing', 'embedding_progress', 'person_follows',
-      'person_queue'
+      'request_processing', 'embedding_progress', 'tagging_progress',
+      'person_follows', 'person_queue'
     ];
 
     eventTypes.forEach(eventName => {

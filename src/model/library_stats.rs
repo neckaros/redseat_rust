@@ -45,11 +45,12 @@ impl ModelController {
             .ok_or(Error::LibraryNotFound(library_id.to_string()))?;
         let store = self.store.get_library_store(library_id)?;
 
-        let (content, storage, server, embeddings) = tokio::join!(
+        let (content, storage, server, embeddings, tagging) = tokio::join!(
             store.get_content_stats(),
             self.library_storage(library_id),
             library_server_footprint(&library),
             self.media_embedding_counts(library_id),
+            self.media_tagging_models_status(library_id),
         );
         let content = content?;
         let encryption = self
@@ -80,6 +81,7 @@ impl ModelController {
                 faces: content.faces,
                 embeddings: embeddings?,
                 encryption,
+                tagging: tagging?,
             },
             last_backup,
             server: server?,
