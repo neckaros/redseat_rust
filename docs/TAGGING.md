@@ -1,10 +1,10 @@
 # AI image tagging
 
 The server can run ONNX tagging models on photos and video frames and add the tags they
-see to the media, under `ai/<name>`. A model is an image classification plugin
-(`PluginType::ImageClassification`) assigned to libraries: one of the built-in models
-(downloaded on first use), or a `.onnx` file installed by hand in the plugins folder
-with its tag list beside it.
+see to the media, under `ai/<name>` (`ai/<model id>/<name>` for a built-in model). A
+model is an image classification plugin (`PluginType::ImageClassification`) assigned to
+libraries: one of the built-in models (downloaded on first use), or a `.onnx` file
+installed by hand in the plugins folder with its tag list beside it.
 
 ## Where the code is
 
@@ -19,7 +19,7 @@ with its tag list beside it.
 | Built-in models as plugins (`tagger:<id>`) | `src/plugins/taggers.rs` |
 | The model a plugin row runs (built-in or custom) | `src/model/plugins/taggers.rs` |
 | Tagging a media, writing its tags | `prediction_with_video_images` in `src/model/medias.rs` |
-| `ai/<name>` tags | `get_ai_tag` in `src/model/tags.rs` |
+| AI tags: ids, folders, merging | `get_ai_tag` in `src/model/tags.rs` (see "AI tags") |
 
 `src/tools/tagging/` is self-contained on purpose, like `src/tools/embedding/`: it imports
 nothing from `crate::model`, the routes or the store, and has its own error type
@@ -40,6 +40,33 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    confidence of none or 1 is a person's choice: it is written as given, and no score
    replaces it. The rule is in the query itself, so it also holds for a tag given twice
    in one update and for updates that run at the same time.
+
+## AI tags
+
+Each tag a model gives has an id, `<model>:<tag id>`: `wd-v3:212816`, `ram-plus:17`, or
+for a custom model its file name, `wd-v1-4-tags:475775`. Every AI tag keeps that id among
+its alternative names (`alt`, not `otherids`: a merge copies the alternative names, and
+the older AI tags already have it there). `get_ai_tag` looks for a model's tag in order:
+
+1. **By id**: the tag whose name or alternative name is the id, wherever it is in the
+   tree.
+2. **By path**: `ai/<name>` for a custom model, `ai/<model id>/<name>` for a built-in one
+   (`ai/wd-v3/dog`, `ai/ram-plus/dog`), its name or one of the model's alternative names
+   for that tag. A tag found there without the id (made before ids were written) is
+   given it then, so the next time it is found by id.
+3. **Made**: at that path, with the model's alternative names and the id. The folders on
+   the way (`ai`, `ai/wd-v3`) get no alternative names.
+
+**Merging into one's own tag.** Merging an AI tag into another tag (`merge_tag`) copies
+its name and alternative names, the id among them, onto the target. The model's next
+prediction of that tag finds the target by id (step 1) and adds it to the media: no new
+`ai/` tag comes back.
+
+**One folder per built-in model.** Two built-in models never share a tag by name:
+`ai/wd-v3/dog` and `ai/ram-plus/dog` are two tags. To see them as one, merge one into
+the other, or both into a tag of one's own; a media given the tag by both keeps the
+higher score (step 3 of "How a media is tagged"). Custom models keep `ai/<name>`, so the
+tags they made before are found by path and given their id.
 
 ## The model description
 
@@ -92,8 +119,8 @@ tagged a photo in about 2.1 s instead of 3.4 s (debug build on a Ryzen 5 5600X C
 decoding and resizing included).
 
 Both run with the same ONNX Runtime session builder as the custom models
-(`crate::tools::onnx::session_builder`). Tags of the same name are shared by all models
-(`ai/<name>`); the higher score stays.
+(`crate::tools::onnx::session_builder`). Each puts its tags in its own folder,
+`ai/wd-v3/` and `ai/ram-plus/` (see "AI tags").
 
 ### Downloads
 

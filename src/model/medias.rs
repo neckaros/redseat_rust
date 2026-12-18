@@ -3865,11 +3865,16 @@ impl ModelController {
                 .iter()
                 .filter_map(
                     |plugin| match TaggingModel::of_plugin(plugin, &plugins_dir) {
-                        TaggingModel::Custom { files, description } => Some((files, description)),
+                        // Tags of a custom model at `ai/<name>`, of a built-in one in its folder.
+                        TaggingModel::Custom { files, description } => {
+                            Some((files, description, None))
+                        }
                         TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
-                            Readiness::Ready => {
-                                Some((tagger.tagging_files(&models_dir), tagger.description()))
-                            }
+                            Readiness::Ready => Some((
+                                tagger.tagging_files(&models_dir),
+                                tagger.description(),
+                                Some(tagger.id()),
+                            )),
                             // Skipped while its files download (logged when it starts).
                             Readiness::Downloading => None,
                         },
@@ -3914,7 +3919,7 @@ impl ModelController {
             } else {
                 vec![photo_image.as_deref().unwrap_or_default()]
             };
-            for (files, description) in models {
+            for (files, description, folder) in models {
                 // One model loaded at a time, let go once it tagged the images.
                 let model = Tagger::load_async(files, description).await?;
                 for buffer in &images {
@@ -3923,7 +3928,7 @@ impl ModelController {
                     if insert_tags {
                         for tag in &prediction {
                             let db_tag = self
-                                .get_ai_tag(&library_id, tag.tag.clone(), &requesting_user)
+                                .get_ai_tag(&library_id, tag.tag.clone(), folder, &requesting_user)
                                 .await?;
                             self.update_media(
                                 &library_id,

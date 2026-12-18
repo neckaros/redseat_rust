@@ -78,33 +78,81 @@ impl ModelController {
         Ok(tags)
     }
 
+    /// The tag of a model's prediction. Every AI tag carries its model's id
+    /// (`<model>:<tag id>`) among its alternative names, so:
+    /// 1. the tag whose name or alternative name is the id comes first, wherever it is:
+    ///    an AI tag, or a tag of the user's an AI tag was merged into (a merge copies the
+    ///    alternative names);
+    /// 2. else the tag at `ai/<name>` (a custom model) or `ai/<folder>/<name>` (a
+    ///    built-in model, `folder` its id), made with the id, or given it when it was made
+    ///    before ids were written.
     pub async fn get_ai_tag(
         &self,
         library_id: &str,
         tag: PredictionTag,
+        folder: Option<&str>,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let existing_tag = self
-            .get_tag_by_names(&library_id, vec![tag.id], &requesting_user)
+            .get_tag_by_names(library_id, vec![tag.id.clone()], requesting_user)
             .await?;
         if let Some(existing_tag) = existing_tag {
             return Ok(existing_tag);
         }
-        let tag = self
+        let mut path = vec!["ai"];
+        path.extend(folder);
+        path.push(&tag.name);
+        let mut alt = tag.alts.clone();
+        alt.push(tag.id.clone());
+        let found = self
             .get_or_create_path(
-                &library_id,
-                vec!["ai", &tag.name],
+                library_id,
+                path,
                 TagForAdd {
-                    alt: Some(tag.alts),
+                    alt: Some(alt),
                     generated: true,
                     ..Default::default()
                 },
-                &requesting_user,
+                requesting_user,
             )
             .await?;
-
-        Ok(tag)
+        let has_id = found
+            .alt
+            .iter()
+            .flatten()
+            .any(|alt| alt.eq_ignore_ascii_case(&tag.id));
+        if has_id {
+            return Ok(found);
+        }
+        // An AI tag made before ids were written: given its id, so it is found by it
+        // once merged.
+        let store = self.store.get_library_store(library_id)?;
+        store
+            .update_tag(
+                &found.id,
+                TagForUpdate {
+                    add_alts: Some(vec![tag.id]),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let updated = store
+            .get_tag(&found.id)
+            .await?
+            .ok_or(SourcesError::UnableToFindTag(
+                library_id.to_string(),
+                found.id.clone(),
+                "get_ai_tag".to_string(),
+            ))?;
+        self.send_tags(TagMessage {
+            library: library_id.to_string(),
+            tags: vec![TagWithAction {
+                tag: updated.clone(),
+                action: ElementAction::Updated,
+            }],
+        });
+        Ok(updated)
     }
 
     pub async fn add_imported_tag(
@@ -266,11 +314,11 @@ impl ModelController {
                 let new_tag = self
                     .add_tag(
                         &library_id,
+                        // A folder: the alternative names are the last element's.
                         TagForAdd {
                             name: element.to_string(),
                             parent: previous_parent,
                             generated: template.generated,
-                            alt: template.alt.clone(),
                             ..Default::default()
                         },
                         &requesting_user,
@@ -554,5 +602,174 @@ impl ModelController {
                 .collect(),
         });
         Ok(existing)
+    }
+}
+
+#[cfg(test)]
+mod ai_tag_tests {
+    use crate::{
+        domain::tag::{Tag, TagForAdd},
+        model::{ModelController, users::ConnectedUser},
+        tools::tagging::PredictionTag,
+    };
+
+    const LIBRARY: &str = "photos";
+    const ADMIN: ConnectedUser = ConnectedUser::ServerAdmin;
+
+    fn prediction(id: &str, name: &str) -> PredictionTag {
+        PredictionTag {
+            id: id.to_string(),
+            name: name.to_string(),
+            alts: vec![format!("{name} alt")],
+            ..Default::default()
+        }
+    }
+
+    fn alts(tag: &Tag) -> Vec<String> {
+        tag.alt.clone().unwrap_or_default()
+    }
+
+    async fn ai_tags(mc: &ModelController) -> Vec<Tag> {
+        mc.get_tags(LIBRARY, Default::default(), &ADMIN)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_new_ai_tag_carries_its_id() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let tag = mc
+            .get_ai_tag(LIBRARY, prediction("wd-v1-4-tags:12", "dog"), None, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(tag.name, "dog");
+        assert_eq!(tag.path, "/ai/");
+        assert_eq!(alts(&tag), ["dog alt", "wd-v1-4-tags:12"]);
+        // Found again by its id.
+        let again = mc
+            .get_ai_tag(LIBRARY, prediction("wd-v1-4-tags:12", "dog"), None, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(again.id, tag.id);
+        // The `ai` folder carries none of its alternative names.
+        let folder = ai_tags(&mc)
+            .await
+            .into_iter()
+            .find(|tag| tag.name == "ai")
+            .unwrap();
+        assert!(alts(&folder).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_tag_merged_into_one_of_the_user_s_keeps_receiving_the_model_s_tag() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let ai = mc
+            .get_ai_tag(
+                LIBRARY,
+                prediction("wd-v3:212816", "dog"),
+                Some("wd-v3"),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        let mine = mc
+            .add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: "My dog".into(),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        mc.merge_tag(LIBRARY, ai.id.clone(), mine.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+
+        let found = mc
+            .get_ai_tag(
+                LIBRARY,
+                prediction("wd-v3:212816", "dog"),
+                Some("wd-v3"),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(found.id, mine.id);
+        assert!(
+            !ai_tags(&mc).await.iter().any(|tag| tag.name == "dog"),
+            "no new ai tag"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_ai_tag_without_its_id_is_given_it() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        // Made before ids were written: `ai/dog` with its alternative names only.
+        let old = mc
+            .get_or_create_path(
+                LIBRARY,
+                vec!["ai", "dog"],
+                TagForAdd {
+                    alt: Some(vec!["dog alt".into()]),
+                    generated: true,
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert_eq!(alts(&old), ["dog alt"]);
+
+        let tag = mc
+            .get_ai_tag(LIBRARY, prediction("wd-v1-4-tags:12", "dog"), None, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(tag.id, old.id);
+        assert_eq!(alts(&tag), ["dog alt", "wd-v1-4-tags:12"]);
+        let stored = mc.get_tag(LIBRARY, old.id, &ADMIN).await.unwrap().unwrap();
+        assert_eq!(alts(&stored), ["dog alt", "wd-v1-4-tags:12"]);
+    }
+
+    #[tokio::test]
+    async fn each_builtin_model_has_its_folder_and_custom_models_none() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let wd = mc
+            .get_ai_tag(
+                LIBRARY,
+                prediction("wd-v3:212816", "dog"),
+                Some("wd-v3"),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        let ram = mc
+            .get_ai_tag(
+                LIBRARY,
+                prediction("ram-plus:17", "dog"),
+                Some("ram-plus"),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        let custom = mc
+            .get_ai_tag(LIBRARY, prediction("wd-v1-4-tags:12", "dog"), None, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(wd.path, "/ai/wd-v3/");
+        assert_eq!(ram.path, "/ai/ram-plus/");
+        assert_eq!(custom.path, "/ai/");
+        // Three tags: two models never share one by name.
+        assert_ne!(wd.id, ram.id);
+        assert_ne!(wd.id, custom.id);
+        assert!(alts(&ram).contains(&"ram-plus:17".to_string()));
+        for folder in ai_tags(&mc)
+            .await
+            .iter()
+            .filter(|tag| ["ai", "wd-v3", "ram-plus"].contains(&tag.name.as_str()))
+        {
+            assert!(alts(folder).is_empty(), "{folder:?}");
+        }
     }
 }

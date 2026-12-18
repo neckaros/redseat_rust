@@ -199,16 +199,16 @@ pub struct ModelController {
 
 // Constructor
 impl ModelController {
-    pub async fn new(store: SqliteStore, plugin_manager: PluginManager) -> crate::Result<Self> {
-        let scheduler = RsScheduler::new();
+    /// The controller with nothing started: no plugin loaded, no scheduler, no cache of
+    /// the libraries. [`ModelController::new`] starts them; tests use it as it is.
+    fn unstarted(store: SqliteStore, plugin_manager: PluginManager) -> Self {
         let (sse_tx, _) = broadcast::channel::<SseEvent>(1024);
-
-        let mc = Self {
+        Self {
             store: Arc::new(store),
             plugin_manager: Arc::new(plugin_manager),
             trakt: Arc::new(TraktContext::from_env()),
             imdb: Arc::new(ImdbContext::new()),
-            scheduler: Arc::new(scheduler),
+            scheduler: Arc::new(RsScheduler::new()),
             chache_libraries: Arc::new(RwLock::new(HashMap::new())),
             library_sign_ins: Default::default(),
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -232,7 +232,20 @@ impl ModelController {
             media_hls_sessions: Arc::new(RwLock::new(HashMap::new())),
 
             embeddings: Arc::new(embeddings::EmbeddingService::default()),
-        };
+        }
+    }
+
+    /// A controller on an in-memory server database and one in-memory library,
+    /// `library_id`, with nothing started. For tests only.
+    #[cfg(test)]
+    pub async fn for_tests(library_id: &str) -> Self {
+        let store = SqliteStore::in_memory(library_id).await;
+        let plugin_manager = PluginManager::new().await.expect("plugin manager");
+        Self::unstarted(store, plugin_manager)
+    }
+
+    pub async fn new(store: SqliteStore, plugin_manager: PluginManager) -> crate::Result<Self> {
+        let mc = Self::unstarted(store, plugin_manager);
 
         let pm_forload = mc.plugin_manager.clone();
         tokio::spawn(async move {
