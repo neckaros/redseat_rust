@@ -2518,7 +2518,6 @@ mod tests {
     };
     use serde_json::json;
     use webrtc::{
-        api::APIBuilder,
         data_channel::data_channel_init::RTCDataChannelInit,
         peer_connection::{
             configuration::RTCConfiguration, sdp::session_description::RTCSessionDescription,
@@ -2960,8 +2959,7 @@ mod tests {
         .unwrap();
 
         let offerer = Arc::new(
-            APIBuilder::new()
-                .build()
+            crate::webrtc::peer::loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
@@ -3140,8 +3138,7 @@ mod tests {
     fn new_offerer() -> impl std::future::Future<Output = Arc<RTCPeerConnection>> {
         async {
             Arc::new(
-                APIBuilder::new()
-                    .build()
+                crate::webrtc::peer::loopback_api()
                     .new_peer_connection(RTCConfiguration::default())
                     .await
                     .unwrap(),

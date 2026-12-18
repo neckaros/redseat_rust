@@ -1577,7 +1577,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let directory = tempfile::tempdir().unwrap();
         let config_directory = directory.path().join("config");
-        let listener = tokio::net::TcpListener::bind("0.0.0.0:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port().to_string();
         // SAFETY: this ignored test is run alone (see above), before the server it
         // configures reads its environment.
