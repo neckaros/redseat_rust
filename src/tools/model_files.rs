@@ -4,7 +4,7 @@
 //! Free of `crate::model`, routes and store imports, like `tools::embedding` and
 //! `tools::tagging` that use it.
 
-use std::{fmt, path::Path};
+use std::{fmt, path::Path, sync::LazyLock, time::Duration};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -33,6 +33,23 @@ impl From<std::io::Error> for ModelFileError {
     fn from(error: std::io::Error) -> Self {
         Self::Io(error)
     }
+}
+
+/// Waiting longer than this for a connection fails the download.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Waiting longer than this for the next bytes fails the download. No total timeout:
+/// a large file on a slow link still finishes.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The client of every model file download.
+static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| client(CONNECT_TIMEOUT, READ_TIMEOUT));
+
+fn client(connect_timeout: Duration, read_timeout: Duration) -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// A file of a model: its name in the model's folder, where it comes from and its
@@ -74,6 +91,17 @@ pub async fn ensure_file(
     sha256: &str,
     on_progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), ModelFileError> {
+    ensure_file_with(&CLIENT, directory, name, url, sha256, on_progress).await
+}
+
+async fn ensure_file_with(
+    client: &reqwest::Client,
+    directory: &Path,
+    name: &str,
+    url: &str,
+    sha256: &str,
+    on_progress: &(dyn Fn(String) + Send + Sync),
+) -> Result<(), ModelFileError> {
     let destination = directory.join(name);
     if destination.exists() {
         return Ok(());
@@ -81,23 +109,29 @@ pub async fn ensure_file(
     on_progress(format!("Downloading model file: {name}"));
     // Download to .tmp first so an interrupted transfer never looks complete.
     let temporary = directory.join(format!("{name}.tmp"));
-    match download_file(url, &temporary, sha256, on_progress).await {
-        Ok(()) => tokio::fs::rename(&temporary, &destination).await?,
-        Err(error) => {
-            let _ = tokio::fs::remove_file(&temporary).await;
-            return Err(error);
-        }
+    let result = match download_file(client, url, &temporary, sha256, on_progress).await {
+        Ok(()) => tokio::fs::rename(&temporary, &destination)
+            .await
+            .map_err(ModelFileError::from),
+        Err(error) => Err(error),
+    };
+    if result.is_err() {
+        // The file is closed by now: Windows refuses to remove an open file.
+        let _ = tokio::fs::remove_file(&temporary).await;
     }
-    Ok(())
+    result
 }
 
 async fn download_file(
+    client: &reqwest::Client,
     url: &str,
     destination: &Path,
     sha256: &str,
     on_progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), ModelFileError> {
-    let response = reqwest::get(url)
+    let response = client
+        .get(url)
+        .send()
         .await
         .map_err(|error| ModelFileError::Download(format!("{url}: {error}")))?;
     if !response.status().is_success() {
@@ -119,16 +153,45 @@ async fn download_file(
 }
 
 /// Writes the chunks of `stream` to `destination`, then checks the size (when known,
-/// `total_size` above 0) and the SHA-256 of what came.
+/// `total_size` above 0) and the SHA-256 of what came. The file is flushed and closed
+/// before this returns, also on an error, so the caller can remove or rename it.
 async fn write_checked<E: fmt::Display>(
     url: &str,
-    mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
     total_size: u64,
     destination: &Path,
     sha256: &str,
     on_progress: &(dyn Fn(String) + Send + Sync),
 ) -> Result<(), ModelFileError> {
     let mut file = tokio::fs::File::create(destination).await?;
+    let written = write_stream(url, stream, total_size, &mut file, destination, on_progress).await;
+    // Waits for a write still running in the background, which holds the file open.
+    let flushed = file.flush().await;
+    drop(file);
+    let (downloaded, received) = written?;
+    flushed?;
+    if total_size > 0 && downloaded != total_size {
+        return Err(ModelFileError::Download(format!(
+            "{url}: received {downloaded} of {total_size} bytes"
+        )));
+    }
+    if received != sha256 {
+        return Err(ModelFileError::Download(format!(
+            "{url}: checksum {received} does not match the expected {sha256}"
+        )));
+    }
+    Ok(())
+}
+
+/// Writes the chunks of `stream` to `file`: the bytes written and their SHA-256.
+async fn write_stream<E: fmt::Display>(
+    url: &str,
+    mut stream: impl Stream<Item = Result<Bytes, E>> + Unpin,
+    total_size: u64,
+    file: &mut tokio::fs::File,
+    destination: &Path,
+    on_progress: &(dyn Fn(String) + Send + Sync),
+) -> Result<(u64, String), ModelFileError> {
     let mut downloaded: u64 = 0;
     let mut last_percent: u64 = 0;
     let mut hasher = Sha256::new();
@@ -145,19 +208,7 @@ async fn write_checked<E: fmt::Display>(
             }
         }
     }
-    file.flush().await?;
-    if total_size > 0 && downloaded != total_size {
-        return Err(ModelFileError::Download(format!(
-            "{url}: received {downloaded} of {total_size} bytes"
-        )));
-    }
-    let received = format!("{:x}", hasher.finalize());
-    if received != sha256 {
-        return Err(ModelFileError::Download(format!(
-            "{url}: checksum {received} does not match the expected {sha256}"
-        )));
-    }
-    Ok(())
+    Ok((downloaded, format!("{:x}", hasher.finalize())))
 }
 
 /// Whether `url` names one commit of its repository (40 hex characters in its path)
@@ -270,6 +321,98 @@ mod tests {
                 ..file
             }]
         ));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Serves one answer on a local port: `head` (status line and headers), then `body`,
+    /// then waits `stall` before closing. Answers the url of the file.
+    async fn serve_once(head: String, body: &'static [u8], stall: Duration) -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = vec![0; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+            let _ = socket.flush().await;
+            tokio::time::sleep(stall).await;
+        });
+        format!("http://{address}/model.onnx")
+    }
+
+    fn ok_head(length: usize) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
+    }
+
+    /// Downloads `url` as `model.onnx` into `dir` with a client that waits 300 ms at
+    /// most for the next bytes.
+    async fn download(dir: &Path, url: &str, sha256: &str) -> Result<(), ModelFileError> {
+        let client = client(Duration::from_secs(5), Duration::from_millis(300));
+        ensure_file_with(&client, dir, "model.onnx", url, sha256, &quiet).await
+    }
+
+    #[tokio::test]
+    async fn a_download_is_checked_then_renamed() {
+        let dir = test_dir("served");
+        let url = serve_once(ok_head(11), b"hello world", Duration::ZERO).await;
+        download(&dir, &url, &sha_of(b"hello world")).await.unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("model.onnx")).unwrap(),
+            b"hello world"
+        );
+        assert!(!dir.join("model.onnx.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_download_with_another_checksum_leaves_nothing() {
+        let dir = test_dir("served-sha");
+        let url = serve_once(ok_head(11), b"hello world", Duration::ZERO).await;
+        let error = download(&dir, &url, &sha_of(b"something else"))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ModelFileError::Download(message) if message.contains("checksum")));
+        assert!(!dir.join("model.onnx").exists());
+        assert!(!dir.join("model.onnx.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_mid_download_leaves_nothing() {
+        let dir = test_dir("served-cut");
+        // 100 bytes announced, 5 sent.
+        let url = serve_once(ok_head(100), b"hello", Duration::ZERO).await;
+        assert!(download(&dir, &url, &sha_of(b"hello")).await.is_err());
+        assert!(!dir.join("model.onnx").exists());
+        assert!(!dir.join("model.onnx.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_download_times_out_and_leaves_nothing() {
+        let dir = test_dir("served-stall");
+        let url = serve_once(ok_head(100), b"hello", Duration::from_secs(30)).await;
+        let started = std::time::Instant::now();
+        assert!(download(&dir, &url, &sha_of(b"hello")).await.is_err());
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!dir.join("model.onnx").exists());
+        assert!(!dir.join("model.onnx.tmp").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_refused_status_leaves_nothing() {
+        let dir = test_dir("served-404");
+        let head =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let url = serve_once(head, b"", Duration::ZERO).await;
+        let error = download(&dir, &url, &sha_of(b"")).await.unwrap_err();
+        assert!(matches!(error, ModelFileError::Download(message) if message.contains("404")));
+        assert!(!dir.join("model.onnx.tmp").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 

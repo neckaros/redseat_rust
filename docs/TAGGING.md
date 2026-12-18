@@ -30,7 +30,9 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 1. Every image classification plugin assigned to the media's library is loaded once
    (`Tagger::load_async`) and run on the photo, or on each frame of a video. One model
    is loaded at a time and let go once it tagged the media (the GPU is shared). A
-   built-in model whose files are still downloading is skipped.
+   built-in model whose files are still downloading is skipped. Which models can run is
+   settled before the media is read: when none can (every one still downloads), the
+   photo is not read nor the video frames taken, and the media gets no tags.
 2. Each tag kept is added to the media with its probability as confidence, rounded and
    held between 2 and 100 (1 marks a person's choice).
 3. When a tag already has a score on the media (another model, another frame), the
@@ -98,20 +100,30 @@ Both run with the same ONNX Runtime session builder as the custom models
 Each file is pinned to one commit of its repository and checked against its SHA-256
 (`src/tools/model_files.rs`, also used by the embedding model). A file downloads into
 `<name>.tmp` first and is renamed once checked, so a cut download never looks complete.
+On any failure (a refused status, a cut or stalled transfer, another checksum, a failed
+rename) the `.tmp` is closed and removed. Downloads use one client that gives up after
+30 seconds without a connection or 60 seconds without new bytes; there is no total
+timeout, so a large file on a slow link still finishes.
 
 The first media tagged with a built-in model that is not downloaded starts the download
 in the background, with a log line (`Downloading the ... tagging model (... MB) into
 ...: medias tagged meanwhile skip it`), and the model is skipped for that media and the
-ones after until the download ends. A download that failed is logged and tried again
-15 minutes later at the earliest, so a lasting failure is no loop. A media tagged while
-the model was downloading is not tagged again by it on its own.
+ones after until the download ends. One download runs per model at a time, however
+many medias ask (the files are looked for again under the lock, so a download that
+just ended is not started again). A download that failed is logged and tried again
+15 minutes later at the earliest, so a lasting failure is no loop; a download that
+stops without an answer (a panic, its task aborted) counts as failed. A media tagged
+while the model was downloading is not tagged again by it on its own.
 
 ### Assigning a built-in model to libraries
 
 The built-in models are always in the plugin list (`GET /plugins`), not installed. An
 admin installs one like a wasm plugin (`POST /plugins/install` with its path,
 `tagger:wd-v3` or `tagger:ram-plus`, and kind `imageClassification`): that gives it a
-plugin row. Its `libraries` (`PATCH /plugins/:id`) say which libraries it tags. Removing
+plugin row. Installed again, it answers the row it has, so a model never runs twice on
+a media. With a filter, the list shows a built-in not installed only when it has no
+row, never among a library's plugins (`?library=`), and only with its kind
+(`?kind=imageClassification`). Its `libraries` (`PATCH /plugins/:id`) say which libraries it tags. Removing
 the row (`DELETE /plugins/:id`) stops it; the downloaded files stay in the models folder.
 
 ## Image classification plugins installed by hand

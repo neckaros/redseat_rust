@@ -207,56 +207,41 @@ impl BuiltinTagger {
     /// background (unless it runs already, or failed less than [`RETRY_AFTER`] ago) and
     /// answers [`Readiness::Downloading`]: the caller skips the model meanwhile.
     pub fn prepare(self, models_dir: &Path) -> Readiness {
-        if self.files_present(models_dir) {
-            return Readiness::Ready;
-        }
-        let now = Instant::now();
-        {
-            let mut downloads = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
-            match downloads.get(&self) {
-                Some(Download::Running) => return Readiness::Downloading,
-                Some(Download::Failed(at)) if now.duration_since(*at) < RETRY_AFTER => {
-                    return Readiness::Downloading;
-                }
-                _ => {}
-            }
-            downloads.insert(self, Download::Running);
-        }
-        log_info(
-            LogServiceType::Plugin,
-            format!(
-                "Downloading the {} tagging model ({} MB) into {}: medias tagged meanwhile skip it",
-                self.name(),
-                self.download_megabytes(),
-                self.directory(models_dir).display()
-            ),
-        );
-        let models_dir = models_dir.to_path_buf();
-        tokio::spawn(async move {
-            let result = self.ensure_files(&models_dir).await;
-            let mut downloads = DOWNLOADS.lock().unwrap_or_else(|e| e.into_inner());
-            match result {
-                Ok(()) => {
-                    downloads.remove(&self);
-                    log_info(
-                        LogServiceType::Plugin,
-                        format!("The {} tagging model is downloaded", self.name()),
-                    );
-                }
-                Err(error) => {
-                    downloads.insert(self, Download::Failed(Instant::now()));
-                    log_error(
-                        LogServiceType::Plugin,
-                        format!(
-                            "Unable to download the {} tagging model, tried again in {} minutes: {error}",
-                            self.name(),
-                            RETRY_AFTER.as_secs() / 60
+        DOWNLOADS.prepare(
+            self,
+            Instant::now(),
+            || self.files_present(models_dir),
+            || {
+                log_info(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Downloading the {} tagging model ({} MB) into {}: medias tagged meanwhile skip it",
+                        self.name(),
+                        self.download_megabytes(),
+                        self.directory(models_dir).display()
+                    ),
+                );
+                let models_dir = models_dir.to_path_buf();
+                async move {
+                    let result = self.ensure_files(&models_dir).await;
+                    match &result {
+                        Ok(()) => log_info(
+                            LogServiceType::Plugin,
+                            format!("The {} tagging model is downloaded", self.name()),
                         ),
-                    );
+                        Err(error) => log_error(
+                            LogServiceType::Plugin,
+                            format!(
+                                "Unable to download the {} tagging model, tried again in {} minutes: {error}",
+                                self.name(),
+                                RETRY_AFTER.as_secs() / 60
+                            ),
+                        ),
+                    }
+                    result
                 }
-            }
-        });
-        Readiness::Downloading
+            },
+        )
     }
 }
 
@@ -268,13 +253,111 @@ pub enum Readiness {
     Downloading,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Download {
     Running,
     Failed(Instant),
 }
 
-static DOWNLOADS: LazyLock<Mutex<HashMap<BuiltinTagger, Download>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// The downloads of the built-in taggers' files: at most one at a time per tagger, and
+/// none again before [`RETRY_AFTER`] once one failed.
+#[derive(Default)]
+struct Downloads {
+    states: Mutex<HashMap<BuiltinTagger, Download>>,
+}
+
+impl Downloads {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<BuiltinTagger, Download>> {
+        self.states.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// [`Readiness::Ready`] when `present` says the files are there. Otherwise spawns
+    /// the future of `download` unless a download of `tagger` runs, or failed less than
+    /// [`RETRY_AFTER`] before `now`.
+    fn prepare<F, E>(
+        &'static self,
+        tagger: BuiltinTagger,
+        now: Instant,
+        present: impl Fn() -> bool,
+        download: impl FnOnce() -> F,
+    ) -> Readiness
+    where
+        F: Future<Output = Result<(), E>> + Send + 'static,
+    {
+        if present() {
+            return Readiness::Ready;
+        }
+        {
+            let mut states = self.lock();
+            match states.get(&tagger) {
+                Some(Download::Running) => return Readiness::Downloading,
+                Some(Download::Failed(at)) if now.saturating_duration_since(*at) < RETRY_AFTER => {
+                    return Readiness::Downloading;
+                }
+                _ => {}
+            }
+            // Again under the lock: a download that ended since the first look renamed
+            // its files before letting go of its state.
+            if present() {
+                return Readiness::Ready;
+            }
+            states.insert(tagger, Download::Running);
+        }
+        // Made before the spawn: whatever ends the download, its state is cleared.
+        let guard = DownloadGuard {
+            downloads: self,
+            tagger,
+            ended: false,
+        };
+        let future = download();
+        tokio::spawn(async move {
+            let mut guard = guard;
+            let result = future.await;
+            guard.end(result.is_ok());
+        });
+        Readiness::Downloading
+    }
+}
+
+/// Clears the state of a download when it ends. Dropped before [`DownloadGuard::end`]
+/// (a panic, an aborted task), it records a failure.
+struct DownloadGuard {
+    downloads: &'static Downloads,
+    tagger: BuiltinTagger,
+    ended: bool,
+}
+
+impl DownloadGuard {
+    fn end(&mut self, succeeded: bool) {
+        self.ended = true;
+        let mut states = self.downloads.lock();
+        if succeeded {
+            states.remove(&self.tagger);
+        } else {
+            states.insert(self.tagger, Download::Failed(Instant::now()));
+        }
+    }
+}
+
+impl Drop for DownloadGuard {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.downloads
+                .lock()
+                .insert(self.tagger, Download::Failed(Instant::now()));
+            log_error(
+                LogServiceType::Plugin,
+                format!(
+                    "The download of the {} tagging model stopped, tried again in {} minutes",
+                    self.tagger.name(),
+                    RETRY_AFTER.as_secs() / 60
+                ),
+            );
+        }
+    }
+}
+
+static DOWNLOADS: LazyLock<Downloads> = LazyLock::new(Downloads::default);
 
 impl From<ModelFileError> for TaggingError {
     fn from(error: ModelFileError) -> Self {
@@ -409,6 +492,169 @@ mod tests {
         }
         assert_eq!(BuiltinTagger::WdV3.prepare(&models), Readiness::Ready);
         let _ = std::fs::remove_dir_all(models);
+    }
+
+    /// A tracker of its own, so tests never share their state.
+    fn downloads() -> &'static Downloads {
+        Box::leak(Box::default())
+    }
+
+    fn state(downloads: &Downloads) -> Option<Download> {
+        downloads.lock().get(&BuiltinTagger::WdV3).copied()
+    }
+
+    /// Waits for the spawned download to end, at most two seconds.
+    async fn ended(downloads: &Downloads) {
+        for _ in 0..200 {
+            if state(downloads) != Some(Download::Running) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the download never ended");
+    }
+
+    type Started = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    fn started_count(started: &Started) -> usize {
+        started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Prepares the tagger as missing, with a download that counts its starts and ends
+    /// with `result`.
+    fn prepare_missing(
+        downloads: &'static Downloads,
+        now: Instant,
+        started: &Started,
+        result: Result<(), String>,
+    ) -> Readiness {
+        let started = started.clone();
+        downloads.prepare(
+            BuiltinTagger::WdV3,
+            now,
+            || false,
+            move || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async move { result }
+            },
+        )
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_prepares_start_one_download() {
+        let downloads = downloads();
+        let started = Started::default();
+        let (release, released) = tokio::sync::watch::channel(false);
+        let tasks: Vec<_> = (0..16)
+            .map(|_| {
+                let started = started.clone();
+                let mut released = released.clone();
+                tokio::spawn(async move {
+                    downloads.prepare(
+                        BuiltinTagger::WdV3,
+                        Instant::now(),
+                        || false,
+                        move || {
+                            started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            async move {
+                                let _ = released.wait_for(|released| *released).await;
+                                Ok::<(), String>(())
+                            }
+                        },
+                    )
+                })
+            })
+            .collect();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), Readiness::Downloading);
+        }
+        assert_eq!(started_count(&started), 1);
+        assert_eq!(state(downloads), Some(Download::Running));
+
+        release.send(true).unwrap();
+        ended(downloads).await;
+        // Done: its state is cleared.
+        assert_eq!(state(downloads), None);
+    }
+
+    #[tokio::test]
+    async fn present_files_are_ready_without_a_download() {
+        let downloads = downloads();
+        let started = Started::default();
+        let readiness = downloads.prepare(
+            BuiltinTagger::WdV3,
+            Instant::now(),
+            || true,
+            || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok::<(), String>(()) }
+            },
+        );
+        assert_eq!(readiness, Readiness::Ready);
+        assert_eq!(started_count(&started), 0);
+    }
+
+    #[tokio::test]
+    async fn files_downloaded_meanwhile_are_seen_under_the_lock() {
+        let downloads = downloads();
+        let started = Started::default();
+        // Missing at the first look, there at the second: a download ended in between.
+        let looks = std::sync::atomic::AtomicUsize::new(0);
+        let readiness = downloads.prepare(
+            BuiltinTagger::WdV3,
+            Instant::now(),
+            || looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0,
+            || {
+                started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { Ok::<(), String>(()) }
+            },
+        );
+        assert_eq!(readiness, Readiness::Ready);
+        assert_eq!(started_count(&started), 0);
+        assert_eq!(state(downloads), None);
+    }
+
+    #[tokio::test]
+    async fn a_failed_download_is_retried_only_after_a_while() {
+        let downloads = downloads();
+        let started = Started::default();
+        let readiness = prepare_missing(downloads, Instant::now(), &started, Err("refused".into()));
+        assert_eq!(readiness, Readiness::Downloading);
+        ended(downloads).await;
+        assert!(matches!(state(downloads), Some(Download::Failed(_))));
+        assert_eq!(started_count(&started), 1);
+
+        // Not before RETRY_AFTER.
+        let readiness = prepare_missing(downloads, Instant::now(), &started, Ok(()));
+        assert_eq!(readiness, Readiness::Downloading);
+        assert_eq!(started_count(&started), 1);
+
+        // After it, tried again.
+        let later = Instant::now() + RETRY_AFTER + Duration::from_secs(1);
+        let readiness = prepare_missing(downloads, later, &started, Ok(()));
+        assert_eq!(readiness, Readiness::Downloading);
+        assert_eq!(started_count(&started), 2);
+        ended(downloads).await;
+        assert_eq!(state(downloads), None);
+    }
+
+    #[tokio::test]
+    async fn a_download_that_panics_is_recorded_as_failed() {
+        let downloads = downloads();
+        let readiness = downloads.prepare(
+            BuiltinTagger::WdV3,
+            Instant::now(),
+            || false,
+            || async {
+                if true {
+                    panic!("the download panicked");
+                }
+                Ok::<(), String>(())
+            },
+        );
+        assert_eq!(readiness, Readiness::Downloading);
+        ended(downloads).await;
+        assert!(matches!(state(downloads), Some(Download::Failed(_))));
     }
 
     /// The model folder of the smoke tests: `REDSEAT_TAGGING_TEST_MODELS`, else a

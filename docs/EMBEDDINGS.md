@@ -63,7 +63,9 @@ The model is downloaded on first use (about 316 MB) into
 rather than the working directory so that a Docker volume keeps it.
 
 The download is pinned to one commit of the model repository, and each file is
-checked against its SHA-256 before it is kept. The embedder id promises that every
+checked against its SHA-256 before it is kept (`src/tools/model_files.rs`: a stalled
+transfer fails after 60 seconds without new bytes, see `docs/TAGGING.md` "Downloads").
+The embedder id promises that every
 stored vector comes from the same weights, so moving to another revision of the
 files needs a new id.
 

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
@@ -43,6 +43,7 @@ use crate::{
         gallery_dl::sites as gallery_dl_sites,
         http_tools::download_latest_wasm,
         log::{LogServiceType, log_error},
+        tagging::BuiltinTagger,
         video_tools::ytdl::YydlContext,
     },
 };
@@ -62,6 +63,23 @@ pub struct PluginQuery {
     pub kind: Option<PluginType>,
     pub name: Option<String>,
     pub library: Option<String>,
+}
+
+/// Whether `get_all_plugins` lists a loaded plugin with no row among those `query`
+/// found: not when it has a row (left out by the query), nor when the query asks for a
+/// library's plugins (a plugin with no row runs nowhere), nor when it lacks the kind
+/// asked.
+fn lists_not_installed(
+    query: &PluginQuery,
+    plugin: &LoadedPlugin,
+    installed_paths: &HashSet<String>,
+) -> bool {
+    !installed_paths.contains(&plugin.filename)
+        && query.library.is_none()
+        && query
+            .kind
+            .as_ref()
+            .is_none_or(|kind| plugin.infos.capabilities.contains(kind))
 }
 
 pub(super) fn plugin_matches_sources(
@@ -158,7 +176,16 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Vec<Plugin>> {
         requesting_user.check_role(&UserRole::Admin)?;
-        let mut installed_plugins = self.store.get_plugins(query).await?;
+        // Every installed path, whatever the query: a loaded plugin with a row is
+        // installed even when the query leaves its row out.
+        let installed_paths: HashSet<String> = self
+            .store
+            .get_plugins(PluginQuery::default())
+            .await?
+            .into_iter()
+            .map(|plugin| plugin.path)
+            .collect();
+        let mut installed_plugins = self.store.get_plugins(query.clone()).await?;
         let all_plugins = &self.plugin_manager.plugins;
         for plugin in all_plugins.read().await.iter() {
             let existing = installed_plugins
@@ -169,7 +196,7 @@ impl ModelController {
                 existing.credential_type = plugin.infos.credential_kind.clone();
                 existing.credential_help = plugin.infos.credential_help.clone();
                 existing.params = merge_params(&plugin.infos.settings, &existing.params);
-            } else {
+            } else if lists_not_installed(&query, plugin, &installed_paths) {
                 installed_plugins.push(plugin.into());
             }
         }
@@ -305,6 +332,19 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // A built-in tagger has one row: installed again, it answers that row, or the
+        // model would run twice on each media.
+        if BuiltinTagger::from_path(&plugin.path).is_some() {
+            let existing = self
+                .store
+                .get_plugins(PluginQuery::default())
+                .await?
+                .into_iter()
+                .find(|row| row.path == plugin.path);
+            if let Some(existing) = existing {
+                return self.get_plugin(existing.id, requesting_user).await;
+            }
+        }
         // Read and let go: `get_plugin` below reads the plugins again, and a writer
         // waiting between the two reads would block both.
         let plugin_for_add: PluginForAdd = {
@@ -1676,5 +1716,56 @@ mod prepared_request_target_tests {
 
         let merged = with_original_target(finished.clone(), None);
         assert_eq!(merged, finished);
+    }
+}
+
+#[cfg(test)]
+mod not_installed_tests {
+    use std::collections::HashSet;
+
+    use rs_plugin_common_interfaces::PluginType;
+
+    use super::{PluginQuery, lists_not_installed};
+    use crate::{plugins::taggers::loaded_plugin, tools::tagging::BuiltinTagger};
+
+    #[test]
+    fn a_plugin_with_a_row_is_never_listed_as_not_installed() {
+        let plugin = loaded_plugin(BuiltinTagger::WdV3);
+        let installed = HashSet::from([plugin.filename.clone()]);
+        let none = HashSet::new();
+        // The row left out by a library or kind filter does not make it not installed.
+        let by_library = PluginQuery {
+            library: Some("photos".into()),
+            ..Default::default()
+        };
+        assert!(!lists_not_installed(&by_library, &plugin, &installed));
+        assert!(!lists_not_installed(
+            &PluginQuery::default(),
+            &plugin,
+            &installed
+        ));
+        // With no row: listed, but not among a library's plugins.
+        assert!(lists_not_installed(&PluginQuery::default(), &plugin, &none));
+        assert!(!lists_not_installed(&by_library, &plugin, &none));
+    }
+
+    #[test]
+    fn a_kind_filter_lists_the_plugins_of_that_kind() {
+        let plugin = loaded_plugin(BuiltinTagger::RamPlus);
+        let none = HashSet::new();
+        let kind = |kind| PluginQuery {
+            kind: Some(kind),
+            ..Default::default()
+        };
+        assert!(lists_not_installed(
+            &kind(PluginType::ImageClassification),
+            &plugin,
+            &none
+        ));
+        assert!(!lists_not_installed(
+            &kind(PluginType::Lookup),
+            &plugin,
+            &none
+        ));
     }
 }

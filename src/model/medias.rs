@@ -3857,6 +3857,29 @@ impl ModelController {
                 ))?
                 .item;
 
+            // The models that can run now, before reading the media: none while every
+            // built-in still downloads its files, and the media is left as it is.
+            let plugins_dir = get_plugin_fodler().await?;
+            let models_dir = get_server_local_path().await?.join("models");
+            let models: Vec<_> = plugins
+                .iter()
+                .filter_map(
+                    |plugin| match TaggingModel::of_plugin(plugin, &plugins_dir) {
+                        TaggingModel::Custom { files, description } => Some((files, description)),
+                        TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
+                            Readiness::Ready => {
+                                Some((tagger.tagging_files(&models_dir), tagger.description()))
+                            }
+                            // Skipped while its files download (logged when it starts).
+                            Readiness::Downloading => None,
+                        },
+                    },
+                )
+                .collect();
+            if models.is_empty() {
+                return Ok(vec![]);
+            }
+
             let loaded_video_images = if media.kind == FileType::Video && video_images.is_none() {
                 Some(
                     self.video_processing_images(library_id, media_id, requesting_user)
@@ -3891,20 +3914,8 @@ impl ModelController {
             } else {
                 vec![photo_image.as_deref().unwrap_or_default()]
             };
-            let plugins_dir = get_plugin_fodler().await?;
-            let models_dir = get_server_local_path().await?.join("models");
-            for plugin in plugins.clone() {
+            for (files, description) in models {
                 // One model loaded at a time, let go once it tagged the images.
-                let (files, description) = match TaggingModel::of_plugin(&plugin, &plugins_dir) {
-                    TaggingModel::Custom { files, description } => (files, description),
-                    TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
-                        Readiness::Ready => {
-                            (tagger.tagging_files(&models_dir), tagger.description())
-                        }
-                        // Skipped while its files download (logged when it starts).
-                        Readiness::Downloading => continue,
-                    },
-                };
                 let model = Tagger::load_async(files, description).await?;
                 for buffer in &images {
                     // Highest probability first.
