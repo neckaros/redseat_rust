@@ -176,6 +176,13 @@ impl ModelController {
                     format!("Reading the links of people again failed: {error:#}"),
                 );
             }
+            // Plugins and sites are loaded: what an upgrade left to do with accounts.
+            if let Err(error) = self.link_pending_account_medias(&library.id).await {
+                log_error(
+                    LogServiceType::Other,
+                    format!("Tagging the medias of people's accounts failed: {error:#}"),
+                );
+            }
         }
         Ok(())
     }

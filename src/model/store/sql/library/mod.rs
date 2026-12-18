@@ -586,18 +586,6 @@ impl SqliteLibraryStore {
             );
         }
 
-        // The medias of an account a person had before they were tagged by it.
-        if initial_version < 69 && version >= 69 {
-            let tagged = self.link_account_medias(None).await?;
-            log_info(
-                LogServiceType::Database,
-                format!(
-                    "Update Library Database: {} medias tagged with the people of their account",
-                    tagged.len()
-                ),
-            );
-        }
-
         Ok(version)
     }
 }

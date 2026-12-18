@@ -316,6 +316,29 @@ impl ModelController {
         });
     }
 
+    /// Once after the upgrade to library version 69, when gallery-dl's sites are loaded
+    /// (accounts written as their profile link need them): tags the medias of the
+    /// accounts people already have, and tells of the medias changed.
+    pub(crate) async fn link_pending_account_medias(&self, library_id: &str) -> RsResult<()> {
+        if crate::tools::gallery_dl::sites::sites().is_none() {
+            return Ok(());
+        }
+        let store = self.store.get_library_store(library_id)?;
+        let Some(tagged) = store.link_pending_account_medias().await? else {
+            return Ok(());
+        };
+        log_info(
+            LogServiceType::Other,
+            format!(
+                "{} medias tagged with the people of their account",
+                tagged.len()
+            ),
+        );
+        self.send_media_update_events(library_id, &tagged, &ConnectedUser::ServerAdmin)
+            .await;
+        Ok(())
+    }
+
     pub async fn remove_person(
         &self,
         library_id: &str,

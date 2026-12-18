@@ -81,6 +81,33 @@ impl SqliteLibraryStore {
         Ok(people_of_origin(&people, origin))
     }
 
+    /// Once after migration 69 (its `account_medias` pending task): tags the medias of
+    /// the accounts all people have. Answers the medias tagged, `None` when it was done.
+    pub async fn link_pending_account_medias(&self) -> Result<Option<Vec<String>>> {
+        let pending = self
+            .connection
+            .call(|conn| {
+                let mut query =
+                    conn.prepare("SELECT 1 FROM pending_tasks WHERE name = 'account_medias'")?;
+                Ok(query.exists([])?)
+            })
+            .await?;
+        if !pending {
+            return Ok(None);
+        }
+        let tagged = self.link_account_medias(None).await?;
+        self.connection
+            .call(|conn| {
+                conn.execute(
+                    "DELETE FROM pending_tasks WHERE name = 'account_medias'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(Some(tagged))
+    }
+
     /// Tags the medias posted by an account of these people (all when `None`) with them,
     /// those they are not tagged with yet. Answers the medias tagged.
     pub async fn link_account_medias(&self, people: Option<Vec<String>>) -> Result<Vec<String>> {
@@ -107,7 +134,8 @@ impl SqliteLibraryStore {
                         })?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     let mut tag = tx.prepare(
-                        "INSERT OR IGNORE INTO media_people_mapping (media_ref, people_ref, confidence) VALUES (?, ?, 100)",
+                        // A person deleted meanwhile is not tagged again.
+                        "INSERT OR IGNORE INTO media_people_mapping (media_ref, people_ref, confidence) SELECT ?, id, 100 FROM people WHERE id = ?",
                     )?;
                     for (media, origin) in medias {
                         let Ok(origin) = serde_json::from_str::<RsLink>(&origin) else {
@@ -248,6 +276,11 @@ mod tests {
         let tagged = store.link_account_medias(None).await.unwrap();
         assert_eq!(tagged, ["m3"]);
         assert!(store.link_account_medias(None).await.unwrap().is_empty());
+
+        // What migration 69 leaves to do runs once.
+        let pending = store.link_pending_account_medias().await.unwrap();
+        assert_eq!(pending, Some(vec![]));
+        assert_eq!(store.link_pending_account_medias().await.unwrap(), None);
     }
 
     #[tokio::test]

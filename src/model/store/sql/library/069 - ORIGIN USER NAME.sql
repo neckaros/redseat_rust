@@ -18,3 +18,8 @@ INSERT OR IGNORE INTO media_people_mapping (media_ref, people_ref, confidence)
     WHERE m.people_ref NOT IN (SELECT id FROM people);
 
 DELETE FROM media_people_mapping WHERE people_ref NOT IN (SELECT id FROM people);
+
+-- Work the server does once, after a migration, when it can: `account_medias` tags the
+-- medias of the accounts people already have, once gallery-dl's sites are loaded.
+CREATE TABLE IF NOT EXISTS pending_tasks (name TEXT PRIMARY KEY) WITHOUT ROWID;
+INSERT OR IGNORE INTO pending_tasks (name) VALUES ('account_medias');
