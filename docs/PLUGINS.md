@@ -224,7 +224,8 @@ waiting work runs again (see "Blockers" below).
 **A session that stopped working.** When a `verify` blocker opens for a URL a stored
 session covers (`SiteSessions::for_url`), the site asked for the check again although
 the session went with the request: that session is dropped, from memory and the
-database.
+database, with the gallery-dl cookies files holding its cookies (as `DELETE
+/sessions/:domain` does).
 
 **Never a redirect.** A request to a host with a session is never `finalPublic`: only
 the server can pass that site's check, so a client sent to the site would get the check

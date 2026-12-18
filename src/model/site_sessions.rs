@@ -446,7 +446,8 @@ impl ModelController {
     }
 
     /// Drops the session of the host of `url`, when there is one: its site asked for
-    /// the check again (a verify blocker opened), so it stopped working.
+    /// the check again (a verify blocker opened), so it stopped working. The gallery-dl
+    /// cookies files holding its cookies go with it, as when it is removed.
     pub(super) async fn drop_site_session_for(&self, url: &str) {
         let _changes = self.site_sessions.changes.lock().await;
         let Some(session) = self.site_sessions.for_url(url) else {
@@ -455,6 +456,7 @@ impl ModelController {
         match self.store.remove_site_session(&session.domain).await {
             Ok(_) => {
                 self.site_sessions.remove(&session.domain);
+                remove_gallery_dl_cookies(&session.domain).await;
                 crate::tools::log::log_info(
                     crate::tools::log::LogServiceType::Plugin,
                     format!("The session of {} stopped working: dropped", session.domain),
