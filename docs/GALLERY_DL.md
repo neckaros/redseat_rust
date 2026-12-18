@@ -144,6 +144,12 @@ skipped); an id that is already a link is used as it is. The profile link must b
 the site (see Process): an id that is a link elsewhere, or that has `/ ? # @ : \` or a
 space (a leading `@` aside), is left out. No link: not applicable.
 
+On Twitter a profile is its media tab, which the site answers empty for some accounts
+whose posts hold files: a profile that lists no post (and wasn't stopped) is read again
+from all its posts (`<profile>/tweets`, only then: more calls to the site). Its posts
+without files count too (`text-tweets`), so a page is the 12 latest posts, some with no
+file, and costs a few calls however long the account posted no file.
+
 ### Links of people
 
 A link pasted on a person (`add_social_url`, and the library's `plugins/url/parse`) is
@@ -166,8 +172,9 @@ list of sites, or the library's URL plugins (added, removed, another version). I
 every minute, and reads them once the change is the same at two looks (plugins load one
 after the other); also once after the server starts; an hour later after a failure. A link
 that is now a profile is replaced, at its place, by its account, on the person's links as
-they are then; `people` events tell of it, up to 100 people each. Libraries encrypted by
-their clients (`crypt`) are left alone.
+they are then; `people` events tell of it, up to 100 people each, and the person is tagged
+on the medias the account posted (`docs/MEDIA_FILES.md` "The account a media comes
+from"). Libraries encrypted by their clients (`crypt`) are left alone.
 
 An account no URL plugin gives the address of opens on its profile link.
 

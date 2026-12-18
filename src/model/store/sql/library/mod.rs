@@ -11,6 +11,7 @@ use tokio_rusqlite::Connection;
 
 use super::Result;
 
+pub mod account_people;
 pub mod books;
 pub mod channels;
 pub mod deleted;
@@ -527,6 +528,17 @@ impl SqliteLibraryStore {
                         "068 - PERSON LOOKUPS.sql"
                     )))?;
                     version = 68;
+                    conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+                if version < 69 {
+                    conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "069 - ORIGIN USER NAME.sql"
+                    )))?;
+                    version = 69;
                     conn.pragma_update(None, "user_version", version)?;
                     log_info(
                         LogServiceType::Database,

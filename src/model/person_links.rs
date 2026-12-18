@@ -162,18 +162,28 @@ impl ModelController {
             let parsers = self.link_parsers(&library.id).await?;
             let readers = self.link_readers(&parsers).await;
             let now = get_time().as_secs();
-            if !with_readers(&library.id, |known| known.is_due(readers, now)) {
+            if with_readers(&library.id, |known| known.is_due(readers, now)) {
+                let read = self.read_plain_links_of(&library.id, &parsers).await;
+                with_readers(&library.id, |known| match &read {
+                    Ok(()) => known.read = Some(readers),
+                    Err(_) => known.retry_at = now + RETRY_AFTER,
+                });
+                if let Err(error) = read {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("Reading the links of people again failed: {error:#}"),
+                    );
+                }
+            }
+            // Once plugins and sites were loaded (the links were read): what an upgrade
+            // left to do with accounts, tried at each look until it is done.
+            if with_readers(&library.id, |known| known.read.is_none()) {
                 continue;
             }
-            let read = self.read_plain_links_of(&library.id, &parsers).await;
-            with_readers(&library.id, |known| match &read {
-                Ok(()) => known.read = Some(readers),
-                Err(_) => known.retry_at = now + RETRY_AFTER,
-            });
-            if let Err(error) = read {
+            if let Err(error) = self.link_pending_account_medias(&library.id).await {
                 log_error(
-                    LogServiceType::Plugin,
-                    format!("Reading the links of people again failed: {error:#}"),
+                    LogServiceType::Other,
+                    format!("Tagging the medias of people's accounts failed: {error:#}"),
                 );
             }
         }
@@ -235,6 +245,10 @@ impl ModelController {
                 library: library_id.to_string(),
                 people,
             });
+        }
+        // After the people's events: the medias of their accounts come after them.
+        if !changed.is_empty() {
+            self.link_account_medias(library_id, changed);
         }
         failure.map_or(Ok(()), |error| Err(error.into()))
     }

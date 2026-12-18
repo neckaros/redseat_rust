@@ -34,7 +34,7 @@ use crate::{
     plugins::sources::{AsyncReadPinBox, FileStreamResult, Source, error::SourcesError},
     tools::{
         image_tools::{ImageSize, convert_image_reader},
-        log::log_info,
+        log::{LogServiceType, log_error, log_info},
         recognition::{BBox, DetectedFace, FaceRecognitionService},
         video_tools::VideoTime,
     },
@@ -57,6 +57,10 @@ use super::{
     users::ConnectedUser,
 };
 use crate::routes::sse::SseEvent;
+
+/// How many medias an update event of [`ModelController::send_media_update_events`]
+/// tells of at most.
+const MEDIAS_AN_EVENT: usize = 100;
 
 // Default face recognition threshold when library doesn't specify one
 pub const DEFAULT_FACE_THRESHOLD: f32 = 0.4;
@@ -223,6 +227,9 @@ impl ModelController {
             let link = self.read_person_link(library_id, origin).await?;
             update.add_socials.get_or_insert_default().push(link);
         }
+        let new_accounts = [&update.socials, &update.add_socials]
+            .iter()
+            .any(|links| links.as_ref().is_some_and(|links| !links.is_empty()));
         store.update_person(&tag_id, update).await?;
         let person = store
             .get_person(&tag_id)
@@ -239,6 +246,10 @@ impl ModelController {
                 action: ElementAction::Updated,
             }],
         });
+        // After the person's event: the medias of their accounts come after it.
+        if new_accounts {
+            self.link_account_medias(library_id, vec![tag_id.clone()]);
+        }
         Ok(person)
     }
 
@@ -266,6 +277,7 @@ impl ModelController {
             id: nanoid!(),
             person: new_person,
         };
+        let new_accounts = (backup.person.socials.as_ref()).is_some_and(|links| !links.is_empty());
         store.add_person(backup.clone()).await?;
         let new_person = self
             .get_person(library_id, backup.id.clone(), requesting_user)
@@ -282,7 +294,63 @@ impl ModelController {
                 action: ElementAction::Added,
             }],
         });
+        // After the person's event: the medias of their accounts come after it.
+        if new_accounts {
+            self.link_account_medias(library_id, vec![new_person.id.clone()]);
+        }
         Ok(new_person)
+    }
+
+    /// In the background: tags the medias posted by an account of these people with
+    /// them, those they are not tagged with yet, and tells of the medias changed.
+    pub(crate) fn link_account_medias(&self, library_id: &str, people: Vec<String>) {
+        let (mc, library_id) = (self.clone(), library_id.to_string());
+        tokio::spawn(async move {
+            // Links encrypted by the clients name no account the server can read.
+            if let Ok(Some(library)) = mc.store.get_library(&library_id).await {
+                if library.crypt == Some(true) {
+                    return;
+                }
+            }
+            let tagged = match mc.store.get_library_store(&library_id) {
+                Ok(store) => (store.link_account_medias(Some(people)).await)
+                    .map_err(|error| format!("{error:#}")),
+                Err(error) => Err(format!("{error:#}")),
+            };
+            match tagged {
+                Ok(tagged) => {
+                    mc.send_media_update_events(&library_id, &tagged, &ConnectedUser::ServerAdmin)
+                        .await
+                }
+                Err(error) => log_error(
+                    LogServiceType::Other,
+                    format!("Tagging the medias of people's accounts failed: {error}"),
+                ),
+            }
+        });
+    }
+
+    /// Once after the upgrade to library version 69, when gallery-dl's sites are loaded
+    /// (accounts written as their profile link need them): tags the medias of the
+    /// accounts people already have, and tells of the medias changed.
+    pub(crate) async fn link_pending_account_medias(&self, library_id: &str) -> RsResult<()> {
+        if crate::tools::gallery_dl::sites::sites().is_none() {
+            return Ok(());
+        }
+        let store = self.store.get_library_store(library_id)?;
+        let Some(tagged) = store.link_pending_account_medias().await? else {
+            return Ok(());
+        };
+        log_info(
+            LogServiceType::Other,
+            format!(
+                "{} medias tagged with the people of their account",
+                tagged.len()
+            ),
+        );
+        self.send_media_update_events(library_id, &tagged, &ConnectedUser::ServerAdmin)
+            .await;
+        Ok(())
     }
 
     pub async fn remove_person(
@@ -1581,10 +1649,12 @@ impl ModelController {
             }
         }
 
-        if !medias_to_send.is_empty() {
+        // Up to 100 medias an event: a person's accounts may have posted thousands.
+        while !medias_to_send.is_empty() {
+            let rest = medias_to_send.split_off(medias_to_send.len().min(MEDIAS_AN_EVENT));
             self.send_media(MediasMessage {
                 library: library_id.to_string(),
-                medias: medias_to_send,
+                medias: std::mem::replace(&mut medias_to_send, rest),
             });
         }
     }

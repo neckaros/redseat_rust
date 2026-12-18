@@ -1088,10 +1088,18 @@ impl SqliteLibraryStore {
             }
         }
 
-        if let Some(user) = update.origin.as_ref().and_then(|o| o.user.clone()) {
-            let mut ppl = update.people_lookup.unwrap_or_default();
-            ppl.push(user.to_owned());
-            update.people_lookup = Some(ppl);
+        // The people of the account that posted it.
+        if let Some(origin) = &update.origin {
+            let people: Vec<MediaItemReference> = (self.origin_people(origin).await?)
+                .into_iter()
+                .map(|id| MediaItemReference {
+                    id,
+                    conf: Some(100),
+                })
+                .collect();
+            if !people.is_empty() {
+                update.add_people.add_or_set(people);
+            }
         }
 
         // Find people with lookup
@@ -1305,7 +1313,8 @@ impl SqliteLibraryStore {
             if let Some(add_people) = update.add_people {
                 for person in add_people {
                     if !all_people.contains(&person.id)  {
-                        let r = conn.execute("INSERT OR REPLACE INTO media_people_mapping (media_ref, people_ref, confidence) VALUES (? ,? , ?) ", params![id, person.id, person.conf]);
+                        // Only a person the library has: an id is never a name.
+                        let r = conn.execute("INSERT OR REPLACE INTO media_people_mapping (media_ref, people_ref, confidence) SELECT ?, id, ? FROM people WHERE id = ?", params![id, person.conf, person.id]);
                         if let Err(error) = r {
                             log_info(LogServiceType::Source, format!("unable to add person {:?}: {:?}", person, error));
                         }
@@ -1723,6 +1732,62 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(links(&store, &id).await, (None, None));
+    }
+
+    #[tokio::test]
+    async fn an_update_tags_people_the_library_has_and_those_of_its_account() {
+        use crate::{
+            domain::{
+                media::{MediaForUpdate, MediaItemReference},
+                people::PersonForAdd,
+            },
+            model::people::PersonForInsert,
+        };
+        use rs_plugin_common_interfaces::url::{RsLink, RsLinkType};
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let person = PersonForAdd {
+            name: "Alice A.".into(),
+            ..Default::default()
+        };
+        let id = "p1".to_string();
+        store
+            .add_person(PersonForInsert { id, person })
+            .await
+            .unwrap();
+        let id = "media-account".to_string();
+        let media = MediaForAdd {
+            name: "post.mp4".to_string(),
+            ..Default::default()
+        };
+        store
+            .add_media(media.into_insert_with_id(id.clone()))
+            .await
+            .unwrap();
+
+        let reference = |id: &str| MediaItemReference {
+            id: id.into(),
+            conf: Some(100),
+        };
+        let update = MediaForUpdate {
+            // A name given as a person id: no person of the library.
+            add_people: Some(vec![reference("Alice A.")]),
+            origin: Some(RsLink {
+                platform: "site".into(),
+                kind: Some(RsLinkType::Post),
+                id: "1".into(),
+                user: Some("alice".into()),
+                user_name: Some("Alice A.".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        store.update_media(&id, update, None).await.unwrap();
+        let media = store.get_media(&id, None).await.unwrap().unwrap();
+        let people = media.relations.and_then(|r| r.people).unwrap_or_default();
+        let people: Vec<&str> = people.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(people, ["p1"]);
     }
 
     #[tokio::test]

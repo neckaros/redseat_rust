@@ -224,12 +224,15 @@ async fn run_once(
         .map(|gate| gate.credential.clone())
         .unwrap_or_else(|| site.category.clone());
     let result = async {
-        call.options = crate::tools::gallery_dl::credentials::credential_options(
+        // The credential's options, then the run's own.
+        let mut options = crate::tools::gallery_dl::credentials::credential_options(
             &site,
             credential.as_ref(),
             &file_id,
         )
         .await?;
+        options.append(&mut call.options);
+        call.options = options;
         run::run(&turn, &call).await
     }
     .await;
@@ -276,13 +279,26 @@ async fn lookup(
         return (Ok(not_applicable()), Instant::now());
     }
     let (posts, read) = page_of(person.page_key.as_deref(), &accounts);
-    let (outputs, started) = read_accounts(&read, |account| {
+    let credential = input.credential.as_ref();
+    let run = |url: String, options: Vec<(String, String)>| {
         let call = GalleryDlRun {
-            url: accounts[account].clone(),
+            url,
             posts: Some(posts),
-            ..Default::default()
+            options,
         };
-        run_in_turn(site, call, input.credential.as_ref(), gate, plugin)
+        run_in_turn(site, call, credential, gate, plugin)
+    };
+    let (outputs, started) = read_accounts(&read, |account| {
+        let url = accounts[account].clone();
+        async move {
+            let (output, started) = run(url.clone(), vec![]).await;
+            match (&output, all_posts_url(site, &url)) {
+                (Ok(read), Some(all)) if read.listed == 0 && read.stopped.is_none() => {
+                    (run(all, all_posts_options()).await.0, started)
+                }
+                _ => (output, started),
+            }
+        }
     })
     .await;
     let answer = outputs.map(|outputs| {
@@ -297,6 +313,23 @@ async fn lookup(
         }
     });
     (answer, started)
+}
+
+/// The page of all the posts of an account, read when its profile listed none: on X a
+/// profile is its media tab, which the site answers empty for some accounts whose posts
+/// hold files. `None` for another site or a link that isn't a profile.
+fn all_posts_url(site: &GalleryDlSite, profile: &str) -> Option<String> {
+    let profile = profile.trim_end_matches('/');
+    let (_, path) = profile.split_once("://")?.1.split_once('/')?;
+    (site.category == "twitter" && !path.is_empty() && !path.contains(['/', '?', '#']))
+        .then(|| format!("{profile}/tweets"))
+}
+
+/// The options of a read of all the posts: a post without files counts too (the site's
+/// `text-tweets`), so a page is its 12 latest posts, whatever an account posted lately,
+/// and costs a few calls to the site.
+fn all_posts_options() -> Vec<(String, String)> {
+    vec![("text-tweets".into(), "true".into())]
 }
 
 /// What each account answers, with its place among the person's, and when the first was
@@ -1128,6 +1161,27 @@ mod tests {
             login: GalleryDlLogin::Login,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_profile_on_x_that_lists_nothing_is_read_from_all_its_posts() {
+        let twitter = GalleryDlSite {
+            category: "twitter".into(),
+            domains: vec!["https://x.com/".into()],
+            ..Default::default()
+        };
+        let all = |url| all_posts_url(&twitter, url);
+        assert_eq!(
+            all("https://x.com/someone").as_deref(),
+            Some("https://x.com/someone/tweets")
+        );
+        assert_eq!(
+            all("https://twitter.com/Someone/").as_deref(),
+            Some("https://twitter.com/Someone/tweets")
+        );
+        assert_eq!(all("https://x.com/someone/status/1"), None);
+        assert_eq!(all("https://x.com/"), None);
+        assert_eq!(all_posts_url(&bluesky(), "https://bsky.app/profile"), None);
     }
 
     #[tokio::test]

@@ -76,6 +76,29 @@ progress event still says `duplicate`. Only a duplicate with no media to answer 
 movie, show or book added twice) answers `409 Conflict` with the `DUPLICATE` error body
 (`{"type": "DUPLICATE", "id": ..., "element": ...}`).
 
+## The account a media comes from
+
+A media's origin names the account that posted it: `user`, its id on the platform (its
+handle), and `user_name`, the name it shows, when known (for a link yt-dlp reads, its
+uploader). Neither is ever a person id: an update tags a media only with people the
+library has (`add_people` of an id it doesn't have is left out).
+
+Each update with an origin tags the media with the people of its account
+(`src/model/store/sql/library/account_people.rs`): those who have the account among
+their links, on its site (`sites::account_key`: `x` is `twitter`, the case and a
+leading `@` aside, a profile link for its id); without any, those whose name, or another
+of their names, is the account's id or its shown name. A client can offer to make a
+person of an account no one has, with its shown name and its account.
+
+A person given an account later (added with links, `socials` or `add_socials` changed,
+a plain link read as an account by `person_links.rs`) is tagged, in the background, on
+the medias the account already posted, those they lack, with a `medias` `updated`
+event. Migration 69 moves the shown names that had been kept as person ids into their
+medias' `user_name`, and leaves the same tagging for the accounts people already have
+to be done once (`pending_tasks`, `account_medias`): the task reading people's links
+does it once the plugins and gallery-dl's sites are loaded (an account written as its
+profile link needs them), trying again every minute after a failure.
+
 ## Stored images
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.

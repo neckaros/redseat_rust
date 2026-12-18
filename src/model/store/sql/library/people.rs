@@ -1201,7 +1201,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
     ) -> Result<()> {
         let pid = person_id.to_string();
         self.connection.call(move |conn| {
-            conn.execute("INSERT OR IGNORE INTO media_people_mapping (media_ref, people_ref, confidence) VALUES (?, ?, 100)", params![media_id, pid])?;
+            conn.execute("INSERT OR IGNORE INTO media_people_mapping (media_ref, people_ref, confidence) SELECT ?, id, 100 FROM people WHERE id = ?", params![media_id, pid])?;
             Ok(())
         }).await?;
         Ok(())

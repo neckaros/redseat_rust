@@ -76,8 +76,8 @@ pub async fn site_turn(category: &str, wait: Duration) -> Option<SiteTurn> {
 #[derive(Debug, Clone, Default)]
 pub struct GalleryDlRun {
     pub url: String,
-    /// Options of the site by name (its credential), written to the run's config file
-    /// under `extractor.<category>`.
+    /// Options of the site by name (its credential's, then the run's own), written to the
+    /// run's config file under `extractor.<category>`.
     pub options: Vec<(String, String)>,
     /// Only these posts, counted from 1 (`--post-range`, or the
     /// site's own).
