@@ -108,8 +108,8 @@ use crate::{
         file_tools::{file_type_from_mime_or_filename, get_extension_from_mime},
         image_tools::{self, ImageSize, resize_image_reader},
         log::{LogServiceType, log_error, log_info, log_warn},
-        prediction::{PredictionTagResult, predict_net, preload_model},
         rar::{count_rar_pages, is_image_name, read_rar_page},
+        tagging::{ModelDescription, PredictionTagResult, Tagger, TaggingFiles},
         video_tools::{self, VideoTime, concat_videos, probe_video},
         zip_range::{count_zip_pages_from_request, extract_zip_page_from_request, ranged_link},
     },
@@ -3894,17 +3894,20 @@ impl ModelController {
             for plugin in plugins.clone() {
                 let mut path = get_plugin_fodler().await?;
                 path.push(&plugin.path);
-                let model = preload_model(&path).await?;
+                // Tag ids start with the model's file name, as they always did.
+                let id_prefix = path
+                    .file_stem()
+                    .map(|stem| stem.to_string_lossy().to_string())
+                    .unwrap_or_else(|| plugin.path.clone());
+                let description = ModelDescription::custom(
+                    id_prefix,
+                    plugin.settings.bgr.unwrap_or(false),
+                    plugin.settings.normalize.unwrap_or(false),
+                );
+                let model = Tagger::load_async(TaggingFiles::beside(path), description).await?;
                 for buffer in &images {
-                    let mut prediction = predict_net(
-                        path.clone(),
-                        plugin.settings.bgr.unwrap_or(false),
-                        plugin.settings.normalize.unwrap_or(false),
-                        buffer.to_vec(),
-                        Some(model.clone()),
-                    )
-                    .await?;
-                    prediction.sort_by(|a, b| b.probability.partial_cmp(&a.probability).unwrap());
+                    // Highest probability first.
+                    let mut prediction = model.clone().tag_image_async(buffer.to_vec()).await?;
                     if insert_tags {
                         for tag in &prediction {
                             let db_tag = self

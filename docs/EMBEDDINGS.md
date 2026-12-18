@@ -6,7 +6,7 @@ given one. Everything runs locally: on the CPU, or for images on the GPU in a bu
 that has it (see [GPU](#gpu)).
 
 This is separate from tag prediction (`PluginType::ImageClassification`,
-`src/tools/prediction.rs`), which is a fixed-label classifier writing `ai/<tag>`
+`src/tools/tagging/`, see `docs/TAGGING.md`), which is a fixed-label classifier writing `ai/<tag>`
 tags. The two do not share code or data.
 
 ## Where the code is

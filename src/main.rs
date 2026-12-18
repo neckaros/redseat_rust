@@ -40,7 +40,6 @@ use tools::{
     auth::{Claims, sign_local},
     image_tools::has_image_magick,
     log::{LogServiceType, log_error},
-    prediction,
     video_tools::{VideoCommandBuilder, ytdl::YydlContext},
 };
 use tower::ServiceBuilder;

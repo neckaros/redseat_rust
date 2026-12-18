@@ -25,10 +25,7 @@ use crate::{
         users::ConnectedUser,
     },
     plugins::sources::{SourceRead, error::SourcesError},
-    tools::{
-        log::{LogServiceType, log_error, log_info},
-        prediction::predict_net,
-    },
+    tools::log::{LogServiceType, log_error, log_info},
 };
 use axum::{
     Json, Router,

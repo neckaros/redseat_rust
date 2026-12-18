@@ -18,7 +18,7 @@ use crate::{
     },
     error::RsResult,
     plugins::sources::error::SourcesError,
-    tools::prediction::PredictionTag,
+    tools::tagging::PredictionTag,
 };
 
 use super::{
