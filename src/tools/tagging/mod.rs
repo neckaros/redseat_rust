@@ -196,6 +196,11 @@ impl Tagger {
             Some(size) => size,
             None => input_size(input.dtype(), description.layout)?,
         };
+        if size == 0 {
+            return Err(TaggingError::InvalidInput(
+                "the model's input size is 0".into(),
+            ));
+        }
         let input_name = input.name().to_string();
         let output_name = output.name().to_string();
 

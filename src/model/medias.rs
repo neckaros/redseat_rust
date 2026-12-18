@@ -3919,7 +3919,8 @@ impl ModelController {
                                 MediaForUpdate {
                                     add_tags: Some(vec![MediaItemReference {
                                         id: db_tag.id,
-                                        conf: Some(tag.probability as u16),
+                                        // 1 marks a person's choice: a model scores 2 to 100.
+                                        conf: Some((tag.probability.round() as u16).clamp(2, 100)),
                                     }]),
                                     ..Default::default()
                                 },

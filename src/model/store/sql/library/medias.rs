@@ -175,10 +175,15 @@ fn media_filter_fields(query: &MediaQuery) -> String {
 
 /// Adds a tag to a media (`?1` media, `?2` tag, `?3` confidence). A tag already scored
 /// keeps the higher score, so a second model, or a second frame of a video, never
-/// lowers it. A confidence of none or 1 (a person's choice) is written as given.
-const ADD_MEDIA_TAG: &str = "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (?1, ?2,
-    CASE WHEN ?3 IS NULL OR ?3 = 1 THEN ?3
-    ELSE max(?3, coalesce((SELECT confidence FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2 AND confidence IS NOT NULL AND confidence != 1), 0)) END)";
+/// lowers it. A confidence of none or 1 (a person's choice) is written as given, and no
+/// score replaces it. The rule is in the query itself, so it holds for a tag given twice
+/// in one update and for updates that run at the same time.
+const ADD_MEDIA_TAG: &str =
+    "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence)
+    SELECT ?1, ?2, ?3
+    WHERE ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
+        SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
+        AND (confidence IS NULL OR confidence = 1 OR confidence >= ?3))";
 
 fn media_backup_query(query: &MediaQuery) -> String {
     format!(
@@ -2072,5 +2077,42 @@ mod tests {
         assert_eq!(confidence(&store).await, None);
         add(Some(99)).await.unwrap();
         assert_eq!(confidence(&store).await, None);
+        add(Some(100)).await.unwrap();
+        assert_eq!(confidence(&store).await, None);
+
+        // The same tag twice in one update: the person's choice (none or 1) still wins.
+        for manual in [None, Some(1)] {
+            store
+                .connection
+                .call(|conn| {
+                    Ok(conn.execute(
+                        "DELETE FROM media_tag_mapping WHERE media_ref = 'tagged'",
+                        [],
+                    )?)
+                })
+                .await
+                .unwrap();
+            store
+                .update_media(
+                    &id,
+                    MediaForUpdate {
+                        add_tags: Some(vec![
+                            MediaItemReference {
+                                id: "cat".to_string(),
+                                conf: manual,
+                            },
+                            MediaItemReference {
+                                id: "cat".to_string(),
+                                conf: Some(80),
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(confidence(&store).await, manual);
+        }
     }
 }

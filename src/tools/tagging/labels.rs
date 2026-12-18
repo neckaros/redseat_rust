@@ -1,10 +1,13 @@
 //! Reading of the tag list (one tag per output score) and of a per tag thresholds file.
 
-use std::collections::VecDeque;
-
 use super::{
     PredictionTag, PredictionTagKind, TaggingError, TaggingResult, description::TagListFormat,
 };
+
+/// A file saved on Windows may start with a byte order mark: it is not part of the text.
+fn without_bom(content: &str) -> &str {
+    content.strip_prefix('\u{feff}').unwrap_or(content)
+}
 
 /// The tags of a model, at the index of their output score. A line that names nothing
 /// keeps its place as `None`.
@@ -13,21 +16,19 @@ pub fn parse_tag_list(
     format: TagListFormat,
     id_prefix: &str,
 ) -> Vec<Option<PredictionTag>> {
+    let content = without_bom(content);
     match format {
         TagListFormat::WdCsv => parse_wd_csv(content, id_prefix),
         TagListFormat::PlainList => content
             .lines()
             .enumerate()
             .map(|(index, line)| {
-                let line = line.trim();
-                (!line.is_empty()).then(|| {
-                    tag(
-                        index,
-                        format!("{id_prefix}:{index}"),
-                        line,
-                        PredictionTagKind::Tag,
-                    )
-                })
+                tag(
+                    index,
+                    format!("{id_prefix}:{index}"),
+                    line,
+                    PredictionTagKind::Tag,
+                )
             })
             .collect(),
     }
@@ -35,14 +36,14 @@ pub fn parse_tag_list(
 
 fn parse_wd_csv(content: &str, id_prefix: &str) -> Vec<Option<PredictionTag>> {
     let mut lines = content.lines().peekable();
-    // A header (`tag_id,name,category,count`) has a word for an id. An empty first row
-    // is not one: it holds the place of the first output score.
+    // The header is `tag_id,name,category,count`: its second column is the word `name`.
+    // Any other first row, an empty one or one whose id is not a number, is a tag.
     if let Some(first) = lines.peek() {
         let fields = split_csv_line(first);
-        if fields.first().is_some_and(|id| {
-            let id = id.trim();
-            !id.is_empty() && id.parse::<i64>().is_err()
-        }) {
+        if fields
+            .get(1)
+            .is_some_and(|name| name.trim().eq_ignore_ascii_case("name"))
+        {
             lines.next();
         }
     }
@@ -51,8 +52,8 @@ fn parse_wd_csv(content: &str, id_prefix: &str) -> Vec<Option<PredictionTag>> {
         .map(|(index, line)| {
             let fields = split_csv_line(line);
             let id = fields.first()?.trim();
-            let name = fields.get(1)?.trim();
-            if id.is_empty() || name.is_empty() {
+            let name = fields.get(1)?;
+            if id.is_empty() {
                 return None;
             }
             let kind = match fields.get(2).map(|kind| kind.trim()) {
@@ -60,23 +61,27 @@ fn parse_wd_csv(content: &str, id_prefix: &str) -> Vec<Option<PredictionTag>> {
                 Some("4") => PredictionTagKind::Character,
                 _ => PredictionTagKind::Tag,
             };
-            Some(tag(index, format!("{id_prefix}:{id}"), name, kind))
+            tag(index, format!("{id_prefix}:{id}"), name, kind)
         })
         .collect()
 }
 
-/// `name` may hold alternative names after `|`; `_` stands for a space.
-fn tag(index: usize, id: String, name: &str, kind: PredictionTagKind) -> PredictionTag {
+/// `name` may hold alternative names after `|`; `_` stands for a space. A name left
+/// empty once they are read (such as `|_|`) gives no tag.
+fn tag(index: usize, id: String, name: &str, kind: PredictionTagKind) -> Option<PredictionTag> {
     let name = name.replace('_', " ").replace('"', "");
-    let mut names: VecDeque<String> = name.split('|').map(|t| t.trim().to_string()).collect();
-    let name = names.pop_front().unwrap_or(name);
-    PredictionTag {
+    let mut names = name
+        .split('|')
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+    let first = names.next()?;
+    Some(PredictionTag {
         index,
         id,
-        name,
-        alts: names.into_iter().filter(|alt| !alt.is_empty()).collect(),
+        name: first,
+        alts: names.collect(),
         kind,
-    }
+    })
 }
 
 /// Fields of a CSV line; a field in double quotes may hold commas (`""` is a quote).
@@ -103,7 +108,7 @@ fn split_csv_line(line: &str) -> Vec<String> {
 /// One threshold per line, at the index of the tag it applies to. An empty line has
 /// none (the tag's category or the global threshold applies).
 pub fn parse_thresholds(content: &str) -> TaggingResult<Vec<Option<f32>>> {
-    content
+    without_bom(content)
         .lines()
         .enumerate()
         .map(|(index, line)| {
@@ -111,12 +116,13 @@ pub fn parse_thresholds(content: &str) -> TaggingResult<Vec<Option<f32>>> {
             if line.is_empty() {
                 return Ok(None);
             }
-            line.parse::<f32>().map(Some).map_err(|_| {
-                TaggingError::InvalidInput(format!(
+            match line.parse::<f32>() {
+                Ok(value) if value.is_finite() => Ok(Some(value)),
+                _ => Err(TaggingError::InvalidInput(format!(
                     "threshold of line {} is not a number: {line}",
                     index + 1
-                ))
-            })
+                ))),
+            }
         })
         .collect()
 }
@@ -176,6 +182,51 @@ mod tests {
     }
 
     #[test]
+    fn wd_csv_first_row_with_a_word_for_an_id_is_a_tag() {
+        let tags = parse_tag_list(
+            "n01440764,tench,0\nn01443537,goldfish,0\n",
+            TagListFormat::WdCsv,
+            "imagenet",
+        );
+        assert_eq!(names(&tags), [Some("tench"), Some("goldfish")]);
+        assert_eq!(tags[0].as_ref().unwrap().id, "imagenet:n01440764");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_text() {
+        let tags = parse_tag_list(
+            "\u{feff}9999999,general,9,1\n212816,1girl,0,4\n",
+            TagListFormat::WdCsv,
+            "wd",
+        );
+        assert_eq!(names(&tags), [Some("general"), Some("1girl")]);
+        let tags = parse_tag_list(
+            "\u{feff}tag_id,name,category,count\n1,cat,0,1\n",
+            TagListFormat::WdCsv,
+            "wd",
+        );
+        assert_eq!(names(&tags), [Some("cat")]);
+        let tags = parse_tag_list("\u{feff}cat\ndog\n", TagListFormat::PlainList, "ram");
+        assert_eq!(names(&tags), [Some("cat"), Some("dog")]);
+        assert_eq!(
+            parse_thresholds("\u{feff}0.65\n0.9\n").unwrap(),
+            [Some(0.65), Some(0.9)]
+        );
+    }
+
+    #[test]
+    fn a_name_left_empty_gives_no_tag() {
+        let tags = parse_tag_list(
+            "1,|_|,0,1\n2,|kitty,0,1\n3,\"\",0,1\n",
+            TagListFormat::WdCsv,
+            "wd",
+        );
+        assert_eq!(names(&tags), [None, Some("kitty"), None]);
+        let tags = parse_tag_list("_\n|cat\n", TagListFormat::PlainList, "ram");
+        assert_eq!(names(&tags), [None, Some("cat")]);
+    }
+
+    #[test]
     fn wd_csv_quotes_and_alternative_names() {
         let tags = parse_tag_list(
             "1,\"one, two\",0,3\n2,cat|kitty,0,1\n\n3,dog,1,1",
@@ -209,5 +260,8 @@ mod tests {
             [Some(0.65), None, Some(0.9)]
         );
         assert!(parse_thresholds("0.5\nhigh\n").is_err());
+        for value in ["NaN", "inf", "-inf"] {
+            assert!(parse_thresholds(value).is_err());
+        }
     }
 }

@@ -24,11 +24,13 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 
 1. Every image classification plugin assigned to the media's library is loaded once
    (`Tagger::load_async`) and run on the photo, or on each frame of a video.
-2. Each tag kept is added to the media with its probability (0 to 100) as confidence.
+2. Each tag kept is added to the media with its probability as confidence, rounded and
+   held between 2 and 100 (1 marks a person's choice).
 3. When a tag already has a score on the media (another model, another frame), the
    higher score stays (`ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`). A
    confidence of none or 1 is a person's choice: it is written as given, and no score
-   replaces it.
+   replaces it. The rule is in the query itself, so it also holds for a tag given twice
+   in one update and for updates that run at the same time.
 
 ## The model description
 
@@ -43,12 +45,14 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 | `normalization` | `None` (0 to 255), `Centered` (`(v - 127) / 128`), `MeanStd` (`(v / 255 - mean) / std`, in the model's channel order; `Normalization::IMAGENET`) |
 | `square` | `Pad` (default: resized so the long side fits, then padded with white), `Resize` (stretched), `CenterCrop` (the centred square, the rest lost) |
 | `activation` | `Probabilities` (already 0 to 1) or `Logits` (a sigmoid is applied) |
-| `tag_list` | `WdCsv` (`tag_id,name,category[,count]`, a first line whose id is a word is a header and skipped, an empty first line is not; category 9 rating, 4 character, anything else general) or `PlainList` (one name per line) |
+| `tag_list` | `WdCsv` (`tag_id,name,category[,count]`, a first line whose second column is `name` is a header and skipped, any other first line is a tag; category 9 rating, 4 character, anything else general) or `PlainList` (one name per line) |
 | `thresholds` | A `global` threshold and one per category; a tag's own threshold, from a thresholds file, wins over both |
 
 Transparent parts of an image are put on white before anything else. In a tag name `_`
 stands for a space and `|` separates alternative names. A line of the tag list or of the
-thresholds file that is empty keeps its place (the output scores are matched by index).
+thresholds file that is empty, or a name left empty once read (such as `|_|`), keeps its
+place with no tag (the output scores are matched by index). A byte order mark at the
+start of either file is ignored, and a threshold must be a finite number.
 
 `TaggingFiles` holds the paths: the model, its tag list and an optional thresholds file
 (one number per line, as many lines as tags).
