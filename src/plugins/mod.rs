@@ -22,7 +22,7 @@ use crate::{
         plugin::{LoadedPlugin, PluginRuntime},
     },
     error::RsResult,
-    model::ModelController,
+    model::{ModelController, site_sessions::SiteSessions},
     server::get_server_folder_path_array,
     tools::{
         cache::MemoryCache,
@@ -218,6 +218,9 @@ pub struct PluginManager {
     pub cache: Arc<MemoryCache>,
     /// Credentials a plugin refused: no call is made with them.
     pub credential_refusals: Arc<CredentialRefusals>,
+    /// The sites' sessions, the server's (the controller shares them). Plugins never
+    /// read them: only the server's own reads send them.
+    pub site_sessions: SiteSessions,
 }
 
 pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
@@ -337,6 +340,7 @@ impl PluginManager {
             plugins: RwLock::new(taggers::loaded_plugins()),
             cache: Arc::new(host::plugin_cache()),
             credential_refusals: Arc::new(CredentialRefusals::default()),
+            site_sessions: SiteSessions::server(),
         })
     }
 

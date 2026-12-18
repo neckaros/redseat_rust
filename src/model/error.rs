@@ -55,6 +55,8 @@ pub enum Error {
     InvalidLibraryEncryptionRequest(String),
     InvalidLibrarySettings(String),
     InvalidBackupSchedule(String),
+    /// A site session that can't be stored: what is wrong with it.
+    InvalidSiteSession(String),
     InvalidPaginationLimit {
         requested: u32,
         maximum: u32,
@@ -208,6 +210,12 @@ impl Error {
                 },
             ),
             Error::InvalidLibrarySettings(message) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::Custom {
+                    message: message.clone(),
+                },
+            ),
+            Error::InvalidSiteSession(message) => (
                 StatusCode::BAD_REQUEST,
                 ClientError::Custom {
                     message: message.clone(),

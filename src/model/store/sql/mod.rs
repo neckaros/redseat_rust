@@ -5,6 +5,7 @@ pub mod library;
 pub mod library_encryption;
 pub mod plugin_convert_queue;
 pub mod plugins;
+pub mod site_sessions;
 pub mod users;
 
 use std::fmt::Display;
@@ -176,8 +177,16 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 16 (credential login and password optional)")
             }
 
+            if version < 17 {
+                let update = String::from_utf8_lossy(include_bytes!("017 - SITE SESSIONS.sql"));
+                conn.execute_batch(&update)?;
+
+                conn.pragma_update(None, "user_version", 17)?;
+                println!("Update SQL to version 17 (site sessions)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(16)
+            Ok(17)
         })
         .await?;
 

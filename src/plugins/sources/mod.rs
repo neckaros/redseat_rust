@@ -303,6 +303,9 @@ impl RsRequestHeader for RequestBuilder {
         request: &RsRequest,
         range: &Option<RangeDefinition>,
     ) -> RsResult<Self> {
+        // The server's session of the link's host, when it has one: its cookies with the
+        // request's own, its user agent instead of any other.
+        let request: &RsRequest = &crate::model::site_sessions::with_site_session(request);
         let mut headers = reqwest::header::HeaderMap::new();
         // Only the cookies of the request's link (a manifest's fallback can be on
         // another host).
@@ -354,20 +357,20 @@ impl RsRequestHeader for RequestBuilder {
 
 /// Whether the cookie is sent to `url`: one without a domain always (a plugin's cookies
 /// for its links), one with a domain only to that host and its subdomains (a leading dot
-/// changes nothing), a secure one only over https.
+/// changes nothing, nor a trailing one on either side), a secure one only over https.
 pub fn cookie_goes_to(cookie: &RsCookie, url: Option<&reqwest::Url>) -> bool {
-    let domain = cookie
-        .domain
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let without_trailing_dot = |name: &str| {
+        let name = name.trim();
+        name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+    };
+    let domain = without_trailing_dot(cookie.domain.trim().trim_start_matches('.'));
     if domain.is_empty() {
         return true;
     }
     let Some(url) = url else {
         return false;
     };
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host = without_trailing_dot(url.host_str().unwrap_or_default());
     let host_matches = host == domain || host.ends_with(&format!(".{domain}"));
     host_matches && (!cookie.secure || url.scheme() == "https")
 }
@@ -1182,8 +1185,74 @@ mod tests {
             &cookie("site.example", true),
             url("http://cdn.site.example/").as_ref()
         ));
+        // A trailing dot, on the link's host or the cookie's domain, changes nothing.
+        assert!(cookie_goes_to(
+            &cookie(".site.example", false),
+            url("https://cdn.site.example./v/1.mp4").as_ref()
+        ));
+        assert!(cookie_goes_to(
+            &cookie("site.example.", false),
+            https.as_ref()
+        ));
         // A link that isn't a URL: only cookies without a domain.
         assert!(!cookie_goes_to(&cookie("site.example", false), None));
+    }
+
+    #[test]
+    fn a_request_to_a_host_with_a_session_carries_it() {
+        use crate::{domain::blocker::SiteSession, model::site_sessions::SiteSessions};
+        // A domain of this test only: the server's sessions are shared by the tests.
+        let _session = SiteSessions::server().insert_for_tests(SiteSession {
+            domain: "headers-session.example".into(),
+            user_agent: "Browser/1".into(),
+            cookies: vec![
+                RsCookie {
+                    domain: ".headers-session.example".into(),
+                    name: "clearance".into(),
+                    value: "c".into(),
+                    ..Default::default()
+                },
+                RsCookie {
+                    domain: ".headers-session.example".into(),
+                    name: "sid".into(),
+                    value: "session".into(),
+                    ..Default::default()
+                },
+            ],
+            stored: 1,
+        });
+        let headers = |url: &str| {
+            let request = RsRequest {
+                url: url.into(),
+                cookies: Some(vec![RsCookie {
+                    domain: "headers-session.example".into(),
+                    name: "sid".into(),
+                    value: "own".into(),
+                    ..Default::default()
+                }]),
+                headers: Some(vec![("User-Agent".into(), "Plugin/1".into())]),
+                ..Default::default()
+            };
+            reqwest::Client::new()
+                .get(url)
+                .add_request_headers(&request, &None)
+                .unwrap()
+                .build()
+                .unwrap()
+                .headers()
+                .clone()
+        };
+        let with = headers("https://www.headers-session.example/file");
+        assert_eq!(with[reqwest::header::USER_AGENT], "Browser/1");
+        assert_eq!(with[reqwest::header::COOKIE], "sid=own; clearance=c");
+        // A trailing dot is the same host: the session's cookies go too.
+        let dotted = headers("https://www.headers-session.example./file");
+        assert_eq!(dotted[reqwest::header::USER_AGENT], "Browser/1");
+        assert_eq!(dotted[reqwest::header::COOKIE], "sid=own; clearance=c");
+        // Another host: the request as it is.
+        let without = headers("https://xheaders-session.example/file");
+        assert_eq!(without[reqwest::header::USER_AGENT], "Plugin/1");
+        assert!(without.get(reqwest::header::COOKIE).is_none());
     }
 
     #[test]

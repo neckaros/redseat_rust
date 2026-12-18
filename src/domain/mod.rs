@@ -27,6 +27,7 @@ impl RsIdsExt for RsIds {
 }
 
 pub mod backup;
+pub mod blocker;
 pub mod book;
 pub mod channel;
 pub mod credential;
