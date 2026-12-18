@@ -397,8 +397,10 @@ impl<'a> QueryWhereType<'a> {
                 values.push(value);
                 values.push(value);
 
+                // `instr`, not LIKE: `_` and `%` in the value are no wildcards. Both sides
+                // lowered: case-insensitive for ASCII, as LIKE and NOCASE are.
                 format!(
-                    "( {} = ? COLLATE NOCASE or  '{}' || {} || '{}' LIKE '%{}' || ? || '{}%')",
+                    "( {} = ? COLLATE NOCASE or instr('{}' || lower({}) || '{}', '{}' || lower(?) || '{}') > 0)",
                     name, separator, alt, separator, separator, separator
                 )
             }

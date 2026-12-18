@@ -53,19 +53,39 @@ match), never written with `OtherIds::add`, which replaces the entry of the same
 `get_ai_tag` looks for a model's tag in order:
 
 1. **By id**: the tag whose `otherids` hold the id, wherever it is in the tree
-   (`get_tag_by_otherids`).
-2. **By id among alternative names**: the tag whose name or alternative name is the id.
-   Ids were written there before; the id is moved then, out of the alternative names and
-   into `otherids`, so the next time it is found by step 1. This catches the ids the
-   migration below leaves, such as those of a custom model named after another file.
+   (`get_tag_by_otherids`: an exact, case-sensitive match of a text element of the JSON
+   array, never a pattern; a row whose `otherids` is not a JSON array is skipped).
+2. **By id among alternative names**: the tag whose name or alternative name is exactly
+   the id (the lookup ignores the case, the id found must not). Ids were written there
+   before; the id is moved then, out of the alternative names and into `otherids`, so
+   the next time it is found by step 1. This catches the ids the migration below
+   leaves, such as those of a custom model named after another file.
 3. **By path**: `ai/<name>` for a custom model, `ai/<model id>/<name>` for a built-in one
    (`ai/wd-v3/dog`, `ai/ram-plus/dog`), its name or one of the model's alternative names
    for that tag. A tag found there without the id (made before ids were written) is
-   given it then, so the next time it is found by id.
+   given it then, so the next time it is found by id. A folder found there (a tag with
+   child tags: a custom model predicting a tag named `wd-v3` finds the folder
+   `ai/wd-v3`) is no AI tag: it is never given the id, and that prediction is skipped
+   with a log line.
 4. **Made**: at that path, with the model's alternative names and the id in `otherids`.
    The folders on the way (`ai`, `ai/wd-v3`) get no alternative names and no id.
 
-Giving a tag its id keeps it generated or not, as it was.
+The folders of a path (`get_or_create_path`) are found by their name only, ignoring the
+case, never by an alternative name, and the first one among root tags only: `ai` finds a
+root tag named `AI`, never a tag named `ai` elsewhere in the tree nor an AI tag named
+`ai`. Only the last element is matched on its alternative names too, under its folder.
+A tag looked up by name (`TagQuery` `name`) matches a whole name or alternative name,
+case-insensitive, and `_` or `%` in it are no wildcards.
+
+`get_ai_tag` runs one call at a time per library (a `tokio::sync::Mutex` per library,
+`ModelController::ai_tag_locks`): two medias tagged at once never make the same folder or
+tag twice.
+
+Giving a tag its id keeps it generated or not, as it was; so does any store update that
+leaves `generated` out (`merge_tag` keeps its target's). Only the API's tag update
+(`PATCH /libraries/:libraryid/tags/:id`) still makes a tag not generated when the request
+leaves `generated` out: a person's edit makes the tag theirs. Moving the last alternative
+name out leaves `alt` `NULL`, never an empty string.
 
 **Merging into one's own tag.** Merging an AI tag into another tag (`merge_tag`) copies
 its name and alternative names onto the target, and appends each of its `otherids`
@@ -77,8 +97,9 @@ the target by id (step 1) and adds it to the media: no new `ai/` tag comes back.
 `src/model/store/sql/library/tags.rs`, in one transaction with the version) moves, once,
 every alternative name that is an id of a known prefix followed by digits
 (`wd-v1-4-tags:<digits>`, `wd-v3:<digits>`, `ram-plus:<digits>`) into the tag's
-`otherids`, appended when missing. Every other alternative name stays, in its order; a tag
-left without any has none (no empty separator). A tag whose `otherids` cannot be read is
+`otherids`, appended when missing. Every other alternative name stays, in its order;
+empty segments (`|wd-v3:5|`) are dropped, and a tag left without any has `alt` `NULL` (no
+empty separator). A tag whose `otherids` cannot be read is
 left as it is. A library without such ids is not changed.
 
 **One folder per built-in model.** Two built-in models never share a tag by name:

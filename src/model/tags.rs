@@ -1,6 +1,6 @@
 use crate::domain::deleted::RsDeletedExt;
 pub use crate::domain::tag::{TagForAdd, TagQuery};
-use std::vec;
+use std::{sync::Arc, vec};
 
 use crate::domain::tag::TagForUpdate;
 use nanoid::nanoid;
@@ -18,7 +18,10 @@ use crate::{
     },
     error::RsResult,
     plugins::sources::error::SourcesError,
-    tools::tagging::PredictionTag,
+    tools::{
+        log::{LogServiceType, log_info},
+        tagging::PredictionTag,
+    },
 };
 
 use super::{
@@ -83,31 +86,41 @@ impl ModelController {
     /// merged into one), so:
     /// 1. the tag whose `otherids` hold the id comes first, wherever it is: an AI tag, or
     ///    a tag of the user's an AI tag was merged into (a merge copies the `otherids`);
-    /// 2. else the tag whose name or alternative name is the id (ids were written among
-    ///    alternative names before): the id moves to its `otherids`;
+    /// 2. else the tag whose name or alternative name is the id, exactly (ids were written
+    ///    among alternative names before): the id moves to its `otherids`;
     /// 3. else the tag at `ai/<name>` (a custom model) or `ai/<folder>/<name>` (a
     ///    built-in model, `folder` its id), made with the id, or given it when it was made
-    ///    before ids were written.
+    ///    before ids were written. A folder found there (a tag with child tags, such as
+    ///    another model's `ai/wd-v3`) is no AI tag: `None`, the prediction skipped.
+    ///
+    /// One call at a time per library, so two medias tagged at once never make the same
+    /// tag or folder twice.
     pub async fn get_ai_tag(
         &self,
         library_id: &str,
         tag: PredictionTag,
         folder: Option<&str>,
         requesting_user: &ConnectedUser,
-    ) -> RsResult<Tag> {
+    ) -> RsResult<Option<Tag>> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
+        let lock = self.ai_tag_lock(library_id).await;
+        let _guard = lock.lock().await;
         let store = self.store.get_library_store(library_id)?;
         if let Some(found) = store
             .get_tag_by_otherids(OtherIds(vec![tag.id.clone()]))
             .await?
         {
-            return Ok(found);
+            return Ok(Some(found));
         }
-        if let Some(found) = self
+        // The lookup is case-insensitive: only the id itself counts.
+        let named_by_id = self
             .get_tag_by_names(library_id, vec![tag.id.clone()], requesting_user)
             .await?
-        {
-            return self.give_ai_id(library_id, found, tag.id).await;
+            .filter(|found| {
+                found.name == tag.id || found.alt.iter().flatten().any(|alt| alt == &tag.id)
+            });
+        if let Some(found) = named_by_id {
+            return self.give_ai_id(library_id, found, tag.id).await.map(Some);
         }
         let mut path = vec!["ai"];
         path.extend(folder);
@@ -130,11 +143,27 @@ impl ModelController {
             .as_ref()
             .is_some_and(|ids| ids.as_slice().contains(&tag.id));
         if has_id {
-            return Ok(found);
+            return Ok(Some(found));
+        }
+        if store.tag_has_children(&found.id).await? {
+            log_info(
+                LogServiceType::Other,
+                format!(
+                    "AI tag {} ({}) skipped: the tag at its path, {}{}, is a folder",
+                    tag.id, tag.name, found.path, found.name
+                ),
+            );
+            return Ok(None);
         }
         // An AI tag made before ids were written: given its id, so it is found by it
         // once merged.
-        self.give_ai_id(library_id, found, tag.id).await
+        self.give_ai_id(library_id, found, tag.id).await.map(Some)
+    }
+
+    /// The lock of `get_ai_tag` for a library.
+    async fn ai_tag_lock(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.ai_tag_locks.write().await;
+        locks.entry(library_id.to_string()).or_default().clone()
     }
 
     /// Appends an AI tag id to the tag's `otherids` (never replacing another id of the
@@ -321,16 +350,14 @@ impl ModelController {
         for element in path {
             let previous_parent = parent.as_ref().and_then(|t| Some(t.id.clone()));
 
-            let tag_by_name_and_parent = self
-                .get_tags(
-                    &library_id,
-                    TagQuery::new_with_name_and_parent(element, previous_parent.clone()),
-                    &requesting_user,
-                )
-                .await?
-                .into_iter()
-                .nth(0);
-            parent = if let Some(parent) = tag_by_name_and_parent {
+            // A folder by its name only (never an alternative name), a root tag first:
+            // `ai` finds the root `AI`, never a tag named `ai` elsewhere.
+            let folder = self
+                .store
+                .get_library_store(library_id)?
+                .get_child_tag_by_name(previous_parent.clone(), element)
+                .await?;
+            parent = if let Some(parent) = folder {
                 Some(parent.clone())
             } else {
                 let new_tag = self
@@ -353,19 +380,18 @@ impl ModelController {
         let mut all_names = template.alt.clone().unwrap_or(vec![]);
         all_names.insert(0, last_element.to_string());
 
+        let parent_id = parent.as_ref().map(|t| t.id.clone());
         for name in all_names {
+            // `get_tags` sets no parent condition for `None`: checked here.
             let tag_by_name_and_parent = self
                 .get_tags(
                     &library_id,
-                    TagQuery::new_with_name_and_parent(
-                        &name,
-                        parent.as_ref().and_then(|t| Some(t.id.clone())),
-                    ),
+                    TagQuery::new_with_name_and_parent(&name, parent_id.clone()),
                     &requesting_user,
                 )
                 .await?
                 .into_iter()
-                .nth(0);
+                .find(|tag| tag.parent == parent_id);
             if let Some(tag) = tag_by_name_and_parent {
                 return Ok(tag);
             }
@@ -688,6 +714,7 @@ mod ai_tag_tests {
         mc.get_ai_tag(LIBRARY, prediction(id, name), folder, &ADMIN)
             .await
             .unwrap()
+            .expect("an AI tag")
     }
 
     async fn my_tag(mc: &ModelController, name: &str) -> Tag {
@@ -919,7 +946,37 @@ mod ai_tag_tests {
             .unwrap();
         assert_eq!(found.id, tag.id);
         assert_eq!(found.conf, None);
-        // `otherids` replaced and added through an update, as before.
+        // `otherids` replaced through an update, as before: the old entries gone.
+        mc.update_tag(
+            LIBRARY,
+            tag.id.clone(),
+            TagForUpdate {
+                otherids: Some(OtherIds(vec!["tmdb:19".into(), "imdb:tt1".into()])),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ids(&stored(&mc, &tag.id).await), ["tmdb:19", "imdb:tt1"]);
+        let by_external_id = |id: &'static str| {
+            let mc = mc.clone();
+            async move {
+                mc.get_tag_by_external_id(
+                    LIBRARY,
+                    "unknown",
+                    vec![],
+                    Some(OtherIds(vec![id.into()])),
+                    &ADMIN,
+                )
+                .await
+                .unwrap()
+                .map(|found| found.id)
+            }
+        };
+        assert_eq!(by_external_id("tmdb:18").await, None, "replaced");
+        assert_eq!(by_external_id("imdb:tt1").await, Some(tag.id.clone()));
+        // And added to, as before.
         mc.update_tag(
             LIBRARY,
             tag.id.clone(),
@@ -931,10 +988,190 @@ mod ai_tag_tests {
         )
         .await
         .unwrap();
-        assert_eq!(ids(&stored(&mc, &tag.id).await), ["tmdb:18", "trakt:drama"]);
+        assert_eq!(
+            ids(&stored(&mc, &tag.id).await),
+            ["tmdb:19", "imdb:tt1", "trakt:drama"]
+        );
         // An AI tag lookup leaves it alone.
         let ai = ai_tag(&mc, "wd-v3:9", "drama", Some("wd-v3")).await;
         assert_ne!(ai.id, tag.id);
-        assert_eq!(ids(&stored(&mc, &tag.id).await), ["tmdb:18", "trakt:drama"]);
+        assert_eq!(
+            ids(&stored(&mc, &tag.id).await),
+            ["tmdb:19", "imdb:tt1", "trakt:drama"]
+        );
+    }
+
+    async fn child(mc: &ModelController, name: &str, parent: Option<&str>, alt: &[&str]) -> Tag {
+        mc.add_tag(
+            LIBRARY,
+            TagForAdd {
+                name: name.into(),
+                parent: parent.map(str::to_string),
+                alt: (!alt.is_empty()).then(|| alt.iter().map(|a| a.to_string()).collect()),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn path_folders_are_found_by_name_only_and_from_the_root() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        // Tags that are not the `ai` folder: one elsewhere named "ai", a root tag whose
+        // alternative name is "AI".
+        let topics = child(&mc, "Topics", None, &[]).await;
+        let nested_ai = child(&mc, "ai", Some(&topics.id), &[]).await;
+        let other_root = child(&mc, "Artificial", None, &["AI"]).await;
+        // The user's root folder, named `AI`.
+        let root_ai = child(&mc, "AI", None, &[]).await;
+
+        // A custom model's leaf tag named "ai" goes under the root `AI`.
+        let leaf_ai = ai_tag(&mc, "custom-model:1", "ai", None).await;
+        assert_eq!(leaf_ai.parent.as_deref(), Some(root_ai.id.as_str()));
+        assert_eq!(leaf_ai.path, "/AI/");
+        // The next tags still go under the root `AI`, never under the leaf "ai".
+        let dog = ai_tag(&mc, "custom-model:2", "dog", None).await;
+        assert_eq!(dog.parent.as_deref(), Some(root_ai.id.as_str()));
+        let wd = ai_tag(&mc, "wd-v3:3", "cat", Some("wd-v3")).await;
+        assert_eq!(wd.path, "/AI/wd-v3/");
+        for tag in [&nested_ai, &other_root] {
+            assert!(
+                !all_tags(&mc)
+                    .await
+                    .iter()
+                    .any(|t| t.parent.as_deref() == Some(tag.id.as_str())),
+                "nothing under {tag:?}"
+            );
+        }
+        let ai_folders = all_tags(&mc)
+            .await
+            .into_iter()
+            .filter(|t| t.name.eq_ignore_ascii_case("ai") && t.parent.is_none())
+            .count();
+        assert_eq!(ai_folders, 1, "no second root folder");
+    }
+
+    #[tokio::test]
+    async fn medias_tagged_at_once_make_each_ai_tag_and_folder_once() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let calls = (0..8).map(|i| {
+            let mc = mc.clone();
+            async move {
+                let (id, name) = if i % 2 == 0 {
+                    ("wd-v3:1", "dog")
+                } else {
+                    ("wd-v3:2", "cat")
+                };
+                mc.get_ai_tag(LIBRARY, prediction(id, name), Some("wd-v3"), &ADMIN)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id
+            }
+        });
+        let found = futures::future::join_all(calls).await;
+        let tags = all_tags(&mc).await;
+        for name in ["ai", "wd-v3", "dog", "cat"] {
+            assert_eq!(
+                tags.iter().filter(|t| t.name == name).count(),
+                1,
+                "{name}: {tags:?}"
+            );
+        }
+        assert!(found.iter().step_by(2).all(|id| id == &found[0]));
+        assert!(found.iter().skip(1).step_by(2).all(|id| id == &found[1]));
+    }
+
+    #[tokio::test]
+    async fn an_id_among_alternative_names_is_matched_exactly() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        // `_` is no wildcard, and the case counts.
+        let dashed = child(&mc, "Dashed", None, &["my-model:1"]).await;
+        let upper = child(&mc, "Upper", None, &["MY_MODEL:2"]).await;
+        let first = ai_tag(&mc, "my_model:1", "dog", None).await;
+        assert_ne!(first.id, dashed.id);
+        assert_eq!(first.path, "/ai/");
+        let second = ai_tag(&mc, "my_model:2", "cat", None).await;
+        assert_ne!(second.id, upper.id);
+        for (tag, alt) in [(&dashed, "my-model:1"), (&upper, "MY_MODEL:2")] {
+            let stored = stored(&mc, &tag.id).await;
+            assert_eq!(alts(&stored), [alt]);
+            assert!(ids(&stored).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_at_the_path_is_never_an_ai_tag() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        ai_tag(&mc, "wd-v3:1", "dog", Some("wd-v3")).await;
+        // A custom model's tag named like the built-in model's folder: skipped.
+        let found = mc
+            .get_ai_tag(LIBRARY, prediction("custom-model:5", "wd-v3"), None, &ADMIN)
+            .await
+            .unwrap();
+        assert!(found.is_none(), "{found:?}");
+        let folder = all_tags(&mc)
+            .await
+            .into_iter()
+            .find(|t| t.name == "wd-v3")
+            .unwrap();
+        assert!(ids(&folder).is_empty());
+        assert!(alts(&folder).is_empty());
+        // The model's other tags are still made.
+        let leaf = ai_tag(&mc, "custom-model:6", "dog", None).await;
+        assert_eq!(leaf.path, "/ai/");
+    }
+
+    #[tokio::test]
+    async fn an_update_without_generated_keeps_it() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let dog = ai_tag(&mc, "wd-v3:1", "dog", Some("wd-v3")).await;
+        let puppy = ai_tag(&mc, "wd-v3:2", "puppy", Some("wd-v3")).await;
+        // Merging into an AI tag keeps it generated.
+        let merged = mc
+            .merge_tag(LIBRARY, puppy.id, dog.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+        assert!(merged.generated);
+        assert_eq!(ids(&merged), ["wd-v3:1", "wd-v3:2"]);
+        // So does any update leaving it out; one setting it changes it.
+        let renamed = mc
+            .update_tag(
+                LIBRARY,
+                dog.id.clone(),
+                TagForUpdate {
+                    name: Some("doggo".into()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert!(renamed.generated);
+        let adopted = mc
+            .update_tag(
+                LIBRARY,
+                dog.id.clone(),
+                TagForUpdate {
+                    generated: Some(false),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert!(!adopted.generated);
+    }
+
+    #[tokio::test]
+    async fn an_id_moved_out_of_the_last_alternative_name_leaves_none() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let tag = child(&mc, "My cat", None, &["custom-model:7"]).await;
+        let found = ai_tag(&mc, "custom-model:7", "cat", None).await;
+        assert_eq!(found.id, tag.id);
+        assert_eq!(found.alt, None, "NULL, not an empty string");
+        assert_eq!(ids(&found), ["custom-model:7"]);
     }
 }

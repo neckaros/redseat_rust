@@ -51,8 +51,11 @@ async fn handler_patch(
     Path((library_id, tag_id)): Path<(String, String)>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
-    Json(update): Json<TagForUpdate>,
+    Json(mut update): Json<TagForUpdate>,
 ) -> Result<Json<Value>> {
+    // A person's edit makes the tag theirs: no longer generated, unless the edit says.
+    // (The store keeps `generated` when left out.)
+    update.generated.get_or_insert(false);
     let new_credential = mc.update_tag(&library_id, tag_id, update, &user).await?;
     Ok(Json(json!(new_credential)))
 }
