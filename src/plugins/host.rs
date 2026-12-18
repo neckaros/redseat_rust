@@ -2,7 +2,7 @@
 
 use std::{sync::Arc, time::Duration};
 
-use extism::{Function, PTR, UserData, convert::Json, host_fn};
+use extism::{CurrentPlugin, Function, PTR, UserData, Val, convert::Json, host_fn};
 use rs_plugin_common_interfaces::http::{RsHttpRequest, RsHttpResponse};
 use serde::Deserialize;
 
@@ -82,13 +82,39 @@ host_fn!(rs_cache_remove(user_data: PluginHostContext; key: String) {
     Ok(())
 });
 
-host_fn!(rs_http_request(user_data: PluginHostContext; request: Json<RsHttpRequest>) -> Json<RsHttpResponse> {
-    // A copy: the context isn't held during the call, so the plugin's other instances
-    // make theirs meanwhile.
-    let http = lock_context(&user_data, |context| context.http.clone())?;
-    let Json(request) = request;
-    Ok(Json(http.request_blocking(request)))
-});
+/// `rs_http_request`, written without `host_fn!`: it needs the plugin call's remaining time
+/// (`CurrentPlugin::time_remaining`), which the macro hides. Extism can't interrupt a host
+/// function waiting for its answer, so the call never takes longer than what is left of
+/// the plugin call. Input and output are converted as the macro does; an argument that
+/// isn't a JSON `RsHttpRequest` is answered as a call without answer, never an error.
+fn rs_http_request(
+    plugin: &mut CurrentPlugin,
+    inputs: &[Val],
+    outputs: &mut [Val],
+    user_data: UserData<PluginHostContext>,
+) -> Result<(), extism::Error> {
+    let input = inputs
+        .first()
+        .ok_or_else(|| extism::Error::msg("rs_http_request: no argument"))?;
+    let argument: Vec<u8> = plugin.memory_get_val(input)?;
+    let response = match serde_json::from_slice::<RsHttpRequest>(&argument) {
+        Ok(request) => {
+            // A copy: the context isn't held during the call, so the plugin's other
+            // instances make theirs meanwhile.
+            let http = lock_context(&user_data, |context| context.http.clone())?;
+            http.request_blocking(request, plugin.time_remaining())
+        }
+        Err(error) => RsHttpResponse::failed(
+            "",
+            format!("rs_http_request: the argument isn't a JSON RsHttpRequest: {error}"),
+        ),
+    };
+    let output = plugin.memory_new(&Json(response))?;
+    if let Some(slot) = outputs.first_mut() {
+        *slot = plugin.memory_to_val(output);
+    }
+    Ok(())
+}
 
 fn scoped_key(scope: &str, key: &str) -> String {
     format!("plugin:{scope}:{key}")

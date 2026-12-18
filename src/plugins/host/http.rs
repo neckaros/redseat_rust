@@ -24,7 +24,9 @@ use rs_plugin_common_interfaces::{
 };
 
 use crate::{
-    model::site_sessions::{SiteSessions, apply_site_session, host_of, normalize_domain},
+    model::site_sessions::{
+        SiteSessions, apply_site_session, host_of, is_ip_host, normalize_domain,
+    },
     plugins::{
         PLUGIN_CALL_TIMEOUT,
         sources::{DEFAULT_USER_AGENT, cookie_goes_to},
@@ -35,7 +37,7 @@ use crate::{
 const MAX_REDIRECTS: usize = 10;
 /// A body beyond this is an error, never a cut one.
 const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-/// A call (all its hops) takes at most this, or the plugin call's timeout if shorter.
+/// A call (all its hops) takes at most this, or what remains of the plugin call if shorter.
 const MAX_CALL_DURATION: Duration = Duration::from_secs(60);
 
 /// The limits of one call.
@@ -53,6 +55,15 @@ impl HttpLimits {
             timeout: MAX_CALL_DURATION.min(PLUGIN_CALL_TIMEOUT),
         }
     }
+}
+
+/// The time a call may take: `limit`, or what remains of the plugin call when that is
+/// shorter (`CurrentPlugin::time_remaining`, None without a plugin time limit). Extism
+/// can't interrupt a host function waiting for its answer, so a call never outlasts the
+/// plugin call that made it. None when no time is left: the call isn't made.
+pub(crate) fn call_timeout(limit: Duration, time_remaining: Option<Duration>) -> Option<Duration> {
+    let timeout = time_remaining.map_or(limit, |remaining| limit.min(remaining));
+    (!timeout.is_zero()).then_some(timeout)
 }
 
 /// The client of every plugin call: redirects followed by [`http_request`] itself, gzip
@@ -109,27 +120,32 @@ impl PluginHttp {
 
     /// Makes the call from the plugin's thread, a blocking one (plugin calls run in
     /// `spawn_blocking`): the call runs as a task of the server's runtime, this thread
-    /// waits for its answer. No runtime worker is blocked and no runtime is made. A call
-    /// that gets no answer is one too: status 0 and its `error`, so the plugin handles it
-    /// as a failed request of its own instead of its whole call failing.
-    pub fn request_blocking(&self, request: RsHttpRequest) -> RsHttpResponse {
+    /// waits for its answer. No runtime worker is blocked and no runtime is made. The call
+    /// takes at most what remains of the plugin call (`time_remaining`, see
+    /// [`call_timeout`]); with nothing left it isn't made. A call that gets no answer is
+    /// one too: status 0 and its `error`, so the plugin handles it as a failed request of
+    /// its own instead of its whole call failing.
+    pub fn request_blocking(
+        &self,
+        request: RsHttpRequest,
+        time_remaining: Option<Duration>,
+    ) -> RsHttpResponse {
         let url = request.url.clone();
         let failed =
             |error: &str| RsHttpResponse::failed(&url, format!("rs_http_request: {error}"));
+        let mut limits = HttpLimits::plugin();
+        let Some(timeout) = call_timeout(limits.timeout, time_remaining) else {
+            return failed("no time left in the plugin call");
+        };
+        limits.timeout = timeout;
         let Some(runtime) = self.runtime.as_ref() else {
             return failed("no runtime to make the call");
         };
         let (sender, receiver) = mpsc::sync_channel(1);
         let http = self.clone();
         runtime.spawn(async move {
-            let result = http_request(
-                &http.client,
-                &http.sessions,
-                &http.domains,
-                request,
-                HttpLimits::plugin(),
-            )
-            .await;
+            let result =
+                http_request(&http.client, &http.sessions, &http.domains, request, limits).await;
             // The plugin's thread waits for it; gone only if that thread panicked.
             let _ = sender.send(result);
         });
@@ -191,7 +207,7 @@ async fn follow(
             .map_err(|_| format!("invalid method '{method}'"))?,
     };
     let mut url = http_url(&request.url)?;
-    let origin_host = url.host_str().map(str::to_string);
+    let origin = Origin::of(&url);
     for (name, value) in &request.headers {
         HeaderName::from_bytes(name.as_bytes()).map_err(|_| format!("invalid header '{name}'"))?;
         HeaderValue::from_str(value)
@@ -209,16 +225,13 @@ async fn follow(
     let mut jar = CallJar::default();
     let mut redirects = 0;
     loop {
-        let same_host = url.host_str().map(str::to_string) == origin_host;
         let session = hop_session(&url, sessions, domains);
-        let headers = hop_headers(
-            &url,
-            &request.headers,
-            same_host,
+        let hop = Hop {
+            url: &url,
+            origin: &origin,
             body_dropped,
-            &jar,
-            session.as_ref(),
-        )?;
+        };
+        let headers = hop_headers(&hop, &request.headers, &jar, session.as_ref())?;
         let mut builder = client.request(method.clone(), url.clone()).headers(headers);
         if let Some(body) = &body {
             builder = builder.body(body.clone());
@@ -297,17 +310,42 @@ fn error_chain(error: &dyn std::error::Error) -> String {
     message
 }
 
+/// The origin of a URL: its scheme, its host (as [`bare_host`] gives it) and its port, the
+/// scheme's default one when the URL has none (`https://a.example` is port 443).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+}
+
+impl Origin {
+    fn of(url: &Url) -> Self {
+        Self {
+            scheme: url.scheme().to_string(),
+            host: bare_host(url),
+            port: url.port_or_known_default(),
+        }
+    }
+}
+
+/// One hop of a call: its link, the origin of the call's first link, and whether a
+/// redirect dropped the body.
+struct Hop<'a> {
+    url: &'a Url,
+    origin: &'a Origin,
+    body_dropped: bool,
+}
+
 /// The headers of one hop, as [`hop_header_pairs`] gives them.
 fn hop_headers(
-    url: &Url,
+    hop: &Hop,
     own: &[(String, String)],
-    same_host: bool,
-    body_dropped: bool,
     jar: &CallJar,
     session: Option<&SiteSession>,
 ) -> Result<HeaderMap, String> {
     let mut headers = HeaderMap::new();
-    for (name, value) in hop_header_pairs(url, own, same_host, body_dropped, jar, session) {
+    for (name, value) in hop_header_pairs(hop, own, jar, session) {
         let name = HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| format!("invalid header '{name}'"))?;
         let value = HeaderValue::from_str(&value)
@@ -318,42 +356,53 @@ fn hop_headers(
     Ok(headers)
 }
 
-/// The headers of one hop to `url`, in order:
-/// - the request's own, except its `Cookie` and `Authorization` on a hop to another host
-///   than the request's, and its body's headers once a redirect dropped the body;
-/// - one `Cookie` header: the request's own cookies (on its host only) and those set by
-///   the earlier hops for this host, these winning for the same name;
-/// - with a session: its cookies too, those above winning for the same name, and its user
-///   agent instead of any other ([`apply_site_session`]);
+/// The headers of one hop, in order:
+/// - the request's own, except its `Cookie`, `Authorization` and `Proxy-Authorization` on
+///   a hop to another origin than the request's (another scheme, host or port: an https
+///   link redirected to http drops them), its `Host` on a hop to another host or port,
+///   and its body's headers once a redirect dropped the body;
+/// - one `Cookie` header: the request's own cookies (on its origin only) and those set by
+///   the earlier hops for this link, these winning for the same name; a cookie removed
+///   along the way stops the request's own of its name on the links it covers;
+/// - with a session: its cookies too, but those of a name removed along the way, those
+///   above winning for the same name, and its user agent instead of any other
+///   ([`apply_site_session`]);
 /// - without one, the server's default user agent when the request has none.
 fn hop_header_pairs(
-    url: &Url,
+    hop: &Hop,
     own: &[(String, String)],
-    same_host: bool,
-    body_dropped: bool,
     jar: &CallJar,
     session: Option<&SiteSession>,
 ) -> Vec<(String, String)> {
+    let here = Origin::of(hop.url);
+    let same_origin = here == *hop.origin;
+    let same_host_and_port = here.host == hop.origin.host && here.port == hop.origin.port;
     let is = |name: &str, other: &str| name.trim().eq_ignore_ascii_case(other);
     let mut own_cookies = vec![];
     let mut headers: Vec<(String, String)> = vec![];
     for (name, value) in own {
         if is(name, "cookie") {
-            if same_host {
+            if same_origin {
                 own_cookies.extend(cookie_pairs(value));
             }
             continue;
         }
-        if !same_host && is(name, "authorization") {
+        if !same_origin && (is(name, "authorization") || is(name, "proxy-authorization")) {
             continue;
         }
-        if body_dropped && (is(name, "content-type") || is(name, "content-length")) {
+        if !same_host_and_port && is(name, "host") {
+            continue;
+        }
+        if hop.body_dropped && (is(name, "content-type") || is(name, "content-length")) {
             continue;
         }
         headers.push((name.clone(), value.clone()));
     }
-    let set = jar.pairs_for(url);
-    own_cookies.retain(|(name, _)| !set.iter().any(|(set_name, _)| set_name == name));
+    let set = jar.pairs_for(hop.url);
+    let removed = jar.removed_for(hop.url);
+    own_cookies.retain(|(name, _)| {
+        !removed.contains(name) && !set.iter().any(|(set_name, _)| set_name == name)
+    });
     let cookies: Vec<String> = own_cookies
         .into_iter()
         .chain(set)
@@ -363,7 +412,16 @@ fn hop_header_pairs(
         headers.push(("Cookie".to_string(), cookies.join("; ")));
     }
     if let Some(session) = session {
-        return with_session(url, headers, session);
+        let session = SiteSession {
+            cookies: session
+                .cookies
+                .iter()
+                .filter(|cookie| !removed.contains(&cookie.name))
+                .cloned()
+                .collect(),
+            ..session.clone()
+        };
+        return with_session(hop.url, headers, &session);
     }
     if !headers.iter().any(|(name, _)| is(name, "user-agent")) {
         headers.push(("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string()));
@@ -418,67 +476,100 @@ fn bare_host(url: &Url) -> String {
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
 }
 
-/// A cookie set by a hop of the call.
+/// A cookie set by a hop of the call, or removed by one. Its identity is its name, domain
+/// and path (RFC 6265 §5.3): a cookie set again with all three replaces it, host-only or
+/// not.
 #[derive(Debug, Clone)]
 struct JarCookie {
     name: String,
-    value: String,
+    /// None once removed (`Max-Age` of 0 or less, a past `Expires`): a tombstone, which
+    /// stops the request's own cookie and the session's of its name on the links it
+    /// covers.
+    value: Option<String>,
     /// Lowercase, without leading dot.
     domain: String,
-    /// Set without a `Domain` attribute: for its host only, not its subdomains.
+    /// Set without a `Domain` attribute, or by an IP address: for its host only, not its
+    /// subdomains.
     host_only: bool,
+    /// Its `Path`, or the default path of the link that set it (RFC 6265 §5.1.4).
+    path: String,
+    /// `Secure`: to https links only.
+    secure: bool,
 }
 
 impl JarCookie {
-    fn goes_to(&self, host: &str) -> bool {
-        host == self.domain || (!self.host_only && host.ends_with(&format!(".{}", self.domain)))
+    /// Whether it goes to `url`: its host is the cookie's domain, or a subdomain of it
+    /// unless the cookie is host-only or the host an IP address; its path matches the
+    /// cookie's; and it is https when the cookie is `Secure`.
+    fn goes_to(&self, url: &Url) -> bool {
+        let host = bare_host(url);
+        let domain_matches = host == self.domain
+            || (!self.host_only
+                && !is_ip_host(&host)
+                && host.ends_with(&format!(".{}", self.domain)));
+        domain_matches
+            && path_matches(url.path(), &self.path)
+            && (!self.secure || url.scheme() == "https")
     }
 }
 
-/// The cookies set by the responses of one call, sent to the later hops of the hosts they
-/// are for. Never kept after the call.
+/// The cookies set by the responses of one call, sent to the later hops of the links they
+/// are for, and the tombstones of those removed. Never kept after the call.
 #[derive(Debug, Default)]
 struct CallJar(Vec<JarCookie>);
 
 impl CallJar {
-    /// Keeps the cookies of a response from `url`: a `Domain` attribute must be the host
-    /// or one of its parents (any other is ignored); none makes it a host-only cookie. A
-    /// cookie already expired (`Max-Age` of 0 or less, an `Expires` past) removes the one
-    /// of its name and domain.
+    /// Keeps the cookies of a response from `url` ([`parse_set_cookie`]). One with the same
+    /// name, domain and path as a kept one replaces it; an expired one leaves a tombstone.
     fn store<'a>(&mut self, url: &Url, set_cookies: impl Iterator<Item = &'a HeaderValue>) {
-        let host = bare_host(url);
         for set_cookie in set_cookies {
             let Ok(set_cookie) = set_cookie.to_str() else {
                 continue;
             };
-            let Some(cookie) = parse_set_cookie(set_cookie, &host) else {
+            let Some(cookie) = parse_set_cookie(set_cookie, url) else {
                 continue;
             };
-            self.0.retain(|kept| {
-                !(kept.name == cookie.0.name
-                    && kept.domain == cookie.0.domain
-                    && kept.host_only == cookie.0.host_only)
+            let kept = self.0.iter_mut().find(|kept| {
+                kept.name == cookie.name && kept.domain == cookie.domain && kept.path == cookie.path
             });
-            if !cookie.1 {
-                self.0.push(cookie.0);
+            match kept {
+                Some(kept) => *kept = cookie,
+                None => self.0.push(cookie),
             }
         }
     }
 
-    /// The `name=value` pairs of the cookies for `url`'s host.
+    /// The `name=value` pairs of the cookies for `url`, the longer paths first (RFC 6265
+    /// §5.4), then in the order they were first set.
     fn pairs_for(&self, url: &Url) -> Vec<(String, String)> {
-        let host = bare_host(url);
+        let mut cookies: Vec<&JarCookie> = self
+            .0
+            .iter()
+            .filter(|cookie| cookie.value.is_some() && cookie.goes_to(url))
+            .collect();
+        cookies.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+        cookies
+            .into_iter()
+            .filter_map(|cookie| Some((cookie.name.clone(), cookie.value.clone()?)))
+            .collect()
+    }
+
+    /// The names of the cookies removed along the way for `url`.
+    fn removed_for(&self, url: &Url) -> Vec<String> {
         self.0
             .iter()
-            .filter(|cookie| cookie.goes_to(&host))
-            .map(|cookie| (cookie.name.clone(), cookie.value.clone()))
+            .filter(|cookie| cookie.value.is_none() && cookie.goes_to(url))
+            .map(|cookie| cookie.name.clone())
             .collect()
     }
 }
 
-/// The cookie of a `Set-Cookie` header from `host`, and whether it is expired. None when
-/// it has no name or its `Domain` isn't the host or one of its parents.
-fn parse_set_cookie(set_cookie: &str, host: &str) -> Option<(JarCookie, bool)> {
+/// The cookie of a `Set-Cookie` header from `url` (RFC 6265 §5.2 and §5.3), its value None
+/// when it is expired. None, ignored, when it has no name, when its `Domain` (one leading
+/// dot stripped) isn't the host or one of its parents (an IP address only takes its exact
+/// self), or when it is `Secure` and `url` isn't https.
+fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
+    let host = bare_host(url);
     let mut parts = set_cookie.split(';');
     let (name, value) = parts.next()?.split_once('=')?;
     let name = name.trim();
@@ -486,53 +577,161 @@ fn parse_set_cookie(set_cookie: &str, host: &str) -> Option<(JarCookie, bool)> {
         return None;
     }
     let mut domain = None;
-    let mut expired = false;
-    let mut max_age_seen = false;
+    let mut path = None;
+    let mut secure = false;
+    let mut max_age = None;
+    let mut expires = None;
     for attribute in parts {
         let (key, attribute_value) = attribute.split_once('=').unwrap_or((attribute, ""));
         let attribute_value = attribute_value.trim();
         match key.trim().to_ascii_lowercase().as_str() {
             "domain" => {
-                let bare = attribute_value.trim_start_matches('.').to_ascii_lowercase();
-                let bare = bare.strip_suffix('.').unwrap_or(&bare).to_string();
-                if !bare.is_empty() {
-                    domain = Some(bare);
+                let value = attribute_value.strip_prefix('.').unwrap_or(attribute_value);
+                let value = value
+                    .strip_suffix('.')
+                    .unwrap_or(value)
+                    .to_ascii_lowercase();
+                // An empty one is ignored.
+                if !value.is_empty() {
+                    domain = Some(value);
                 }
             }
+            // Not starting with a slash (or empty): the default path.
+            "path" => {
+                path = attribute_value
+                    .starts_with('/')
+                    .then(|| attribute_value.to_string())
+            }
+            "secure" => secure = true,
             "max-age" => {
                 if let Ok(seconds) = attribute_value.parse::<i64>() {
-                    max_age_seen = true;
-                    expired = seconds <= 0;
+                    max_age = Some(seconds);
                 }
             }
-            // Max-Age wins over Expires.
-            "expires" if !max_age_seen => {
-                if let Ok(expires) =
-                    chrono::DateTime::parse_from_rfc2822(&attribute_value.replace('-', " "))
-                {
-                    expired = expires < chrono::Utc::now();
+            "expires" => {
+                if let Some(date) = parse_cookie_date(attribute_value) {
+                    expires = Some(date);
                 }
             }
             _ => {}
         }
     }
+    if secure && url.scheme() != "https" {
+        return None;
+    }
+    // Max-Age wins over Expires.
+    let expired = match (max_age, expires) {
+        (Some(seconds), _) => seconds <= 0,
+        (None, Some(expires)) => expires <= chrono::Utc::now(),
+        (None, None) => false,
+    };
     let (domain, host_only) = match domain {
+        None => (host.clone(), true),
+        // An IP address has no parent: only its exact self, never its subdomains.
+        Some(domain) if is_ip_host(&host) => {
+            if domain != host && format!("[{domain}]") != host {
+                return None;
+            }
+            (host.clone(), true)
+        }
         Some(domain) if domain == host => (domain, false),
-        Some(domain) if host.ends_with(&format!(".{domain}")) && domain.contains('.') => {
+        Some(domain) if domain.contains('.') && host.ends_with(&format!(".{domain}")) => {
             (domain, false)
         }
         Some(_) => return None,
-        None => (host.to_string(), true),
     };
-    Some((
-        JarCookie {
-            name: name.to_string(),
-            value: value.trim().to_string(),
-            domain,
-            host_only,
-        },
-        expired,
-    ))
+    Some(JarCookie {
+        name: name.to_string(),
+        value: (!expired).then(|| value.trim().to_string()),
+        domain,
+        host_only,
+        path: path.unwrap_or_else(|| default_path(url)),
+        secure,
+    })
+}
+
+/// The default path of a cookie set by `url` (RFC 6265 §5.1.4): its path up to, not
+/// including, its last slash; `/` when that is the first one.
+fn default_path(url: &Url) -> String {
+    let path = url.path();
+    match path.rfind('/') {
+        Some(index) if index > 0 && path.starts_with('/') => path[..index].to_string(),
+        _ => "/".to_string(),
+    }
+}
+
+/// Whether a request path matches a cookie path (RFC 6265 §5.1.4): the same, or the cookie
+/// path followed in the request path by a slash (or ending with one).
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    request_path == cookie_path
+        || (request_path.starts_with(cookie_path)
+            && (cookie_path.ends_with('/') || request_path[cookie_path.len()..].starts_with('/')))
+}
+
+/// A cookie date (RFC 6265 §5.1.1), read as browsers do: the first time (`hh:mm:ss`), day
+/// of month (1 or 2 digits), month (its first three letters) and year (2 to 4 digits) among
+/// the tokens, whatever their order and whatever else there is (a weekday, right or wrong,
+/// short or full, `GMT`, `UTC`, an offset, which is ignored: the time is UTC). A two-digit
+/// year is 1970 to 2069. None when one is missing or out of range.
+fn parse_cookie_date(value: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    /// A number of `min` to `max` digits at the start of `text`, and what follows it (not
+    /// a digit).
+    fn digits(text: &str, min: usize, max: usize) -> Option<(u32, &str)> {
+        let count = text.bytes().take_while(u8::is_ascii_digit).count();
+        if count < min || count > max {
+            return None;
+        }
+        Some((text[..count].parse().ok()?, &text[count..]))
+    }
+    fn time(token: &str) -> Option<(u32, u32, u32)> {
+        let (hour, rest) = digits(token, 1, 2)?;
+        let (minute, rest) = digits(rest.strip_prefix(':')?, 1, 2)?;
+        let (second, _) = digits(rest.strip_prefix(':')?, 1, 2)?;
+        Some((hour, minute, second))
+    }
+    fn month(token: &str) -> Option<u32> {
+        const MONTHS: [&str; 12] = [
+            "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+        ];
+        let prefix = token.get(..3)?;
+        MONTHS
+            .iter()
+            .position(|month| prefix.eq_ignore_ascii_case(month))
+            .map(|index| index as u32 + 1)
+    }
+    let delimiter = |c: char| matches!(c, '\t' | ' '..='/' | ';'..='@' | '['..='`' | '{'..='~');
+    let (mut found_time, mut found_day, mut found_month, mut found_year) = (None, None, None, None);
+    for token in value.split(delimiter).filter(|token| !token.is_empty()) {
+        if found_time.is_none()
+            && let Some(value) = time(token)
+        {
+            found_time = Some(value);
+        } else if found_day.is_none()
+            && let Some((value, _)) = digits(token, 1, 2)
+        {
+            found_day = Some(value);
+        } else if found_month.is_none()
+            && let Some(value) = month(token)
+        {
+            found_month = Some(value);
+        } else if found_year.is_none()
+            && let Some((value, _)) = digits(token, 2, 4)
+        {
+            found_year = Some(value);
+        }
+    }
+    let (hour, minute, second) = found_time?;
+    let year = match found_year? {
+        year @ 70..=99 => year + 1900,
+        year @ 0..=69 => year + 2000,
+        year => year,
+    };
+    let day = found_day?;
+    if !(1..=31).contains(&day) || year < 1601 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let date = chrono::NaiveDate::from_ymd_opt(year as i32, found_month?, day)?;
+    Some(date.and_hms_opt(hour, minute, second)?.and_utc())
 }
 
 /// The answer, whatever its status: its final link, its headers in order (every
@@ -582,14 +781,17 @@ async fn read_response(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, net::SocketAddr};
+    use std::{
+        net::SocketAddr,
+        sync::{Arc, Mutex},
+    };
 
     use axum::{
         Json, Router,
         body::Bytes,
         extract::Query,
         http::{HeaderMap as AxumHeaders, Method as AxumMethod, StatusCode as AxumStatus},
-        response::AppendHeaders,
+        response::{AppendHeaders, Response},
         routing::{any, get},
     };
     use serde_json::{Value, json};
@@ -604,6 +806,15 @@ mod tests {
     }
 
     impl Echo {
+        /// Headers only, as a hop of `/redirect` recorded them.
+        fn of_headers(headers: Vec<(String, String)>) -> Self {
+            Self {
+                method: String::new(),
+                headers,
+                body: vec![],
+            }
+        }
+
         fn read(response: &RsHttpResponse) -> Self {
             let value: Value = response.json().unwrap();
             Self {
@@ -634,37 +845,71 @@ mod tests {
         }))
     }
 
-    /// `/redirect?to=<url>&status=<code>`: a redirect to `to` (302 by default), setting a
-    /// host-only cookie and one for `a.example` and its subdomains.
+    /// The headers each hop of `/redirect` received, in order.
+    type Seen = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+    fn header_pairs(headers: &AxumHeaders) -> Vec<(String, String)> {
+        headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_string()))
+            .collect()
+    }
+
+    /// `/redirect?to=<url>&status=<code>&set=<set-cookie>…`: a redirect to `to` (302 by
+    /// default), setting a host-only cookie, one for `a.example` and its subdomains, and
+    /// each `set`. The headers it received are recorded in `seen`.
     async fn redirect(
-        Query(query): Query<HashMap<String, String>>,
-    ) -> (AxumStatus, AppendHeaders<[(header::HeaderName, String); 3]>) {
-        let status = query
-            .get("status")
+        seen: Seen,
+        headers: AxumHeaders,
+        Query(query): Query<Vec<(String, String)>>,
+    ) -> Response {
+        seen.lock().unwrap().push(header_pairs(&headers));
+        let value = |key: &str| {
+            query
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.clone())
+        };
+        let status = value("status")
             .and_then(|status| status.parse().ok())
             .unwrap_or(302);
-        (
-            AxumStatus::from_u16(status).unwrap(),
-            AppendHeaders([
-                (header::LOCATION, query["to"].clone()),
-                (header::SET_COOKIE, "hop=1; Path=/".to_string()),
-                (
-                    header::SET_COOKIE,
-                    "wide=1; Domain=.a.example; Path=/; HttpOnly".to_string(),
-                ),
-            ]),
-        )
+        let mut response = Response::new(axum::body::Body::empty());
+        *response.status_mut() = AxumStatus::from_u16(status).unwrap();
+        let answer = response.headers_mut();
+        answer.insert(
+            header::LOCATION,
+            HeaderValue::from_str(&value("to").unwrap()).unwrap(),
+        );
+        let set = query
+            .iter()
+            .filter(|(name, _)| name == "set")
+            .map(|(_, value)| value.as_str());
+        for cookie in [
+            "hop=1; Path=/",
+            "wide=1; Domain=.a.example; Path=/; HttpOnly",
+        ]
+        .into_iter()
+        .chain(set)
+        {
+            answer.append(header::SET_COOKIE, HeaderValue::from_str(cookie).unwrap());
+        }
+        response
     }
 
     /// A local server reached as `a.example`, `www.a.example` and `other.example` (the
-    /// client resolves them to it), and the client.
+    /// client resolves them to it) on two ports, the client, and what the hops of
+    /// `/redirect` received.
     struct Site {
         client: Client,
         port: u16,
+        other_port: u16,
+        seen: Seen,
     }
 
     impl Site {
         async fn start() -> Self {
+            let seen = Seen::default();
+            let record = seen.clone();
             let router = Router::new()
                 .route("/echo", any(echo))
                 .route("/bytes", any(|body: Bytes| async move { body }))
@@ -680,7 +925,24 @@ mod tests {
                         )
                     }),
                 )
-                .route("/redirect", any(redirect))
+                .route(
+                    "/redirect",
+                    any(
+                        move |headers: AxumHeaders, query: Query<Vec<(String, String)>>| {
+                            redirect(record.clone(), headers, query)
+                        },
+                    ),
+                )
+                .route(
+                    "/stream",
+                    get(|| async {
+                        // Chunked: no Content-Length.
+                        let chunks = ["123", "456", "789"].map(|chunk| {
+                            Ok::<_, std::io::Error>(Bytes::from_static(chunk.as_bytes()))
+                        });
+                        axum::body::Body::from_stream(futures::stream::iter(chunks))
+                    }),
+                )
                 .route(
                     "/late-echo",
                     any(|method, headers, body| async move {
@@ -697,7 +959,11 @@ mod tests {
                 );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address: SocketAddr = listener.local_addr().unwrap();
+            let other = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let other_port = other.local_addr().unwrap().port();
+            let other_router = router.clone();
             tokio::spawn(async move { axum::serve(listener, router).await });
+            tokio::spawn(async move { axum::serve(other, other_router).await });
             let client = Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .gzip(true)
@@ -709,6 +975,8 @@ mod tests {
             Self {
                 client,
                 port: address.port(),
+                other_port,
+                seen,
             }
         }
 
@@ -718,10 +986,24 @@ mod tests {
 
         /// `/redirect` from `host` to `to`.
         fn redirect(&self, host: &str, to: &str, status: u16) -> String {
-            self.url(
-                host,
-                &format!("/redirect?status={status}&to={}", urlencoding::encode(to)),
-            )
+            self.redirect_setting(host, to, status, &[])
+        }
+
+        /// `/redirect` from `host` to `to`, setting the cookies `set` too.
+        fn redirect_setting(&self, host: &str, to: &str, status: u16, set: &[&str]) -> String {
+            let mut path = format!("/redirect?status={status}&to={}", urlencoding::encode(to));
+            for cookie in set {
+                path.push_str(&format!("&set={}", urlencoding::encode(cookie)));
+            }
+            self.url(host, &path)
+        }
+
+        /// What the hops of `/redirect` received since the last time, in order.
+        fn take_seen(&self) -> Vec<Echo> {
+            std::mem::take(&mut *self.seen.lock().unwrap())
+                .into_iter()
+                .map(Echo::of_headers)
+                .collect()
         }
 
         async fn call_with(
@@ -822,7 +1104,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redirects_keep_their_cookies_and_the_requests_own_on_its_host_only() {
+    async fn redirects_keep_their_cookies_and_the_requests_own_on_its_origin_only() {
         let site = Site::start().await;
         let request = |url: String| {
             RsHttpRequest::get(url)
@@ -990,26 +1272,60 @@ mod tests {
     async fn a_redirect_to_a_declared_domain_gets_its_session() {
         let site = Site::start().await;
         let (sessions, _guard) = sessions_with_a_example();
-        // From an undeclared host to a declared one: the session only on the last hop,
-        // with the cookie set along the way for that host winning over the session's.
-        let response = site
-            .call_with(
-                &sessions,
-                &["a.example"],
-                RsHttpRequest::get(site.redirect(
-                    "other.example",
-                    &site.url("www.a.example", "/echo"),
-                    302,
-                ))
-                .header("Cookie", "sid=own"),
-                HttpLimits::plugin(),
-            )
-            .await
-            .unwrap();
+        let call = |request: RsHttpRequest| {
+            site.call_with(&sessions, &["a.example"], request, HttpLimits::plugin())
+        };
+
+        // From an undeclared host to a declared one: the session only on the last hop.
+        let response = call(
+            RsHttpRequest::get(site.redirect(
+                "other.example",
+                &site.url("www.a.example", "/echo"),
+                302,
+            ))
+            .header("Cookie", "sid=own"),
+        )
+        .await
+        .unwrap();
+        let [undeclared] = &site.take_seen()[..] else {
+            panic!("one hop of /redirect");
+        };
+        assert_eq!(undeclared.values("cookie"), ["sid=own"]);
+        assert_eq!(undeclared.values("user-agent"), [DEFAULT_USER_AGENT]);
         let echo = Echo::read(&response);
         // `sid=own` was for other.example only; `hop`/`wide` were set by other.example
         // (`wide` refused: its domain isn't other.example's).
         assert_eq!(echo.values("cookie"), ["clearance=c; sid=session"]);
+        assert_eq!(echo.values("user-agent"), ["Browser/1"]);
+
+        // From a declared host to an undeclared one: the session only on the first hop.
+        let response = call(RsHttpRequest::get(site.redirect(
+            "a.example",
+            &site.url("other.example", "/echo"),
+            302,
+        )))
+        .await
+        .unwrap();
+        let [declared] = &site.take_seen()[..] else {
+            panic!("one hop of /redirect");
+        };
+        assert_eq!(declared.values("cookie"), ["clearance=c; sid=session"]);
+        assert_eq!(declared.values("user-agent"), ["Browser/1"]);
+        let echo = Echo::read(&response);
+        assert!(echo.values("cookie").is_empty());
+        assert_eq!(echo.values("user-agent"), [DEFAULT_USER_AGENT]);
+
+        // A cookie of the site set along the way wins over the session's of its name.
+        let response = call(RsHttpRequest::get(site.redirect_setting(
+            "a.example",
+            &site.url("www.a.example", "/echo"),
+            302,
+            &["sid=hop; Domain=.a.example; Path=/"],
+        )))
+        .await
+        .unwrap();
+        let echo = Echo::read(&response);
+        assert_eq!(echo.values("cookie"), ["wide=1; sid=hop; clearance=c"]);
         assert_eq!(echo.values("user-agent"), ["Browser/1"]);
     }
 
@@ -1058,6 +1374,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(exact.text(), "1234");
+        // A streamed body, without Content-Length: over the limit as its chunks come.
+        let no_sessions = SiteSessions::default();
+        let stream = |limits| {
+            site.call_with(
+                &no_sessions,
+                &[],
+                RsHttpRequest::get(site.url("a.example", "/stream")),
+                limits,
+            )
+        };
+        let error = stream(small).await.unwrap_err();
+        assert!(error.contains("over 4 bytes"), "{error}");
+        let whole = stream(HttpLimits {
+            max_body_bytes: 9,
+            timeout: Duration::from_secs(10),
+        })
+        .await
+        .unwrap();
+        assert_eq!(whole.header("content-length"), None);
+        assert_eq!(whole.text(), "123456789");
 
         let quick = HttpLimits {
             max_body_bytes: MAX_BODY_BYTES,
@@ -1087,17 +1423,18 @@ mod tests {
         http.declare_domains(&["a.example".to_string()]);
         let url = site.url("www.a.example", "/echo");
         // As a plugin call runs: on a blocking thread.
-        let response =
-            tokio::task::spawn_blocking(move || http.request_blocking(RsHttpRequest::get(url)))
-                .await
-                .unwrap();
+        let response = tokio::task::spawn_blocking(move || {
+            http.request_blocking(RsHttpRequest::get(url), None)
+        })
+        .await
+        .unwrap();
         let echo = Echo::read(&response);
         assert_eq!(echo.values("user-agent"), ["Browser/1"]);
 
         let no_runtime = PluginHttp::new(site.client.clone(), None, SiteSessions::default());
         let url = site.url("a.example", "/echo");
         let response = tokio::task::spawn_blocking(move || {
-            no_runtime.request_blocking(RsHttpRequest::get(url))
+            no_runtime.request_blocking(RsHttpRequest::get(url), None)
         })
         .await
         .unwrap();
@@ -1218,6 +1555,15 @@ mod tests {
         assert_eq!(response.url, "ftp://a.example/");
         let error = response.error.unwrap_or_default();
         assert!(error.contains("only http and https"), "{error}");
+
+        // So is an argument that isn't a JSON request.
+        let extism::convert::Json(response) = plugin
+            .call::<_, extism::convert::Json<RsHttpResponse>>("fetch", "not json".to_string())
+            .await
+            .unwrap();
+        assert_eq!(response.status, 0);
+        let error = response.error.unwrap_or_default();
+        assert!(error.contains("isn't a JSON RsHttpRequest"), "{error}");
     }
 
     #[test]
@@ -1271,5 +1617,361 @@ mod tests {
             jar.pairs_for(&url("https://www.a.example/")),
             [("host".to_string(), "2".to_string())]
         );
+    }
+
+    #[tokio::test]
+    async fn credentials_stay_on_the_requests_origin() {
+        let site = Site::start().await;
+        let request = |url: String, host: &str| {
+            RsHttpRequest::get(url)
+                .header("Cookie", "own=1")
+                .header("Authorization", "Bearer secret")
+                .header("Proxy-Authorization", "Basic secret")
+                .header("Host", host)
+        };
+
+        // Another port of the same host: the request's credentials and its Host stay
+        // behind; the cookies set along the way go (a cookie has no port).
+        let own_host = format!("a.example:{}", site.port);
+        let other_port = format!("http://a.example:{}/echo", site.other_port);
+        let response = site
+            .call(request(
+                site.redirect("a.example", &other_port, 302),
+                &own_host,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.url, other_port);
+        let echo = Echo::read(&response);
+        assert_eq!(echo.values("cookie"), ["hop=1; wide=1"]);
+        assert!(echo.values("authorization").is_empty());
+        assert!(echo.values("proxy-authorization").is_empty());
+        assert_eq!(
+            echo.values("host"),
+            [format!("a.example:{}", site.other_port)]
+        );
+
+        // The same origin: all of them go, its Host too.
+        let response = site
+            .call(request(site.url("a.example", "/echo"), "alias.example"))
+            .await
+            .unwrap();
+        let echo = Echo::read(&response);
+        assert_eq!(echo.values("cookie"), ["own=1"]);
+        assert_eq!(echo.values("authorization"), ["Bearer secret"]);
+        assert_eq!(echo.values("proxy-authorization"), ["Basic secret"]);
+        assert_eq!(echo.values("host"), ["alias.example"]);
+    }
+
+    #[test]
+    fn a_downgrade_to_http_drops_the_credentials() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let own = [
+            ("Cookie", "own=1"),
+            ("Authorization", "Bearer secret"),
+            ("Proxy-Authorization", "Basic secret"),
+            ("Host", "a.example"),
+            ("X-Kept", "1"),
+        ]
+        .map(|(name, value)| (name.to_string(), value.to_string()));
+        let names = |origin: &str, at: &str| -> Vec<String> {
+            let origin = Origin::of(&url(origin));
+            let at = url(at);
+            let hop = Hop {
+                url: &at,
+                origin: &origin,
+                body_dropped: false,
+            };
+            hop_header_pairs(&hop, &own, &CallJar::default(), None)
+                .into_iter()
+                .map(|(name, _)| name.to_ascii_lowercase())
+                .collect()
+        };
+        let everything = [
+            "authorization",
+            "proxy-authorization",
+            "host",
+            "x-kept",
+            "cookie",
+            "user-agent",
+        ];
+        assert_eq!(
+            names("https://a.example/", "https://a.example:443/x"),
+            everything
+        );
+        // https to http: another origin, and another port (443, 80).
+        assert_eq!(
+            names("https://a.example/", "http://a.example/x"),
+            ["x-kept", "user-agent"]
+        );
+        // The same port: the Host stays, not the credentials.
+        assert_eq!(
+            names("https://a.example:8080/", "http://a.example:8080/x"),
+            ["host", "x-kept", "user-agent"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_cookie_removed_along_the_way_stops_the_requests_own_and_the_sessions() {
+        let site = Site::start().await;
+        let (sessions, _guard) = sessions_with_a_example();
+        let response = site
+            .call_with(
+                &sessions,
+                &["a.example"],
+                RsHttpRequest::get(site.redirect_setting(
+                    "a.example",
+                    &site.url("a.example", "/echo"),
+                    302,
+                    &[
+                        "sid=; Max-Age=0",
+                        "own=; Expires=Thu, 01 Jan 1970 00:00:00 UTC",
+                        // Removed for another path only: the request's own still goes.
+                        "keep=; Path=/elsewhere; Max-Age=0",
+                    ],
+                ))
+                .header("Cookie", "own=1; keep=1; sid=mine"),
+                HttpLimits::plugin(),
+            )
+            .await
+            .unwrap();
+        let [first] = &site.take_seen()[..] else {
+            panic!("one hop of /redirect");
+        };
+        assert_eq!(
+            first.values("cookie"),
+            ["own=1; keep=1; sid=mine; clearance=c"]
+        );
+        let echo = Echo::read(&response);
+        assert_eq!(
+            echo.values("cookie"),
+            ["keep=1; hop=1; wide=1; clearance=c"]
+        );
+        assert_eq!(echo.values("user-agent"), ["Browser/1"]);
+    }
+
+    #[test]
+    fn a_secure_cookie_goes_to_https_only() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let value = |value: &'static str| HeaderValue::from_static(value);
+        let mut jar = CallJar::default();
+        jar.store(
+            &url("https://a.example/"),
+            [value("s=1; Secure; Path=/"), value("plain=1; Path=/")].iter(),
+        );
+        // A Secure cookie an http answer sets is ignored.
+        jar.store(&url("http://a.example/"), [value("t=1; Secure")].iter());
+        let names = |at: &str| -> Vec<String> {
+            jar.pairs_for(&url(at))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names("https://a.example/x"), ["s", "plain"]);
+        assert_eq!(names("http://a.example/x"), ["plain"]);
+    }
+
+    #[test]
+    fn an_ip_address_takes_its_exact_self_only() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let value = |value: &'static str| HeaderValue::from_static(value);
+        let mut jar = CallJar::default();
+        jar.store(
+            &url("http://127.0.0.1/"),
+            [
+                value("exact=1; Domain=127.0.0.1"),
+                value("none=1"),
+                value("suffix=1; Domain=0.0.1"),
+                value("dot=1; Domain=.0.1"),
+            ]
+            .iter(),
+        );
+        jar.store(
+            &url("http://[::1]/"),
+            [value("v6=1; Domain=::1"), value("v6suffix=1; Domain=1")].iter(),
+        );
+        let names = |at: &str| -> Vec<String> {
+            jar.pairs_for(&url(at))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(names("http://127.0.0.1/"), ["exact", "none"]);
+        assert_eq!(names("http://[::1]/"), ["v6"]);
+        // A leading dot is stripped once, not more.
+        let mut jar = CallJar::default();
+        jar.store(
+            &url("https://www.a.example/"),
+            [
+                value("one=1; Domain=.a.example"),
+                value("two=1; Domain=..a.example"),
+            ]
+            .iter(),
+        );
+        let names: Vec<String> = jar
+            .pairs_for(&url("https://www.a.example/"))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(names, ["one"]);
+    }
+
+    #[test]
+    fn cookies_go_to_their_paths_the_longer_first() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let value = |value: &'static str| HeaderValue::from_static(value);
+        let mut jar = CallJar::default();
+        jar.store(
+            &url("https://a.example/dir/page"),
+            [
+                // No Path: the link's directory, /dir.
+                value("d=1"),
+                value("r=1; Path=/"),
+                value("p=1; Path=/dir/sub"),
+                // Not starting with a slash: the default path too.
+                value("x=1; Path=nope"),
+            ]
+            .iter(),
+        );
+        let names = |jar: &CallJar, at: &str| -> Vec<String> {
+            jar.pairs_for(&url(at))
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        assert_eq!(
+            names(&jar, "https://a.example/dir/sub/z"),
+            ["p", "d", "x", "r"]
+        );
+        assert_eq!(names(&jar, "https://a.example/dir/page"), ["d", "x", "r"]);
+        assert_eq!(names(&jar, "https://a.example/dir"), ["d", "x", "r"]);
+        // `/dir` isn't a parent of `/dirt`.
+        assert_eq!(names(&jar, "https://a.example/dirt"), ["r"]);
+        assert_eq!(names(&jar, "https://a.example/"), ["r"]);
+
+        // A removal takes the same name, domain and path: `d` at /dir (the default path
+        // of /dir/other) goes; `r` removed at /dir only is another cookie, `r` at / stays.
+        jar.store(
+            &url("https://a.example/dir/other"),
+            [value("d=; Max-Age=0"), value("r=; Path=/dir; Max-Age=0")].iter(),
+        );
+        assert_eq!(names(&jar, "https://a.example/dir/page"), ["x", "r"]);
+        assert_eq!(
+            jar.removed_for(&url("https://a.example/dir/page")),
+            ["d", "r"]
+        );
+        assert!(jar.removed_for(&url("https://a.example/")).is_empty());
+    }
+
+    #[test]
+    fn a_host_only_cookie_replaces_a_domain_one_of_the_same_name() {
+        let url = |url: &str| Url::parse(url).unwrap();
+        let value = |value: &'static str| HeaderValue::from_static(value);
+        let mut jar = CallJar::default();
+        let a = url("https://a.example/");
+        let www = url("https://www.a.example/");
+        jar.store(
+            &a,
+            [
+                value("c=1; Domain=a.example"),
+                value("e=1; Domain=a.example"),
+            ]
+            .iter(),
+        );
+        assert_eq!(jar.pairs_for(&www).len(), 2);
+        // Host-only now: one cookie, for a.example only.
+        jar.store(&a, [value("c=2"), value("e=; Max-Age=0")].iter());
+        assert_eq!(jar.pairs_for(&a), [("c".to_string(), "2".to_string())]);
+        assert!(jar.pairs_for(&www).is_empty());
+        assert_eq!(jar.0.len(), 2);
+    }
+
+    #[test]
+    fn cookie_dates_are_read_as_browsers_do() {
+        let expected = chrono::NaiveDate::from_ymd_opt(2015, 10, 21)
+            .unwrap()
+            .and_hms_opt(7, 28, 0)
+            .unwrap()
+            .and_utc();
+        for date in [
+            "Wed, 21 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 07:28:00 UTC",
+            // RFC 850: a full weekday, a two-digit year.
+            "Wednesday, 21-Oct-15 07:28:00 GMT",
+            // A wrong weekday is ignored.
+            "Mon, 21 Oct 2015 07:28:00 GMT",
+            // So is an offset: the time is UTC.
+            "Wed, 21 Oct 2015 07:28:00 -0500",
+            "Wed, 21-Oct-2015 07:28:00 +0100",
+            // asctime.
+            "Wed Oct 21 07:28:00 2015",
+            "21 october 2015 7:28:0",
+        ] {
+            assert_eq!(parse_cookie_date(date), Some(expected), "{date}");
+        }
+        for date in [
+            "",
+            "tomorrow",
+            "Wed, 21 Oct 2015",
+            "Wed, 32 Oct 2015 07:28:00 GMT",
+            "Wed, 21 Oct 2015 24:28:00 GMT",
+            "Wed, 21 Oct 1600 07:28:00 GMT",
+            "Wed, 31 Feb 2015 07:28:00 GMT",
+        ] {
+            assert_eq!(parse_cookie_date(date), None, "{date}");
+        }
+        assert_eq!(
+            parse_cookie_date("Thu, 01-Jan-70 00:00:00 GMT"),
+            chrono::DateTime::from_timestamp(0, 0)
+        );
+
+        // Any of them removes a cookie when past.
+        let url = Url::parse("https://a.example/").unwrap();
+        let mut jar = CallJar::default();
+        jar.store(
+            &url,
+            [
+                HeaderValue::from_static("a=1"),
+                HeaderValue::from_static("b=1"),
+            ]
+            .iter(),
+        );
+        jar.store(
+            &url,
+            [
+                HeaderValue::from_static("a=; Expires=Thursday, 01-Jan-70 00:00:00 UTC"),
+                // Max-Age wins over Expires, in any order.
+                HeaderValue::from_static("b=2; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:00 GMT"),
+            ]
+            .iter(),
+        );
+        assert_eq!(jar.pairs_for(&url), [("b".to_string(), "2".to_string())]);
+    }
+
+    #[test]
+    fn a_call_never_outlasts_the_plugin_call() {
+        let limit = Duration::from_secs(30);
+        // No plugin time limit: the call's own.
+        assert_eq!(call_timeout(limit, None), Some(limit));
+        assert_eq!(
+            call_timeout(limit, Some(Duration::from_secs(60))),
+            Some(limit)
+        );
+        assert_eq!(
+            call_timeout(limit, Some(Duration::from_millis(1500))),
+            Some(Duration::from_millis(1500))
+        );
+        assert_eq!(call_timeout(limit, Some(Duration::ZERO)), None);
+
+        // No time left: answered at once, without making the call.
+        let http = PluginHttp::new(server_http_client().unwrap(), None, SiteSessions::default());
+        let response = http.request_blocking(
+            RsHttpRequest::get("http://a.example/"),
+            Some(Duration::ZERO),
+        );
+        assert_eq!(response.status, 0);
+        assert_eq!(response.url, "http://a.example/");
+        let error = response.error.unwrap_or_default();
+        assert!(error.contains("no time left"), "{error}");
     }
 }

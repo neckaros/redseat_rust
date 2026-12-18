@@ -172,15 +172,38 @@ root):
 **Redirects** are followed by the server, 10 at most (more is an error). A 303 makes
 any method but `HEAD` a `GET`, a 301 or 302 makes a `POST` one; such a hop sends no body
 nor the request's `Content-Type`/`Content-Length`. A 307 or 308 keeps the method and the
-body. The cookies the answers set along the way go to the later hops of the same call,
-to the hosts they are for: with a `Domain` attribute (the host or one of its parents,
-any other ignored) to that domain and its subdomains, without one to their host only.
-An expired one (`Max-Age` of 0 or less, a past `Expires`) removes the one of its name.
+body.
+
+The request's own headers go to every hop, except:
+
+- its `Cookie`, `Authorization` and `Proxy-Authorization`, sent only to hops of the
+  request's own origin: same scheme, host and port (a missing port is the scheme's
+  default one), so a redirect from `https` to `http`, or to another port, drops them;
+- its `Host`, dropped on a hop to another host or port.
+
+**Cookies set along the way** go to the later hops of the same call, as a browser sends
+them (RFC 6265):
+
+- **domain**: with a `Domain` attribute (one leading dot stripped; the host or one of
+  its parents, any other ignored) to that domain and its subdomains, without one to
+  their host only. An IP address (v4 or v6) takes only a `Domain` that is itself, and
+  never gets the cookies of a parent;
+- **path**: a `Path` attribute, or, without one (or one not starting with `/`), the
+  directory of the link that set it (`/dir` for `/dir/page`). A cookie goes to its path
+  and the paths below it (`/dir` and `/dir/x`, not `/dirt`), the longer paths first;
+- **`Secure`**: to `https` hops only; one an `http` answer sets is ignored;
+- **identity**: a cookie is its name, domain and path. One set again with all three
+  replaces it, with a `Domain` or without (a host-only cookie replaces a `Domain=` one of
+  the same domain);
+- **expiry**: an expired one (`Max-Age` of 0 or less, a past `Expires`; `Max-Age` wins)
+  removes the one of its name, domain and path, and stops the request's own cookie and
+  the session's of that name on the hops it would have gone to. `Expires` is read as
+  browsers do (RFC 6265 §5.1.1): a weekday right or wrong, short or full, `GMT` or
+  `UTC`, a two-digit year, an offset ignored.
+
 They are never kept after the call: a plugin keeps what it needs from the `Set-Cookie`
-headers it gets back. The request's own headers go to every hop, except its `Cookie`
-and `Authorization`, sent only to the request's own host. Each hop sends one `Cookie`
-header: the request's own cookies, then those set along the way, these winning for the
-same name.
+headers it gets back. Each hop sends one `Cookie` header: the request's own cookies,
+then those set along the way, these winning for the same name.
 
 **Sessions.** A hop to a host covered by one of the domains the plugin declares in its
 infos (`PluginInformation::domains`, each covering its subdomains: `a.example` covers
@@ -198,18 +221,24 @@ The domains are read from the plugin's `infos` once it is compiled (`compile_plu
 functions' context is shared by every instance of the plugin, so all of them see the
 domains.
 
-**Limits.** A call, all its hops, takes at most 60 s, or the plugin call's timeout if
-shorter (30 s, `PLUGIN_CALL_TIMEOUT`). A body over 32 MiB is an error, never a cut one.
+**Limits.** A call, all its hops, takes at most 60 s, or what is left of the plugin
+call when that is shorter (its timeout is 30 s, `PLUGIN_CALL_TIMEOUT`; the time left is
+Extism's `CurrentPlugin::time_remaining`, as for Extism's own HTTP). Extism can't stop a
+plugin while a host function waits for its answer, so this keeps a call from outlasting
+the plugin call. With no time left, the call isn't made: the plugin gets status 0 and
+an error at once (see Errors). A body over 32 MiB is an error, never a cut one, with or
+without a `Content-Length`.
 
-**Errors.** An invalid request (a URL that isn't `http` or `https`, an invalid method,
-header or base64 body), a network failure, a timeout, too many redirects, a redirect to
-another scheme or a body over the limit is a call without answer: status 0, `url`
-the request's, and `error` saying why (`rs_http_request: …`). The plugin handles it as
-a failed request of its own: the host function itself never fails, so neither does the
-plugin's whole call (Extism can't let a plugin catch a host function's error). Nothing
-else is: a 428 or a 401 is an answer, which the plugin reads and answers
-with its own code as before ("Credentials" above). There is no host filtering: a plugin
-reaches any host, as with Extism's HTTP.
+**Errors.** An invalid request (an argument that isn't a JSON `RsHttpRequest`, a URL
+that isn't `http` or `https`, an invalid method, header or base64 body), a network
+failure, a timeout, no time left in the plugin call, too many redirects, a redirect to
+another scheme or a body over the limit is a call without answer: status 0, `url` the
+request's (empty when the argument isn't a request), and `error` saying why
+(`rs_http_request: …`). The plugin handles it as a failed request of its own: the host
+function itself never fails, so neither does the plugin's whole call (Extism can't let
+a plugin catch a host function's error). Nothing else is: a 428 or a 401 is an answer,
+which the plugin reads and answers with its own code as before ("Credentials" above).
+There is no host filtering: a plugin reaches any host, as with Extism's HTTP.
 
 The call runs as a task of the server's runtime; the plugin's thread, a blocking one
 (calls run in `spawn_blocking`), waits for its answer. One client serves every plugin
