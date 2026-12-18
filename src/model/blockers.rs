@@ -324,6 +324,9 @@ struct State {
     epoch: u64,
     /// By need key, its last close (or solve with no blocker open): when, and how.
     closed: HashMap<String, (u64, Closed)>,
+    /// By need key, its last solve: a dismissal after it doesn't hide it from a call
+    /// started before it ([`State::solved_since`]).
+    solved: HashMap<String, u64>,
     /// By session domain, when a session was last stored for it.
     sessions: HashMap<String, u64>,
     /// By credential id, when it was last changed.
@@ -356,6 +359,25 @@ impl State {
         latest
             .filter(|(epoch, _)| *epoch > seen.0)
             .map(|(_, closed)| closed)
+    }
+
+    /// Whether the need was solved since `seen`, whatever closed it after: its own
+    /// solve, a session stored for its domain, a change of its credential.
+    fn solved_since(&self, need: &BlockerNeed, seen: Seen) -> bool {
+        let done = match need {
+            BlockerNeed::Verify { domain, .. } => self.session_stored_at(domain),
+            BlockerNeed::SignIn {
+                credential: Some(credential),
+                ..
+            } => self.credentials.get(credential).copied(),
+            BlockerNeed::SignIn {
+                credential: None, ..
+            } => None,
+        };
+        [self.solved.get(&need_key(need)).copied(), done]
+            .into_iter()
+            .flatten()
+            .any(|epoch| epoch > seen.0)
     }
 
     /// When a session solving checks of `domain` was last stored.
@@ -574,6 +596,9 @@ impl Blockers {
         closing.extend(keys.iter().cloned());
         for key in &closing {
             state.closed.insert(key.clone(), (epoch, how));
+            if how == Closed::Solved {
+                state.solved.insert(key.clone(), epoch);
+            }
         }
         let mut closed: Vec<StoredBlocker> = (closing.iter())
             .filter_map(|key| state.open.remove(key))
@@ -673,7 +698,7 @@ impl Blockers {
     /// ([`Self::session_signed_in`]) comes wholly before or after it.
     pub fn unless_solved_since(&self, need: &BlockerNeed, seen: Seen, met: impl FnOnce()) {
         let state = self.read();
-        if state.closed_since(need, seen) != Some(Closed::Solved) {
+        if !state.solved_since(need, seen) {
             met();
         }
     }
@@ -1493,6 +1518,42 @@ mod tests {
             &declared(&["https://a.example/"])
         ));
         assert!(!session_reaches("a.example", &declared(&["example"])));
+    }
+
+    #[test]
+    fn a_dismissal_after_a_sign_in_keeps_a_401_met_before_it_stale() {
+        use crate::plugins::credentials::{CredentialGate, CredentialRefusals};
+        let blockers = Blockers::default();
+        let refusals = Arc::new(CredentialRefusals::default());
+        let gate = |credential: &str| {
+            BlockerGate {
+                blockers: blockers.clone(),
+                plugin: Some("p1".into()),
+                credential: Some(credential.into()),
+                seen: Seen::default(),
+            }
+            .started()
+        };
+        let stale = gate("c1");
+        // Signed in: no credential changed (the plugin's solve alone).
+        blockers.session_signed_in("a.example", &["p1".to_string()], &[], || {});
+        // A call made after meets a 401 with another credential, then it is dismissed.
+        let after = gate("c2");
+        after.after_call(&(extism::Error::msg("sign in"), 401));
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        let opened = blockers.list().remove(0);
+        assert!(blockers.dismiss(&opened.id).is_some());
+        // The call made before the sign-in comes back: still stale, nothing refused.
+        let credential = CredentialGate {
+            credential: "c1".into(),
+            fingerprint: 1,
+            refusals: refusals.clone(),
+        };
+        let refused = (extism::Error::msg("session ended"), 401);
+        credential.after_call("site", &refused, Some(&stale));
+        stale.after_call(&refused);
+        assert!(!refusals.is_refused("c1", 1));
+        assert!(blockers.list().is_empty());
     }
 
     #[test]
