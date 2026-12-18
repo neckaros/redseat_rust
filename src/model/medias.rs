@@ -2369,13 +2369,13 @@ impl ModelController {
         }
     }
 
-    /// The download of one request, to wait on a blocker with: `files` with this request
-    /// alone.
-    fn one_request_download(files: &RsGroupDownload, request: RsRequest) -> RsGroupDownload {
+    /// The download of one request, to wait on a blocker with: `batch` (a download whose
+    /// requests were taken out, so none is cloned) with this request alone.
+    fn one_request_download(batch: &RsGroupDownload, request: RsRequest) -> RsGroupDownload {
         RsGroupDownload {
             requests: vec![request],
             group: false,
-            ..files.clone()
+            ..batch.clone()
         }
     }
 
@@ -2494,16 +2494,17 @@ impl ModelController {
         &self,
         library_id: &str,
         library: &crate::model::libraries::ServerLibraryForRead,
-        files: RsGroupDownload,
+        mut files: RsGroupDownload,
         store: &crate::model::store::sql::library::SqliteLibraryStore,
         requesting_user: &ConnectedUser,
         join: Option<&DownloadWait>,
     ) -> RsResult<Vec<Media>> {
         let mut medias: Vec<Media> = vec![];
         let mut first_error = None;
+        let requests = std::mem::take(&mut files.requests);
 
         // Each request ends with an event a caller follows, like a file downloaded.
-        for request in files.requests.clone() {
+        for request in requests {
             // When it starts: a blocker closed since makes what it meets stale.
             let seen = self.blockers.seen();
             let waiting = Self::one_request_download(&files, request.clone());
@@ -3057,17 +3058,18 @@ impl ModelController {
         &self,
         library_id: &str,
         library: &crate::model::libraries::ServerLibraryForRead,
-        files: RsGroupDownload,
+        mut files: RsGroupDownload,
         origin: Option<RsLink>,
         store: &crate::model::store::sql::library::SqliteLibraryStore,
         requesting_user: &ConnectedUser,
         join: Option<&DownloadWait>,
     ) -> RsResult<Vec<Media>> {
         let mut medias: Vec<Media> = vec![];
-        let request_count = files.requests.len();
+        let requests = std::mem::take(&mut files.requests);
+        let request_count = requests.len();
         let mut first_error = None;
 
-        for mut request in files.requests.clone() {
+        for mut request in requests {
             // When it starts: a blocker closed since makes what it meets stale.
             let seen = self.blockers.seen();
             if request.upload_id.is_none() {

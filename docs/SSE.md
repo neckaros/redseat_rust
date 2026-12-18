@@ -406,7 +406,8 @@ the items being imported. Each change sends a `person_queue` event:
 - An import meeting a blocker (an anti-bot check, a sign-in) waits on it ("Blockers"
   below): it stays queued, `updated` with `lastError` saying what it waits for
   (`Waiting for an anti-bot check on a.example`), and is imported again by the server
-  once the blocker is solved. Dismissing the blocker fails it (`lastError`
+  once the blocker is solved. The requests of a post added before the blocker leave
+  its `content`: only the rest is imported again. Dismissing the blocker fails it (`lastError`
   `Dismissed: ...`).
 - `content` is what importing adds: `requests` (a post, added as the person's lookup
   add does, tagged with them) or `metadata` (`result`, a book, movie or show found by

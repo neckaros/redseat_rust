@@ -393,6 +393,26 @@ impl SqliteLibraryStore {
         Ok(())
     }
 
+    /// What is left to import of a queued item, once a part of it was.
+    pub async fn set_person_queued_content(
+        &self,
+        id: &str,
+        content: &PersonQueuedContent,
+    ) -> Result<()> {
+        let id = id.to_string();
+        let content = serde_json::to_string(content)?;
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE person_queue SET content = ? WHERE id = ?",
+                    params![content, id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_person_queued(&self, ids: Vec<String>) -> Result<()> {
         if ids.is_empty() {
             return Ok(());
@@ -589,6 +609,30 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mode("f2").await, PersonFollowMode::Queue);
+    }
+
+    #[tokio::test]
+    async fn a_queued_item_keeps_what_is_left_to_import() {
+        let store = store().await;
+        let mut item = queued("q1", "p1", "a", 1);
+        item.content = PersonQueuedContent::Requests {
+            requests: ["1", "2", "3"]
+                .map(|url| rs_plugin_common_interfaces::RsRequest {
+                    url: url.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        };
+        store.add_person_queued(vec![item]).await.unwrap();
+        let rest = PersonQueuedContent::Requests {
+            requests: vec![rs_plugin_common_interfaces::RsRequest {
+                url: "3".into(),
+                ..Default::default()
+            }],
+        };
+        store.set_person_queued_content("q1", &rest).await.unwrap();
+        let stored = store.get_person_queued(vec!["q1".into()]).await.unwrap();
+        assert_eq!(stored[0].content, rest);
     }
 
     #[tokio::test]

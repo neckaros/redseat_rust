@@ -978,7 +978,7 @@ impl ModelController {
         for item in found {
             // When it starts: a blocker closed since makes what it meets stale.
             let seen = self.blockers.seen();
-            let (ids, failed) = self
+            let (ids, failed, _) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
                 .await;
             added.extend(ids);
@@ -1045,21 +1045,30 @@ impl ModelController {
         person_id: &str,
         plugin: &str,
         content: PersonQueuedContent,
-    ) -> (Vec<String>, Option<Failure>) {
+    ) -> (Vec<String>, Option<Failure>, Option<PersonQueuedContent>) {
         match content {
             PersonQueuedContent::Requests { requests } => {
                 let (mut added, mut failed) = (vec![], None);
-                for request in requests {
-                    let (ids, error) = self.add_followed(library_id, person_id, request).await;
+                let mut requests = requests.into_iter();
+                while let Some(request) = requests.next() {
+                    let (ids, error) = self
+                        .add_followed(library_id, person_id, request.clone())
+                        .await;
                     added.extend(ids);
                     let blocked = error.as_ref().is_some_and(|error| error.blocked.is_some());
                     failed = error.or(failed);
-                    // A blocker met: the rest of the post waits for it too.
+                    // A blocker met: the rest of the post waits for it too, the requests
+                    // added before it not again.
                     if blocked {
-                        break;
+                        let rest = std::iter::once(request).chain(requests).collect();
+                        return (
+                            added,
+                            failed,
+                            Some(PersonQueuedContent::Requests { requests: rest }),
+                        );
                     }
                 }
-                (added, failed)
+                (added, failed, None)
             }
             PersonQueuedContent::Metadata { result } => {
                 let title = match self
@@ -1067,14 +1076,15 @@ impl ModelController {
                     .await
                 {
                     Ok(title) => title,
-                    Err(failure) => return (vec![], Some(failure)),
+                    Err(failure) => return (vec![], Some(failure), None),
                 };
                 match outcome(self.add_found_title(library_id, title).await) {
-                    Outcome::Added(ids) => (ids, None),
-                    Outcome::Failed(failure) => (vec![], Some(failure)),
+                    Outcome::Added(ids) => (ids, None, None),
+                    Outcome::Failed(failure) => (vec![], Some(failure), None),
                     Outcome::Files(_) => (
                         vec![],
                         Some(Failure::new("A title has no files to choose", 500)),
+                        None,
                     ),
                 }
             }
@@ -1325,19 +1335,24 @@ impl ModelController {
         let failed = if paused_plugins(now()).contains(&item.plugin) {
             Some("The source is rate limited: try again later".to_string())
         } else {
-            let (_, failed) = self
+            let (added, failed, rest) = self
                 .import_content(library_id, &item.person, &item.plugin, item.content.clone())
                 .await;
             if let Some(Failure { code: 429, .. }) = failed {
                 pause_plugin(&item.plugin);
             }
-            // Met a blocker: it stays queued, waiting, imported again once done.
+            // Met a blocker: it stays queued, waiting, imported again once done. What it
+            // added already is not part of it anymore: the rerun adds only the rest.
             if let Some(Failure {
                 blocked: Some(need),
                 ..
             }) = &failed
             {
                 blocked = Some(need.clone());
+                if let Some(rest) = rest.filter(|_| !added.is_empty()) {
+                    store.set_person_queued_content(&item.id, &rest).await?;
+                    item.content = rest;
+                }
             }
             failed.map(|failure| failure.message)
         };
