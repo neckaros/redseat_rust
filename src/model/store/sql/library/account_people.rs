@@ -13,7 +13,8 @@ use crate::{domain::people::Person, model::people::PeopleQuery, tools::gallery_d
 
 /// The account that posted a media, as a link of a person would name it.
 fn origin_account(origin: &RsLink) -> Option<RsLink> {
-    let user = origin.user.as_ref()?;
+    // Older medias of a plain link may hold the link itself as their account.
+    let user = origin.user.as_ref().filter(|user| !user.contains("://"))?;
     Some(RsLink {
         platform: origin.platform.clone(),
         kind: Some(RsLinkType::Profile),
@@ -214,6 +215,11 @@ mod tests {
         assert_eq!(people_of_origin(&people, &posted), ["a"]);
         // `_` is no wildcard.
         assert!(people_of_origin(&people, &origin("twitter", Some("alicexa"), None)).is_empty());
+        // A plain link is no account, nor an address kept as one.
+        let linked = [person("d", "Daniel", &[], &[("link", "dan")])];
+        assert!(people_of_origin(&linked, &origin("link", Some("dan"), None)).is_empty());
+        let address = origin("link", Some("https://site.example/dan"), None);
+        assert!(origin_account(&address).is_none());
     }
 
     #[test]
@@ -299,7 +305,12 @@ mod tests {
                 .await
                 .unwrap();
         }
-        for (id, user) in [("m1", "alice"), ("m2", "bob"), ("m3", "carol")] {
+        for (id, user) in [
+            ("m1", "alice"),
+            ("m2", "bob"),
+            ("m3", "carol"),
+            ("m4", "dan"),
+        ] {
             let media = MediaForInsert {
                 id: id.into(),
                 media: MediaForAdd {
@@ -316,7 +327,7 @@ mod tests {
                 conn.execute_batch(
                     "INSERT INTO media_people_mapping (media_ref, people_ref, confidence) VALUES
                         ('m1', 'alice a.', 100), ('m2', 'Bobby', 100), ('m2', 'p1', 100),
-                        ('m3', 'Carol C.', 100);",
+                        ('m3', 'Carol C.', 100), ('m4', 'plugin:1', 100);",
                 )?;
                 conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
                     "069 - ORIGIN USER NAME.sql"
@@ -354,6 +365,8 @@ mod tests {
                     vec!["p1".to_string(), "p2".to_string()]
                 ),
                 ("m3", Some("Carol C."), vec![]),
+                // A plugin's id is no name.
+                ("m4", None, vec![]),
             ]
         );
     }

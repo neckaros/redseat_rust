@@ -324,14 +324,16 @@ pub fn same_account(a: &RsLink, b: &RsLink) -> bool {
 
 /// What one account's links all have, whichever way each is written ([`same_account`]):
 /// its site's category and its id in lower case. `None` for a link of a post or a file,
-/// or without an id.
+/// a plain link (`link`: its id is an address, an account only once read as one, see
+/// `person_links.rs`), or without an id.
 pub fn account_key(link: &RsLink) -> Option<(String, String)> {
-    if !is_account(link) {
+    let platform = platform_category(&link.platform);
+    if !is_account(link) || platform.is_empty() || platform == "link" {
         return None;
     }
     let id = account_link(&link.id).map_or_else(|| link.id.clone(), |account| account.id);
     let id = id.trim().trim_start_matches('@').to_lowercase();
-    (!id.is_empty()).then(|| (platform_category(&link.platform), id))
+    (!id.is_empty()).then_some((platform, id))
 }
 
 /// The person's profiles on the site, one for each of their accounts ([`profile_url`]):

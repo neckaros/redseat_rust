@@ -1360,8 +1360,8 @@ A media's origin names the account that posted it (`docs/MEDIA_FILES.md` "The ac
 media comes from"). When a person gets an account (created with links, `socials` or
 `addSocials` changed, a plain link read as an account), the server tags the medias that
 account already posted with them, in the background: the person's own `people` event
-comes first, then a `medias` / `Updated` event with the medias that were tagged (none
-when there were none). The same happens once for every library after the upgrade that
+comes first, then `medias` / `Updated` events with the medias that were tagged, up to
+100 medias each (none when there were none). The same happens once for every library after the upgrade that
 brought it, once the server has loaded its plugins and gallery-dl's sites.
 
 
