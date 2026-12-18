@@ -660,10 +660,16 @@ fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
             }
             (host.clone(), true)
         }
-        Some(domain) if domain == host => (domain, false),
-        Some(domain) if domain.contains('.') && host.ends_with(&format!(".{domain}")) => {
-            (domain, false)
+        // A public suffix (`co.uk`, `example`) is no site's: for its exact host only, else
+        // ignored (RFC 6265 §5.3 step 5), so no site sets a cookie for another.
+        Some(domain) if is_public_suffix(&domain) => {
+            if domain != host {
+                return None;
+            }
+            (host.clone(), true)
         }
+        Some(domain) if domain == host => (domain, false),
+        Some(domain) if host.ends_with(&format!(".{domain}")) => (domain, false),
         Some(_) => return None,
     };
     Some(JarCookie {
@@ -675,6 +681,12 @@ fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
         secure,
         expires_at,
     })
+}
+
+/// Whether `domain` is a public suffix (the Public Suffix List, a single label too):
+/// a domain under which unrelated sites register.
+fn is_public_suffix(domain: &str) -> bool {
+    !domain.contains('.') || psl::suffix_str(domain) == Some(domain)
 }
 
 /// The default path of a cookie set by `url` (RFC 6265 §5.1.4): its path up to, not
@@ -1591,6 +1603,32 @@ mod tests {
         assert_eq!(response.status, 0);
         let error = response.error.unwrap_or_default();
         assert!(error.contains("isn't a JSON RsHttpRequest"), "{error}");
+    }
+
+    #[test]
+    fn a_public_suffix_takes_no_cookie_for_other_sites() {
+        let from = Url::parse("https://evil.co.uk/").unwrap();
+        let mut jar = CallJar::default();
+        jar.store(
+            &from,
+            [
+                HeaderValue::from_static("sid=attacker; Domain=co.uk; Path=/"),
+                HeaderValue::from_static("own=1; Domain=evil.co.uk; Path=/"),
+            ]
+            .iter(),
+        );
+        let to = Url::parse("https://bank.co.uk/").unwrap();
+        assert!(jar.pairs_for(&to).is_empty());
+        assert_eq!(jar.pairs_for(&from), [("own".into(), "1".into())]);
+        // A registrable domain still covers its subdomains.
+        let mut jar = CallJar::default();
+        let www = Url::parse("https://www.a.example.co.uk/").unwrap();
+        jar.store(
+            &www,
+            [HeaderValue::from_static("site=1; Domain=a.example.co.uk")].iter(),
+        );
+        let api = Url::parse("https://api.a.example.co.uk/").unwrap();
+        assert_eq!(jar.pairs_for(&api), [("site".into(), "1".into())]);
     }
 
     #[test]

@@ -187,7 +187,9 @@ them (RFC 6265):
 - **domain**: with a `Domain` attribute (one leading dot stripped; the host or one of
   its parents, any other ignored) to that domain and its subdomains, without one to
   their host only. An IP address (v4 or v6) takes only a `Domain` that is itself, and
-  never gets the cookies of a parent;
+  never gets the cookies of a parent. A public suffix (the Public Suffix List: `co.uk`,
+  a top-level domain alone) is no site's: a `Domain` of one is ignored, unless it is the
+  host itself, then host-only;
 - **path**: a `Path` attribute, or, without one (or one not starting with `/`), the
   directory of the link that set it (`/dir` for `/dir/page`). A cookie goes to its path
   and the paths below it (`/dir` and `/dir/x`, not `/dirt`), the longer paths first;
