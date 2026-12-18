@@ -502,14 +502,22 @@ What only a person can do before some server work can go on (`docs/PLUGINS.md`,
 
 - `added`: work met it for the first time. `updated`: work joined it (the same work
   twice is listed once). `deleted`: it was solved (a session stored for the domain or a
-  parent of it, the credential changed, a credential given to the plugin) and its work
+  parent of it, the credential changed, a credential given to the plugin, a session
+  stored for a domain the plugin declares) and its work
   restarted, or an admin dismissed it (`DELETE /blockers/:id`) and its work failed.
 - Work that met a blocker closed since it started (a stale signal, `docs/PLUGINS.md`
   "Blockers") opens nothing and sends no event: it runs again at once when the blocker
   was solved, and fails at once when it was dismissed.
 - A `signIn` need is `{"type": "signIn", "plugin": "<plugin id>", "credential":
   "<credential id>", "reason": "<the site's message>"}`, without `credential` when the
-  plugin has none.
+  plugin has none. It is solved by changing the plugin's credential
+  (`PATCH /credentials/:id`), by giving the plugin one (`PATCH /plugins/:id`), or by
+  storing a site session (`PUT /sessions`) for a domain the plugin declares in its
+  infos (`domains`), a parent or a subdomain of one: the session carries the sign-in to
+  its `rs_http_request` calls, so a plugin without token signs in once in the app's
+  browser. That last one also clears the refusal of the plugin's credential
+  (`refused`, the libraries' `signIn` and their `library` event). Removing the session
+  changes nothing: the plugin's next 401 opens its sign-in again.
 
 How each kind of waiting work (`kind`) behaves:
 

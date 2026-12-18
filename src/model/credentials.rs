@@ -285,6 +285,29 @@ impl ModelController {
         Ok(credential)
     }
 
+    /// The credentials are signed in again without being changed (a site session
+    /// signing in their plugins, `set_site_session`): their refusal is cleared in the
+    /// store, and the libraries' sign-ins read again. Their refusal in memory is cleared
+    /// before, with the blockers' lock (`Blockers::session_signed_in`); a refusal stored
+    /// meanwhile is of a call that met it before, cleared here too.
+    pub(super) async fn clear_credential_refusals(&self, credentials: &[String]) {
+        if credentials.is_empty() {
+            return;
+        }
+        let _changes = self.library_sign_ins.changes.lock().await;
+        for credential in credentials {
+            if let Err(error) = self.store.clear_credential_refused(credential).await {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Unable to clear the refusal of the credential {credential}: {error:#}"
+                    ),
+                );
+            }
+        }
+        self.refresh_library_sign_ins_locked().await;
+    }
+
     /// Loads the credentials refused before and stores those plugins refuse from now
     /// on (see `plugins::credentials`).
     pub(super) async fn start_credential_refusals(&self) -> Result<()> {

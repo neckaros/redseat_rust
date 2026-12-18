@@ -110,6 +110,22 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The credential is no longer refused (signed in again without changing it: a
+    /// site session signing its plugin in). Its value stays.
+    pub async fn clear_credential_refused(&self, credential_id: &str) -> Result<()> {
+        let credential_id = credential_id.to_string();
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE Credentials SET refused = NULL, refused_reason = NULL WHERE id = ?",
+                    params![credential_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     /// A plugin refused the credential `since` (ms), saying `reason`.
     pub async fn set_credential_refused(
         &self,
