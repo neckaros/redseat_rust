@@ -642,8 +642,10 @@ fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
     // Max-Age wins over Expires.
     let now = chrono::Utc::now();
     let expires_at = match (max_age, expires) {
+        // 0 or less: expired now; never a duration out of range.
         (Some(seconds), _) => Some(
-            now.checked_add_signed(chrono::TimeDelta::seconds(seconds.min(i32::MAX as i64)))
+            chrono::TimeDelta::try_seconds(seconds.clamp(0, i32::MAX as i64))
+                .and_then(|lifetime| now.checked_add_signed(lifetime))
                 .unwrap_or(now),
         ),
         (None, expires) => expires,
@@ -1613,6 +1615,18 @@ mod tests {
             names(jar.pairs_at(&url, now)),
             ["short", "long", "dated", "session"]
         );
+        // Any Max-Age of 0 or less removes it, the lowest too.
+        let mut removed = CallJar::default();
+        removed.store(
+            &url,
+            [
+                HeaderValue::from_static("low=1; Max-Age=-9223372036854775808"),
+                HeaderValue::from_static("high=1; Max-Age=9223372036854775807"),
+            ]
+            .iter(),
+        );
+        assert_eq!(removed.removed_at(&url, now), ["low"]);
+        assert_eq!(names(removed.pairs_at(&url, now)), ["high"]);
         // Two seconds later: the short one is gone, and stops the others of its name.
         let later = now + chrono::TimeDelta::seconds(2);
         assert_eq!(
