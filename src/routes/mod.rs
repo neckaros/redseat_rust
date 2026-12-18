@@ -25,6 +25,7 @@ pub mod mw_auth;
 pub mod mw_range;
 pub mod ping;
 pub mod plugins;
+pub mod sessions;
 pub mod sse;
 pub mod upload_keys;
 pub mod users;

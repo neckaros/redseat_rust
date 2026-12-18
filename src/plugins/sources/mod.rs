@@ -303,6 +303,9 @@ impl RsRequestHeader for RequestBuilder {
         request: &RsRequest,
         range: &Option<RangeDefinition>,
     ) -> RsResult<Self> {
+        // The server's session of the link's host, when it has one: its cookies with the
+        // request's own, its user agent instead of any other.
+        let request: &RsRequest = &crate::model::site_sessions::with_site_session(request);
         let mut headers = reqwest::header::HeaderMap::new();
         // Only the cookies of the request's link (a manifest's fallback can be on
         // another host).
@@ -1184,6 +1187,59 @@ mod tests {
         ));
         // A link that isn't a URL: only cookies without a domain.
         assert!(!cookie_goes_to(&cookie("site.example", false), None));
+    }
+
+    #[test]
+    fn a_request_to_a_host_with_a_session_carries_it() {
+        use crate::{domain::blocker::SiteSession, model::site_sessions::SiteSessions};
+        // A domain of this test only: the server's sessions are shared by the tests.
+        SiteSessions::server().insert_for_tests(SiteSession {
+            domain: "headers-session.example".into(),
+            user_agent: "Browser/1".into(),
+            cookies: vec![
+                RsCookie {
+                    domain: ".headers-session.example".into(),
+                    name: "clearance".into(),
+                    value: "c".into(),
+                    ..Default::default()
+                },
+                RsCookie {
+                    domain: ".headers-session.example".into(),
+                    name: "sid".into(),
+                    value: "session".into(),
+                    ..Default::default()
+                },
+            ],
+            stored: 1,
+        });
+        let headers = |url: &str| {
+            let request = RsRequest {
+                url: url.into(),
+                cookies: Some(vec![RsCookie {
+                    domain: "headers-session.example".into(),
+                    name: "sid".into(),
+                    value: "own".into(),
+                    ..Default::default()
+                }]),
+                headers: Some(vec![("User-Agent".into(), "Plugin/1".into())]),
+                ..Default::default()
+            };
+            reqwest::Client::new()
+                .get(url)
+                .add_request_headers(&request, &None)
+                .unwrap()
+                .build()
+                .unwrap()
+                .headers()
+                .clone()
+        };
+        let with = headers("https://www.headers-session.example/file");
+        assert_eq!(with[reqwest::header::USER_AGENT], "Browser/1");
+        assert_eq!(with[reqwest::header::COOKIE], "sid=own; clearance=c");
+        // Another host: the request as it is.
+        let without = headers("https://xheaders-session.example/file");
+        assert_eq!(without[reqwest::header::USER_AGENT], "Plugin/1");
+        assert!(without.get(reqwest::header::COOKIE).is_none());
     }
 
     #[test]

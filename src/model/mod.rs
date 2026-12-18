@@ -29,6 +29,7 @@ pub mod person_links;
 pub mod person_lookups;
 pub mod series;
 pub mod shared_requests;
+pub mod site_sessions;
 pub mod tagging;
 pub mod tags;
 
@@ -172,6 +173,9 @@ pub struct ModelController {
     pub chache_libraries: Arc<RwLock<HashMap<String, ServerLibrary>>>,
     /// The libraries whose plugins have a refused credential: their `signIn`.
     pub library_sign_ins: credentials::LibrarySignIns,
+    /// The sites' sessions, by domain: the plugin manager's (`rs_session_get`), the
+    /// server's in production ([`site_sessions::SiteSessions::server`]).
+    pub site_sessions: site_sessions::SiteSessions,
     /// Held by a library update from its write to its event, so the cache and the
     /// event never come from an older read than the ones of another update. One
     /// lock for all libraries: updates are rare and short.
@@ -213,6 +217,7 @@ impl ModelController {
     fn unstarted(store: SqliteStore, plugin_manager: PluginManager) -> Self {
         let (sse_tx, _) = broadcast::channel::<SseEvent>(1024);
         Self {
+            site_sessions: plugin_manager.site_sessions.clone(),
             store: Arc::new(store),
             plugin_manager: Arc::new(plugin_manager),
             trakt: Arc::new(TraktContext::from_env()),
@@ -251,7 +256,9 @@ impl ModelController {
     #[cfg(test)]
     pub async fn for_tests(library_id: &str) -> Self {
         let store = SqliteStore::in_memory(library_id).await;
-        let plugin_manager = PluginManager::new().await.expect("plugin manager");
+        let mut plugin_manager = PluginManager::new().await.expect("plugin manager");
+        // Its own sessions: a test never changes the server's.
+        plugin_manager.site_sessions = site_sessions::SiteSessions::default();
         Self::unstarted(store, plugin_manager)
     }
 
@@ -277,6 +284,7 @@ impl ModelController {
             mc_gallery_dl.load_gallery_dl_plugins().await;
         });
 
+        mc.load_site_sessions().await?;
         mc.cache_update_all_libraries().await?;
         mc.start_credential_refusals().await?;
         mc.migrate_history_ids().await?;

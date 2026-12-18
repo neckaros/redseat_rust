@@ -35,6 +35,7 @@ use crate::{
     Error,
     domain::progress::{self, RsProgress, RsProgressCallback, RsProgressType},
     error::RsResult,
+    model::site_sessions::with_site_session,
     plugins::sources::{
         AsyncReadPinBox, FileStreamResult, RangeResponse, SourceRead, error::SourcesError,
     },
@@ -333,10 +334,19 @@ impl YydlContext {
     }
 
     pub async fn download_to(&self, request: &RsRequest) -> RsResult<PathBuf> {
+        let request: &RsRequest = &with_site_session(request);
         let _execution_lock = YTDL_EXECUTION_LOCK.read().await;
         let mut process = YoutubeDl::new(request.url.to_owned());
         process.youtube_dl_path(&self.binary_path);
         process.socket_timeout("15");
+        if let Some((_, agent)) = request
+            .headers
+            .iter()
+            .flatten()
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case("user-agent"))
+        {
+            process.user_agent(agent);
+        }
 
         let download_path = get_server_folder_path_array(vec![".cache"]).await?;
         let filename = format!("{}.mp4", nanoid!());
@@ -729,6 +739,8 @@ impl YtDlCommandBuilder {
     /// [`check_manifest`]: a client's request never gives yt-dlp a `file:` URL or an
     /// option.
     pub async fn for_request(request: &RsRequest, binary_path: &Path) -> RsResult<Self> {
+        // The server's session of the link's host, when it has one.
+        let request: &RsRequest = &with_site_session(request);
         let mut builder = Self {
             cmd: Self::command(binary_path),
             temp_files: vec![],

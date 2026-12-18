@@ -5,6 +5,9 @@
 //!   `<server config>/gallery-dl/cookies/<credential id>/<category>.txt` when they
 //!   changed (a cookie header gives each site its own domains), passed as `cookies`,
 //!   with the browser's `user-agent` (`settings.userAgent`);
+//! - the server's session of the link's host (a site's anti-bot check passed in a
+//!   browser), given by the caller: its cookies added to the credential's in the same
+//!   file (`<category>` folder without credential), its `user-agent` instead of any;
 //! - a password: `username` and `password`;
 //! - a token: `api-key`.
 //!
@@ -13,70 +16,169 @@
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
-    CredentialType, PluginCredential, domain::gallery_dl::GalleryDlSite,
+    CredentialType, PluginCredential,
+    domain::{blocker::SiteSession, gallery_dl::GalleryDlSite},
+    request::RsCookie,
 };
 use tokio::fs;
 
 use super::{GalleryDlResult, sites};
-use crate::server::get_server_file_path_array;
+use crate::server::{get_server_file_path_array, get_server_local_path};
 
 /// Expiry of the cookies made from a cookie header (2038-01-01): gallery-dl drops a
 /// cookie without one.
 const COOKIE_EXPIRY: i64 = 2_145_916_800;
 
-/// The options of the credential for the site, by name. `file_id` names the folder of
-/// its cookies files (the credential's id); the caller holds the site's turn, which
-/// guards the site's file.
+/// The options of the credential for the site, by name, with the server's session of
+/// the link's host (`session`) when it has one: its cookies added to the credential's
+/// (one of the credential's with the same name and domain wins), its user agent instead
+/// of the credential's. `file_id` names the folder of its cookies files (the
+/// credential's id); the caller holds the site's turn, which guards the site's file.
 pub async fn credential_options(
     site: &GalleryDlSite,
     credential: Option<&PluginCredential>,
     file_id: &str,
+    session: Option<&SiteSession>,
 ) -> GalleryDlResult<Vec<(String, String)>> {
-    let Some(credential) = credential else {
-        return Ok(vec![]);
+    let (mut cookies, mut options) = match credential {
+        Some(credential) => credential_values(site, credential),
+        None => (None, vec![]),
     };
+    if let Some(session) = session {
+        cookies = Some(with_session_cookies(cookies.as_deref(), &session.cookies));
+        options.retain(|(name, _)| name != "user-agent");
+        options.push(("user-agent".to_string(), session.user_agent.clone()));
+    }
+    match cookies {
+        Some(cookies) => {
+            let path = cookies_path(file_id, &site.category).await?;
+            write_if_changed(&path, &cookies).await?;
+            options.insert(
+                0,
+                ("cookies".to_string(), path.to_string_lossy().to_string()),
+            );
+        }
+        // A session removed leaves no cookies on disk (no folder made for it).
+        None => {
+            let path = get_server_local_path()
+                .await?
+                .join("gallery-dl")
+                .join("cookies");
+            let path = path
+                .join(file_name_part(file_id))
+                .join(cookies_file_name(&site.category));
+            match fs::remove_file(&path).await {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(options)
+}
+
+/// The credential's cookies (Netscape text), when it holds some, and its other options.
+fn credential_values(
+    site: &GalleryDlSite,
+    credential: &PluginCredential,
+) -> (Option<String>, Vec<(String, String)>) {
     let secret = credential
         .password
         .clone()
         .or_else(|| credential.login.clone())
         .filter(|secret| !secret.trim().is_empty());
-    Ok(match &credential.kind {
+    match &credential.kind {
         CredentialType::Cookies { .. } => {
             let Some(cookies) = secret else {
-                return Ok(vec![]);
+                return (None, vec![]);
             };
-            let path = cookies_path(file_id, &site.category).await?;
-            write_if_changed(&path, &netscape_cookies(&cookies, site)).await?;
-            let mut options = vec![("cookies".to_string(), path.to_string_lossy().to_string())];
-            if let Some(agent) = credential
+            let agent = credential
                 .settings
                 .get("userAgent")
                 .and_then(|agent| agent.as_str())
                 .filter(|agent| !agent.is_empty())
-            {
-                options.push(("user-agent".to_string(), agent.to_string()));
-            }
-            options
+                .map(|agent| ("user-agent".to_string(), agent.to_string()));
+            (
+                Some(netscape_cookies(&cookies, site)),
+                agent.into_iter().collect(),
+            )
         }
-        CredentialType::Password => [
-            credential
-                .login
-                .clone()
-                .map(|login| ("username".to_string(), login)),
-            credential
-                .password
-                .clone()
-                .map(|password| ("password".to_string(), password)),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-        CredentialType::Token => secret
-            .map(|token| ("api-key".to_string(), token))
+        CredentialType::Password => (
+            None,
+            [
+                credential
+                    .login
+                    .clone()
+                    .map(|login| ("username".to_string(), login)),
+                credential
+                    .password
+                    .clone()
+                    .map(|password| ("password".to_string(), password)),
+            ]
             .into_iter()
+            .flatten()
             .collect(),
-        CredentialType::Url | CredentialType::Oauth { .. } => vec![],
-    })
+        ),
+        CredentialType::Token => (
+            None,
+            secret
+                .map(|token| ("api-key".to_string(), token))
+                .into_iter()
+                .collect(),
+        ),
+        CredentialType::Url | CredentialType::Oauth { .. } => (None, vec![]),
+    }
+}
+
+/// The Netscape cookies text with a session's cookies added: those whose name and
+/// domain (without leading dot or case) no line of `cookies` has. A session's cookie
+/// without expiry gets [`COOKIE_EXPIRY`] (gallery-dl drops it otherwise).
+pub fn with_session_cookies(cookies: Option<&str>, session: &[RsCookie]) -> String {
+    let domain = |domain: &str| domain.trim().trim_start_matches('.').to_ascii_lowercase();
+    let mut text = cookies
+        .unwrap_or("# Netscape HTTP Cookie File\n")
+        .to_string();
+    let present: Vec<(String, String)> = text
+        .lines()
+        .map(|line| line.strip_prefix("#HttpOnly_").unwrap_or(line))
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split('\t').collect();
+            (fields.len() >= 7).then(|| (domain(fields[0]), fields[5].to_string()))
+        })
+        .collect();
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    for cookie in session {
+        let key = (domain(&cookie.domain), cookie.name.clone());
+        if present.contains(&key) {
+            continue;
+        }
+        let subdomains = if cookie.domain.starts_with('.') {
+            "TRUE"
+        } else {
+            "FALSE"
+        };
+        let path = if cookie.path.is_empty() {
+            "/"
+        } else {
+            &cookie.path
+        };
+        let secure = if cookie.secure { "TRUE" } else { "FALSE" };
+        let expiry = cookie
+            .expiration
+            .map(|expiration| expiration as i64)
+            .unwrap_or(COOKIE_EXPIRY);
+        text.push_str(&format!(
+            "{}\t{subdomains}\t{path}\t{secure}\t{expiry}\t{}\t{}\n",
+            cookie.domain.trim(),
+            cookie.name,
+            cookie.value
+        ));
+    }
+    text
 }
 
 /// Deletes the cookies files of a credential removed (its folder): its session stays
@@ -254,5 +356,37 @@ mod tests {
         assert_eq!(netscape_cookies(text, &twitter()), text);
         let text = "# Netscape HTTP Cookie File\n";
         assert_eq!(netscape_cookies(text, &twitter()), text);
+    }
+
+    #[test]
+    fn a_session_adds_its_cookies_to_the_credential_ones() {
+        let cookie = |domain: &str, name: &str, expiration: Option<f64>| RsCookie {
+            domain: domain.into(),
+            name: name.into(),
+            value: "session".into(),
+            path: "/".into(),
+            secure: true,
+            expiration,
+            ..Default::default()
+        };
+        let session = [
+            cookie(".a.example", "sid", None),
+            cookie(".a.example", "clearance", Some(1_900_000_000.0)),
+            cookie("b.example", "sid", None),
+        ];
+        let credential = "# Netscape HTTP Cookie File\n\
+                          #HttpOnly_A.example\tFALSE\t/\tTRUE\t0\tsid\tmine";
+        assert_eq!(
+            with_session_cookies(Some(credential), &session),
+            "# Netscape HTTP Cookie File\n\
+             #HttpOnly_A.example\tFALSE\t/\tTRUE\t0\tsid\tmine\n\
+             .a.example\tTRUE\t/\tTRUE\t1900000000\tclearance\tsession\n\
+             b.example\tFALSE\t/\tTRUE\t2145916800\tsid\tsession\n"
+        );
+        assert_eq!(
+            with_session_cookies(None, &session[..1]),
+            "# Netscape HTTP Cookie File\n\
+             .a.example\tTRUE\t/\tTRUE\t2145916800\tsid\tsession\n"
+        );
     }
 }

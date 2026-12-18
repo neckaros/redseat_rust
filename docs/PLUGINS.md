@@ -119,6 +119,80 @@ Server code can use the same cache type, `tools::cache::MemoryCache`; the plugin
 is `PluginManager::cache`.
 
 
+## Site sessions
+
+Some sites answer automated clients with an anti-bot check page. A browser that passed
+the check holds cookies that work only with that browser's exact user agent, and only
+from the IP address it passed it from: the check must be passed from the server's own
+connection. The server keeps such a **site session** per domain
+(`SiteSession { domain, userAgent, cookies, stored }` of the shared crate,
+`src/model/site_sessions.rs`), in the server database (`SiteSessions` table) and in
+memory, written through on every change: requests read the memory copy only.
+
+Admins manage them (a share token is never enough):
+
+| Route | What it does |
+|-------|--------------|
+| `GET /sessions` | Every session, by domain |
+| `PUT /sessions` | Stores the `SiteSession` of the body, replacing the one of its domain; answers the session stored |
+| `DELETE /sessions/:domain` | Removes the session of the domain (404 when there is none); answers the session removed |
+
+A session stored:
+
+- its `domain` is trimmed, lowercased and loses its leading dot (`.A.Example` is
+  `a.example`). It must be a bare domain: an empty one, or one with a scheme, a path, a
+  port or a space is refused (400). Only ASCII letters, digits, `-`, `_` and `.` between
+  non-empty labels: a domain of other letters is given in its `xn--` form, as browsers
+  show it in `location.hostname`;
+- its `userAgent` is trimmed, and must be there and be a valid header (400 otherwise);
+- a cookie without domain is given the session's (`.domain`: it and its subdomains); a
+  cookie without name, or that can't go in a `Cookie` header, is refused (400);
+- `stored` is set by the server (ms), whatever the body says.
+
+**Matching.** A session is used for a host that is its domain or a subdomain of it, the
+longest domain winning: with sessions for `b.example` and `a.b.example`, `c.a.b.example`
+takes `a.b.example`'s, `c.b.example` takes `b.example`'s, and `xb.example` takes neither
+(a suffix that isn't a parent domain never matches).
+
+**Plugins** read the session of one host with a host function, next to `rs_cache_*`;
+there is no way to list them:
+
+| Function | Argument | Result |
+|----------|----------|--------|
+| `rs_session_get` | a URL or a bare host (string) | JSON: the `SiteSession` matching its host, or `null` |
+
+```rust
+use rs_plugin_common_interfaces::domain::blocker::SiteSession;
+
+#[host_fn]
+extern "ExtismHost" {
+    fn rs_session_get(url: String) -> Json<Option<SiteSession>>;
+}
+```
+
+A plugin making its own requests to such a site sends the session's cookies and its
+`userAgent` (Extism keeps one value per header: send the cookies as one `Cookie`
+header).
+
+**The server's own reads** use the session of the host of the request's link, with the
+same two rules everywhere: reqwest reads (`add_request_headers` in
+`src/plugins/sources/mod.rs`: files, ranges, thumbnails, probes, uploads), yt-dlp
+(`YtDlCommandBuilder::for_request`) and gallery-dl (`credential_options`, the session
+given by `src/plugins/gallery_dl.rs`):
+
+- **cookies**: the session's are added to the request's. A cookie the request already
+  carries with the same name and domain (a leading dot and case aside), or with the same
+  name and no domain (it goes to every host), is kept: the request's own wins. For
+  gallery-dl the request's cookies are those of the site's cookies credential, and
+  both go in the site's cookies file (a session's cookie without expiry gets a far one:
+  gallery-dl drops it otherwise);
+- **user agent**: the session's is always sent to a host that has one, instead of the
+  server's default one and of any the request or the credential carries: the check
+  needs that exact one.
+
+A gallery-dl run is told from another with its session too: a run kept from before a
+session was stored doesn't answer the reads after it.
+
 ## Lookup plugins and people followed
 
 A person can be followed on a plugin of their searches (`src/model/person_follows.rs`,

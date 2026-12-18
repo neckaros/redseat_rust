@@ -21,13 +21,17 @@ use std::{
 
 use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential, PluginInformation, PluginType, RsFileType,
-    domain::gallery_dl::{GalleryDlLogin, GalleryDlSite},
+    domain::{
+        blocker::SiteSession,
+        gallery_dl::{GalleryDlLogin, GalleryDlSite},
+    },
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
     request::{RsCookie, RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
 };
 use serde::Serialize;
 
 use super::credentials::CredentialGate;
+use crate::model::site_sessions::SiteSessions;
 use crate::tools::{
     file_tools::{filename_from_path, get_mime_from_filename},
     gallery_dl::{
@@ -153,13 +157,14 @@ type RunError = (GalleryDlError, Instant);
 static RUNS: LazyLock<SharedRuns<String, RunOutput, RunError>> =
     LazyLock::new(|| SharedRuns::new(RUN_KEEP, RUNS_KEPT));
 
-/// What tells a run from another: the site, the link, the posts asked and the
-/// credential (its value, hashed with the rest).
+/// What tells a run from another: the site, the link, the posts asked, the
+/// credential and the session of the link's host (their values, hashed with the rest).
 fn run_key(
     site: &GalleryDlSite,
     call: &GalleryDlRun,
     credential: Option<&PluginCredential>,
     gate: Option<&CredentialGate>,
+    session: Option<&SiteSession>,
 ) -> String {
     key_of(&serde_json::json!([
         site.category,
@@ -168,6 +173,7 @@ fn run_key(
         call.options,
         credential,
         gate.map(|gate| (&gate.credential, gate.fingerprint)),
+        session,
     ]))
 }
 
@@ -183,7 +189,10 @@ async fn run_in_turn(
     plugin: &str,
 ) -> (Result<Arc<GalleryDlOutput>, CallError>, Instant) {
     let called = Instant::now();
-    let key = run_key(site, &call, credential, gate);
+    // The server's session of the link's host: its cookies and user agent go with the
+    // credential's (see `credentials::credential_options`).
+    let session = SiteSessions::server().for_url(&call.url);
+    let key = run_key(site, &call, credential, gate, session.as_ref());
     let (site, credential, gate, plugin) = (
         site.clone(),
         credential.cloned(),
@@ -191,7 +200,9 @@ async fn run_in_turn(
         plugin.to_string(),
     );
     let answer = RUNS
-        .run(key, move || run_once(site, call, credential, gate, plugin))
+        .run(key, move || {
+            run_once(site, call, credential, gate, session, plugin)
+        })
         .await;
     // A kept run answers at once.
     match answer {
@@ -205,6 +216,7 @@ async fn run_once(
     mut call: GalleryDlRun,
     credential: Option<PluginCredential>,
     gate: Option<CredentialGate>,
+    session: Option<SiteSession>,
     plugin: String,
 ) -> Result<RunOutput, RunError> {
     let Some(turn) = run::site_turn(&site.category, RUN_TIMEOUT).await else {
@@ -229,6 +241,7 @@ async fn run_once(
             &site,
             credential.as_ref(),
             &file_id,
+            session.as_ref(),
         )
         .await?;
         options.append(&mut call.options);
@@ -1285,26 +1298,28 @@ mod tests {
             password: Some(password.into()),
             ..Default::default()
         };
-        let key = run_key(&site, &call(post, None), Some(&credential("a")), None);
+        let key = run_key(&site, &call(post, None), Some(&credential("a")), None, None);
         assert_eq!(
             key,
-            run_key(&site, &call(post, None), Some(&credential("a")), None)
+            run_key(&site, &call(post, None), Some(&credential("a")), None, None)
         );
         // Its value is not in the key.
         assert!(!key.contains("me"));
         for other in [
-            run_key(&site, &call(post, None), Some(&credential("b")), None),
-            run_key(&site, &call(post, None), None, None),
+            run_key(&site, &call(post, None), Some(&credential("b")), None, None),
+            run_key(&site, &call(post, None), None, None, None),
             run_key(
                 &site,
                 &call(post, Some((1, 12))),
                 Some(&credential("a")),
+                None,
                 None,
             ),
             run_key(
                 &site,
                 &call("https://bsky.app/profile/bsky.app/post/3abd", None),
                 Some(&credential("a")),
+                None,
                 None,
             ),
             run_key(
@@ -1315,6 +1330,18 @@ mod tests {
                 &call(post, None),
                 Some(&credential("a")),
                 None,
+                None,
+            ),
+            run_key(
+                &site,
+                &call(post, None),
+                Some(&credential("a")),
+                None,
+                Some(&SiteSession {
+                    domain: "a.example".into(),
+                    user_agent: "Browser/1".into(),
+                    ..Default::default()
+                }),
             ),
         ] {
             assert_ne!(key, other);
