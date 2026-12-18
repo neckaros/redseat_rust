@@ -20,6 +20,12 @@ installed by hand in the plugins folder with its tag list beside it.
 | The model a plugin row runs (built-in or custom) | `src/model/plugins/taggers.rs` |
 | Tagging a media, writing its tags | `prediction_with_video_images` in `src/model/medias.rs` |
 | AI tags: ids, folders, merging | `get_ai_tag` in `src/model/tags.rs` (see "AI tags") |
+| What each model did, versions, start dates, status, the backend (`TaggingBackend`) | `src/model/tagging.rs` |
+| Tables and queries of the pass | `src/model/store/sql/library/tagging.rs`, migration `072 - MEDIA TAGGING.sql` |
+| The one-time legacy step (needs both databases) | `apply_tagging_legacy` in `src/model/store.rs` |
+| The background pass | `src/tools/scheduler/tagging.rs` |
+| Routes | `src/routes/medias.rs` (`/tagging/...`) |
+| API types (`MediaTaggingStatus`, `TaggingProgressMessage`...) | `domain::tagging` of the shared crate `rs-plugin-common-interfaces` |
 
 `src/tools/tagging/` is self-contained on purpose, like `src/tools/embedding/`: it imports
 nothing from `crate::model`, the routes or the store, and has its own error type
@@ -35,7 +41,15 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    photo is not read nor the video frames taken, and the media gets no tags.
 2. Each tag kept is added to the media with its probability as confidence, rounded and
    held between 2 and 100 (1 marks a person's choice).
-3. When a tag already has a score on the media (another model, another frame), the
+3. Once a model wrote its tags on a media, the media is recorded as tagged by that
+   model (see "The tagging pass"), so the pass does not tag it again. Nothing is
+   recorded when the tags are only shown, not written (`/predict` without inserting
+   them), nor for a media with no image to look at. Tagging a media, `/predict`
+   included, takes write access to the library: a user who can only read it runs no
+   model and charges no media a failed attempt. A share link to one file of the
+   library is not enough either, nor for the routes of the tagging pass (status,
+   process, clearing a start date).
+4. When a tag already has a score on the media (another model, another frame), the
    higher score stays (`ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`). A
    confidence of none or 1 is a person's choice: it is written as given, and no score
    replaces it. The rule is in the query itself, so it also holds for a tag given twice
@@ -105,7 +119,7 @@ left as it is. A library without such ids is not changed.
 **One folder per built-in model.** Two built-in models never share a tag by name:
 `ai/wd-v3/dog` and `ai/ram-plus/dog` are two tags. To see them as one, merge one into
 the other, or both into a tag of one's own; a media given the tag by both keeps the
-higher score (step 3 of "How a media is tagged"). Custom models keep `ai/<name>`, so the
+higher score (step 4 of "How a media is tagged"). Custom models keep `ai/<name>`, so the
 tags they made before are found by path and given their id.
 
 ## The model description
@@ -179,8 +193,8 @@ ones after until the download ends. One download runs per model at a time, howev
 many medias ask (the files are looked for again under the lock, so a download that
 just ended is not started again). A download that failed is logged and tried again
 15 minutes later at the earliest, so a lasting failure is no loop; a download that
-stops without an answer (a panic, its task aborted) counts as failed. A media tagged
-while the model was downloading is not tagged again by it on its own.
+stops without an answer (a panic, its task aborted) counts as failed. A media
+imported while the model was downloading is tagged by it later, by the tagging pass.
 
 ### Assigning a built-in model to libraries
 
@@ -190,8 +204,9 @@ admin installs one like a wasm plugin (`POST /plugins/install` with its path,
 plugin row. Installed again, it answers the row it has, so a model never runs twice on
 a media. With a filter, the list shows a built-in not installed only when it has no
 row, never among a library's plugins (`?library=`), and only with its kind
-(`?kind=imageClassification`). Its `libraries` (`PATCH /plugins/:id`) say which libraries it tags. Removing
-the row (`DELETE /plugins/:id`) stops it; the downloaded files stay in the models folder.
+(`?kind=imageClassification`). Its `libraries` (`PATCH /plugins/:id`) say which libraries it tags (see
+"Assigning a model, only for new medias"). Removing the row (`DELETE /plugins/:id`) stops it; the
+downloaded files stay in the models folder.
 
 ## Image classification plugins installed by hand
 
@@ -199,6 +214,189 @@ Any other plugin row maps to `ModelDescription::custom`: NHWC, size read from th
 plugin's `bgr` and `normalize` settings (`normalize` is `Centered`), probabilities, a WD
 CSV named like the model (`.csv` beside the `.onnx`), and a global 0.3 threshold. The tag
 ids start with the model's file name (`wd-v1-4-tags:<id>`).
+
+## The tagging pass
+
+A model tags the medias imported while it is assigned to their library. The tagging
+pass tags the others: the medias a library held before the model was assigned, those
+imported while a built-in model was downloading, and every media again when a
+built-in model changes.
+
+### What each model did
+
+Per library database (migration 072):
+
+```sql
+CREATE TABLE media_tagging (
+    media_ref TEXT NOT NULL,
+    model TEXT NOT NULL,     -- plugin path
+    version TEXT,            -- version that tagged it; NULL: never tagged
+    tagged INTEGER,          -- ms
+    attempts INTEGER NOT NULL DEFAULT 0,
+    attempt_version TEXT,    -- version the attempts were made with
+    error TEXT,              -- last error
+    attempted INTEGER,       -- ms, last failed attempt
+    PRIMARY KEY (media_ref, model)
+) WITHOUT ROWID;
+
+CREATE TABLE tagging_models (model TEXT PRIMARY KEY NOT NULL, start INTEGER) WITHOUT ROWID;
+```
+
+A model is keyed by its plugin path (`tagger:wd-v3`, `wd-v1-4-tags.onnx`), never by
+its plugin row id: removing and installing it again keeps what it did. A trigger
+deletes the rows of a media with it.
+
+A row with a version means the model **really tagged** the media: its tags are on
+it. Nothing else writes one. The version is:
+
+| Model | Version |
+| --- | --- |
+| Built-in | `<id>/<12 hex>`: a SHA-256 of the names and checksums of its pinned files and of its description (`BuiltinTagger::version`, now `wd-v3/385e7f992534` and `ram-plus/18597052ff29`). Moving the model to other files, or changing its description, changes it, and the pass tags every media again. The test `versions_are_pinned` holds the values, so it never changes by accident. |
+| Installed by hand | `custom`, always: replacing the `.onnx` does not tag the library again. |
+| Recorded at the upgrade | `legacy`, see below. Done whatever the model's version. |
+
+A failure is counted on the row (`attempts`, `error`), with the version it was made
+with: a new version starts its attempts again. A success forgets them.
+
+### Libraries that existed before
+
+The medias a library held before version 72 were tagged at import by the models
+assigned to it then. So, once per library, they are recorded as done (`legacy`) for
+each image classification model assigned to the library at that moment, photos and
+videos, and the pass leaves them alone. A model assigned later tags them like any
+other library's. A built-in model that changes later does not tag them again either:
+a `legacy` row is done whatever the version.
+
+Which models are assigned is in the server database, which a library migration
+cannot read: migration 072 only leaves a marker (`tagging_legacy_pending`) in a
+library that held medias before, and `SqliteStore::apply_tagging_legacy` writes the
+rows when the library database is opened (at startup, or when a library is loaded
+again), in one transaction with the removal of the marker. It never runs twice, and
+a library created since has no marker. A client-side encrypted library gets no
+rows (its medias were never tagged: the server cannot read them), only the marker
+removed.
+
+### Pending medias
+
+For each library and each model assigned to it, a photo or video is pending when:
+
+1. it has no row saying the model tagged it in its current version (or `legacy`);
+2. the model has no start date in the library, or the media was added after it;
+3. it has not failed 3 times with this version (`TAGGING_MAX_ATTEMPTS`).
+
+`get_medias_pending_tagging` is the queue, newest first. A media that failed comes
+after the others, and is tried at most once per pass.
+
+### Assigning a model, only for new medias
+
+A model is assigned to libraries with `PATCH /plugins/:id` (`libraries`,
+`addLibraries`). By default, a library the update newly assigns the model to has all
+its medias tagged in the background. With `onlyNewMedias`, only its medias added from
+now on are:
+
+```
+PATCH /plugins/{pluginId}
+{ "addLibraries": ["<library id>"], "onlyNewMedias": true }
+```
+
+The choice is the model's **start date** in the library (`tagging_models.start`): now
+with `onlyNewMedias`, none without. It is written before the assignment itself, so a
+pass that sees the model on the library always sees its start date too: there is no
+moment where the pass starts on the older medias. It applies to the libraries the
+update assigns the model to, never to those it already had. A model taken off a
+library and assigned again makes the choice again. A newly assigned model has a pass
+queued on its libraries at once. A model created with libraries (`POST /plugins`) is
+assigned as without `onlyNewMedias`: a start date left by an earlier row of the same
+path is cleared.
+
+To have the older medias tagged after all, clear the start date (a full pass, queued
+at once):
+
+```
+DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/start
+```
+
+Library admin only; it answers the status below.
+
+### The pass
+
+The `Tagging` scheduler task runs every 10 minutes, and when queued by the routes.
+A pass asked for while one runs (another library assigned, the routes below) makes
+the running one go over every library once more when it is done. One pass runs at a
+time, over the libraries one after the other (the client-side
+encrypted ones are skipped: the server cannot read them), and in each library over
+its models one after the other, by plugin path:
+
+- A model with nothing pending is skipped, unloaded.
+- A built-in model whose files are missing starts their download and is skipped: its
+  medias wait for a later pass.
+- The model is loaded once for its pass and let go when it ends, before the next one
+  loads (one model in memory at a time; the GPU is shared with other programs). A
+  model that cannot load ends its pass (`failed`) without charging any media.
+- Medias are read 20 at a time from the queue. The images of the next 2 medias are
+  read while the model is on the current one; each media is tagged and recorded in
+  the order of the queue. Taking the model off the library stops the pass once the
+  media in progress is done (`stopped`), and so does deleting the library.
+- After 5 failures in a row (a file that cannot be decoded, or a media deleted while
+  the pass ran, does not count) the pass leaves the model until the next pass
+  (`interrupted`). So does a chunk that comes back unchanged: nothing in it could be
+  tagged nor recorded as failed (the library briefly unreadable).
+
+A media is tagged from the same images as at import: a photo from its stored
+thumbnail (at most 512 pixels on its long side, larger than the inputs of the
+built-in models, 448 and 384), a video from its thumbnail and frames taken along it
+(`video_processing_images`). Its tags are written as at import, then one `medias`
+event (`Updated`) is sent for the media. Progress is sent as `tagging_progress`
+events (see `SSE.md`).
+
+### API
+
+Under `/libraries/{libraryId}/medias`:
+
+`GET /tagging/status` (library read access):
+
+```json
+{
+  "running": false,
+  "models": [
+    {
+      "plugin": "plugin-id",
+      "path": "tagger:wd-v3",
+      "name": "WD SwinV2 Tagger v3",
+      "version": "wd-v3/385e7f992534",
+      "start": 1797000000000,
+      "model": "available",
+      "total": 12000,
+      "done": 9000,
+      "pending": 48,
+      "failed": 2,
+      "skipped": 2950
+    }
+  ]
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `running` | A tagging pass is running on the server, for any library. |
+| `start` | The model's start date in the library (ms); left out when every media is tagged. |
+| `model` | `available` (its files are there), `downloading` (a built-in model downloading), `missing` (a built-in model not downloaded yet, or the model or tag list file of a model installed by hand gone). |
+| `total` | The photos and videos of the library. |
+| `done` | Tagged by the model in its current version, or recorded at the upgrade. |
+| `skipped` | Not done, added before the start date: left alone. |
+| `failed` | Not done, given up on after 3 attempts with this version. |
+| `pending` | The rest: what the pass still has to tag. |
+
+The same models are in the library stats (`processing.tagging`, see
+`LIBRARY_STATS.md`).
+
+`POST /tagging/process?retryFailed=false` (library admin): queues a pass on the
+library at once. `status` is `started`, or `alreadyRunning` when a pass is running
+(it then goes over every library once more when it is done). With `retryFailed=true` the
+failures of the library's models are forgotten first. Refused when no model is
+assigned to the library.
+
+`DELETE /tagging/models/{pluginId}/start` (library admin): see above.
 
 ## Testing with a real model
 

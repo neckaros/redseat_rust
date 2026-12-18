@@ -53,7 +53,7 @@ redseat-rust/
 | Library stats (counts, storage, backlog) | `src/model/library_stats.rs` + `src/model/store/sql/library/stats.rs` | See `docs/LIBRARY_STATS.md`, keep it updated |
 | gallery-dl sites (plugins run by the server, the fallback for their links) | `src/tools/gallery_dl/` + `src/plugins/gallery_dl.rs` | See `docs/GALLERY_DL.md`, keep it updated; `src/tools/gallery_dl/` must stay free of `crate::model`, routes and store imports |
 | Media embeddings and semantic search | `src/tools/embedding/` + `src/model/embeddings.rs` | See `docs/EMBEDDINGS.md`; `src/tools/embedding/` must stay free of `crate::model`, routes and store imports |
-| AI image tagging (models, built-in models and their downloads, preprocessing, tag lists, thresholds) | `src/tools/tagging/` + `src/plugins/taggers.rs` + `prediction_with_video_images` in `src/model/medias.rs` | See `docs/TAGGING.md`, keep it updated; a downloaded model file is pinned to a commit and its SHA-256 (`src/tools/model_files.rs`); `src/tools/tagging/` must stay free of `crate::model`, routes and store imports |
+| AI image tagging (models, built-in models and their downloads, preprocessing, tag lists, thresholds) and the tagging pass (what each model did, versions, start dates, status) | `src/tools/tagging/` + `src/plugins/taggers.rs` + `src/model/tagging.rs` + `src/tools/scheduler/tagging.rs` + `prediction_with_video_images` in `src/model/medias.rs` | See `docs/TAGGING.md`, keep it updated; a downloaded model file is pinned to a commit and its SHA-256 (`src/tools/model_files.rs`); a model writes a done row only for a media it really tagged; `src/tools/tagging/` must stay free of `crate::model`, routes and store imports |
 
 ## ARCHITECTURE
 

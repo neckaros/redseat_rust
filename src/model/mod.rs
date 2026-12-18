@@ -29,6 +29,7 @@ pub mod person_links;
 pub mod person_lookups;
 pub mod series;
 pub mod shared_requests;
+pub mod tagging;
 pub mod tags;
 
 use crate::{
@@ -92,6 +93,8 @@ use crate::routes::sse::SseEvent;
 
 /// Seconds between two background passes embedding new medias.
 const EMBEDDING_TASK_INTERVAL: u64 = 600;
+/// Seconds between two recurring tagging passes.
+const TAGGING_TASK_INTERVAL: u64 = 600;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct VideoConvertQueueElement {
@@ -198,6 +201,9 @@ pub struct ModelController {
 
     /// Media embeddings: loaded model and per-library search indexes
     pub embeddings: Arc<embeddings::EmbeddingService>,
+
+    /// Media tagging: whether a pass runs, how models are loaded
+    pub tagging: Arc<tagging::TaggingService>,
 }
 
 // Constructor
@@ -236,6 +242,7 @@ impl ModelController {
             media_hls_sessions: Arc::new(RwLock::new(HashMap::new())),
 
             embeddings: Arc::new(embeddings::EmbeddingService::default()),
+            tagging: Arc::new(tagging::TaggingService::default()),
         }
     }
 
@@ -333,6 +340,15 @@ impl ModelController {
                 RsTaskType::Embedding,
                 scheduler::RsSchedulerWhen::Every(EMBEDDING_TASK_INTERVAL),
                 EmbeddingTask::new(),
+            )
+            .await?;
+        // Tags the medias the models assigned to a library have not tagged yet; idle
+        // passes are one count query per model and library.
+        scheduler
+            .add(
+                RsTaskType::Tagging,
+                scheduler::RsSchedulerWhen::Every(TAGGING_TASK_INTERVAL),
+                scheduler::tagging::TaggingTask::default(),
             )
             .await?;
         // Converts the AVIF images stored before the move to WebP; a pass with

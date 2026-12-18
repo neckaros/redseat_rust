@@ -37,7 +37,12 @@ refused, whatever it shares.
   "processing": {
     "faces": { "pending": 17, "failed": 1008, "unassigned": 14913 },
     "embeddings": { "total": 69503, "embedded": 69000, "pending": 500, "failed": 3 },
-    "encryption": { "phase": "idle", "processedItems": 0, "totalItems": 0, "passwordProtected": false }
+    "encryption": { "phase": "idle", "processedItems": 0, "totalItems": 0, "passwordProtected": false },
+    "tagging": [
+      { "plugin": "plugin-id", "path": "tagger:wd-v3", "name": "WD SwinV2 Tagger v3",
+        "version": "wd-v3/385e7f992534", "model": "available",
+        "total": 69503, "done": 69000, "pending": 480, "failed": 3, "skipped": 20 }
+    ]
   },
   "lastBackup": { "id": "backup-id", "name": "Nightly", "date": 1788641525855, "size": 448518320154 },
   "server": { "databaseSize": 210000000, "dataSize": 1100000000 }
@@ -55,6 +60,7 @@ Sizes are in bytes, durations in seconds, dates in milliseconds since the epoch.
 | `processing.faces` | `pending`: medias the face scan has still to process. `failed`: medias it failed on, which it does not try again. `unassigned`: faces found but not attached to a person. |
 | `processing.embeddings` | The counts of `GET /libraries/:id/medias/embeddings/status`, see `EMBEDDINGS.md`. Present whether embeddings are on or not. |
 | `processing.encryption` | The body of `GET /libraries/:id/encryption`. |
+| `processing.tagging` | The models of `GET /libraries/:id/medias/tagging/status`, one per image classification model assigned to the library, with what each has tagged and still has to: see `TAGGING.md` "The tagging pass". Left out when no model is assigned. |
 | `lastBackup` | The backup of this library that completed last. `size` is what the backup holds at its destination, every kept version included. Left out until a backup of the library has completed. |
 | `server` | What Redseat stores for the library on the server: `databaseSize` is the library database with its write-ahead log, `dataSize` the data folder (thumbnails, portraits, faces, caches): the `dataPath` setting, otherwise `.redseat` in the root of a path library and `libraries/<id>` in the server folder for the others. |
 

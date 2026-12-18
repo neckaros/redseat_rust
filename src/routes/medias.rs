@@ -15,6 +15,7 @@ use crate::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
             MediaItemReference, MediaWithAction, MediasMessage, VideoMergeRequest,
         },
+        tagging::{MediaTaggingProcessResult, MediaTaggingProcessStatus},
     },
     error::RsError,
     model::{
@@ -65,6 +66,12 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/embeddings/process", post(handler_embeddings_process))
         .route("/embeddings/pause", post(handler_embeddings_pause))
         .route("/embeddings/resume", post(handler_embeddings_resume))
+        .route("/tagging/status", get(handler_tagging_status))
+        .route("/tagging/process", post(handler_tagging_process))
+        .route(
+            "/tagging/models/:plugin_id/start",
+            delete(handler_tagging_clear_start),
+        )
         .route("/transfert/:destination", post(handler_transfert))
         .route("/:id/split", get(handler_split))
         .route("/:id/metadata", get(handler_get))
@@ -405,6 +412,48 @@ async fn handler_embeddings_process(
             message: "A media embedding pass is already running, this library is handled by it or by the next one".into(),
         }
     })))
+}
+
+async fn handler_tagging_status(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let status = mc.get_media_tagging_status(&library_id, &user).await?;
+    Ok(Json(json!(status)))
+}
+
+async fn handler_tagging_process(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(query): Query<EmbeddingsProcessQuery>,
+) -> Result<Json<Value>> {
+    let started = mc
+        .start_media_tagging_task(&library_id, query.retry_failed, &user)
+        .await?;
+    Ok(Json(json!(if started {
+        MediaTaggingProcessResult {
+            status: MediaTaggingProcessStatus::Started,
+            message: "Media tagging task has been queued to start immediately".into(),
+        }
+    } else {
+        MediaTaggingProcessResult {
+            status: MediaTaggingProcessStatus::AlreadyRunning,
+            message: "A media tagging pass is already running, this library is handled by it or by the next one".into(),
+        }
+    })))
+}
+
+async fn handler_tagging_clear_start(
+    Path((library_id, plugin_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let status = mc
+        .clear_tagging_start(&library_id, &plugin_id, &user)
+        .await?;
+    Ok(Json(json!(status)))
 }
 
 async fn handler_embeddings_pause(

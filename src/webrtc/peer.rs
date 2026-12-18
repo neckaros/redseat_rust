@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 use webrtc::{
-    api::APIBuilder,
+    api::{API, APIBuilder},
     data_channel::{
         RTCDataChannel, data_channel_message::DataChannelMessage,
         data_channel_state::RTCDataChannelState,
@@ -379,8 +379,55 @@ pub struct PeerSession {
     closed: AtomicBool,
 }
 
+/// The WebRTC API a session's peer is made with: the default one. Tests keep their
+/// peers on the loopback interface ([`loopback_api`]), so a test run opens no socket
+/// on the network.
+fn peer_api() -> API {
+    #[cfg(not(test))]
+    {
+        APIBuilder::new().build()
+    }
+    #[cfg(test)]
+    {
+        loopback_api()
+    }
+}
+
+/// An API whose peers gather only loopback host candidates and send no multicast DNS:
+/// for tests, which must not listen on the network (a firewall asks about each new
+/// test binary that does).
+#[cfg(test)]
+pub(crate) fn loopback_api() -> API {
+    use webrtc::{api::setting_engine::SettingEngine, ice::mdns::MulticastDnsMode};
+    let mut engine = SettingEngine::default();
+    engine.set_ip_filter(Box::new(|ip: std::net::IpAddr| ip.is_loopback()));
+    engine.set_include_loopback_candidate(true);
+    engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+    APIBuilder::new().with_setting_engine(engine).build()
+}
+
 impl PeerSession {
     pub async fn new(
+        session_id: String,
+        cloud_user_uid: String,
+        ice_servers: Vec<IceServer>,
+        candidate_tx: tokio::sync::mpsc::Sender<PeerEvent>,
+        lifecycle_tx: tokio::sync::mpsc::UnboundedSender<PeerEvent>,
+    ) -> Result<Self, String> {
+        Self::with_api(
+            peer_api(),
+            session_id,
+            cloud_user_uid,
+            ice_servers,
+            candidate_tx,
+            lifecycle_tx,
+        )
+        .await
+    }
+
+    /// [`PeerSession::new`] with the peer made by `api`.
+    async fn with_api(
+        api: API,
         session_id: String,
         cloud_user_uid: String,
         ice_servers: Vec<IceServer>,
@@ -404,14 +451,12 @@ impl PeerSession {
             .collect();
 
         let pc = Arc::new(
-            APIBuilder::new()
-                .build()
-                .new_peer_connection(RTCConfiguration {
-                    ice_servers: rtc_ice_servers,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| format!("unable to create peer: {error}"))?,
+            api.new_peer_connection(RTCConfiguration {
+                ice_servers: rtc_ice_servers,
+                ..Default::default()
+            })
+            .await
+            .map_err(|error| format!("unable to create peer: {error}"))?,
         );
         let established = Arc::new(AtomicBool::new(false));
 
@@ -826,17 +871,21 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use webrtc::{
-        api::APIBuilder,
+        api::setting_engine::SettingEngine,
         data_channel::data_channel_init::RTCDataChannelInit,
+        ice::mdns::MulticastDnsMode,
         peer_connection::{
             configuration::RTCConfiguration, sdp::session_description::RTCSessionDescription,
+        },
+        util::vnet::{
+            net::{Net, NetConfig},
+            router::{Nic, Router, RouterConfig},
         },
     };
 
     async fn unopened_peer(session_id: &str, cloud_user_uid: &str) -> EstablishedPeer {
         let peer_connection = Arc::new(
-            APIBuilder::new()
-                .build()
+            loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
@@ -903,14 +952,47 @@ mod tests {
         assert!(validate_direct_sdp_candidates(peer_reflexive).is_err());
     }
 
+    /// An API whose peers live on a virtual network: nothing they bind is a socket of
+    /// the machine. Stop the router it gives once done.
+    async fn virtual_network_api() -> (API, Arc<Mutex<Router>>) {
+        let router = Arc::new(Mutex::new(
+            Router::new(RouterConfig {
+                cidr: "192.0.2.0/24".to_owned(),
+                ..Default::default()
+            })
+            .unwrap(),
+        ));
+        let net = Arc::new(Net::new(Some(NetConfig {
+            static_ips: vec!["192.0.2.10".to_owned()],
+            ..Default::default()
+        })));
+        let nic = net.get_nic().unwrap();
+        router.lock().await.add_net(Arc::clone(&nic)).await.unwrap();
+        nic.lock()
+            .await
+            .set_router(Arc::clone(&router))
+            .await
+            .unwrap();
+        router.lock().await.start().await.unwrap();
+        let mut engine = SettingEngine::default();
+        engine.set_vnet(Some(net));
+        engine.set_ice_multicast_dns_mode(MulticastDnsMode::Disabled);
+        (
+            APIBuilder::new().with_setting_engine(engine).build(),
+            router,
+        )
+    }
+
     async fn negotiating_session(
+        api: API,
         session_id: &str,
         ice_servers: Vec<IceServer>,
     ) -> (PeerSession, Arc<RTCPeerConnection>) {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let (candidate_tx, _) = tokio::sync::mpsc::channel(32);
         let (lifecycle_tx, _) = tokio::sync::mpsc::unbounded_channel();
-        let session = PeerSession::new(
+        let session = PeerSession::with_api(
+            api,
             session_id.to_owned(),
             "cloud-user-1".to_owned(),
             ice_servers,
@@ -920,8 +1002,7 @@ mod tests {
         .await
         .unwrap();
         let offerer = Arc::new(
-            APIBuilder::new()
-                .build()
+            loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
@@ -955,15 +1036,16 @@ mod tests {
     #[tokio::test]
     async fn closing_during_gathering_waits_for_candidates_before_closing() {
         // A STUN server that never answers keeps server-reflexive gathering
-        // running until webrtc-ice's STUN timeout.
-        let silent_stun = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // running until webrtc-ice's STUN timeout. On a virtual network: gathering
+        // server-reflexive candidates binds the unspecified address.
+        let (api, router) = virtual_network_api().await;
         let silent_stun_server = IceServer {
-            urls: vec![format!("stun:{}", silent_stun.local_addr().unwrap())],
+            urls: vec!["stun:192.0.2.20:3478".to_owned()],
             username: String::new(),
             credential: String::new(),
         };
         let (session, offerer) =
-            negotiating_session("session-gathering", vec![silent_stun_server]).await;
+            negotiating_session(api, "session-gathering", vec![silent_stun_server]).await;
         let peer_connection = Arc::clone(&session.peer_connection);
         assert_ne!(
             peer_connection.ice_gathering_state(),
@@ -979,11 +1061,13 @@ mod tests {
         );
         wait_until_closed(&peer_connection).await;
         offerer.close().await.unwrap();
+        router.lock().await.stop().await.unwrap();
     }
 
     #[tokio::test]
     async fn dropping_a_negotiating_session_closes_its_peer() {
-        let (session, offerer) = negotiating_session("session-dropped", Vec::new()).await;
+        let (session, offerer) =
+            negotiating_session(loopback_api(), "session-dropped", Vec::new()).await;
         let peer_connection = Arc::clone(&session.peer_connection);
         drop(session);
         wait_until_closed(&peer_connection).await;
@@ -1006,8 +1090,7 @@ mod tests {
         .unwrap();
 
         let offerer = Arc::new(
-            APIBuilder::new()
-                .build()
+            loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
@@ -1113,8 +1196,7 @@ mod tests {
     async fn disconnected_peer_is_removed_only_after_a_resettable_grace_period() {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let peer_connection = Arc::new(
-            APIBuilder::new()
-                .build()
+            loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),

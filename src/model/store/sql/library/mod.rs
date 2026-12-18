@@ -28,6 +28,7 @@ pub mod person_lookups;
 pub mod request_processing;
 pub mod series;
 pub mod stats;
+pub mod tagging;
 pub mod tags;
 
 pub struct SqliteLibraryStore {
@@ -570,6 +571,26 @@ impl SqliteLibraryStore {
                     )))?;
                     version = 71;
                     conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 72 {
+                    // Tracking of the tagging models. A library that held medias before
+                    // is marked: its medias were tagged at import by the models it had,
+                    // which `apply_tagging_legacy` records once the plugins are known.
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "072 - MEDIA TAGGING.sql"
+                    )))?;
+                    if initial_version > 0 {
+                        tx.execute("INSERT INTO tagging_legacy_pending (pending) VALUES (1)", [])?;
+                    }
+                    version = 72;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
                     log_info(
                         LogServiceType::Database,
                         format!("Update Library Database to version: {}", version),

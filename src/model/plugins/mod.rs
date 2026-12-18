@@ -309,7 +309,19 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // An image classification model newly assigned to libraries gets its start
+        // date there first, so no tagging pass sees it on a library without it.
+        let newly_assigned = self
+            .tagging_libraries_assigned_by(plugin_id, &update)
+            .await?;
+        if let Some((path, libraries)) = &newly_assigned {
+            self.set_tagging_starts_for_assignment(path, libraries, update.only_new_medias)
+                .await?;
+        }
         self.store.update_plugin(plugin_id, update).await?;
+        if let Some((_, libraries)) = &newly_assigned {
+            self.queue_tagging_passes(libraries).await;
+        }
         // Its libraries or its credential may have changed.
         self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
@@ -376,11 +388,29 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // An image classification model added with libraries is assigned to them as by
+        // an update: no start date left from an earlier row (every media), a pass
+        // queued at once.
+        let tagging_libraries = if plugin
+            .capabilities
+            .contains(&PluginType::ImageClassification)
+        {
+            plugin.libraries.clone()
+        } else {
+            vec![]
+        };
+        if !tagging_libraries.is_empty() {
+            self.set_tagging_starts_for_assignment(&plugin.path, &tagging_libraries, false)
+                .await?;
+        }
         let plugin = PluginForInsert {
             id: nanoid!(),
             plugin,
         };
         self.store.add_plugin(plugin.clone()).await?;
+        if !tagging_libraries.is_empty() {
+            self.queue_tagging_passes(&tagging_libraries).await;
+        }
         self.refresh_library_sign_ins().await;
         self.clear_plugin_convert_concurrency_limit_cache(None)
             .await;
