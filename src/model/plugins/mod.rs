@@ -54,6 +54,7 @@ use super::{
     users::{ConnectedUser, UserRole},
 };
 
+pub mod taggers;
 pub mod video_convert_plugin;
 
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]

@@ -1,6 +1,9 @@
 use std::{path::PathBuf, sync::Arc};
 
-use crate::plugins::{credentials::CredentialGate, instances::PluginInstances};
+use crate::{
+    plugins::{credentials::CredentialGate, instances::PluginInstances},
+    tools::tagging::BuiltinTagger,
+};
 use rs_plugin_common_interfaces::{PluginInformation, domain::gallery_dl::GalleryDlSite};
 use serde::Serialize;
 
@@ -13,11 +16,14 @@ pub enum PluginRuntime {
     Wasm(Arc<PluginInstances>),
     /// A gallery-dl site, run by the server (`src/plugins/gallery_dl.rs`).
     GalleryDl(Arc<GalleryDlSite>),
+    /// A built-in tagging model (`src/plugins/taggers.rs`): no calls, the media
+    /// prediction runs it.
+    Tagger(BuiltinTagger),
 }
 
-/// A plugin the server can call: a wasm module, or a gallery-dl site an admin added.
-/// `filename` is what a plugin row's `path` names: the wasm file's name, or
-/// `gallery-dl:<category>`.
+/// A plugin the server can call: a wasm module, a gallery-dl site an admin added, or a
+/// built-in tagging model. `filename` is what a plugin row's `path` names: the wasm
+/// file's name, `gallery-dl:<category>` or `tagger:<id>`.
 #[derive(Clone, Debug, Serialize)]
 pub struct LoadedPlugin {
     pub filename: String,

@@ -101,7 +101,7 @@ use crate::{
         },
     },
     routes::mw_range::RangeDefinition,
-    server::get_server_port,
+    server::{get_server_local_path, get_server_port},
     tools::{
         auth::{ClaimsLocal, sign_local},
         encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter},
@@ -109,7 +109,7 @@ use crate::{
         image_tools::{self, ImageSize, resize_image_reader},
         log::{LogServiceType, log_error, log_info, log_warn},
         rar::{count_rar_pages, is_image_name, read_rar_page},
-        tagging::{ModelDescription, PredictionTagResult, Tagger, TaggingFiles},
+        tagging::{PredictionTagResult, Readiness, Tagger},
         video_tools::{self, VideoTime, concat_videos, probe_video},
         zip_range::{count_zip_pages_from_request, extract_zip_page_from_request, ranged_link},
     },
@@ -119,7 +119,7 @@ use rs_plugin_common_interfaces::domain::ItemWithRelations;
 use super::{
     ModelController, RunningConvert, VideoConvertQueueElement,
     error::{Error, Result},
-    plugins::PluginQuery,
+    plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
 };
@@ -3891,20 +3891,21 @@ impl ModelController {
             } else {
                 vec![photo_image.as_deref().unwrap_or_default()]
             };
+            let plugins_dir = get_plugin_fodler().await?;
+            let models_dir = get_server_local_path().await?.join("models");
             for plugin in plugins.clone() {
-                let mut path = get_plugin_fodler().await?;
-                path.push(&plugin.path);
-                // Tag ids start with the model's file name, as they always did.
-                let id_prefix = path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
-                    .unwrap_or_else(|| plugin.path.clone());
-                let description = ModelDescription::custom(
-                    id_prefix,
-                    plugin.settings.bgr.unwrap_or(false),
-                    plugin.settings.normalize.unwrap_or(false),
-                );
-                let model = Tagger::load_async(TaggingFiles::beside(path), description).await?;
+                // One model loaded at a time, let go once it tagged the images.
+                let (files, description) = match TaggingModel::of_plugin(&plugin, &plugins_dir) {
+                    TaggingModel::Custom { files, description } => (files, description),
+                    TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
+                        Readiness::Ready => {
+                            (tagger.tagging_files(&models_dir), tagger.description())
+                        }
+                        // Skipped while its files download (logged when it starts).
+                        Readiness::Downloading => continue,
+                    },
+                };
+                let model = Tagger::load_async(files, description).await?;
                 for buffer in &images {
                     // Highest probability first.
                     let mut prediction = model.clone().tag_image_async(buffer.to_vec()).await?;

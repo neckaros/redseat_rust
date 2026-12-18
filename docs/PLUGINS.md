@@ -3,10 +3,17 @@
 Plugins are Extism wasm modules in the server's `plugins` folder, loaded by
 `src/plugins/mod.rs` (`build_plugin`).
 
-A loaded plugin (`LoadedPlugin`) has a runtime (`PluginRuntime`): a wasm module, or a
+A loaded plugin (`LoadedPlugin`) has a runtime (`PluginRuntime`): a wasm module, a
 gallery-dl site an admin added (plugin path `gallery-dl:<category>`), run by the server
-with the same JSON in and out (`lookup` and `process` only). Callers don't tell them
-apart: `LoadedPlugin::call_get_error_code` dispatches. See `docs/GALLERY_DL.md`.
+with the same JSON in and out (`lookup` and `process` only), or a built-in tagging model
+(plugin path `tagger:<id>`, `src/plugins/taggers.rs`). Callers don't tell them apart:
+`LoadedPlugin::call_get_error_code` dispatches. See `docs/GALLERY_DL.md`.
+
+The built-in tagging models are always loaded (a reload of the `plugins` folder keeps
+them, like the gallery-dl sites), so the plugin list shows them, not installed, beside
+the wasm files. Installing one gives it a plugin row whose `libraries` say where it runs.
+They have no calls (every call answers 404): the media prediction runs them. See
+`docs/TAGGING.md`.
 
 ## Instances
 

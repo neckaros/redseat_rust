@@ -203,35 +203,4 @@ mod tests {
             0.7
         );
     }
-
-    /// The two models later PRs add must be describable.
-    #[test]
-    fn describes_wd_v3_and_ram_plus() {
-        let wd_v3 = ModelDescription {
-            id_prefix: "wd-v3".into(),
-            layout: TensorLayout::Nhwc,
-            input_size: Some(448),
-            color: ColorOrder::Bgr,
-            normalization: Normalization::None,
-            square: SquareMode::Pad,
-            activation: OutputActivation::Probabilities,
-            tag_list: TagListFormat::WdCsv,
-            thresholds: Thresholds {
-                global: 0.35,
-                categories: vec![(PredictionTagKind::Character, 0.85)],
-            },
-        };
-        let ram_plus = ModelDescription {
-            id_prefix: "ram-plus".into(),
-            layout: TensorLayout::Nchw,
-            input_size: Some(384),
-            color: ColorOrder::Rgb,
-            normalization: Normalization::IMAGENET,
-            square: SquareMode::Pad,
-            activation: OutputActivation::Logits,
-            tag_list: TagListFormat::PlainList,
-            thresholds: Thresholds::global(0.68),
-        };
-        assert_ne!(wd_v3, ram_plus);
-    }
 }

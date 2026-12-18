@@ -1,9 +1,10 @@
 # AI image tagging
 
 The server can run ONNX tagging models on photos and video frames and add the tags they
-see to the media, under `ai/<name>`. Today a model is an image classification plugin
-(`PluginType::ImageClassification`): a `.onnx` file in the plugins folder with its tag
-list beside it, assigned to libraries.
+see to the media, under `ai/<name>`. A model is an image classification plugin
+(`PluginType::ImageClassification`) assigned to libraries: one of the built-in models
+(downloaded on first use), or a `.onnx` file installed by hand in the plugins folder
+with its tag list beside it.
 
 ## Where the code is
 
@@ -13,6 +14,10 @@ list beside it, assigned to libraries.
 | The model description | `src/tools/tagging/description.rs` |
 | Image to input tensor | `src/tools/tagging/preprocess.rs` |
 | Tag list and thresholds files | `src/tools/tagging/labels.rs` |
+| Built-in models: descriptions, pinned files, download | `src/tools/tagging/builtin.rs` |
+| Pinned, checked model file downloads (shared with the embeddings) | `src/tools/model_files.rs` |
+| Built-in models as plugins (`tagger:<id>`) | `src/plugins/taggers.rs` |
+| The model a plugin row runs (built-in or custom) | `src/model/plugins/taggers.rs` |
 | Tagging a media, writing its tags | `prediction_with_video_images` in `src/model/medias.rs` |
 | `ai/<name>` tags | `get_ai_tag` in `src/model/tags.rs` |
 
@@ -23,7 +28,9 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 ## How a media is tagged
 
 1. Every image classification plugin assigned to the media's library is loaded once
-   (`Tagger::load_async`) and run on the photo, or on each frame of a video.
+   (`Tagger::load_async`) and run on the photo, or on each frame of a video. One model
+   is loaded at a time and let go once it tagged the media (the GPU is shared). A
+   built-in model whose files are still downloading is skipped.
 2. Each tag kept is added to the media with its probability as confidence, rounded and
    held between 2 and 100 (1 marks a person's choice).
 3. When a tag already has a score on the media (another model, another frame), the
@@ -57,14 +64,74 @@ start of either file is ignored, and a threshold must be a finite number.
 `TaggingFiles` holds the paths: the model, its tag list and an optional thresholds file
 (one number per line, as many lines as tags).
 
-## Image classification plugins
+## Built-in models
 
-A plugin row maps to `ModelDescription::custom`: NHWC, size read from the model, the
+| Model | Plugin path | Tag ids | Folder in `<config dir>/models/` | Download |
+| --- | --- | --- | --- | --- |
+| WD SwinV2 Tagger v3 (`SmilingWolf/wd-swinv2-tagger-v3`, Apache-2.0) | `tagger:wd-v3` | `wd-v3:<Danbooru id>` | `wd-swinv2-tagger-v3` | 468 MB |
+| RAM++, Recognize Anything Plus (Apache-2.0), dynamic INT8 | `tagger:ram-plus` | `ram-plus:<line>` | `ram-plus-int8` | 873 MB |
+
+**WD v3**: `model.onnx` and `selected_tags.csv` (with a header). NHWC 448, BGR, 0 to 255,
+padded with white, probabilities. Thresholds 0.35, characters 0.85 (the defaults of its
+official demo, the `SmilingWolf/wd-tagger` space). Rating tags (category 9) are kept as
+tags, as for custom plugins.
+
+**RAM++**: about 4,585 everyday tags for photos (objects, scenes, actions). The model
+is anakhiu's dynamic INT8 quantization (`anakhiu/ram-plus-onnx-int8`) of
+CannotFindObject's ONNX export (`CannotFindObject/RAM_ONNX`) of the official weights;
+the tag list (`ram_tag_list.txt`, `PlainList`) and the per tag thresholds
+(`ram_tag_list_threshold.txt`) are the official files of the `xinyu1205/recognize-anything`
+repository. NCHW 384, RGB, ImageNet mean and std, stretched to the square as the
+official `ram/transform.py` does (`SquareMode::Resize`), logits. Every tag has its own
+threshold (most at 0.65; ten at 1.0 are switched off); 0.68 is only the default of the
+official code. On six photos the INT8 export gave the tags of the fp32 one (1.86 GB)
+but for a few at their threshold, at half the size, loaded in 2.2 s instead of 5 s and
+tagged a photo in about 2.1 s instead of 3.4 s (debug build on a Ryzen 5 5600X CPU,
+decoding and resizing included).
+
+Both run with the same ONNX Runtime session builder as the custom models
+(`crate::tools::onnx::session_builder`). Tags of the same name are shared by all models
+(`ai/<name>`); the higher score stays.
+
+### Downloads
+
+Each file is pinned to one commit of its repository and checked against its SHA-256
+(`src/tools/model_files.rs`, also used by the embedding model). A file downloads into
+`<name>.tmp` first and is renamed once checked, so a cut download never looks complete.
+
+The first media tagged with a built-in model that is not downloaded starts the download
+in the background, with a log line (`Downloading the ... tagging model (... MB) into
+...: medias tagged meanwhile skip it`), and the model is skipped for that media and the
+ones after until the download ends. A download that failed is logged and tried again
+15 minutes later at the earliest, so a lasting failure is no loop. A media tagged while
+the model was downloading is not tagged again by it on its own.
+
+### Assigning a built-in model to libraries
+
+The built-in models are always in the plugin list (`GET /plugins`), not installed. An
+admin installs one like a wasm plugin (`POST /plugins/install` with its path,
+`tagger:wd-v3` or `tagger:ram-plus`, and kind `imageClassification`): that gives it a
+plugin row. Its `libraries` (`PATCH /plugins/:id`) say which libraries it tags. Removing
+the row (`DELETE /plugins/:id`) stops it; the downloaded files stay in the models folder.
+
+## Image classification plugins installed by hand
+
+Any other plugin row maps to `ModelDescription::custom`: NHWC, size read from the model, the
 plugin's `bgr` and `normalize` settings (`normalize` is `Centered`), probabilities, a WD
 CSV named like the model (`.csv` beside the `.onnx`), and a global 0.3 threshold. The tag
 ids start with the model's file name (`wd-v1-4-tags:<id>`).
 
 ## Testing with a real model
+
+The built-in models (download them into `REDSEAT_TAGGING_TEST_MODELS`, else a folder of
+the temporary directory, then tag `test_data/image.jpg`):
+
+```bash
+cargo test --bin redseat-rust builtin_wd_v3_smoke -- --ignored --nocapture
+cargo test --bin redseat-rust builtin_ram_plus_smoke -- --ignored --nocapture
+```
+
+A custom model:
 
 ```bash
 REDSEAT_PREDICTION_TEST_MODEL=<plugins>/wd-v1-4-tags.onnx \

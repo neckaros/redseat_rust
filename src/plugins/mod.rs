@@ -27,6 +27,7 @@ use crate::{
     tools::{
         cache::MemoryCache,
         log::{LogServiceType, log_error, log_info},
+        tagging::BuiltinTagger,
     },
 };
 
@@ -44,6 +45,7 @@ pub mod host;
 pub mod instances;
 pub mod medias;
 pub mod sources;
+pub mod taggers;
 pub mod token;
 
 pub use url::PluginTarget;
@@ -93,6 +95,13 @@ impl LoadedPlugin {
                     .and_then(|output| O::from_bytes_owned(&output).map_err(|error| (error, 500)));
                 (result, started)
             }
+            PluginRuntime::Tagger(_) => (
+                Err((
+                    extism::Error::msg(format!("built-in taggers have no {function}")),
+                    404,
+                )),
+                Instant::now(),
+            ),
         };
         let queued_for = started.duration_since(queued_at);
         let elapsed = started.elapsed();
@@ -121,6 +130,7 @@ impl LoadedPlugin {
                     .await
             }
             PluginRuntime::GalleryDl(_) => gallery_dl::FUNCTIONS.contains(&function),
+            PluginRuntime::Tagger(_) => false,
         }
     }
 
@@ -324,7 +334,7 @@ pub mod url;
 impl PluginManager {
     pub async fn new() -> Result<Self> {
         Ok(PluginManager {
-            plugins: RwLock::new(vec![]),
+            plugins: RwLock::new(taggers::loaded_plugins()),
             cache: Arc::new(host::plugin_cache()),
             credential_refusals: Arc::new(CredentialRefusals::default()),
         })
@@ -340,7 +350,7 @@ impl PluginManager {
     }
 
     /// Loads the wasm plugins of the `plugins` folder again. The gallery-dl plugins,
-    /// made from plugin rows, stay.
+    /// made from plugin rows, and the built-in taggers stay.
     pub async fn reload(&self) -> Result<()> {
         let mut plugins = list_plugins(self.cache.clone()).await?;
         log_info(
@@ -348,14 +358,23 @@ impl PluginManager {
             format!("Reloaded {} plugins", plugins.len()),
         );
         let mut loaded = self.plugins.write().await;
-        loaded.retain(|plugin| matches!(plugin.runtime, PluginRuntime::GalleryDl(_)));
+        loaded.retain(|plugin| {
+            matches!(
+                plugin.runtime,
+                PluginRuntime::GalleryDl(_) | PluginRuntime::Tagger(_)
+            )
+        });
         loaded.append(&mut plugins);
         Ok(())
     }
 
     /// Loads the plugin a plugin row's `path` names: a gallery-dl site
-    /// (`gallery-dl:<category>`) or a wasm file.
+    /// (`gallery-dl:<category>`), a built-in tagger (`tagger:<id>`, always loaded) or a
+    /// wasm file.
     pub async fn load_plugin(&self, path: &str) -> RsResult<PluginInformation> {
+        if let Some(tagger) = BuiltinTagger::from_path(path) {
+            return Ok(taggers::plugin_infos(tagger));
+        }
         match gallery_dl::path_category(path) {
             Some(category) => self.load_gallery_dl_plugin(category).await,
             None => self.load_wasm_plugin(path).await,
