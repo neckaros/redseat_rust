@@ -1110,16 +1110,15 @@ impl ModelController {
                 let (mut added, mut failed) = (vec![], None);
                 let mut requests = requests.into_iter();
                 while let Some(request) = requests.next() {
-                    let (ids, error) = self
-                        .add_followed(library_id, person_id, request.clone())
-                        .await;
+                    let (ids, error, left) =
+                        self.add_followed(library_id, person_id, request).await;
                     added.extend(ids);
                     let blocked = error.as_ref().is_some_and(|error| error.blocked.is_some());
                     failed = error.or(failed);
                     // A blocker met: the rest of the post waits for it too, the requests
-                    // added before it not again.
+                    // and files added before it not again.
                     if blocked {
-                        let rest = std::iter::once(request).chain(requests).collect();
+                        let rest = left.into_iter().chain(requests).collect();
                         return (
                             added,
                             failed,
@@ -1466,41 +1465,54 @@ impl ModelController {
 
     /// Adds an item found for a person followed, tagged with them, as the person's
     /// lookup add does: every file of a post of several. Already in the library is not
-    /// an error. The medias added, and why it failed (in part).
+    /// an error. The medias added, why it failed (in part), and when it met a blocker
+    /// what is left to add: the request, or the files of its post not added yet (each
+    /// a request of its selected file).
     async fn add_followed(
         &self,
         library_id: &str,
         person_id: &str,
         request: RsRequest,
-    ) -> (Vec<String>, Option<Failure>) {
-        let result = self.download_followed(library_id, person_id, request).await;
+    ) -> (Vec<String>, Option<Failure>, Vec<RsRequest>) {
+        let result = (self.download_followed(library_id, person_id, request.clone())).await;
         let resolved = match outcome(result) {
-            Outcome::Added(medias) => return (medias, None),
-            Outcome::Failed(failure) => return (vec![], Some(failure)),
+            Outcome::Added(medias) => return (medias, None, vec![]),
+            Outcome::Failed(failure) => {
+                let rest = match failure.blocked {
+                    Some(_) => vec![request],
+                    None => vec![],
+                };
+                return (vec![], Some(failure), rest);
+            }
             Outcome::Files(resolved) => resolved,
         };
         let (mut added, mut failed) = (vec![], None);
-        for file in resolved.files.clone().unwrap_or_default() {
-            let mut one = resolved.clone();
-            one.selected_file = Some(file.name);
-            // Each file is its own download, with its own progress.
-            one.upload_id = None;
-            let result = self.download_followed(library_id, person_id, one).await;
+        let mut files = (resolved.files.clone().unwrap_or_default())
+            .into_iter()
+            .map(|file| {
+                let mut one = resolved.clone();
+                one.selected_file = Some(file.name);
+                // Each file is its own download, with its own progress.
+                one.upload_id = None;
+                one
+            });
+        while let Some(one) = files.next() {
+            let result = (self.download_followed(library_id, person_id, one.clone())).await;
             match outcome(result) {
                 Outcome::Added(medias) => added.extend(medias),
                 Outcome::Failed(failure) => {
-                    let blocked = failure.blocked.is_some();
-                    failed = Some(failure);
-                    if blocked {
-                        break;
+                    if failure.blocked.is_some() {
+                        let rest = std::iter::once(one).chain(files).collect();
+                        return (added, Some(failure), rest);
                     }
+                    failed = Some(failure);
                 }
                 Outcome::Files(_) => {
                     failed = Some(Failure::new("A file of the post has files", 500))
                 }
             }
         }
-        (added, failed)
+        (added, failed, vec![])
     }
 
     async fn download_followed(
