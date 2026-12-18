@@ -265,6 +265,15 @@ impl From<crate::tools::embedding::EmbeddingError> for Error {
     }
 }
 
+impl From<crate::tools::tagging::TaggingError> for Error {
+    fn from(error: crate::tools::tagging::TaggingError) -> Self {
+        match error {
+            crate::tools::tagging::TaggingError::TagListNotFound(_) => Self::ModelMappingNotFound,
+            error => Self::Error(error.to_string()),
+        }
+    }
+}
+
 impl Error {
     pub fn client_status_and_error(&self) -> (StatusCode, ClientError) {
         #[allow(unreachable_patterns)]

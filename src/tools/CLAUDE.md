@@ -17,6 +17,7 @@ tools/
 │   └── refresh.rs      # Trakt/IMDb metadata sync
 ├── convert/            # Format converters (HEIC, JXL, RAW)
 ├── gallery_dl/         # gallery-dl binary, site list, runs (docs/GALLERY_DL.md)
+├── tagging/            # AI image tagging models (docs/TAGGING.md)
 └── video_tools/ytdl.rs # YT-DLP integration
 ```
 

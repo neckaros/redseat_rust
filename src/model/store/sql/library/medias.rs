@@ -173,6 +173,18 @@ fn media_filter_fields(query: &MediaQuery) -> String {
     filter_fields.concat()
 }
 
+/// Adds a tag to a media (`?1` media, `?2` tag, `?3` confidence). A tag already scored
+/// keeps the higher score, so a second model, or a second frame of a video, never
+/// lowers it. A confidence of none or 1 (a person's choice) is written as given, and no
+/// score replaces it. The rule is in the query itself, so it holds for a tag given twice
+/// in one update and for updates that run at the same time.
+const ADD_MEDIA_TAG: &str =
+    "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence)
+    SELECT ?1, ?2, ?3
+    WHERE ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
+        SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
+        AND (confidence IS NULL OR confidence = 1 OR confidence >= ?3))";
+
 fn media_backup_query(query: &MediaQuery) -> String {
     format!(
         "SELECT m.id, m.name, m.size,
@@ -1294,7 +1306,7 @@ impl SqliteLibraryStore {
             if let Some(add_tags) = update.add_tags {
                 for tag in add_tags {
                     if !all_tags.contains(&tag.id) {
-                        let r = conn.execute("INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (? ,? , ?) ", params![id, tag.id, tag.conf]);
+                        let r = conn.execute(ADD_MEDIA_TAG, params![id, tag.id, tag.conf]);
                         if let Err(error) = r {
                             log_info(LogServiceType::Source, format!("unable to add tag {:?}: {:?}", tag, error));
                         }
@@ -1998,5 +2010,109 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_scored_tag_keeps_its_higher_confidence() {
+        use crate::domain::media::{MediaForUpdate, MediaItemReference};
+        use crate::model::tags::TagForInsert;
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let id = "tagged".to_string();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "cat.jpg".to_string(),
+                    ..Default::default()
+                }
+                .into_insert_with_id(id.clone()),
+            )
+            .await
+            .unwrap();
+        store
+            .add_tag(TagForInsert {
+                id: "cat".to_string(),
+                name: "cat".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let add = |conf: Option<u16>| {
+            store.update_media(
+                &id,
+                MediaForUpdate {
+                    add_tags: Some(vec![MediaItemReference {
+                        id: "cat".to_string(),
+                        conf,
+                    }]),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        async fn confidence(store: &SqliteLibraryStore) -> Option<u16> {
+            store
+                .connection
+                .call(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT confidence FROM media_tag_mapping WHERE media_ref = 'tagged' AND tag_ref = 'cat'",
+                        [],
+                        |row| row.get::<_, Option<u16>>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+        }
+
+        add(Some(80)).await.unwrap();
+        assert_eq!(confidence(&store).await, Some(80));
+        // A second model, or another frame, scores it lower: the higher stays.
+        add(Some(40)).await.unwrap();
+        assert_eq!(confidence(&store).await, Some(80));
+        add(Some(95)).await.unwrap();
+        assert_eq!(confidence(&store).await, Some(95));
+        // A person's choice is written as given, and no score replaces it.
+        add(None).await.unwrap();
+        assert_eq!(confidence(&store).await, None);
+        add(Some(99)).await.unwrap();
+        assert_eq!(confidence(&store).await, None);
+        add(Some(100)).await.unwrap();
+        assert_eq!(confidence(&store).await, None);
+
+        // The same tag twice in one update: the person's choice (none or 1) still wins.
+        for manual in [None, Some(1)] {
+            store
+                .connection
+                .call(|conn| {
+                    Ok(conn.execute(
+                        "DELETE FROM media_tag_mapping WHERE media_ref = 'tagged'",
+                        [],
+                    )?)
+                })
+                .await
+                .unwrap();
+            store
+                .update_media(
+                    &id,
+                    MediaForUpdate {
+                        add_tags: Some(vec![
+                            MediaItemReference {
+                                id: "cat".to_string(),
+                                conf: manual,
+                            },
+                            MediaItemReference {
+                                id: "cat".to_string(),
+                                conf: Some(80),
+                            },
+                        ]),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            assert_eq!(confidence(&store).await, manual);
+        }
     }
 }
