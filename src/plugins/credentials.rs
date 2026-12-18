@@ -21,9 +21,12 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::domain::{
-    credential::Credential,
-    plugin::{LoadedPlugin, PluginWithCredential},
+use crate::{
+    domain::{
+        credential::Credential,
+        plugin::{LoadedPlugin, PluginWithCredential},
+    },
+    model::blockers::BlockerGate,
 };
 
 use super::PluginManager;
@@ -151,7 +154,9 @@ impl CredentialGate {
             .is_refused(&self.credential, self.fingerprint)
             .then(|| {
                 (
-                    extism::Error::msg(format!("sign in again: {plugin}'s credential was refused")),
+                    super::answered_at_once(format!(
+                        "sign in again: {plugin}'s credential was refused"
+                    )),
                     CREDENTIAL_REFUSED,
                 )
             })
@@ -193,7 +198,19 @@ impl PluginManager {
     /// `plugin` (a loaded plugin), to call with the credential of `with`. Every call
     /// made with a credential goes through here.
     pub fn for_call(&self, plugin: &LoadedPlugin, with: &PluginWithCredential) -> LoadedPlugin {
-        plugin.with_credential(&self.credential_refusals, with.credential.as_ref())
+        let mut plugin =
+            plugin.with_credential(&self.credential_refusals, with.credential.as_ref());
+        plugin.blockers = Some(BlockerGate {
+            blockers: self.blockers.clone(),
+            plugin: Some(with.plugin.id.clone()),
+            credential: with
+                .credential
+                .as_ref()
+                .map(|credential| credential.id.clone()),
+            // Set when each call starts (`BlockerGate::started`).
+            seen: Default::default(),
+        });
+        plugin
     }
 
     /// The loaded plugin behind `with`, to call with its credential.
@@ -264,6 +281,7 @@ mod tests {
                 compiled, plugin, 1,
             ))),
             credential: None,
+            blockers: None,
         }
     }
 
@@ -282,6 +300,80 @@ mod tests {
             refused: None,
             refused_reason: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_401_opens_the_plugin_s_sign_in_and_its_calls_answer_at_once() {
+        use crate::model::blockers::{BlockerGate, Blockers};
+        let blockers = Blockers::default();
+        let gate = BlockerGate {
+            blockers: blockers.clone(),
+            plugin: Some("p1".into()),
+            credential: None,
+            seen: Default::default(),
+        };
+        let plugin = LoadedPlugin {
+            blockers: Some(gate),
+            ..site_plugin()
+        };
+        let failed = plugin
+            .call_get_error_code::<(), ()>("refuse", ())
+            .await
+            .unwrap_err();
+        assert_eq!(failed.1, 401);
+        // The plugin ran: its 401 tells of the call's input.
+        assert!(crate::plugins::plugin_ran(&failed));
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        // Its sign-in open and no credential: answered at once, the spin never run.
+        let started = Instant::now();
+        let failed = plugin
+            .call_get_error_code::<(), ()>("spin", ())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(failed.1, 401);
+        assert_eq!(failed.0.to_string(), "sign in: site has no credential");
+        assert!(!crate::plugins::plugin_ran(&failed));
+
+        // A credential refused answers at once too.
+        let refusals = Arc::new(CredentialRefusals::default());
+        let with = site_plugin().with_credential(&refusals, Some(&credential("c")));
+        refusals.set_refused("c", fingerprint(&credential("c")));
+        let failed = with
+            .call_get_error_code::<(), ()>("refuse", ())
+            .await
+            .unwrap_err();
+        assert_eq!(failed.1, 401);
+        assert!(!crate::plugins::plugin_ran(&failed));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_queued_while_its_credential_is_refused_says_the_plugin_did_not_run() {
+        let refusals = Arc::new(CredentialRefusals::default());
+        let plugin = site_plugin().with_credential(&refusals, Some(&credential("c")));
+        // The only instance is busy (the spin ends at the plugin's 2 s time limit).
+        let busy = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move { plugin.call_get_error_code::<(), ()>("spin", ()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // A call for another input starts, its credential not refused yet: it waits for
+        // the instance, and the credential is refused meanwhile.
+        let queued = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move { plugin.call_get_error_code::<(), ()>("refuse", ()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        refusals.set_refused("c", fingerprint(&credential("c")));
+        assert!(busy.await.unwrap().is_err());
+        // Its 401 is the gate's, once it had the instance: the plugin never ran.
+        let failed = queued.await.unwrap().unwrap_err();
+        assert_eq!(failed.1, 401);
+        assert_eq!(
+            failed.0.to_string(),
+            "sign in again: site's credential was refused"
+        );
+        assert!(!crate::plugins::plugin_ran(&failed));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

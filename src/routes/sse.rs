@@ -23,6 +23,7 @@ use crate::{
     Result,
     domain::{
         backup::{BackupFileProgress, BackupMessage, BackupWithStatus},
+        blocker::BlockersMessage,
         book::BooksMessage,
         channel::ChannelMessage,
         episode::EpisodesMessage,
@@ -76,6 +77,7 @@ pub enum SseEvent {
     TaggingProgress(TaggingProgressMessage),
     PersonFollows(PersonFollowsMessage),
     PersonQueue(PersonQueueMessage),
+    Blockers(BlockersMessage),
 }
 
 impl SseEvent {
@@ -106,6 +108,7 @@ impl SseEvent {
             SseEvent::TaggingProgress(_) => "tagging_progress",
             SseEvent::PersonFollows(_) => "person_follows",
             SseEvent::PersonQueue(_) => "person_queue",
+            SseEvent::Blockers(_) => "blockers",
         }
     }
 
@@ -136,6 +139,7 @@ impl SseEvent {
             SseEvent::TaggingProgress(m) => Some(&m.library),
             SseEvent::PersonFollows(m) => Some(&m.library),
             SseEvent::PersonQueue(m) => Some(&m.library),
+            SseEvent::Blockers(_) => None,
         }
     }
 
@@ -149,6 +153,8 @@ impl SseEvent {
                 .check_library_role(&m.library, LibraryRole::Admin)
                 .is_ok(),
             SseEvent::BackupsFiles(_) => user.check_role(&UserRole::Admin).is_ok(),
+            // Admins only, as the blockers' routes (a share token is never one).
+            SseEvent::Blockers(_) => user.is_admin(),
 
             // Backup events: library admin or server admin
             SseEvent::Backups(m) => {

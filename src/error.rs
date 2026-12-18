@@ -233,6 +233,21 @@ impl IntoResponse for Error {
             response.extensions_mut().insert(Arc::new(self));
             return response;
         }
+        // Waiting for an anti-bot check: as a request waiting for the user to pass it,
+        // the check's link alone.
+        if let Self::Model(crate::model::error::Error::Blocked(
+            crate::domain::blocker::BlockerNeed::Verify { url, .. },
+        )) = &self
+        {
+            let request = crate::model::blockers::waiting_for_check(
+                rs_plugin_common_interfaces::RsRequest::from_url(url),
+                url,
+            );
+            let readiness = rs_plugin_common_interfaces::domain::request_processing::MediaReadiness::RequireUser { request };
+            let mut response = (StatusCode::CONFLICT, Json(json!(readiness))).into_response();
+            response.extensions_mut().insert(Arc::new(self));
+            return response;
+        }
         let (status_code, client_error) = self.client_status_and_error();
 
         // -- If client error, build the new reponse.
@@ -409,6 +424,43 @@ mod tests {
         assert_eq!(value["type"], "DUPLICATE");
         assert_eq!(value["id"], "m1");
         assert_eq!(value["element"]["media"]["id"], "m1");
+    }
+
+    #[tokio::test]
+    async fn waiting_for_a_check_answers_as_a_request_waiting_for_the_user() {
+        let error: Error =
+            crate::model::error::Error::Blocked(crate::domain::blocker::BlockerNeed::Verify {
+                domain: "a.example".into(),
+                url: "https://www.a.example/check".into(),
+            })
+            .into();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["state"], "requireUser");
+        let request = &body["request"];
+        assert_eq!(request["status"], "requireUser");
+        assert_eq!(request["url"], "https://www.a.example/check");
+        assert_eq!(request["requireUser"]["action"], "verify");
+        assert_eq!(request["requireUser"]["url"], "https://www.a.example/check");
+
+        // A sign-in says what it waits for.
+        let error: Error =
+            crate::model::error::Error::Blocked(crate::domain::blocker::BlockerNeed::SignIn {
+                plugin: "p1".into(),
+                credential: None,
+                reason: None,
+            })
+            .into();
+        let (status, client_error) = error.client_status_and_error();
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert!(matches!(
+            client_error,
+            ClientError::Custom { message } if message == "Waiting for a sign-in for the plugin p1"
+        ));
     }
 }
 

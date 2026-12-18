@@ -11,7 +11,7 @@ use rs_plugin_common_interfaces::{
     },
     request::{
         RsGroupDownload, RsProcessingActionRequest, RsProcessingProgress, RsRequest,
-        RsRequestAddResponse, RsRequestPluginRequest, RsRequestStatus,
+        RsRequestAddResponse, RsRequestPluginRequest, RsRequestStatus, RsRequireUser, RsUserAction,
     },
     url::RsLink,
 };
@@ -21,8 +21,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error,
-    domain::{plugin::PluginWithCredential, progress::RsProgressCallback},
+    domain::{blocker::BlockerNeed, plugin::PluginWithCredential, progress::RsProgressCallback},
     error::RsResult,
+    model::blockers::{
+        Blockers, CHECK_REQUIRED, Seen, plugin_need, request_check, verify_need, waiting_for_check,
+    },
+    plugins::credentials::CREDENTIAL_REFUSED,
     plugins::sources::{AsyncReadPinBox, FileStreamResult},
     tools::{
         array_tools::AddOrSetArray,
@@ -34,7 +38,7 @@ use crate::{
 };
 
 use super::{
-    PluginManager, plugin_call_error,
+    PluginManager, plugin_call_error, plugin_ran,
     sources::{RsRequestHeader, SourceRead},
 };
 
@@ -218,17 +222,21 @@ fn plain_file(url: &str, content_type: Option<&str>) -> bool {
 
 /// The fallback, for a request no plugin takes: a page of a site gallery-dl reads (one
 /// of a gallery-dl site's domains) is read by gallery-dl without credential, when
-/// [`GalleryDlFallback`] allows its site; otherwise, or when gallery-dl can't read it,
-/// [`unclaimed`].
+/// [`GalleryDlFallback`] allows its site (an anti-bot check it meets opens its blocker
+/// in `blockers`); otherwise, or when gallery-dl can't read it, [`unclaimed`].
 async fn fallback(
     request: RsRequest,
     content_type: Option<&str>,
     gallery_dl: &GalleryDlFallback,
+    blockers: &Blockers,
 ) -> RsRequest {
     if !plain_file(&request.url, content_type)
-        && let Some(read) =
-            super::gallery_dl::process_unclaimed(&request, |site| gallery_dl.allows(&site.category))
-                .await
+        && let Some(read) = super::gallery_dl::process_unclaimed(
+            &request,
+            |site| gallery_dl.allows(&site.category),
+            blockers,
+        )
+        .await
     {
         return read;
     }
@@ -283,6 +291,215 @@ mod gallery_dl_fallback_tests {
         });
         let fallback = GalleryDlFallback::new(&target, paths.into_iter());
         assert!(!fallback.allows("bluesky"));
+    }
+}
+
+#[cfg(test)]
+mod blocker_tests {
+    use super::PluginManager;
+    use crate::{
+        domain::blocker::SiteSession,
+        model::{
+            blockers::{Blockers, verify_need, waiting_for_check},
+            site_sessions::SiteSessions,
+        },
+        plugins::sources::SourceRead,
+    };
+    use rs_plugin_common_interfaces::{
+        RsRequest, RsRequestStatus,
+        request::{RsRequireUser, RsUserAction},
+    };
+
+    async fn manager() -> PluginManager {
+        let mut manager = PluginManager::new().await.unwrap();
+        manager.blockers = Blockers::default();
+        manager.site_sessions = SiteSessions::default();
+        manager
+    }
+
+    #[tokio::test]
+    async fn a_link_on_a_domain_waiting_for_its_check_answers_it_at_once() {
+        let manager = manager().await;
+        manager.blockers.open(
+            verify_need("https://www.a.example/check").unwrap(),
+            manager.blockers.seen(),
+        );
+        // No plugin, no probe: the link is never asked.
+        let read = manager
+            .request(
+                RsRequest::from_url("https://cdn.a.example/video/1"),
+                false,
+                vec![],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let SourceRead::Request(read) = read else {
+            panic!("a request");
+        };
+        assert_eq!(read.status, RsRequestStatus::RequireUser);
+        assert_eq!(read.url, "https://cdn.a.example/video/1");
+        assert_eq!(
+            read.require_user,
+            Some(RsRequireUser {
+                action: RsUserAction::Verify,
+                url: "https://www.a.example/check".into(),
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_to_keep_on_a_domain_waiting_for_its_check_waits_for_it() {
+        let manager = manager().await;
+        let need = verify_need("https://www.a.example/check").unwrap();
+        manager.blockers.open(need.clone(), manager.blockers.seen());
+        let request = RsRequest {
+            permanent: false,
+            ..RsRequest::from_url("https://cdn.a.example/video/1")
+        };
+        let error = manager
+            .request_permanent(request, vec![], None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::model::blockers::blocker_need(&error), Some(need));
+        // Another domain: no plugin makes it permanent.
+        let other = RsRequest::from_url("https://b.example/video/1");
+        assert_eq!(
+            manager
+                .request_permanent(other, vec![], None, None)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_waiting_for_a_check_opens_its_blocker() {
+        let manager = manager().await;
+        let answer = waiting_for_check(
+            RsRequest::from_url("https://a.example/video/1"),
+            "https://www.a.example/check",
+        );
+        assert_eq!(
+            manager.answered(answer.clone(), manager.blockers.seen()),
+            answer
+        );
+        let open = manager.blockers.list();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].need,
+            verify_need("https://www.a.example/check").unwrap()
+        );
+        assert!(open[0].waiting.is_empty());
+        // Another action opens nothing.
+        let mut browser = answer;
+        browser.require_user.as_mut().unwrap().action = RsUserAction::Browser;
+        browser.url = "https://b.example/".into();
+        manager.answered(browser, manager.blockers.seen());
+        assert_eq!(manager.blockers.list().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_final_request_on_a_domain_waiting_for_its_check_waits_too() {
+        let manager = manager().await;
+        manager.blockers.open(
+            verify_need("https://www.a.example/check").unwrap(),
+            manager.blockers.seen(),
+        );
+        for status in [RsRequestStatus::FinalPublic, RsRequestStatus::FinalPrivate] {
+            let request = RsRequest {
+                status: status.clone(),
+                ..RsRequest::from_url("https://cdn.a.example/file.mp4")
+            };
+            let read = manager
+                .request(request, false, vec![], None, None)
+                .await
+                .unwrap();
+            let read = read.request().unwrap();
+            assert_eq!(read.status, RsRequestStatus::RequireUser, "{status:?}");
+            assert_eq!(
+                read.require_user.as_ref().map(|user| user.url.as_str()),
+                Some("https://www.a.example/check")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_answer_whose_link_is_on_a_domain_waiting_for_its_check_waits_too() {
+        let manager = manager().await;
+        manager.blockers.open(
+            verify_need("https://www.a.example/check").unwrap(),
+            manager.blockers.seen(),
+        );
+        // A plugin's answer (or a pass) moved the link onto the domain.
+        let answer = RsRequest {
+            status: RsRequestStatus::FinalPublic,
+            ..RsRequest::from_url("https://cdn.a.example/file.mp4")
+        };
+        let answered = manager.answered(answer, manager.blockers.seen());
+        assert_eq!(answered.status, RsRequestStatus::RequireUser);
+        let other = RsRequest {
+            status: RsRequestStatus::FinalPublic,
+            ..RsRequest::from_url("https://b.example/file.mp4")
+        };
+        let answered = manager.answered(other, manager.blockers.seen());
+        assert_eq!(answered.status, RsRequestStatus::FinalPublic);
+    }
+
+    #[tokio::test]
+    async fn an_answer_waiting_for_a_check_passed_since_its_request_opens_nothing() {
+        let manager = manager().await;
+        let started = manager.blockers.seen();
+        // A session was stored for the domain while the request was processed.
+        manager.blockers.session_stored("a.example");
+        let answer = waiting_for_check(
+            RsRequest::from_url("https://a.example/video/1"),
+            "https://www.a.example/check",
+        );
+        manager.answered(answer, started);
+        assert!(manager.blockers.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_host_with_a_session_is_never_a_redirect() {
+        let manager = manager().await;
+        let _session = manager.site_sessions.insert_for_tests(SiteSession {
+            domain: "a.example".into(),
+            user_agent: "Browser/1".into(),
+            cookies: vec![],
+            stored: 0,
+        });
+        let public = |url: &str| RsRequest {
+            status: RsRequestStatus::FinalPublic,
+            ..RsRequest::from_url(url)
+        };
+        // Final already: kept as it is, but private.
+        for url in [
+            "https://a.example/file.mp4",
+            "https://cdn.a.example/file.mp4",
+        ] {
+            let read = manager
+                .request(public(url), false, vec![], None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                read.request().unwrap().status,
+                RsRequestStatus::FinalPrivate,
+                "{url}"
+            );
+        }
+        let read = manager
+            .request(
+                public("https://b.example/file.mp4"),
+                false,
+                vec![],
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(read.request().unwrap().status, RsRequestStatus::FinalPublic);
     }
 }
 
@@ -552,8 +769,9 @@ impl PluginManager {
     /// answers the name the account that posted it shows. That name is no person id:
     /// it goes in the media's origin (`user_name`), where it finds a person of that name.
     pub async fn fill_infos(&self, request: &mut RsRequest) -> Option<String> {
-        // A manifest names no tags, uploader or description.
-        if request.manifest.is_some() {
+        // A manifest names no tags, uploader or description; a site whose anti-bot
+        // check is awaited is not asked.
+        if request.manifest.is_some() || self.blockers.verify_blocking(&request.url).is_some() {
             return None;
         }
         let ctx = YydlContext::new().await.ok()?;
@@ -576,7 +794,64 @@ impl PluginManager {
     /// the fallback ([`fallback`]: gallery-dl for a page of its sites, unless the request
     /// is targeted or a plugin of that site is among `plugins`, then [`unclaimed`]).
     /// Never answers `unprocessed`.
+    ///
+    /// A link on a domain whose anti-bot check is awaited (an open verify blocker)
+    /// answers at once that it waits for it, as its plugin would (`requireUser` +
+    /// `verify`), no plugin run: checked before each pass of the plugins and on the
+    /// answer's own link. An answer waiting for a check opens its blocker. A request
+    /// plugin claiming the link and answering 401 (its sign-in) makes the request wait
+    /// for the sign-in (`Error::Blocked`) when no plugin takes it. A link to a host with
+    /// a site session is never `finalPublic`: only the server can pass that site's
+    /// check (see [`Self::answered`]).
     pub async fn request(
+        &self,
+        request: RsRequest,
+        savable: bool,
+        plugins: Vec<PluginWithCredential>,
+        progress: RsProgressCallback,
+        target: Option<PluginTarget>,
+    ) -> RsResult<SourceRead> {
+        let seen = self.blockers.seen();
+        let read = self
+            .process_request(request, savable, plugins, progress, target)
+            .await?;
+        Ok(match read {
+            SourceRead::Request(request) => SourceRead::Request(self.answered(request, seen)),
+            read => read,
+        })
+    }
+
+    /// The request waiting for the check its link's domain awaits, when it awaits one.
+    fn waiting_for_open_check(&self, request: &RsRequest) -> Option<RsRequest> {
+        match self.blockers.verify_blocking(&request.url) {
+            Some(BlockerNeed::Verify { url, .. }) => Some(waiting_for_check(request.clone(), &url)),
+            _ => None,
+        }
+    }
+
+    /// What every answer of [`Self::request`] (started at `seen`) goes through: one
+    /// whose link is on a domain whose check is awaited waits for it; one waiting for a
+    /// check opens its blocker, unless the check was passed since `seen` (a read
+    /// meeting it answers 409, `docs/MEDIA_FILES.md`); one `finalPublic` to a host
+    /// with a site session is `finalPrivate`.
+    fn answered(&self, mut request: RsRequest, seen: Seen) -> RsRequest {
+        if request.status != RsRequestStatus::RequireUser
+            && let Some(waiting) = self.waiting_for_open_check(&request)
+        {
+            return waiting;
+        }
+        if let Some(need) = request_check(&request) {
+            self.blockers.open(need, seen);
+        }
+        if request.status == RsRequestStatus::FinalPublic
+            && self.site_sessions.for_url(&request.url).is_some()
+        {
+            request.status = RsRequestStatus::FinalPrivate;
+        }
+        request
+    }
+
+    async fn process_request(
         &self,
         mut request: RsRequest,
         _savable: bool,
@@ -584,6 +859,9 @@ impl PluginManager {
         _progress: RsProgressCallback,
         target: Option<PluginTarget>,
     ) -> RsResult<SourceRead> {
+        if let Some(waiting) = self.waiting_for_open_check(&request) {
+            return Ok(SourceRead::Request(waiting));
+        }
         if matches!(
             request.status,
             RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
@@ -596,39 +874,75 @@ impl PluginManager {
             plugins.iter().map(|plugin| plugin.plugin.path.as_str()),
         );
         for _ in 0..MAX_PLUGIN_PASSES {
+            // A pass that changed the link onto a domain whose check is awaited.
+            if let Some(waiting) = self.waiting_for_open_check(&request) {
+                return Ok(SourceRead::Request(waiting));
+            }
             let content_type = probe(&mut request).await;
-            match self.run_request_plugins(&request, &plugins).await {
-                Some(processed) if processed.status == RsRequestStatus::Unprocessed => {
+            let (processed, sign_in) = self.run_request_plugins(&request, &plugins).await;
+            match (processed, sign_in) {
+                (Some(processed), _) if processed.status == RsRequestStatus::Unprocessed => {
                     let changed = processed.url != request.url;
                     request = processed;
                     if !changed {
                         return Ok(SourceRead::Request(
-                            fallback(request, content_type.as_deref(), &gallery_dl).await,
+                            fallback(
+                                request,
+                                content_type.as_deref(),
+                                &gallery_dl,
+                                &self.blockers,
+                            )
+                            .await,
                         ));
                     }
                 }
-                Some(processed) => return Ok(SourceRead::Request(processed)),
-                None => {
+                (Some(processed), _) => return Ok(SourceRead::Request(processed)),
+                // The plugin of the link wants a sign-in: the request waits for it,
+                // never read without the plugin's credential.
+                (None, Some(need)) => {
+                    return Err(crate::model::error::Error::Blocked(need).into());
+                }
+                (None, None) => {
                     return Ok(SourceRead::Request(
-                        fallback(request, content_type.as_deref(), &gallery_dl).await,
+                        fallback(
+                            request,
+                            content_type.as_deref(),
+                            &gallery_dl,
+                            &self.blockers,
+                        )
+                        .await,
                     ));
                 }
             }
         }
+        if let Some(waiting) = self.waiting_for_open_check(&request) {
+            return Ok(SourceRead::Request(waiting));
+        }
         let content_type = probe(&mut request).await;
         Ok(SourceRead::Request(
-            fallback(request, content_type.as_deref(), &gallery_dl).await,
+            fallback(
+                request,
+                content_type.as_deref(),
+                &gallery_dl,
+                &self.blockers,
+            )
+            .await,
         ))
     }
 
     /// One pass of the request plugins: a `finalPublic` answer wins, else the last
-    /// plugin that took it. `None` when no plugin takes it.
+    /// plugin that took it. `None` when no plugin takes it, with the sign-in a plugin
+    /// claiming the link wants: one run for it that answered 401 (a plugin whose
+    /// credential is refused, or that waits for its sign-in without one, answers 401
+    /// at once for any link, unrun: that tells nothing of the link, see
+    /// [`plugin_ran`]).
     async fn run_request_plugins(
         &self,
         request: &RsRequest,
         plugins: &[PluginWithCredential],
-    ) -> Option<RsRequest> {
+    ) -> (Option<RsRequest>, Option<BlockerNeed>) {
         let mut processed_request = None;
+        let mut sign_in = None;
         for plugin_with_cred in plugins.iter() {
             let Some(plugin) = self
                 .plugins
@@ -675,9 +989,26 @@ impl PluginManager {
                         res.filename = filename_from_path(&res.url);
                     }
                     if res.status == RsRequestStatus::FinalPublic {
-                        return Some(res);
+                        return (Some(res), None);
                     }
                     processed_request = Some(res);
+                }
+                // Run for this link, the plugin wants a sign-in.
+                Err(failed) if failed.1 == CREDENTIAL_REFUSED && plugin_ran(&failed) => {
+                    let error = failed.0;
+                    let credential = plugin_with_cred.credential.as_ref().map(|c| c.id.as_str());
+                    sign_in = plugin_need(
+                        &plugin_with_cred.plugin.id,
+                        credential,
+                        CREDENTIAL_REFUSED,
+                        &error.to_string(),
+                    );
+                }
+                // The site wants an anti-bot check (gallery-dl's challenge pages): the
+                // request waits for it, as a plugin answering `requireUser` says.
+                Err((error, CHECK_REQUIRED)) if verify_need(&error.to_string()).is_some() => {
+                    processed_request =
+                        Some(waiting_for_check(request.clone(), &error.to_string()));
                 }
                 Err((error, code)) => {
                     if code != 404 {
@@ -689,7 +1020,7 @@ impl PluginManager {
                 }
             }
         }
-        processed_request
+        (processed_request, sign_in)
     }
 
     pub async fn request_permanent(
@@ -702,7 +1033,14 @@ impl PluginManager {
         if request.permanent {
             Ok(Some(request))
         } else {
+            // Its domain's anti-bot check is awaited: it waits for it, no plugin run.
+            if let Some(need) = self.blockers.verify_blocking(&request.url) {
+                return Err(crate::model::error::Error::Blocked(need).into());
+            }
             let plugins = Self::filter_plugins_by_target(plugins, &target, None)?;
+            // A plugin run for the link that wants a sign-in (401) or a check (428): the
+            // request waits for it when no plugin makes it permanent.
+            let mut blocked = None;
             for plugin_with_cred in plugins {
                 if let Some(plugin) = self
                     .plugins
@@ -752,11 +1090,26 @@ impl PluginManager {
                                     format!("Error request permanent {} {:?}", code, error),
                                 )
                             }
+                            let credential =
+                                plugin_with_cred.credential.as_ref().map(|c| c.id.as_str());
+                            let need = plugin_need(
+                                &plugin_with_cred.plugin.id,
+                                credential,
+                                code,
+                                &error.to_string(),
+                            );
+                            // Answered at once, unrun: that tells nothing of the link.
+                            if plugin_ran(&(error, code)) {
+                                blocked = need.or(blocked);
+                            }
                         }
                     }
                 }
             }
-            Ok(None)
+            match blocked {
+                Some(need) => Err(crate::model::error::Error::Blocked(need).into()),
+                None => Ok(None),
+            }
         }
     }
 

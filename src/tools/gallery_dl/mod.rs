@@ -21,9 +21,15 @@ pub mod sites;
 
 pub use binary::{initialize, load_saved_sites};
 
+/// The code plugins answer when the site wants an anti-bot check, the link where a
+/// person passes it as message (`model::blockers::CHECK_REQUIRED`, not imported: this
+/// module stays free of `crate::model`).
+pub const CHECK_REQUIRED: i32 = 428;
+
 /// A failed gallery-dl run, with the code a plugin would answer: 401 the site refused
-/// the credential, 404 nothing there (or a link gallery-dl doesn't read), 429 rate
-/// limited, 403 an anti-bot check, 504 too long, 500 anything else.
+/// the credential, 403 a private or forbidden resource, 404 nothing there (or a link
+/// gallery-dl doesn't read), 428 an anti-bot check (its message the link that met it),
+/// 429 rate limited, 504 too long, 500 anything else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GalleryDlError {
     pub code: i32,

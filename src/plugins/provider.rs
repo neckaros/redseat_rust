@@ -13,6 +13,7 @@ use crate::{
         plugin::{LoadedPlugin, PluginWithCredential},
     },
     error::RsResult,
+    model::blockers::plugin_need,
     plugins::sources::error::SourcesError,
 };
 
@@ -74,7 +75,20 @@ impl PluginManager {
         plugin
             .call_get_error_code::<Json<RsPluginRequest<R>>, O>(function, Json(call_object))
             .await
-            .map_err(|error| provider_call_error(&plugin.infos.name, function, error))
+            .map_err(|error| {
+                // A sign-in or a check its gate opened (or answered): the work waits on it.
+                let credential = plugin_with_creds.credential.as_ref().map(|c| c.id.as_str());
+                let need = plugin_need(
+                    &plugin_with_creds.plugin.id,
+                    credential,
+                    error.1,
+                    &error.0.to_string(),
+                );
+                match need {
+                    Some(need) => crate::model::error::Error::Blocked(need).into(),
+                    None => provider_call_error(&plugin.infos.name, function, error),
+                }
+            })
     }
 
     pub async fn provider_get_file(

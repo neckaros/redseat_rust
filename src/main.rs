@@ -367,6 +367,7 @@ async fn app() -> Result<(Router, ModelController)> {
         .nest("/users", routes::users::routes(mc.clone()))
         .nest("/credentials", routes::credentials::routes(mc.clone()))
         .nest("/sessions", routes::sessions::routes(mc.clone()))
+        .nest("/blockers", routes::blockers::routes(mc.clone()))
         .nest("/uploadkeys", routes::upload_keys::routes(mc.clone()))
         .nest("/backups", routes::backups::routes(mc.clone()))
         .nest("/plugins", routes::plugins::routes(mc.clone()))

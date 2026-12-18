@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod blockers;
 pub mod credentials;
 pub mod libraries;
 pub mod library;
@@ -185,8 +186,16 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 17 (site sessions)")
             }
 
+            if version < 18 {
+                let update = String::from_utf8_lossy(include_bytes!("018 - BLOCKERS.sql"));
+                conn.execute_batch(&update)?;
+
+                conn.pragma_update(None, "user_version", 18)?;
+                println!("Update SQL to version 18 (blockers)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(17)
+            Ok(18)
         })
         .await?;
 

@@ -22,7 +22,11 @@ use crate::{
         plugin::{LoadedPlugin, PluginRuntime},
     },
     error::RsResult,
-    model::{ModelController, site_sessions::SiteSessions},
+    model::{
+        ModelController,
+        blockers::{BlockerGate, Blockers},
+        site_sessions::SiteSessions,
+    },
     server::get_server_folder_path_array,
     tools::{
         cache::MemoryCache,
@@ -50,6 +54,33 @@ pub mod token;
 
 pub use url::PluginTarget;
 
+/// The failure of a call answered at once, the plugin not run: its credential refused,
+/// or none while it waits for its sign-in (see [`answered_at_once`]).
+#[derive(Debug)]
+pub struct AnsweredAtOnce(String);
+
+impl std::fmt::Display for AnsweredAtOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AnsweredAtOnce {}
+
+/// The error of a call a gate answers at once, the plugin not run: such a failure tells
+/// nothing of the call's input (a link of another site gets it too), see
+/// [`plugin_ran`].
+pub fn answered_at_once(message: String) -> extism::Error {
+    extism::Error::new(AnsweredAtOnce(message))
+}
+
+/// Whether a failed call ran the plugin, rather than a gate answering it at once (a
+/// refused credential, a sign-in awaited, checked when the call starts and again once
+/// it has its instance or turn).
+pub fn plugin_ran(error: &(extism::Error, i32)) -> bool {
+    error.0.downcast_ref::<AnsweredAtOnce>().is_none()
+}
+
 // Plugin exports resolve metadata and transfer URLs; media bytes are streamed separately.
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
@@ -57,7 +88,9 @@ const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
 impl LoadedPlugin {
     /// Calls `function` with `input`: a wasm export, or the server's code of a
     /// gallery-dl site (same JSON in and out). Every plugin call goes through here: a
-    /// refused credential is never sent (see `credentials`).
+    /// refused credential is never sent (see `credentials`), and a call resolved for a
+    /// work opens the blocker its failure needs a person for and is stopped at once by
+    /// its plugin's open sign-in (see `model::blockers::BlockerGate`).
     pub async fn call_get_error_code<I, O>(
         &self,
         function: &'static str,
@@ -75,9 +108,18 @@ impl LoadedPlugin {
         {
             return Err(refused);
         }
+        // When the call starts: a need closed since makes its failure stale.
+        let blockers = self.blockers.as_ref().map(BlockerGate::started);
+        if let Some(blocked) = (blockers.as_ref()).and_then(|gate| gate.blocked_error(&plugin_name))
+        {
+            return Err(blocked);
+        }
         let queued_at = Instant::now();
         let (result, started) = match &self.runtime {
-            PluginRuntime::Wasm(instances) => self.call_wasm(instances, function, input).await?,
+            PluginRuntime::Wasm(instances) => {
+                self.call_wasm(instances, function, input, blockers.clone())
+                    .await?
+            }
             PluginRuntime::GalleryDl(site) => {
                 let input = input
                     .to_bytes()
@@ -88,6 +130,7 @@ impl LoadedPlugin {
                     function,
                     &input,
                     self.credential.as_ref(),
+                    blockers.as_ref(),
                     &plugin_name,
                 )
                 .await;
@@ -103,6 +146,11 @@ impl LoadedPlugin {
                 Instant::now(),
             ),
         };
+        // Recorded once the call has its instance or turn already; again here for a
+        // failure met before it (opening an open blocker changes nothing).
+        if let (Err(error), Some(gate)) = (&result, &blockers) {
+            gate.after_call(error);
+        }
         let queued_for = started.duration_since(queued_at);
         let elapsed = started.elapsed();
         if let Err((error, _)) = &result {
@@ -141,6 +189,7 @@ impl LoadedPlugin {
         instances: &Arc<PluginInstances>,
         function: &'static str,
         input: I,
+        blockers: Option<BlockerGate>,
     ) -> std::result::Result<
         (std::result::Result<O, (extism::Error, i32)>, Instant),
         (extism::Error, i32),
@@ -161,9 +210,21 @@ impl LoadedPlugin {
                 if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
                     return (Err(refused), started);
                 }
+                // The same for the blockers: a sign-in opened meanwhile stops it, and the
+                // blocker its failure needs is opened before it lets go of the instance.
+                if let Some(blocked) =
+                    (blockers.as_ref()).and_then(|gate| gate.blocked_error(&name))
+                {
+                    return (Err(blocked), started);
+                }
                 let result = plugin.call_get_error_code::<I, O>(function, input);
-                if let (Err(error), Some(gate)) = (&result, &gate) {
-                    gate.after_call(&name, error);
+                if let Err(error) = &result {
+                    if let Some(gate) = &gate {
+                        gate.after_call(&name, error);
+                    }
+                    if let Some(gate) = &blockers {
+                        gate.after_call(error);
+                    }
                 }
                 (result, started)
             })
@@ -221,6 +282,8 @@ pub struct PluginManager {
     /// The sites' sessions, the server's (the controller shares them). Plugins never
     /// read them: only the server's own reads send them.
     pub site_sessions: SiteSessions,
+    /// The open blockers: a call resolved for a work opens and honors them.
+    pub blockers: Blockers,
 }
 
 pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
@@ -256,6 +319,7 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<LoadedPlugin> 
             max_instances,
         ))),
         credential: None,
+        blockers: None,
     })
 }
 
@@ -341,6 +405,7 @@ impl PluginManager {
             cache: Arc::new(host::plugin_cache()),
             credential_refusals: Arc::new(CredentialRefusals::default()),
             site_sessions: SiteSessions::server(),
+            blockers: Blockers::server(),
         })
     }
 
@@ -398,6 +463,7 @@ impl PluginManager {
             infos: gallery_dl::plugin_infos(&site),
             runtime: PluginRuntime::GalleryDl(Arc::new(site)),
             credential: None,
+            blockers: None,
             filename,
         };
         let infos = plugin.infos.clone();
@@ -507,6 +573,7 @@ mod tests {
                 instances::PLUGIN_DEFAULT_INSTANCES,
             ))),
             credential: None,
+            blockers: None,
         };
 
         let second_plugin = plugin.clone();
@@ -542,6 +609,7 @@ mod tests {
                 max_instances,
             ))),
             credential: None,
+            blockers: None,
         }
     }
 

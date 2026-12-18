@@ -18,6 +18,7 @@ use crate::{domain::blocker::SiteSession, tools::clock::now};
 
 use super::{
     ModelController,
+    blockers::Seen,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
 };
@@ -424,15 +425,55 @@ impl ModelController {
         let mut session = session_to_store(session)?;
         let mc = self.clone();
         // Its own task: a caller gone meanwhile (a request cancelled) never leaves the
-        // database written and memory not.
+        // database written and memory not, nor the checks it passes open.
         run_to_end(async move {
-            let _changes = mc.site_sessions.changes.lock().await;
-            session.stored = now().timestamp_millis();
-            mc.store.upsert_site_session(session.clone()).await?;
-            mc.site_sessions.insert(session.clone());
+            let solved = {
+                let _changes = mc.site_sessions.changes.lock().await;
+                session.stored = now().timestamp_millis();
+                mc.store.upsert_site_session(session.clone()).await?;
+                mc.site_sessions.insert(session.clone());
+                // The checks it passes are done, and a check met by a call started
+                // before it is stale: told with the change, so a check opening never
+                // drops this session (see `drop_site_session_for`).
+                mc.blockers.session_stored(&session.domain)
+            };
+            // Their work goes on.
+            mc.restart_solved(solved);
             Ok(session)
         })
         .await
+    }
+
+    /// Drops the session the reads of `domain` use, when there is one: its site asked
+    /// for the check again (a verify blocker opened by a call started at `seen`), so it
+    /// stopped working. Only a session stored before that call started: one stored
+    /// since is kept. The gallery-dl cookies files holding its cookies go with it, as
+    /// when it is removed.
+    pub(super) async fn drop_site_session_for(&self, domain: &str, seen: Seen) {
+        let _changes = self.site_sessions.changes.lock().await;
+        if self.blockers.session_stored_since(domain, seen) {
+            return;
+        }
+        let Some(session) = self.site_sessions.for_url(domain) else {
+            return;
+        };
+        match self.store.remove_site_session(&session.domain).await {
+            Ok(_) => {
+                self.site_sessions.remove(&session.domain);
+                remove_gallery_dl_cookies(&session.domain).await;
+                crate::tools::log::log_info(
+                    crate::tools::log::LogServiceType::Plugin,
+                    format!("The session of {} stopped working: dropped", session.domain),
+                );
+            }
+            Err(error) => crate::tools::log::log_error(
+                crate::tools::log::LogServiceType::Plugin,
+                format!(
+                    "Unable to drop the session of {}: {error:#}",
+                    session.domain
+                ),
+            ),
+        }
     }
 
     /// Removes the session of the domain (normalized as when stored): the session

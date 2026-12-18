@@ -27,7 +27,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
 };
 
-use super::{GalleryDlError, GalleryDlResult, binary};
+use super::{CHECK_REQUIRED, GalleryDlError, GalleryDlResult, binary};
 use crate::{
     server::get_server_file_path_array,
     tools::{file_tools::get_mime_from_filename, process_tree::ProcessTree},
@@ -99,9 +99,35 @@ pub struct GalleryDlOutput {
 }
 
 /// Whether nothing else is asked of the site after a failure of this code: a refused
-/// credential, a rate limit or the time limit.
+/// credential, an anti-bot check, a rate limit or the time limit.
 pub fn ends_reads(code: i32) -> bool {
-    matches!(code, 401 | 429 | 504)
+    matches!(code, 401 | 428 | 429 | 504)
+}
+
+/// The run's failure with the code [`CHECK_REQUIRED`] (an anti-bot check) told as
+/// plugins tell it: the message is the link that met the check, where a person passes
+/// it.
+fn with_check_url(
+    result: GalleryDlResult<GalleryDlOutput>,
+    url: &str,
+) -> GalleryDlResult<GalleryDlOutput> {
+    let check = |error: &mut GalleryDlError| {
+        if error.code == CHECK_REQUIRED {
+            error.message = url.to_string();
+        }
+    };
+    match result {
+        Ok(mut output) => {
+            if let Some(stopped) = output.stopped.as_mut() {
+                check(stopped);
+            }
+            Ok(output)
+        }
+        Err(mut error) => {
+            check(&mut error);
+            Err(error)
+        }
+    }
 }
 
 /// A post: the fields of its Directory message and its files.
@@ -413,7 +439,8 @@ pub fn error_code(class: &str, message: &str) -> i32 {
         // A private or protected resource, the session valid: not a refused credential.
         "AuthorizationError" => 403,
         "NotFoundError" => 404,
-        "ChallengeError" => 403,
+        // An anti-bot check page: a person passes it (see `with_check_url`).
+        "ChallengeError" => CHECK_REQUIRED,
         // 403 is not a refused credential (private or forbidden content): see
         // docs/PLUGINS.md.
         "HttpError" if has(&["'401"]) => 401,
@@ -553,7 +580,7 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
         let run = GalleryDlRun { url, ..run.clone() };
         let (binary, cache_file, config_file) = (&binary, &cache_file, config_file.as_deref());
         async move {
-            run_once(
+            let result = run_once(
                 binary,
                 turn.category(),
                 &run,
@@ -561,7 +588,8 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
                 config_file,
                 deadline,
             )
-            .await
+            .await;
+            with_check_url(result, &run.url)
         }
     };
     let first = once(run.url.clone()).await?;
@@ -570,7 +598,8 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
 
 /// Follows the links a run answered instead of posts ([`MAX_QUEUED`] of them a level,
 /// [`MAX_QUEUE_DEPTH`] levels), in order, until one reads posts. A refused
-/// credential, a rate limit or the time limit (401, 429, 504) ends it at once; another
+/// credential, an anti-bot check, a rate limit or the time limit (401, 428, 429, 504)
+/// ends it at once; another
 /// link's failure is kept and the next link tried. Nothing read: the last failure,
 /// else the empty output.
 async fn follow_queue<F, Fut>(
@@ -728,6 +757,32 @@ async fn run_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_challenge_page_is_a_check_at_the_link_that_met_it() {
+        assert_eq!(
+            error_code("ChallengeError", "anti-bot challenge"),
+            CHECK_REQUIRED
+        );
+        assert!(ends_reads(CHECK_REQUIRED));
+        let url = "https://a.example/user/1";
+        let error = with_check_url(
+            Err(GalleryDlError::new(CHECK_REQUIRED, "ChallengeError: page")),
+            url,
+        )
+        .unwrap_err();
+        assert_eq!(error, GalleryDlError::new(CHECK_REQUIRED, url));
+        // Posts read before the check: the list is cut there, at the link.
+        let output = GalleryDlOutput {
+            stopped: Some(GalleryDlError::new(CHECK_REQUIRED, "ChallengeError: page")),
+            ..Default::default()
+        };
+        let output = with_check_url(Ok(output), url).unwrap();
+        assert_eq!(output.stopped.unwrap().message, url);
+        // Another failure keeps its message.
+        let other = with_check_url(Err(GalleryDlError::new(404, "nothing")), url).unwrap_err();
+        assert_eq!(other.message, "nothing");
+    }
 
     /// A trimmed Bluesky answer: a post with two files, then an empty post.
     const BLUESKY: &str = r#"[2,{"category":"bluesky","subcategory":"media","author":{"handle":"bsky.app","displayName":"Bluesky"},"post_id":"3n4pwhcnzok2b","count":2,"date":"2026-12-15 17:01:04","text":"Post editing is here in beta!\n\nTry it out."}]
@@ -970,7 +1025,7 @@ mod tests {
             ("AbortExtraction", "Unable to resolve handle", 404),
             ("HttpError", "'429 Too Many Requests' for 'https://x'", 429),
             ("AbortExtraction", "Rate limit exceeded", 429),
-            ("ChallengeError", "Cloudflare challenge", 403),
+            ("ChallengeError", "anti-bot challenge", 428),
             ("HttpError", "'500 Internal Server Error'", 500),
             ("KeyError", "'data'", 500),
         ];
@@ -1119,7 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_refusal_or_a_rate_limit_ends_the_queue() {
-        for code in [401, 429, 504] {
+        for code in [401, 428, 429, 504] {
             let (result, run) = follow(
                 queued(&["a", "b"]),
                 &[

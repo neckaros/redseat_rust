@@ -7,7 +7,7 @@ use serde::Serialize;
 use serde_with::{DisplayFromStr, serde_as};
 
 use crate::{
-    domain::{MediaElement, library::LibraryRole, media::Media},
+    domain::{MediaElement, blocker::BlockerNeed, library::LibraryRole, media::Media},
     error::{ClientError, DuplicateClientError},
     plugins::sources::error::SourcesError,
     tools::image_tools::ImageError,
@@ -75,6 +75,10 @@ pub enum Error {
     /// Not readable now: a service must fetch it first, a person must act first, or it
     /// is being prepared. Answers 409 with the readiness as its body.
     NotReady(MediaReadiness),
+    /// The work met something only a person can do (an anti-bot check, a sign-in): it
+    /// waits for it (see `model::blockers`). A check answers 409 as a request waiting
+    /// for the user does ([`Error::NotReady`]).
+    Blocked(BlockerNeed),
     /// A link to store that isn't permanent, and no plugin can make it permanent.
     LinkCantBeKept(RsRequest),
     RequestNeedsModelControllerForResolution(RsRequest),
@@ -164,6 +168,7 @@ impl Error {
                     _ => "The request could not be processed".to_owned(),
                 }
             }
+            Error::Blocked(need) => super::blockers::waiting_message(need),
             other => format!("{other:#}"),
         }
     }
@@ -260,6 +265,12 @@ impl Error {
                 StatusCode::CONFLICT,
                 ClientError::Custom {
                     message: "File selection required".to_string(),
+                },
+            ),
+            Error::Blocked(need) => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: super::blockers::waiting_message(need),
                 },
             ),
             Error::NotReady(_) => (

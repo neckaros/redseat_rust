@@ -55,6 +55,18 @@ player) answers **409** with the same `MediaReadiness` as its body, and starts n
 Any other read of a request waiting for the user (`requireAdd`, `requireUser`) answers
 the same 409.
 
+A `requireUser` + `verify` (an anti-bot check on the link's site) opens a `verify`
+blocker on that domain (`docs/PLUGINS.md`, "Blockers"). While it is open, readiness
+answers `requireUser` + `verify` at once, without running a plugin, and a read of a link
+on that domain answers the same 409 (its `request` is the check's URL alone). Once the
+check is solved (a session stored for the domain), the same request is processed again:
+ask the readiness again, or play it.
+
+Adding a link to a virtual library that meets a check (its permanent link or its
+processing waiting for one, a plugin of the link wanting a sign-in) stores nothing: the
+add waits for the blocker and runs again once it is solved, as a download does
+(`docs/SSE.md`, "Blockers").
+
 **Prepare** (the user's choice on `requireAdd`) is the add flow: `POST
 /libraries/:libraryid/plugins/requests/add` with `{"request": <the readiness request>,
 "mediaRef": "<media id>"}`. While it runs, readiness and reads answer `preparing`, and its
