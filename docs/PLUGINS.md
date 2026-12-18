@@ -135,7 +135,7 @@ Admins manage them (a share token is never enough):
 |-------|--------------|
 | `GET /sessions` | Every session, by domain |
 | `PUT /sessions` | Stores the `SiteSession` of the body, replacing the one of its domain; answers the session stored |
-| `DELETE /sessions/:domain` | Removes the session of the domain (404 when there is none); answers the session removed |
+| `DELETE /sessions/:domain` | Removes the session of the domain (404 when there is none), and the gallery-dl cookies files holding cookies of it or of its subdomains (the next run of their site writes them again); answers the session removed |
 
 A session stored:
 
@@ -143,16 +143,32 @@ A session stored:
   `a.example`). It must be a bare domain: an empty one, or one with a scheme, a path, a
   port or a space is refused (400). Only ASCII letters, digits, `-`, `_` and `.` between
   non-empty labels: a domain of other letters is given in its `xn--` form, as browsers
-  show it in `location.hostname`;
+  show it in `location.hostname`. At least two labels, the last not only digits: an IP
+  address, `localhost` or a top-level domain alone (`com`) is refused;
 - its `userAgent` is trimmed, and must be there and be a valid header (400 otherwise);
-- a cookie without domain is given the session's (`.domain`: it and its subdomains); a
-  cookie without name, or that can't go in a `Cookie` header, is refused (400);
-- `stored` is set by the server (ms), whatever the body says.
+- each cookie must be sendable in a `Cookie` header and writable in a Netscape cookies
+  file (tab separated), 400 otherwise:
+  - its `name` is trimmed, and must be there without spaces, control characters, `=`
+    or `;`;
+  - its `value` has no tab, line break or `;`;
+  - its `domain` is trimmed and lowercased. Without one it is the session's
+    (`.domain`: it and its subdomains); else it must be the session's domain or one of
+    its subdomains, with at most one leading dot (`a.example` stores no cookie of
+    `other.example` nor of `example`);
+  - its `path` is `/` without one, else it starts with `/` and has no control
+    character;
+- `stored` is set by the server (ms) when it writes it, whatever the body says.
+
+A change is written by its own task, the database then memory: a request cancelled
+meanwhile never leaves them different.
 
 **Matching.** A session is used for a host that is its domain or a subdomain of it, the
 longest domain winning: with sessions for `b.example` and `a.b.example`, `c.a.b.example`
 takes `a.b.example`'s, `c.b.example` takes `b.example`'s, and `xb.example` takes neither
-(a suffix that isn't a parent domain never matches).
+(a suffix that isn't a parent domain never matches). The host is that of an `http` or
+`https` URL, or of a bare host (`a.example:8080/x`), without its trailing dot
+(`a.example.` is `a.example`); another scheme (`mailto:`, `ftp://`) or a bare host with
+a user has none. An IP address takes no session.
 
 **Plugins** read the session of one host with a host function, next to `rs_cache_*`;
 there is no way to list them:
@@ -183,17 +199,22 @@ given by `src/plugins/gallery_dl.rs`):
 - **cookies**: the session's are added to the request's. A cookie the request already
   carries with the same name and domain (a leading dot and case aside), or with the same
   name and no domain (it goes to every host), is kept: the request's own wins. A
-  `Cookie` header in the request's `headers` counts as its own cookies (without
-  domain) and leaves its headers, so one `Cookie` header goes with all of them. For
-  gallery-dl the request's cookies are those of the site's cookies credential, and
-  both go in the site's cookies file (a session's cookie without expiry gets a far one:
-  gallery-dl drops it otherwise);
+  `Cookie` header in the request's `headers` counts as its own cookies, of the link's
+  host only (path `/`: yt-dlp's cookies file needs a domain), winning over the
+  session's of the same name whatever their domain, and leaves its headers, so one
+  `Cookie` header goes with all of them. A cookie goes to its domain and subdomains, a
+  trailing dot on either side aside. For gallery-dl the request's cookies are those of
+  the site's cookies credential, and both go in the site's cookies file (a session's
+  cookie without expiry, or with one that isn't a positive time such as `0`, a
+  browser's session cookie, gets a far one: gallery-dl drops it otherwise);
 - **user agent**: the session's is always sent to a host that has one, instead of the
   server's default one and of any the request or the credential carries: the check
   needs that exact one.
 
 A gallery-dl run is told from another with its session too: a run kept from before a
-session was stored doesn't answer the reads after it.
+session was stored doesn't answer the reads after it. The same goes for a yt-dlp
+download, whose session is read once for its key and its command; a manifest's fallback
+is the request's own, never given the session of the manifest's host.
 
 ## Lookup plugins and people followed
 

@@ -12,7 +12,9 @@
 //! - a token: `api-key`.
 //!
 //! gallery-dl doesn't write cookies back in `-j` mode: the file stays what the
-//! credential holds.
+//! credential holds. Every run writes its file again (or removes it when it has no
+//! cookies); a session removed removes at once the files holding cookies of its
+//! domain ([`remove_domain_cookies`]).
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
@@ -58,7 +60,8 @@ pub async fn credential_options(
                 ("cookies".to_string(), path.to_string_lossy().to_string()),
             );
         }
-        // A session removed leaves no cookies on disk (no folder made for it).
+        // No cookies: the file a former run left goes (a credential's cookies or a
+        // session removed since). No folder is made for it.
         None => {
             let path = get_server_local_path()
                 .await?
@@ -133,7 +136,8 @@ fn credential_values(
 
 /// The Netscape cookies text with a session's cookies added: those whose name and
 /// domain (without leading dot or case) no line of `cookies` has. A session's cookie
-/// without expiry gets [`COOKIE_EXPIRY`] (gallery-dl drops it otherwise).
+/// without expiry, or with one that isn't a positive time (`0`: a browser's session
+/// cookie), gets [`COOKIE_EXPIRY`] (gallery-dl drops it otherwise).
 pub fn with_session_cookies(cookies: Option<&str>, session: &[RsCookie]) -> String {
     let domain = |domain: &str| domain.trim().trim_start_matches('.').to_ascii_lowercase();
     let mut text = cookies
@@ -156,7 +160,8 @@ pub fn with_session_cookies(cookies: Option<&str>, session: &[RsCookie]) -> Stri
         if present.contains(&key) {
             continue;
         }
-        let subdomains = if cookie.domain.starts_with('.') {
+        let cookie_domain = cookie.domain.trim();
+        let subdomains = if cookie_domain.starts_with('.') {
             "TRUE"
         } else {
             "FALSE"
@@ -169,13 +174,12 @@ pub fn with_session_cookies(cookies: Option<&str>, session: &[RsCookie]) -> Stri
         let secure = if cookie.secure { "TRUE" } else { "FALSE" };
         let expiry = cookie
             .expiration
+            .filter(|expiration| expiration.is_finite() && *expiration >= 1.0)
             .map(|expiration| expiration as i64)
             .unwrap_or(COOKIE_EXPIRY);
         text.push_str(&format!(
-            "{}\t{subdomains}\t{path}\t{secure}\t{expiry}\t{}\t{}\n",
-            cookie.domain.trim(),
-            cookie.name,
-            cookie.value
+            "{cookie_domain}\t{subdomains}\t{path}\t{secure}\t{expiry}\t{}\t{}\n",
+            cookie.name, cookie.value
         ));
     }
     text
@@ -194,6 +198,66 @@ pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     }
+}
+
+/// Deletes the cookies files holding a cookie of `domain` or of one of its subdomains
+/// (a site session removed): its cookies stay on no disk. The next run of their site
+/// writes its file again, from its credential (and a session it has then). A file
+/// that can't be read or deleted (a run reading it) is logged and left to that run.
+pub async fn remove_domain_cookies(domain: &str) -> GalleryDlResult<()> {
+    let root = get_server_local_path()
+        .await?
+        .join("gallery-dl")
+        .join("cookies");
+    remove_domain_cookies_in(&root, domain).await
+}
+
+async fn remove_domain_cookies_in(root: &std::path::Path, domain: &str) -> GalleryDlResult<()> {
+    let mut folders = match fs::read_dir(root).await {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    while let Some(folder) = folders.next_entry().await? {
+        if !folder.file_type().await?.is_dir() {
+            continue;
+        }
+        let mut files = fs::read_dir(folder.path()).await?;
+        while let Some(file) = files.next_entry().await? {
+            let path = file.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("txt") {
+                continue;
+            }
+            let outcome = match fs::read_to_string(&path).await {
+                Ok(text) if has_domain_cookie(&text, domain) => fs::remove_file(&path).await,
+                Ok(_) => Ok(()),
+                Err(error) => Err(error),
+            };
+            match outcome {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    crate::tools::log::log_error(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!("Unable to remove the cookies of {domain} in {path:?}: {error}"),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether a Netscape cookies text has a cookie of `domain` or of one of its subdomains.
+fn has_domain_cookie(text: &str, domain: &str) -> bool {
+    text.lines()
+        .map(|line| line.strip_prefix("#HttpOnly_").unwrap_or(line))
+        .filter(|line| !line.starts_with('#'))
+        .filter_map(|line| line.split('\t').next())
+        .map(|host| {
+            let host = host.trim().trim_start_matches('.').to_ascii_lowercase();
+            host.strip_suffix('.').map(str::to_string).unwrap_or(host)
+        })
+        .any(|host| host == domain || host.ends_with(&format!(".{domain}")))
 }
 
 /// `cookies/<credential id>/<category>.txt` (the category is valid: see
@@ -388,5 +452,86 @@ mod tests {
             "# Netscape HTTP Cookie File\n\
              .a.example\tTRUE\t/\tTRUE\t2145916800\tsid\tsession\n"
         );
+        // A domain with spaces is written trimmed, its leading dot read once trimmed.
+        assert_eq!(
+            with_session_cookies(None, &[cookie(" .a.example ", "sid", None)]),
+            "# Netscape HTTP Cookie File\n\
+             .a.example\tTRUE\t/\tTRUE\t2145916800\tsid\tsession\n"
+        );
+    }
+
+    #[test]
+    fn a_session_cookie_of_the_browser_gets_the_far_expiry() {
+        let cookie = |expiration: Option<f64>| RsCookie {
+            domain: ".a.example".into(),
+            name: "sid".into(),
+            value: "s".into(),
+            path: "/".into(),
+            expiration,
+            ..Default::default()
+        };
+        for expiration in [
+            None,
+            Some(0.0),
+            Some(-1.0),
+            Some(0.5),
+            Some(f64::NAN),
+            Some(f64::INFINITY),
+        ] {
+            assert_eq!(
+                with_session_cookies(None, &[cookie(expiration)]),
+                "# Netscape HTTP Cookie File\n\
+                 .a.example\tTRUE\t/\tFALSE\t2145916800\tsid\ts\n",
+                "{expiration:?}"
+            );
+        }
+        assert!(
+            with_session_cookies(None, &[cookie(Some(1_900_000_000.0))]).contains("\t1900000000\t")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_removed_domain_takes_the_cookies_files_holding_its_cookies() {
+        let root = std::env::temp_dir().join(format!("rs-gdl-domain-cookies-{}", nanoid!()));
+        let write = |folder: &str, file: &str, text: &str| {
+            let folder = root.join(folder);
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(folder.join(file), text).unwrap();
+        };
+        let header = "# Netscape HTTP Cookie File\n";
+        write(
+            "credential",
+            "site.txt",
+            &format!("{header}.a.example\tTRUE\t/\tTRUE\t0\tsid\ts\n"),
+        );
+        write(
+            "credential",
+            "other.txt",
+            &format!("{header}.other.example\tTRUE\t/\tTRUE\t0\tsid\ts\n"),
+        );
+        write(
+            "site",
+            "site.txt",
+            &format!("{header}#HttpOnly_WWW.A.example\tFALSE\t/\tTRUE\t0\tsid\ts\n"),
+        );
+        write(
+            "site",
+            "near.txt",
+            &format!("{header}.xa.example\tTRUE\t/\tTRUE\t0\tsid\ts\n"),
+        );
+        write("site", "notes.md", ".a.example\tTRUE\t/\tTRUE\t0\tsid\ts\n");
+        remove_domain_cookies_in(&root, "a.example").await.unwrap();
+        let exists = |folder: &str, file: &str| root.join(folder).join(file).exists();
+        assert!(!exists("credential", "site.txt"));
+        assert!(!exists("site", "site.txt"));
+        // Another domain, a name that only ends like it, or not a cookies file: kept.
+        assert!(exists("credential", "other.txt"));
+        assert!(exists("site", "near.txt"));
+        assert!(exists("site", "notes.md"));
+        // No folder: nothing to do.
+        remove_domain_cookies_in(&root.join("missing"), "a.example")
+            .await
+            .unwrap();
+        let _ = fs::remove_dir_all(&root).await;
     }
 }

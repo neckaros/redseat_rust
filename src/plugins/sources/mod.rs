@@ -357,20 +357,20 @@ impl RsRequestHeader for RequestBuilder {
 
 /// Whether the cookie is sent to `url`: one without a domain always (a plugin's cookies
 /// for its links), one with a domain only to that host and its subdomains (a leading dot
-/// changes nothing), a secure one only over https.
+/// changes nothing, nor a trailing one on either side), a secure one only over https.
 pub fn cookie_goes_to(cookie: &RsCookie, url: Option<&reqwest::Url>) -> bool {
-    let domain = cookie
-        .domain
-        .trim()
-        .trim_start_matches('.')
-        .to_ascii_lowercase();
+    let without_trailing_dot = |name: &str| {
+        let name = name.trim();
+        name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase()
+    };
+    let domain = without_trailing_dot(cookie.domain.trim().trim_start_matches('.'));
     if domain.is_empty() {
         return true;
     }
     let Some(url) = url else {
         return false;
     };
-    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let host = without_trailing_dot(url.host_str().unwrap_or_default());
     let host_matches = host == domain || host.ends_with(&format!(".{domain}"));
     host_matches && (!cookie.secure || url.scheme() == "https")
 }
@@ -1185,6 +1185,15 @@ mod tests {
             &cookie("site.example", true),
             url("http://cdn.site.example/").as_ref()
         ));
+        // A trailing dot, on the link's host or the cookie's domain, changes nothing.
+        assert!(cookie_goes_to(
+            &cookie(".site.example", false),
+            url("https://cdn.site.example./v/1.mp4").as_ref()
+        ));
+        assert!(cookie_goes_to(
+            &cookie("site.example.", false),
+            https.as_ref()
+        ));
         // A link that isn't a URL: only cookies without a domain.
         assert!(!cookie_goes_to(&cookie("site.example", false), None));
     }
@@ -1193,7 +1202,7 @@ mod tests {
     fn a_request_to_a_host_with_a_session_carries_it() {
         use crate::{domain::blocker::SiteSession, model::site_sessions::SiteSessions};
         // A domain of this test only: the server's sessions are shared by the tests.
-        SiteSessions::server().insert_for_tests(SiteSession {
+        let _session = SiteSessions::server().insert_for_tests(SiteSession {
             domain: "headers-session.example".into(),
             user_agent: "Browser/1".into(),
             cookies: vec![
@@ -1236,6 +1245,10 @@ mod tests {
         let with = headers("https://www.headers-session.example/file");
         assert_eq!(with[reqwest::header::USER_AGENT], "Browser/1");
         assert_eq!(with[reqwest::header::COOKIE], "sid=own; clearance=c");
+        // A trailing dot is the same host: the session's cookies go too.
+        let dotted = headers("https://www.headers-session.example./file");
+        assert_eq!(dotted[reqwest::header::USER_AGENT], "Browser/1");
+        assert_eq!(dotted[reqwest::header::COOKIE], "sid=own; clearance=c");
         // Another host: the request as it is.
         let without = headers("https://xheaders-session.example/file");
         assert_eq!(without[reqwest::header::USER_AGENT], "Plugin/1");

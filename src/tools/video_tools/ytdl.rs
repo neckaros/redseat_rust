@@ -280,21 +280,24 @@ impl YydlContext {
     /// [`download_key`]) while it downloads waits for that download, and the file
     /// answers the same request for [`DOWNLOAD_KEEP`] (the range requests of a player).
     /// A read that follows its progress (a download into a library) downloads on its
-    /// own.
+    /// own. The server's session of the link's host is read once, for the key and the
+    /// download; the fallback is the request's own (never the session's cookies, for
+    /// another host).
     pub async fn request(
         &self,
         request: &RsRequest,
         range: Option<RangeDefinition>,
         progress: RsProgressCallback,
     ) -> RsResult<SourceRead> {
+        let resolved = with_site_session(request).into_owned();
         let result = match progress {
-            Some(progress) => self.download(request, Some(progress)).await.map(Arc::new),
+            Some(progress) => self.download(&resolved, Some(progress)).await.map(Arc::new),
             None => {
-                let (context, owned) = (self.clone(), request.clone());
+                let (context, key) = (self.clone(), resolved_download_key(&resolved));
                 DOWNLOADS
-                    .run(download_key(request), move || async move {
+                    .run(key, move || async move {
                         context
-                            .download(&owned, None)
+                            .download(&resolved, None)
                             .await
                             .map(Arc::new)
                             .map_err(|error| error.to_string())
@@ -319,12 +322,14 @@ impl YydlContext {
         }
     }
 
+    /// Downloads a request that already has its session ([`with_site_session`]).
     async fn download(
         &self,
-        request: &RsRequest,
+        resolved: &RsRequest,
         progress: RsProgressCallback,
     ) -> RsResult<YtdlDownload> {
-        let mut command = YtDlCommandBuilder::for_request(request, &self.binary_path).await?;
+        let mut command =
+            YtDlCommandBuilder::for_resolved_request(resolved, &self.binary_path).await?;
         command.download(progress).await
     }
 
@@ -423,7 +428,11 @@ static DOWNLOADS: LazyLock<SharedRuns<String, Arc<YtdlDownload>, String>> =
 /// manifest, headers, cookies and referer, with the server's session of its host),
 /// hashed: a session stored, replaced or removed meanwhile starts another download.
 pub fn download_key(request: &RsRequest) -> String {
-    let request = with_site_session(request);
+    resolved_download_key(&with_site_session(request))
+}
+
+/// [`download_key`] of a request that already has its session.
+fn resolved_download_key(request: &RsRequest) -> String {
     key_of(&serde_json::json!([
         request.url,
         request.manifest,
@@ -742,7 +751,12 @@ impl YtDlCommandBuilder {
     /// option.
     pub async fn for_request(request: &RsRequest, binary_path: &Path) -> RsResult<Self> {
         // The server's session of the link's host, when it has one.
-        let request: &RsRequest = &with_site_session(request);
+        Self::for_resolved_request(&with_site_session(request), binary_path).await
+    }
+
+    /// [`Self::for_request`] for a request that already has its session
+    /// ([`with_site_session`]).
+    async fn for_resolved_request(request: &RsRequest, binary_path: &Path) -> RsResult<Self> {
         let mut builder = Self {
             cmd: Self::command(binary_path),
             temp_files: vec![],
@@ -1176,13 +1190,68 @@ mod tests {
         };
         let before = download_key(&request);
         // A domain of this test only: the server's sessions are shared by the tests.
-        SiteSessions::server().insert_for_tests(SiteSession {
+        let session = SiteSessions::server().insert_for_tests(SiteSession {
             domain: "ytdl-key-session.example".into(),
             user_agent: "Browser/1".into(),
             cookies: vec![],
             stored: 1,
         });
         assert_ne!(before, download_key(&request));
+        drop(session);
+        assert_eq!(before, download_key(&request));
+    }
+
+    #[tokio::test]
+    async fn a_cookie_header_and_a_session_go_to_yt_dlp_in_its_cookies_file() {
+        use crate::{domain::blocker::SiteSession, model::site_sessions::SiteSessions};
+        // A domain of this test only: the server's sessions are shared by the tests.
+        let _session = SiteSessions::server().insert_for_tests(SiteSession {
+            domain: "ytdl-cookie-header.example".into(),
+            user_agent: "Browser/1".into(),
+            cookies: vec![
+                RsCookie {
+                    domain: ".ytdl-cookie-header.example".into(),
+                    path: "/".into(),
+                    name: "clearance".into(),
+                    value: "c".into(),
+                    ..Default::default()
+                },
+                RsCookie {
+                    domain: ".ytdl-cookie-header.example".into(),
+                    path: "/".into(),
+                    name: "sid".into(),
+                    value: "session".into(),
+                    ..Default::default()
+                },
+            ],
+            stored: 1,
+        });
+        let request = RsRequest {
+            url: "https://www.ytdl-cookie-header.example/v/1".into(),
+            headers: Some(vec![("Cookie".into(), "sid=own; lang=fr".into())]),
+            ..Default::default()
+        };
+        let command = YtDlCommandBuilder::for_request(&request, Path::new(FILE_NAME))
+            .await
+            .unwrap();
+        let args = args(&command);
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.to_ascii_lowercase().starts_with("cookie:"))
+        );
+        assert!(args.contains(&"User-Agent:Browser/1".to_string()));
+        let file = &command.temp_files[0];
+        let text = fs::read_to_string(file).await.unwrap();
+        // The header's cookies are of the link's host (a cookie jar never sends one
+        // without domain) and win over the session's of the same name.
+        assert_eq!(
+            text,
+            "# Netscape HTTP Cookie File\n\
+             www.ytdl-cookie-header.example\tFALSE\t/\tFALSE\t\tsid\town\n\
+             www.ytdl-cookie-header.example\tFALSE\t/\tFALSE\t\tlang\tfr\n\
+             .ytdl-cookie-header.example\tTRUE\t/\tFALSE\t\tclearance\tc\n"
+        );
     }
 
     #[tokio::test]
