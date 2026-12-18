@@ -218,7 +218,8 @@ pub struct PluginManager {
     pub cache: Arc<MemoryCache>,
     /// Credentials a plugin refused: no call is made with them.
     pub credential_refusals: Arc<CredentialRefusals>,
-    /// The sites' sessions plugins read through `rs_session_get`.
+    /// The sites' sessions, the server's (the controller shares them). Plugins never
+    /// read them: only the server's own reads send them.
     pub site_sessions: SiteSessions,
 }
 
@@ -227,11 +228,7 @@ pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
 }
 
 /// Compiles the plugin at `path` with the server's host functions and reads its infos.
-fn build_plugin(
-    path: PathBuf,
-    cache: Arc<MemoryCache>,
-    sessions: SiteSessions,
-) -> Result<LoadedPlugin> {
+fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<LoadedPlugin> {
     let filename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -244,7 +241,7 @@ fn build_plugin(
         PluginBuilder::new(manifest)
             .with_wasi(true)
             .with_http_response_headers(true)
-            .with_functions(host::plugin_host_functions(cache, sessions, &filename)),
+            .with_functions(host::plugin_host_functions(cache, &filename)),
     )?;
     let mut plugin = ExtismPlugin::new_from_compiled(&compiled)?;
     let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
@@ -262,10 +259,7 @@ fn build_plugin(
     })
 }
 
-pub async fn list_plugins(
-    cache: Arc<MemoryCache>,
-    sessions: SiteSessions,
-) -> crate::Result<Vec<LoadedPlugin>> {
+pub async fn list_plugins(cache: Arc<MemoryCache>) -> crate::Result<Vec<LoadedPlugin>> {
     let folder = get_plugin_fodler().await?;
     log_info(
         crate::tools::log::LogServiceType::Plugin,
@@ -276,27 +270,25 @@ pub async fn list_plugins(
             .filter_map(|res| res.ok())
             .map(|dir_entry| dir_entry.path())
             .filter(|path| path.extension().map_or(false, |ext| ext == "wasm"))
-            .filter_map(
-                |path| match build_plugin(path.clone(), cache.clone(), sessions.clone()) {
-                    Ok(plugin) => {
-                        log_info(
-                            crate::tools::log::LogServiceType::Plugin,
-                            format!(
-                                "Loaded plugin {} ({:?}) -> {:?}",
-                                plugin.infos.name, plugin.infos.capabilities, path
-                            ),
-                        );
-                        Some(plugin)
-                    }
-                    Err(error) => {
-                        log_error(
-                            crate::tools::log::LogServiceType::Plugin,
-                            format!("Error loading plugin {:?}: {:?}", path, error),
-                        );
-                        None
-                    }
-                },
-            )
+            .filter_map(|path| match build_plugin(path.clone(), cache.clone()) {
+                Ok(plugin) => {
+                    log_info(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!(
+                            "Loaded plugin {} ({:?}) -> {:?}",
+                            plugin.infos.name, plugin.infos.capabilities, path
+                        ),
+                    );
+                    Some(plugin)
+                }
+                Err(error) => {
+                    log_error(
+                        crate::tools::log::LogServiceType::Plugin,
+                        format!("Error loading plugin {:?}: {:?}", path, error),
+                    );
+                    None
+                }
+            })
             .collect())
     })
     .await?
@@ -364,7 +356,7 @@ impl PluginManager {
     /// Loads the wasm plugins of the `plugins` folder again. The gallery-dl plugins,
     /// made from plugin rows, and the built-in taggers stay.
     pub async fn reload(&self) -> Result<()> {
-        let mut plugins = list_plugins(self.cache.clone(), self.site_sessions.clone()).await?;
+        let mut plugins = list_plugins(self.cache.clone()).await?;
         log_info(
             LogServiceType::Plugin,
             format!("Reloaded {} plugins", plugins.len()),
@@ -435,9 +427,8 @@ impl PluginManager {
         if let Some(existing) = existing {
             self.plugins.write().await.swap_remove(existing);
         }
-        let (cache, sessions) = (self.cache.clone(), self.site_sessions.clone());
-        let p =
-            tokio::task::spawn_blocking(move || build_plugin(folder, cache, sessions)).await??;
+        let cache = self.cache.clone();
+        let p = tokio::task::spawn_blocking(move || build_plugin(folder, cache)).await??;
         let infos = p.infos.clone();
         log_info(
             crate::tools::log::LogServiceType::Plugin,

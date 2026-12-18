@@ -170,25 +170,9 @@ takes `a.b.example`'s, `c.b.example` takes `b.example`'s, and `xb.example` takes
 (`a.example.` is `a.example`); another scheme (`mailto:`, `ftp://`) or a bare host with
 a user has none. An IP address takes no session.
 
-**Plugins** read the session of one host with a host function, next to `rs_cache_*`;
-there is no way to list them:
-
-| Function | Argument | Result |
-|----------|----------|--------|
-| `rs_session_get` | a URL or a bare host (string) | JSON: the `SiteSession` matching its host, or `null` |
-
-```rust
-use rs_plugin_common_interfaces::domain::blocker::SiteSession;
-
-#[host_fn]
-extern "ExtismHost" {
-    fn rs_session_get(url: String) -> Json<Option<SiteSession>>;
-}
-```
-
-A plugin making its own requests to such a site sends the session's cookies and its
-`userAgent` (Extism keeps one value per header: send the cookies as one `Cookie`
-header).
+**Plugins** never read a session: its cookies stay on the server. Only the server's own
+reads send them (below). A host function making a plugin's HTTP calls on the server,
+with the session added for the domains the plugin declares, comes later.
 
 **The server's own reads** use the session of the host of the request's link, with the
 same two rules everywhere: reqwest reads (`add_request_headers` in

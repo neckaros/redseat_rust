@@ -173,7 +173,7 @@ pub struct ModelController {
     pub chache_libraries: Arc<RwLock<HashMap<String, ServerLibrary>>>,
     /// The libraries whose plugins have a refused credential: their `signIn`.
     pub library_sign_ins: credentials::LibrarySignIns,
-    /// The sites' sessions, by domain: the plugin manager's (`rs_session_get`), the
+    /// The sites' sessions, by domain: the plugin manager's, the
     /// server's in production ([`site_sessions::SiteSessions::server`]).
     pub site_sessions: site_sessions::SiteSessions,
     /// Held by a library update from its write to its event, so the cache and the
