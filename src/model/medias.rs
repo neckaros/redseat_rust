@@ -3835,6 +3835,9 @@ impl ModelController {
         notif: bool,
         video_images: Option<&[VideoProcessingImage]>,
     ) -> crate::Result<Vec<PredictionTagResult>> {
+        // Running the models, and recording what they did, takes write access: a user who
+        // can only read the library never spends inference nor charges a media an attempt.
+        requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let plugins = self.library_tagging_models(library_id).await?;
         if !plugins.is_empty() {
             let mut all_predictions: Vec<PredictionTagResult> = vec![];

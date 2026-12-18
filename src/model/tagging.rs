@@ -844,6 +844,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_reader_of_the_library_cannot_tag_nor_charge_an_attempt() {
+        use crate::{
+            domain::library::{LibraryLimits, LibraryRole, LibraryType},
+            model::users::{ServerUser, ServerUserLibrariesRights, UserRole},
+        };
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        assign(&mc, false).await;
+        add_media(&mc, "photo", FileType::Photo).await;
+        let reader = ConnectedUser::Server(ServerUser {
+            id: "reader".to_string(),
+            name: "reader".to_string(),
+            role: UserRole::Read,
+            preferences: Default::default(),
+            libraries: vec![ServerUserLibrariesRights {
+                id: LIBRARY.to_string(),
+                name: "Tagging".to_string(),
+                kind: LibraryType::Photos,
+                roles: vec![LibraryRole::Read],
+                limits: LibraryLimits::default(),
+            }],
+        });
+        let images = [VideoProcessingImage {
+            buffer: vec![1, 2, 3],
+            video_s: None,
+        }];
+        for insert_tags in [true, true, true, false] {
+            assert!(
+                mc.prediction_with_video_images(
+                    LIBRARY,
+                    "photo",
+                    insert_tags,
+                    &reader,
+                    false,
+                    Some(&images)
+                )
+                .await
+                .is_err()
+            );
+        }
+        // No model ran, no attempt was charged: the media is still pending.
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
+        assert!(media_tags(&mc, "photo").await.is_empty());
+        assert_eq!(counts(&model_status(&mc).await), (1, 0, 1, 0, 0));
+    }
+
+    #[tokio::test]
     async fn the_pass_tags_the_pending_medias_and_records_failures() {
         let backend = Arc::new(FakeBackend::default());
         let mc = controller(backend.clone()).await;
