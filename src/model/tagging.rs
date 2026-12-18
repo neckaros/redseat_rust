@@ -302,6 +302,7 @@ impl ModelController {
         retry_failed: bool,
         requesting_user: &ConnectedUser,
     ) -> RsResult<bool> {
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         self.cache_check_library_notcrypt(library_id).await?;
         let models = self.library_tagging_models(library_id).await?;
@@ -332,6 +333,7 @@ impl ModelController {
         plugin_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<MediaTaggingStatus> {
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let plugin = self
             .library_tagging_models(library_id)
@@ -888,6 +890,44 @@ mod tests {
         assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
         assert!(media_tags(&mc, "photo").await.is_empty());
         assert_eq!(counts(&model_status(&mc).await), (1, 0, 1, 0, 0));
+    }
+
+    #[tokio::test]
+    async fn a_share_link_to_one_file_neither_tags_nor_changes_the_tagging_of_the_library() {
+        use crate::tools::auth::{ClaimsLocal, ClaimsLocalType};
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        add_media(&mc, "old", FileType::Photo).await;
+        assign(&mc, true).await;
+        let shared = ConnectedUser::Share(ClaimsLocal {
+            cr: "share".to_string(),
+            kind: ClaimsLocalType::File(LIBRARY.to_string(), "old".to_string()),
+            exp: ClaimsLocal::generate_seconds(3600),
+        });
+        let images = [VideoProcessingImage {
+            buffer: vec![1, 2, 3],
+            video_s: None,
+        }];
+        assert!(
+            mc.prediction_with_video_images(LIBRARY, "old", true, &shared, false, Some(&images))
+                .await
+                .is_err()
+        );
+        assert!(
+            mc.start_media_tagging_task(LIBRARY, true, &shared)
+                .await
+                .is_err()
+        );
+        assert!(
+            mc.clear_tagging_start(LIBRARY, PLUGIN, &shared)
+                .await
+                .is_err()
+        );
+        // No model ran, the start date is kept and the old media still skipped.
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 0);
+        let status = model_status(&mc).await;
+        assert!(status.start.is_some());
+        assert_eq!(counts(&status), (1, 0, 0, 0, 1));
     }
 
     #[tokio::test]

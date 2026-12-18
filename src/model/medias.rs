@@ -3836,7 +3836,9 @@ impl ModelController {
         video_images: Option<&[VideoProcessingImage]>,
     ) -> crate::Result<Vec<PredictionTagResult>> {
         // Running the models, and recording what they did, takes write access: a user who
-        // can only read the library never spends inference nor charges a media an attempt.
+        // can only read the library never spends inference nor charges a media an attempt,
+        // nor does the holder of a share link to one file of the library.
+        super::embeddings::check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let plugins = self.library_tagging_models(library_id).await?;
         if !plugins.is_empty() {

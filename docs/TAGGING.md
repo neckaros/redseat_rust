@@ -46,7 +46,9 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    recorded when the tags are only shown, not written (`/predict` without inserting
    them), nor for a media with no image to look at. Tagging a media, `/predict`
    included, takes write access to the library: a user who can only read it runs no
-   model and charges no media a failed attempt.
+   model and charges no media a failed attempt. A share link to one file of the
+   library is not enough either, nor for the routes of the tagging pass (status,
+   process, clearing a start date).
 4. When a tag already has a score on the media (another model, another frame), the
    higher score stays (`ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`). A
    confidence of none or 1 is a person's choice: it is written as given, and no score
