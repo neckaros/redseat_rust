@@ -30,9 +30,9 @@ use rs_plugin_common_interfaces::{
 };
 use serde::Serialize;
 
-use super::credentials::CredentialGate;
+use super::credentials::{CREDENTIAL_REFUSED, CredentialGate};
 use crate::model::{
-    blockers::{Blockers, CHECK_REQUIRED, verify_need, waiting_for_check},
+    blockers::{BlockerGate, Blockers, CHECK_REQUIRED, verify_need, waiting_for_check},
     site_sessions::SiteSessions,
 };
 use crate::tools::{
@@ -103,13 +103,15 @@ fn not_found(message: impl Into<String>) -> CallError {
 }
 
 /// Runs the plugin's `function` on its JSON input, answering JSON, and when it
-/// started running (after its turn). `gate` is the credential's, checked once the
-/// call has the site's turn and told of a 401 before it lets go of it.
+/// started running (after its turn). `gate` is the credential's and `blockers` the
+/// blockers', both checked once the call has the site's turn and told of a failure
+/// before it lets go of it.
 pub async fn call(
     site: &GalleryDlSite,
     function: &str,
     input: &[u8],
     gate: Option<&CredentialGate>,
+    blockers: Option<&BlockerGate>,
     plugin: &str,
 ) -> (Result<Vec<u8>, CallError>, Instant) {
     let parse_error = |error: serde_json::Error| {
@@ -120,12 +122,20 @@ pub async fn call(
     };
     match function {
         "lookup" => match serde_json::from_slice::<RsLookupWrapper>(input) {
-            Ok(input) => json_answer(lookup(site, input, gate, plugin).await),
+            Ok(input) => json_answer(lookup(site, input, gate, blockers, plugin).await),
             Err(error) => parse_error(error),
         },
         "process" => match serde_json::from_slice::<RsRequestPluginRequest>(input) {
             Ok(input) => json_answer(
-                process(site, input.request, input.credential.as_ref(), gate, plugin).await,
+                process(
+                    site,
+                    input.request,
+                    input.credential.as_ref(),
+                    gate,
+                    blockers,
+                    plugin,
+                )
+                .await,
             ),
             Err(error) => parse_error(error),
         },
@@ -183,12 +193,15 @@ fn run_key(
 /// Runs gallery-dl in the site's turn, with the credential. A link is read at most
 /// once every few minutes: a call made while the same run (see [`run_key`]) goes on
 /// waits for it, and its posts answer the same run for [`RUN_KEEP`]. A failure goes
-/// only to the calls that waited for it (a 401 refuses the credential once).
+/// only to the calls that waited for it (a 401 refuses the credential once). A run
+/// stopped by an anti-bot check or a refused credential (a blocker, 428 or 401) answers
+/// that failure, whatever it read before: its partial posts are never kept as found.
 async fn run_in_turn(
     site: &GalleryDlSite,
     call: GalleryDlRun,
     credential: Option<&PluginCredential>,
     gate: Option<&CredentialGate>,
+    blockers: Option<&BlockerGate>,
     plugin: &str,
 ) -> (Result<Arc<GalleryDlOutput>, CallError>, Instant) {
     let called = Instant::now();
@@ -200,21 +213,34 @@ async fn run_in_turn(
     // credential's (see `credentials::credential_options`).
     let session = SiteSessions::server().for_url(&call.url);
     let key = run_key(site, &call, credential, gate, session.as_ref());
-    let (site, credential, gate, plugin) = (
+    let (site, credential, gate, blockers, plugin) = (
         site.clone(),
         credential.cloned(),
         gate.cloned(),
+        blockers.cloned(),
         plugin.to_string(),
     );
     let answer = RUNS
         .run(key, move || {
-            run_once(site, call, credential, gate, session, plugin)
+            run_once(site, call, credential, gate, blockers, session, plugin)
         })
         .await;
     // A kept run answers at once.
     match answer {
-        Ok((output, started)) => (Ok(output), started.max(called)),
+        Ok((output, started)) => (run_answer(output), started.max(called)),
         Err((error, started)) => (Err(call_error(error)), started.max(called)),
+    }
+}
+
+/// What a run's output answers: the failure that stopped it when a person must do
+/// something first (a blocker: a refused credential or an anti-bot check), else its
+/// posts (a run stopped otherwise keeps those it read).
+fn run_answer(output: Arc<GalleryDlOutput>) -> Result<Arc<GalleryDlOutput>, CallError> {
+    match &output.stopped {
+        Some(stopped) if matches!(stopped.code, CREDENTIAL_REFUSED | CHECK_REQUIRED) => {
+            Err(call_error(stopped.clone()))
+        }
+        _ => Ok(output),
     }
 }
 
@@ -223,6 +249,7 @@ async fn run_once(
     mut call: GalleryDlRun,
     credential: Option<PluginCredential>,
     gate: Option<CredentialGate>,
+    blockers: Option<BlockerGate>,
     session: Option<SiteSession>,
     plugin: String,
 ) -> Result<RunOutput, RunError> {
@@ -236,6 +263,14 @@ async fn run_once(
     let started = Instant::now();
     // A refused credential is never sent: see `credentials`.
     if let Some((error, code)) = gate.as_ref().and_then(|gate| gate.refused_error(&plugin)) {
+        return Err((GalleryDlError::new(code, error.to_string()), started));
+    }
+    // Nor is a site whose check opened, or a plugin whose sign-in opened, while it waited
+    // for its turn.
+    if let Some(BlockerNeed::Verify { url, .. }) = Blockers::server().verify_blocking(&call.url) {
+        return Err((GalleryDlError::new(CHECK_REQUIRED, url), started));
+    }
+    if let Some((error, code)) = (blockers.as_ref()).and_then(|gate| gate.blocked_error(&plugin)) {
         return Err((GalleryDlError::new(code, error.to_string()), started));
     }
     let file_id = gate
@@ -260,8 +295,15 @@ async fn run_once(
         Ok(output) => output.stopped.as_ref(),
         Err(error) => Some(error),
     };
-    if let (Some(error), Some(gate)) = (failure, &gate) {
-        gate.after_call(&plugin, &call_error(error.clone()));
+    // Told before the turn is let go of: a call waiting for it sees the refusal or the
+    // blocker. A run stopped after a few posts too.
+    if let Some(error) = failure {
+        if let Some(gate) = &gate {
+            gate.after_call(&plugin, &call_error(error.clone()));
+        }
+        if let Some(gate) = &blockers {
+            gate.after_call(&call_error(error.clone()));
+        }
     }
     result
         .map(|output| (Arc::new(output), started))
@@ -285,6 +327,7 @@ async fn lookup(
     site: &GalleryDlSite,
     input: RsLookupWrapper,
     gate: Option<&CredentialGate>,
+    blockers: Option<&BlockerGate>,
     plugin: &str,
 ) -> (Result<LookupAnswer, CallError>, Instant) {
     let not_applicable = || LookupAnswer {
@@ -306,7 +349,7 @@ async fn lookup(
             posts: Some(posts),
             options,
         };
-        run_in_turn(site, call, credential, gate, plugin)
+        run_in_turn(site, call, credential, gate, blockers, plugin)
     };
     let (outputs, started) = read_accounts(&read, |account| {
         let url = accounts[account].clone();
@@ -551,6 +594,7 @@ async fn process(
     request: RsRequest,
     credential: Option<&PluginCredential>,
     gate: Option<&CredentialGate>,
+    blockers: Option<&BlockerGate>,
     plugin: &str,
 ) -> (Result<RsRequest, CallError>, Instant) {
     if !sites::site_has_url(site, &request.url) {
@@ -563,7 +607,7 @@ async fn process(
         url: request.url.clone(),
         ..Default::default()
     };
-    let (output, started) = run_in_turn(site, call, credential, gate, plugin).await;
+    let (output, started) = run_in_turn(site, call, credential, gate, blockers, plugin).await;
     let result = output.and_then(|output| {
         resolve(request, &output.posts).ok_or_else(|| not_found("No such file in this link"))
     });
@@ -579,7 +623,10 @@ pub async fn process_unclaimed(
 ) -> Option<RsRequest> {
     let site = sites::site_for_url(&request.url).filter(|site| allowed(site))?;
     let name = format!("{} (gallery-dl)", site.name);
-    match process(&site, request.clone(), None, None, &name).await.0 {
+    match process(&site, request.clone(), None, None, None, &name)
+        .await
+        .0
+    {
         Ok(processed) => Some(processed),
         // The site wants an anti-bot check: the request waits for it.
         Err((error, CHECK_REQUIRED)) if verify_need(&error.to_string()).is_some() => {
@@ -1209,6 +1256,27 @@ mod tests {
         assert_eq!(all_posts_url(&bluesky(), "https://bsky.app/profile"), None);
     }
 
+    #[test]
+    fn a_run_stopped_by_a_blocker_answers_it_not_its_partial_posts() {
+        let stopped = |code: i32| {
+            Arc::new(GalleryDlOutput {
+                posts: vec![GalleryDlPost::default()],
+                stopped: Some(GalleryDlError::new(code, "https://a.example/user/1")),
+                ..Default::default()
+            })
+        };
+        for code in [401, 428] {
+            let (error, answered) = run_answer(stopped(code)).unwrap_err();
+            assert_eq!(answered, code);
+            assert_eq!(error.to_string(), "https://a.example/user/1");
+        }
+        // A rate limit or the time limit keeps what was read.
+        for code in [429, 504] {
+            assert_eq!(run_answer(stopped(code)).unwrap().posts.len(), 1);
+        }
+        assert!(run_answer(Arc::new(GalleryDlOutput::default())).is_ok());
+    }
+
     #[tokio::test]
     async fn a_link_waiting_for_its_check_is_never_run() {
         let site = GalleryDlSite {
@@ -1218,7 +1286,10 @@ mod tests {
             login: GalleryDlLogin::Login,
             ..Default::default()
         };
-        Blockers::server().open(verify_need("https://gallery-waiting.example/check").unwrap());
+        Blockers::server().open(
+            verify_need("https://gallery-waiting.example/check").unwrap(),
+            Blockers::server().seen(),
+        );
         let input = serde_json::to_vec(&RsRequestPluginRequest {
             request: RsRequest::from_url("https://gallery-waiting.example/p/1"),
             credential: None,
@@ -1226,7 +1297,7 @@ mod tests {
         })
         .unwrap();
         let started = Instant::now();
-        let (result, _) = call(&site, "process", &input, None, "Checked").await;
+        let (result, _) = call(&site, "process", &input, None, None, "Checked").await;
         let (error, code) = result.unwrap_err();
         assert_eq!(code, CHECK_REQUIRED);
         assert_eq!(error.to_string(), "https://gallery-waiting.example/check");
@@ -1237,7 +1308,7 @@ mod tests {
     async fn calls_without_a_run() {
         let site = bluesky();
         // A function gallery-dl plugins don't have.
-        let (result, _) = call(&site, "lookup_metadata", b"{}", None, "Bluesky").await;
+        let (result, _) = call(&site, "lookup_metadata", b"{}", None, None, "Bluesky").await;
         assert_eq!(result.unwrap_err().1, 404);
         // A link of another site: no run.
         let input = serde_json::to_vec(&RsRequestPluginRequest {
@@ -1246,7 +1317,7 @@ mod tests {
             params: None,
         })
         .unwrap();
-        let (result, _) = call(&site, "process", &input, None, "Bluesky").await;
+        let (result, _) = call(&site, "process", &input, None, None, "Bluesky").await;
         assert_eq!(result.unwrap_err().1, 404);
         // A person without a Bluesky link.
         let input = serde_json::to_vec(&RsLookupWrapper {
@@ -1262,7 +1333,7 @@ mod tests {
             params: None,
         })
         .unwrap();
-        let (result, _) = call(&site, "lookup", &input, None, "Bluesky").await;
+        let (result, _) = call(&site, "lookup", &input, None, None, "Bluesky").await;
         let answer: serde_json::Value = serde_json::from_slice(&result.unwrap()).unwrap();
         assert_eq!(answer["result"], json!("notApplicable"));
     }
@@ -1429,7 +1500,7 @@ mod tests {
                 credential: None,
                 params: None,
             };
-            let (answer, _) = lookup(&site, input, None, "Bluesky").await;
+            let (answer, _) = lookup(&site, input, None, None, "Bluesky").await;
             let answer = answer.unwrap();
             let RsLookupSourceResult::Requests(posts) = answer.result else {
                 panic!("no post");
@@ -1551,7 +1622,7 @@ mod tests {
         drop(turn);
 
         // The post's link, processed: its file or the choice of its files.
-        let (processed, _) = process(&bluesky(), request, None, None, "Bluesky").await;
+        let (processed, _) = process(&bluesky(), request, None, None, None, "Bluesky").await;
         let processed = processed.unwrap();
         assert!(matches!(
             processed.status,

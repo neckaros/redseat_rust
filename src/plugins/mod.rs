@@ -22,7 +22,11 @@ use crate::{
         plugin::{LoadedPlugin, PluginRuntime},
     },
     error::RsResult,
-    model::{ModelController, blockers::Blockers, site_sessions::SiteSessions},
+    model::{
+        ModelController,
+        blockers::{BlockerGate, Blockers},
+        site_sessions::SiteSessions,
+    },
     server::get_server_folder_path_array,
     tools::{
         cache::MemoryCache,
@@ -77,14 +81,18 @@ impl LoadedPlugin {
         {
             return Err(refused);
         }
-        if let Some(blocked) =
-            (self.blockers.as_ref()).and_then(|gate| gate.blocked_error(&plugin_name))
+        // When the call starts: a need closed since makes its failure stale.
+        let blockers = self.blockers.as_ref().map(BlockerGate::started);
+        if let Some(blocked) = (blockers.as_ref()).and_then(|gate| gate.blocked_error(&plugin_name))
         {
             return Err(blocked);
         }
         let queued_at = Instant::now();
         let (result, started) = match &self.runtime {
-            PluginRuntime::Wasm(instances) => self.call_wasm(instances, function, input).await?,
+            PluginRuntime::Wasm(instances) => {
+                self.call_wasm(instances, function, input, blockers.clone())
+                    .await?
+            }
             PluginRuntime::GalleryDl(site) => {
                 let input = input
                     .to_bytes()
@@ -95,6 +103,7 @@ impl LoadedPlugin {
                     function,
                     &input,
                     self.credential.as_ref(),
+                    blockers.as_ref(),
                     &plugin_name,
                 )
                 .await;
@@ -110,7 +119,9 @@ impl LoadedPlugin {
                 Instant::now(),
             ),
         };
-        if let (Err(error), Some(gate)) = (&result, &self.blockers) {
+        // Recorded once the call has its instance or turn already; again here for a
+        // failure met before it (opening an open blocker changes nothing).
+        if let (Err(error), Some(gate)) = (&result, &blockers) {
             gate.after_call(error);
         }
         let queued_for = started.duration_since(queued_at);
@@ -129,6 +140,15 @@ impl LoadedPlugin {
             );
         }
         result
+    }
+
+    /// Whether a call now answers 401 at once, the plugin not run: its credential is
+    /// refused, or it has none and waits for its sign-in. Such a 401 tells nothing of
+    /// the call's input (a link of another site gets it too).
+    pub fn answers_at_once(&self) -> bool {
+        let name = &self.infos.name;
+        (self.credential.as_ref()).is_some_and(|gate| gate.refused_error(name).is_some())
+            || (self.blockers.as_ref()).is_some_and(|gate| gate.blocked_error(name).is_some())
     }
 
     /// Whether the plugin has `function` (a wasm export, or one of a gallery-dl site's).
@@ -151,6 +171,7 @@ impl LoadedPlugin {
         instances: &Arc<PluginInstances>,
         function: &'static str,
         input: I,
+        blockers: Option<BlockerGate>,
     ) -> std::result::Result<
         (std::result::Result<O, (extism::Error, i32)>, Instant),
         (extism::Error, i32),
@@ -171,9 +192,21 @@ impl LoadedPlugin {
                 if let Some(refused) = gate.as_ref().and_then(|gate| gate.refused_error(&name)) {
                     return (Err(refused), started);
                 }
+                // The same for the blockers: a sign-in opened meanwhile stops it, and the
+                // blocker its failure needs is opened before it lets go of the instance.
+                if let Some(blocked) =
+                    (blockers.as_ref()).and_then(|gate| gate.blocked_error(&name))
+                {
+                    return (Err(blocked), started);
+                }
                 let result = plugin.call_get_error_code::<I, O>(function, input);
-                if let (Err(error), Some(gate)) = (&result, &gate) {
-                    gate.after_call(&name, error);
+                if let Err(error) = &result {
+                    if let Some(gate) = &gate {
+                        gate.after_call(&name, error);
+                    }
+                    if let Some(gate) = &blockers {
+                        gate.after_call(error);
+                    }
                 }
                 (result, started)
             })

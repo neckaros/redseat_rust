@@ -14,14 +14,11 @@ use std::{
 
 use rs_plugin_common_interfaces::request::{RsCookie, RsRequest};
 
-use crate::{
-    domain::blocker::{BlockerNeed, SiteSession},
-    tools::clock::now,
-};
+use crate::{domain::blocker::SiteSession, tools::clock::now};
 
 use super::{
     ModelController,
-    blockers::session_solves,
+    blockers::Seen,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
 };
@@ -430,27 +427,34 @@ impl ModelController {
         // Its own task: a caller gone meanwhile (a request cancelled) never leaves the
         // database written and memory not, nor the checks it passes open.
         run_to_end(async move {
-            {
+            let solved = {
                 let _changes = mc.site_sessions.changes.lock().await;
                 session.stored = now().timestamp_millis();
                 mc.store.upsert_site_session(session.clone()).await?;
                 mc.site_sessions.insert(session.clone());
-            }
-            // The checks it passes are done: their work goes on.
-            mc.solve_blockers(|blocker| {
-                matches!(&blocker.need, BlockerNeed::Verify { domain, .. } if session_solves(&session.domain, domain))
-            });
+                // The checks it passes are done, and a check met by a call started
+                // before it is stale: told with the change, so a check opening never
+                // drops this session (see `drop_site_session_for`).
+                mc.blockers.session_stored(&session.domain)
+            };
+            // Their work goes on.
+            mc.restart_solved(solved);
             Ok(session)
         })
         .await
     }
 
-    /// Drops the session of the host of `url`, when there is one: its site asked for
-    /// the check again (a verify blocker opened), so it stopped working. The gallery-dl
-    /// cookies files holding its cookies go with it, as when it is removed.
-    pub(super) async fn drop_site_session_for(&self, url: &str) {
+    /// Drops the session the reads of `domain` use, when there is one: its site asked
+    /// for the check again (a verify blocker opened by a call started at `seen`), so it
+    /// stopped working. Only a session stored before that call started: one stored
+    /// since is kept. The gallery-dl cookies files holding its cookies go with it, as
+    /// when it is removed.
+    pub(super) async fn drop_site_session_for(&self, domain: &str, seen: Seen) {
         let _changes = self.site_sessions.changes.lock().await;
-        let Some(session) = self.site_sessions.for_url(url) else {
+        if self.blockers.session_stored_since(domain, seen) {
+            return;
+        }
+        let Some(session) = self.site_sessions.for_url(domain) else {
             return;
         };
         match self.store.remove_site_session(&session.domain).await {

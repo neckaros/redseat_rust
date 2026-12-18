@@ -62,6 +62,11 @@ on that domain answers the same 409 (its `request` is the check's URL alone). On
 check is solved (a session stored for the domain), the same request is processed again:
 ask the readiness again, or play it.
 
+Adding a link to a virtual library that meets a check (its permanent link or its
+processing waiting for one, a plugin of the link wanting a sign-in) stores nothing: the
+add waits for the blocker and runs again once it is solved, as a download does
+(`docs/SSE.md`, "Blockers").
+
 **Prepare** (the user's choice on `requireAdd`) is the add flow: `POST
 /libraries/:libraryid/plugins/requests/add` with `{"request": <the readiness request>,
 "mediaRef": "<media id>"}`. While it runs, readiness and reads answer `preparing`, and its

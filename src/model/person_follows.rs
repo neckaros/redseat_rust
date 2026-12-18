@@ -188,6 +188,9 @@ impl Failure {
     }
 }
 
+/// A blocker met, with the work that waits on it once its claim is let go of.
+type Blocked = (BlockerNeed, BlockedWork);
+
 /// What runs a follow's check again once its blocker is done.
 fn follow_job(library_id: &str, follow: &str) -> BlockedJob {
     BlockedJob::CheckFollow {
@@ -806,23 +809,38 @@ impl ModelController {
     /// Checks one follow: what its plugin finds that it has not seen is queued or added
     /// (on its first check, only seen). Only when it is due and not being checked
     /// already; a follow of a plugin rate limited is left due.
+    ///
+    /// Meeting a blocker, it waits on it once its claim is let go of (a solve meanwhile
+    /// runs it again, see `model::blockers`).
     pub async fn check_person_follow(&self, library_id: &str, id: &str) -> RsResult<()> {
-        let Some(_checking) = Claim::new(&CHECKING, id) else {
-            return Ok(());
+        let seen = self.blockers.seen();
+        let blocked = {
+            let Some(_checking) = Claim::new(&CHECKING, id) else {
+                return Ok(());
+            };
+            self.check_claimed(library_id, id).await?
         };
+        if let Some((need, work)) = blocked {
+            self.wait_on(seen, need, work, follow_job(library_id, id));
+        }
+        Ok(())
+    }
+
+    /// The check of a follow claimed: the blocker it met, with the work waiting on it.
+    async fn check_claimed(&self, library_id: &str, id: &str) -> RsResult<Option<Blocked>> {
         let store = self.store.get_library_store(library_id)?;
         // Read once claimed: a check that just ended has moved it on.
         let Some(stored) = store.get_person_follow(id).await? else {
-            return Ok(());
+            return Ok(None);
         };
         let follow = stored.follow;
         if stored.next_check > now() || paused_plugins(now()).contains(&follow.plugin) {
-            return Ok(());
+            return Ok(None);
         }
         let Some(person) = store.get_person(&follow.person).await? else {
             store.remove_person_follow(&follow.id).await?;
             self.send_person_follow(library_id, ElementAction::Deleted, follow, vec![]);
-            return Ok(());
+            return Ok(None);
         };
         let now = now();
         let person_name = person.name.clone();
@@ -831,16 +849,12 @@ impl ModelController {
             Err(failure) => {
                 // Met a blocker: it stays due, no failure, checked again once done.
                 if let Some(need) = failure.blocked {
-                    self.wait_on(
-                        need,
-                        BlockedWork {
-                            kind: BlockedWorkKind::FollowCheck,
-                            library: Some(library_id.to_string()),
-                            name: Some(person_name),
-                        },
-                        follow_job(library_id, &follow.id),
-                    );
-                    return Ok(());
+                    let work = BlockedWork {
+                        kind: BlockedWorkKind::FollowCheck,
+                        library: Some(library_id.to_string()),
+                        name: Some(person_name),
+                    };
+                    return Ok(Some((need, work)));
                 }
                 if failure.code == 429 {
                     pause_plugin(&follow.plugin);
@@ -852,11 +866,11 @@ impl ModelController {
                     failure.message,
                     failure.code,
                 ) else {
-                    return Ok(());
+                    return Ok(None);
                 };
-                return self
-                    .record_check(library_id, &follow.id, check, vec![])
-                    .await;
+                self.record_check(library_id, &follow.id, check, vec![])
+                    .await?;
+                return Ok(None);
             }
         };
 
@@ -869,35 +883,40 @@ impl ModelController {
                 started: true,
                 ..Default::default()
             };
-            return self
-                .record_check(library_id, &follow.id, check, vec![])
-                .await;
+            self.record_check(library_id, &follow.id, check, vec![])
+                .await?;
+            return Ok(None);
         }
 
         let seen = store.get_person_follow_seen(&follow.id, keys).await?;
         let unseen = unseen(found, &seen, follow.created);
-        let (count, added, last_error, refused) = match follow.mode {
+        let (count, added, last_error, refused, blocked) = match follow.mode {
             PersonFollowMode::Queue => {
                 let queued = self.queue_found(library_id, &follow, unseen, now).await?;
-                (queued, vec![], None, false)
+                (queued, vec![], None, false, None)
             }
             PersonFollowMode::Import => {
-                let (added, last_error, refused) =
+                let (added, last_error, refused, blocked) =
                     self.import_found(library_id, &follow, unseen).await?;
-                (added.len() as u32, added, last_error, refused)
+                (added.len() as u32, added, last_error, refused, blocked)
             }
         };
         let check = PersonFollowCheck {
             last_checked: now,
             // An import refused its credential: the rest waits for a new sign-in, due.
-            next_check: if refused { now } else { next_check(now, 0) },
+            next_check: if refused || blocked.is_some() {
+                now
+            } else {
+                next_check(now, 0)
+            },
             started: true,
             added: count,
             failures: 0,
             last_error,
         };
         self.record_check(library_id, &follow.id, check, added)
-            .await
+            .await?;
+        Ok(blocked)
     }
 
     /// Puts the items in the import queue, seen at once: how many were queued.
@@ -941,18 +960,20 @@ impl ModelController {
     }
 
     /// Adds the items to the library, each seen once added: the medias or titles
-    /// added, and why the last that failed did.
+    /// added, why the last that failed did, whether a credential was refused, and the
+    /// blocker it met (the rest waits for it, see [`Self::check_person_follow`]).
     async fn import_found(
         &self,
         library_id: &str,
         follow: &PersonFollow,
         found: Vec<Item>,
-    ) -> RsResult<(Vec<String>, Option<String>, bool)> {
+    ) -> RsResult<(Vec<String>, Option<String>, bool, Option<Blocked>)> {
         let store = self.store.get_library_store(library_id)?;
         let mut added = vec![];
         let mut done = vec![];
         let mut last_error = None;
         let mut refused = false;
+        let mut blocked = None;
         for item in found {
             let (ids, failed) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
@@ -966,16 +987,12 @@ impl ModelController {
                     blocked: Some(need),
                     ..
                 }) => {
-                    self.wait_on(
-                        need,
-                        BlockedWork {
-                            kind: BlockedWorkKind::AutoImport,
-                            library: Some(library_id.to_string()),
-                            name: item.name.clone(),
-                        },
-                        follow_job(library_id, &follow.id),
-                    );
-                    refused = true;
+                    let work = BlockedWork {
+                        kind: BlockedWorkKind::AutoImport,
+                        library: Some(library_id.to_string()),
+                        name: item.name.clone(),
+                    };
+                    blocked = Some((need, work));
                     break;
                 }
                 Some(Failure {
@@ -1014,7 +1031,7 @@ impl ModelController {
                 ),
             );
         }
-        Ok((added, last_error, refused))
+        Ok((added, last_error, refused, blocked))
     }
 
     /// Adds what a follow found: the medias or titles added, and why it failed (in
@@ -1273,10 +1290,18 @@ impl ModelController {
         id: &str,
         message: &str,
     ) -> RsResult<()> {
+        // Claimed as a check: a check running now records its own end.
+        let Some(_checking) = Claim::new(&CHECKING, id) else {
+            return Ok(());
+        };
         let store = self.store.get_library_store(library_id)?;
         let Some(stored) = store.get_person_follow(id).await? else {
             return Ok(());
         };
+        // Checked since it waited: its failure is no longer news.
+        if stored.next_check > now() {
+            return Ok(());
+        }
         let failures = stored.follow.failures;
         let Some(check) = failed_check(now(), stored.started, failures, message.to_string(), 500)
         else {
@@ -1291,7 +1316,9 @@ impl ModelController {
         mut item: PersonQueued,
         claim: Claim,
     ) -> RsResult<()> {
+        let seen = self.blockers.seen();
         let store = self.store.get_library_store(library_id)?;
+        let mut blocked = None;
         let failed = if paused_plugins(now()).contains(&item.plugin) {
             Some("The source is rate limited: try again later".to_string())
         } else {
@@ -1307,20 +1334,18 @@ impl ModelController {
                 ..
             }) = &failed
             {
-                self.wait_on(
-                    need.clone(),
-                    BlockedWork {
-                        kind: BlockedWorkKind::QueueImport,
-                        library: Some(library_id.to_string()),
-                        name: item.name.clone(),
-                    },
-                    BlockedJob::QueueImport {
-                        library: library_id.to_string(),
-                        item: item.id.clone(),
-                    },
-                );
+                blocked = Some(need.clone());
             }
             failed.map(|failure| failure.message)
+        };
+        let work = BlockedWork {
+            kind: BlockedWorkKind::QueueImport,
+            library: Some(library_id.to_string()),
+            name: item.name.clone(),
+        };
+        let job = BlockedJob::QueueImport {
+            library: library_id.to_string(),
+            item: item.id.clone(),
         };
         match failed {
             None => {
@@ -1338,6 +1363,11 @@ impl ModelController {
                 item.last_error = Some(error);
                 self.send_person_queue(library_id, ElementAction::Updated, vec![item]);
             }
+        }
+        // Waits once written and its claim let go of: a solve or a dismissal meanwhile
+        // finds it free (see `model::blockers`).
+        if let Some(need) = blocked {
+            self.wait_on(seen, need, work, job);
         }
         Ok(())
     }
@@ -1825,5 +1855,102 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(seen_key(&bare), "https://www.instagram.com/p/B/");
+    }
+
+    /// A controller with the library `library` (files in `root`), its blockers written.
+    async fn controller(root: &std::path::Path) -> ModelController {
+        use crate::domain::library::{LibraryType, ServerLibrary};
+        let mc = ModelController::for_tests("library").await;
+        mc.start_blockers().await.unwrap();
+        let library = ServerLibrary {
+            id: "library".into(),
+            name: "Library".into(),
+            source: "PathProvider".into(),
+            root: Some(root.to_string_lossy().to_string()),
+            kind: LibraryType::Photos,
+            ..Default::default()
+        };
+        mc.store.add_library(library.clone()).await.unwrap();
+        mc.cache_update_library(library).await;
+        mc
+    }
+
+    #[tokio::test]
+    async fn an_import_meeting_a_blocker_waits_once_its_claim_is_let_go_of() {
+        let root = tempfile::tempdir().unwrap();
+        let mc = controller(root.path()).await;
+        let need = crate::model::blockers::verify_need("https://www.a.example/check").unwrap();
+        mc.blockers.open(need.clone(), mc.blockers.seen());
+        let store = mc.store.get_library_store("library").unwrap();
+        let id = "q-import-waits";
+        store
+            .add_person_queued(vec![PersonQueued {
+                id: id.into(),
+                person: "p1".into(),
+                follow: "f1".into(),
+                plugin: "plugin".into(),
+                key: "https://cdn.a.example/post/1".into(),
+                found: 1,
+                name: Some("A post".into()),
+                content: PersonQueuedContent::Requests {
+                    requests: vec![RsRequest::from_url("https://cdn.a.example/post/1.jpg")],
+                },
+                ..Default::default()
+            }])
+            .await
+            .unwrap();
+        mc.import_queued_now("library", vec![id.into()])
+            .await
+            .unwrap();
+        // Stays queued, saying what it waits for, no longer claimed.
+        assert!(!importing(id));
+        let item = store.get_person_queued(vec![id.into()]).await.unwrap();
+        assert_eq!(
+            item[0].last_error.as_deref(),
+            Some("Waiting for an anti-bot check on a.example")
+        );
+        let open = mc.blockers.list();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].waiting.len(), 1);
+        assert_eq!(open[0].waiting[0].kind, BlockedWorkKind::QueueImport);
+        assert!(mc.blockers.is_waiting(&BlockedJob::QueueImport {
+            library: "library".into(),
+            item: id.into(),
+        }));
+    }
+
+    #[tokio::test]
+    async fn a_dismissal_never_counts_a_failure_of_a_check_running() {
+        let mc = ModelController::for_tests("library").await;
+        let store = mc.store.get_library_store("library").unwrap();
+        let id = "f-dismissal-while-checking";
+        store
+            .add_person_follow(StoredPersonFollow {
+                follow: PersonFollow {
+                    id: id.into(),
+                    person: "p1".into(),
+                    plugin: "plugin".into(),
+                    created: 1,
+                    ..Default::default()
+                },
+                next_check: 0,
+                started: true,
+            })
+            .await
+            .unwrap();
+        // A check runs: it records its own end.
+        let checking = Claim::new(&CHECKING, id).unwrap();
+        mc.fail_waiting_check("library", id, "Dismissed")
+            .await
+            .unwrap();
+        let follow = store.get_person_follow(id).await.unwrap().unwrap();
+        assert_eq!(follow.follow.failures, 0);
+        drop(checking);
+        mc.fail_waiting_check("library", id, "Dismissed")
+            .await
+            .unwrap();
+        let follow = store.get_person_follow(id).await.unwrap().unwrap();
+        assert_eq!(follow.follow.failures, 1);
+        assert!(Claim::new(&CHECKING, id).is_some());
     }
 }

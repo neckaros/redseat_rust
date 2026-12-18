@@ -289,6 +289,7 @@ impl YydlContext {
         range: Option<RangeDefinition>,
         progress: RsProgressCallback,
     ) -> RsResult<SourceRead> {
+        check_not_blocked(request)?;
         let resolved = with_site_session(request).into_owned();
         let result = match progress {
             Some(progress) => self.download(&resolved, Some(progress)).await.map(Arc::new),
@@ -339,6 +340,7 @@ impl YydlContext {
     }
 
     pub async fn download_to(&self, request: &RsRequest) -> RsResult<PathBuf> {
+        check_not_blocked(request)?;
         let request: &RsRequest = &with_site_session(request);
         let _execution_lock = YTDL_EXECUTION_LOCK.read().await;
         let mut process = YoutubeDl::new(request.url.to_owned());
@@ -391,6 +393,15 @@ impl YydlContext {
         }
 
         Ok(download_path)
+    }
+}
+
+/// A read of a host whose anti-bot check is awaited (an open verify blocker) is never
+/// sent: it waits for the check (`Error::Blocked`), as the server's other reads do.
+fn check_not_blocked(request: &RsRequest) -> RsResult<()> {
+    match crate::model::blockers::Blockers::server().verify_blocking(&request.url) {
+        Some(need) => Err(crate::model::error::Error::Blocked(need).into()),
+        None => Ok(()),
     }
 }
 
@@ -1010,6 +1021,21 @@ impl YtDlCommandBuilder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_read_of_a_host_waiting_for_its_check_never_runs_yt_dlp() {
+        use crate::model::blockers::{Blockers, blocker_need, verify_need};
+        // The server's blockers: a domain no other test uses.
+        let need = verify_need("https://www.ytdl-waiting.example/check").unwrap();
+        Blockers::server().open(need.clone(), Blockers::server().seen());
+        // A manifest's link too: what `YydlContext::request` and `download_to` check first.
+        let request = RsRequest::from_url("https://media.ytdl-waiting.example/master.m3u8");
+        let error = super::check_not_blocked(&request).unwrap_err();
+        assert_eq!(blocker_need(&error), Some(need));
+        assert!(
+            super::check_not_blocked(&RsRequest::from_url("https://ytdl-free.example/v")).is_ok()
+        );
+    }
+
     use std::io;
 
     use bytes::Bytes;

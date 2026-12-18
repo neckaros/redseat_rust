@@ -205,6 +205,8 @@ impl PluginManager {
                 .credential
                 .as_ref()
                 .map(|credential| credential.id.clone()),
+            // Set when each call starts (`BlockerGate::started`).
+            seen: Default::default(),
         });
         plugin
     }
@@ -296,6 +298,46 @@ mod tests {
             refused: None,
             refused_reason: None,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_401_opens_the_plugin_s_sign_in_and_its_calls_answer_at_once() {
+        use crate::model::blockers::{BlockerGate, Blockers};
+        let blockers = Blockers::default();
+        let gate = BlockerGate {
+            blockers: blockers.clone(),
+            plugin: "p1".into(),
+            credential: None,
+            seen: Default::default(),
+        };
+        let plugin = LoadedPlugin {
+            blockers: Some(gate),
+            ..site_plugin()
+        };
+        assert!(!plugin.answers_at_once());
+        let (_, code) = plugin
+            .call_get_error_code::<(), ()>("refuse", ())
+            .await
+            .unwrap_err();
+        assert_eq!(code, 401);
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        // Its sign-in open and no credential: answered at once, the spin never run.
+        assert!(plugin.answers_at_once());
+        let started = Instant::now();
+        let (error, code) = plugin
+            .call_get_error_code::<(), ()>("spin", ())
+            .await
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(code, 401);
+        assert_eq!(error.to_string(), "sign in: site has no credential");
+
+        // A credential refused answers at once too.
+        let refusals = Arc::new(CredentialRefusals::default());
+        let with = site_plugin().with_credential(&refusals, Some(&credential("c")));
+        assert!(!with.answers_at_once());
+        refusals.set_refused("c", fingerprint(&credential("c")));
+        assert!(with.answers_at_once());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

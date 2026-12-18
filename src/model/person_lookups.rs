@@ -447,6 +447,7 @@ impl ModelController {
             plugin.plugin.id.clone(),
             plugin.credential.as_ref().map(|c| c.id.clone()),
         );
+        let seen = self.blockers.seen();
         match self
             .read_person_media(library_id, person_id, query, plugin)
             .await
@@ -455,6 +456,7 @@ impl ModelController {
             Err((error, code)) => {
                 if let Some(need) = plugin_need(&plugin_id, credential.as_deref(), code, &error) {
                     self.wait_on(
+                        seen,
                         need,
                         BlockedWork {
                             kind: BlockedWorkKind::PersonSearch,

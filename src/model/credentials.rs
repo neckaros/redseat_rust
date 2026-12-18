@@ -26,6 +26,7 @@ use crate::{
 
 use super::{
     ModelController,
+    blockers::sign_in_key,
     error::Result,
     plugins::PluginQuery,
     users::{ConnectedUser, UserRole},
@@ -222,19 +223,18 @@ impl ModelController {
             self.store.update_credentials(credential_id, update).await?;
             self.refresh_library_sign_ins_locked().await;
         }
-        // Signed in again: the sign-ins of the plugins using it are done.
+        // Signed in again: the sign-ins of the plugins using it are done, open or not (a
+        // 401 of a call made with the old value opens nothing).
         let plugins: Vec<String> = match self.store.get_plugins(PluginQuery::default()).await {
             Ok(plugins) => plugins
                 .into_iter()
                 .filter(|plugin| plugin.credential.as_deref() == Some(credential_id))
-                .map(|plugin| plugin.id)
+                .map(|plugin| sign_in_key(&plugin.id))
                 .collect(),
             Err(_) => vec![],
         };
-        self.solve_blockers(|blocker| match &blocker.need {
-            BlockerNeed::SignIn {
-                plugin, credential, ..
-            } => credential.as_deref() == Some(credential_id) || plugins.contains(plugin),
+        self.solve_blockers(&plugins, |blocker| match &blocker.need {
+            BlockerNeed::SignIn { credential, .. } => credential.as_deref() == Some(credential_id),
             BlockerNeed::Verify { .. } => false,
         });
         self.clear_plugin_convert_concurrency_limit_cache(None)

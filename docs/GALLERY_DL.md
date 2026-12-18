@@ -63,7 +63,11 @@ like a function a wasm plugin doesn't export.
 
 The refused credential rule (`docs/PLUGINS.md`, "A refused credential: 401") applies
 as for wasm: checked before the call, and again once the call has its site's turn; a
-401 is recorded before the turn is let go.
+401 is recorded before the turn is let go. The blockers too (`docs/PLUGINS.md`,
+"Blockers"): an open check of the link's domain, or the plugin's open sign-in when it
+has no credential, is checked again once the call has its turn, and the blocker a
+failure needs (a run stopped after a few posts too) is opened before the turn is let
+go: a call waiting for the turn behind one that met a check never reaches the site.
 
 ## A run
 
@@ -133,11 +137,15 @@ the failure is the `[-1, {"error", "message"}]` message.
 | 500 | anything else |
 
 A check, like a refused credential, a rate limit and the time limit, ends the reads of
-the run at once (no other queued link is tried). A site plugin's lookup answering 428
-opens a verify blocker on the link's domain; its `process` answering 428 is the request
-waiting for the check (`requireUser` + `verify`), as is the fallback's (below). While
-that check is awaited, a run of a link of its domain answers 428 at once, gallery-dl not
-started. See docs/PLUGINS.md "Blockers".
+the run at once (no other queued link is tried). A run stopped by a check or a refused
+credential (428, 401) after a few posts answers that failure, not the posts it read: a
+lookup's partial page is never kept as what the person has (`docs/PLUGINS.md`, "Medias
+of a person, kept"), and the work waits for the blocker. A run stopped by a rate limit
+or the time limit keeps what it read. A site plugin's lookup answering 428 opens a
+verify blocker on the link's domain; its `process` answering 428 is the request waiting
+for the check (`requireUser` + `verify`), as is the fallback's (below). While that check
+is awaited, a run of a link of its domain answers 428 at once, gallery-dl not started.
+See docs/PLUGINS.md "Blockers".
 
 ## Lookup
 

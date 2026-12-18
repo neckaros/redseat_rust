@@ -465,8 +465,12 @@ again, under the same `uploadId` and media id, once the blocker is solved. Its e
 `Failed` with a message saying what it waits for (`Waiting for an anti-bot check on
 a.example`, `Waiting for a sign-in for the plugin <id>`), the event having no other way
 to say it; a download answering at once answers 409 (a check, as a request waiting for
-the user, `docs/PLUGINS.md`). An album waits as a whole, without event. Dismissing the
-blocker sends the usual `Failed` (`Dismissed: ...`).
+the user, `docs/PLUGINS.md`). An album waits as a whole, without event: nothing of it
+is saved (its partial file is removed). A link added to a virtual library waits the
+same way, nothing stored. It runs again as the user who asked, looked up again (a user
+deleted or no longer allowed to add to the library, or an upload key removed or
+expired, gets `Failed` instead); a download by a share token, a guest or an anonymous
+user doesn't wait. Dismissing the blocker sends the usual `Failed` (`Dismissed: ...`).
 
 ### Blockers
 
@@ -492,9 +496,12 @@ What only a person can do before some server work can go on (`docs/PLUGINS.md`,
 ```
 
 - `added`: work met it for the first time. `updated`: work joined it (the same work
-  twice is listed once). `deleted`: it was solved (a session stored for the domain, the
-  credential changed, a credential given to the plugin) and its work restarted, or an
-  admin dismissed it (`DELETE /blockers/:id`) and its work failed.
+  twice is listed once). `deleted`: it was solved (a session stored for the domain or a
+  parent of it, the credential changed, a credential given to the plugin) and its work
+  restarted, or an admin dismissed it (`DELETE /blockers/:id`) and its work failed.
+- Work that met a blocker closed since it started (a stale signal, `docs/PLUGINS.md`
+  "Blockers") opens nothing and sends no event: it runs again at once when the blocker
+  was solved, and fails at once when it was dismissed.
 - A `signIn` need is `{"type": "signIn", "plugin": "<plugin id>", "credential":
   "<credential id>", "reason": "<the site's message>"}`, without `credential` when the
   plugin has none.
@@ -505,8 +512,8 @@ How each kind of waiting work (`kind`) behaves:
 |---|---|---|---|
 | `download` | `upload_progress` `Failed` saying what it waits for (above) | downloaded again, same ids | `Failed` |
 | `queueImport` | stays queued, `lastError` saying what it waits for | imported again | `lastError`, as a failed import |
-| `autoImport` | the follow stays due, the rest of its items unseen | the follow is checked again | its check counts a failure |
-| `followCheck` | the follow stays due, not checked, no failure | checked again | its check counts a failure |
+| `autoImport` | the follow stays due, the rest of its items unseen | the follow is checked again | its check counts a failure (none when a check runs then or ran since) |
+| `followCheck` | the follow stays due, not checked, no failure | checked again | its check counts a failure (none when a check runs then or ran since) |
 | `personSearch` | the plugin's results are left out of the answer (what was kept answers) | nothing runs: the blocker's `deleted` tells a client to search again | nothing |
 
 A read meeting a `verify` blocker (playing a source) answers 409 with a readiness

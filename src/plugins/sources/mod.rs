@@ -685,6 +685,12 @@ impl SourceRead {
                 // A host with a site session is never a redirect: only the server can
                 // pass its site's check.
                 RsRequestStatus::FinalPublic if !has_site_session(&request.url) => {
+                    // Nor to a host whose anti-bot check is awaited: the read waits for it.
+                    if let Some(need) =
+                        crate::model::blockers::Blockers::server().verify_blocking(&request.url)
+                    {
+                        return Err(Error::Blocked(need).into());
+                    }
                     let mut headers = axum::http::HeaderMap::new();
                     if let Ok(url) = HeaderValue::from_str(&request.url) {
                         headers.append(axum::http::header::LOCATION, url);
@@ -1427,11 +1433,27 @@ mod blocked_read_tests {
     };
     use rs_plugin_common_interfaces::RsRequest;
 
+    #[tokio::test]
+    async fn a_public_request_to_a_host_waiting_for_its_check_is_never_a_redirect() {
+        // The server's blockers: a domain no other test uses.
+        let need = verify_need("https://www.redirect-waiting.example/check").unwrap();
+        Blockers::server().open(need.clone(), Blockers::server().seen());
+        let request = RsRequest {
+            status: rs_plugin_common_interfaces::RsRequestStatus::FinalPublic,
+            ..RsRequest::from_url("https://cdn.redirect-waiting.example/file.mp4")
+        };
+        let error = super::SourceRead::Request(request)
+            .into_response("library", None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(blocker_need(&error), Some(need));
+    }
+
     #[test]
     fn a_read_of_a_host_waiting_for_its_check_is_never_sent() {
         // The server's blockers: a domain no other test uses.
         let need = verify_need("https://www.read-waiting.example/check").unwrap();
-        Blockers::server().open(need.clone());
+        Blockers::server().open(need.clone(), Blockers::server().seen());
         let request = RsRequest::from_url("https://media.read-waiting.example/file.mp4");
         let error = reqwest::Client::new()
             .get(&request.url)

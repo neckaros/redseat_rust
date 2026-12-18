@@ -5,9 +5,12 @@ use rusqlite::params;
 
 use super::Result;
 
-use crate::model::{
-    blockers::{StoredBlocker, Waiting, need_key},
-    store::SqliteStore,
+use crate::{
+    model::{
+        blockers::{StoredBlocker, Waiting, need_key},
+        store::SqliteStore,
+    },
+    tools::log::{LogServiceType, log_error},
 };
 
 impl SqliteStore {
@@ -30,16 +33,28 @@ impl SqliteStore {
                 Ok(rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
             })
             .await?;
-        rows.into_iter()
-            .map(|(id, need, opened, waiting)| {
-                Ok(StoredBlocker {
-                    id,
-                    need: serde_json::from_str(&need)?,
-                    opened,
-                    waiting: serde_json::from_str::<Vec<Waiting>>(&waiting)?,
+        // A row that can't be read (written by another version) is left out: the server
+        // starts all the same.
+        Ok(rows
+            .into_iter()
+            .filter_map(|(id, need, opened, waiting)| {
+                let read = serde_json::from_str(&need).and_then(|need| {
+                    Ok(StoredBlocker {
+                        id: id.clone(),
+                        need,
+                        opened,
+                        waiting: serde_json::from_str::<Vec<Waiting>>(&waiting)?,
+                    })
+                });
+                read.map_err(|error| {
+                    log_error(
+                        LogServiceType::Plugin,
+                        format!("The stored blocker {id} can't be read, left out: {error}"),
+                    )
                 })
+                .ok()
             })
-            .collect()
+            .collect())
     }
 
     /// Stores the blocker as it is now, replacing it (and any other of its need).
@@ -129,6 +144,24 @@ mod tests {
             store.get_blockers().await.unwrap(),
             vec![second.clone(), again.clone()]
         );
+
+        // A row another version wrote, that can't be read, is left out.
+        store
+            .server_store
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO Blockers (id, need_key, need, opened, waiting) VALUES ('b4', 'verify:c.example', '{\"type\":\"verify\",\"domain\":\"c.example\",\"url\":\"https://c.example/\"}', 4, '[{\"job\":{\"type\":\"download\",\"user\":\"ServerAdmin\"}}]')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_blockers().await.unwrap(),
+            vec![second.clone(), again.clone()]
+        );
+        store.remove_blocker("b4").await.unwrap();
 
         assert!(store.remove_blocker("b3").await.unwrap());
         assert!(!store.remove_blocker("b3").await.unwrap());

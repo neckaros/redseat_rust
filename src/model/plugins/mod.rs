@@ -318,13 +318,12 @@ impl ModelController {
             self.set_tagging_starts_for_assignment(path, libraries, update.only_new_medias)
                 .await?;
         }
-        let given_credential = update.credential.is_some();
+        // Given a credential (not removed, not empty): its sign-in is done.
+        let given_credential = !update.remove_credential
+            && (update.credential.as_deref()).is_some_and(|id| !id.trim().is_empty());
         self.store.update_plugin(plugin_id, update).await?;
-        // Given a credential: its sign-in is done.
         if given_credential {
-            self.solve_blockers(|blocker| {
-                matches!(&blocker.need, crate::domain::blocker::BlockerNeed::SignIn { plugin, .. } if plugin == plugin_id)
-            });
+            self.solve_blockers(&[super::blockers::sign_in_key(plugin_id)], |_| false);
         }
         if let Some((_, libraries)) = &newly_assigned {
             self.queue_tagging_passes(libraries).await;
