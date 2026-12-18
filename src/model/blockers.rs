@@ -2068,6 +2068,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_session_signs_in_the_credentials_its_plugins_store_libraries_with() {
+        let mc = started().await;
+        let row = token_credential(&mc).await;
+        let storage = token_credential(&mc).await;
+        let unrelated = token_credential(&mc).await;
+        plugin_declaring(&mc, "p-storage", &["a.example"], Some(&row.id)).await;
+        plugin_declaring(&mc, "p-elsewhere", &["other.example"], None).await;
+        for (id, plugin, credential) in [
+            ("stored", "p-storage", &storage),
+            ("elsewhere", "p-elsewhere", &unrelated),
+        ] {
+            mc.store
+                .add_library(crate::domain::library::ServerLibrary {
+                    root: Some(format!("/{id}")),
+                    id: id.into(),
+                    name: id.into(),
+                    plugin: Some(plugin.into()),
+                    credentials: Some(credential.id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let (plugins, mut credentials) = mc.plugins_signed_in_by("a.example").await;
+        assert_eq!(plugins, ["p-storage"]);
+        credentials.sort();
+        let mut expected = vec![row.id.clone(), storage.id.clone()];
+        expected.sort();
+        // The library it stores calls with its own credential: signed in again too.
+        assert_eq!(credentials, expected);
+    }
+
+    #[tokio::test]
     async fn a_session_stored_clears_the_refused_credential_of_the_plugins_it_signs_in() {
         use crate::plugins::credentials::fingerprint;
         let mc = started().await;

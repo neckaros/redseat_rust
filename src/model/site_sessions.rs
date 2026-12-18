@@ -465,7 +465,7 @@ impl ModelController {
     /// (found by the row's `path`, as `PluginManager::plugin_for_call` does) declares a
     /// domain the session reaches ([`session_reaches`]): their ids, and the ids of their
     /// credentials. None when the rows can't be read (logged).
-    async fn plugins_signed_in_by(&self, domain: &str) -> (Vec<String>, Vec<String>) {
+    pub(super) async fn plugins_signed_in_by(&self, domain: &str) -> (Vec<String>, Vec<String>) {
         let rows = match self.store.get_plugins(PluginQuery::default()).await {
             Ok(rows) => rows,
             Err(error) => {
@@ -478,6 +478,13 @@ impl ModelController {
         };
         let mut plugins = vec![];
         let mut credentials: Vec<String> = vec![];
+        let mut add = |credential: Option<String>| {
+            if let Some(credential) = credential
+                && !credentials.contains(&credential)
+            {
+                credentials.push(credential);
+            }
+        };
         for row in rows {
             let Some(loaded) = self.plugin_manager.plugin_by_filename(&row.path).await else {
                 continue;
@@ -485,12 +492,32 @@ impl ModelController {
             if !session_reaches(domain, &loaded.infos.domains) {
                 continue;
             }
-            if let Some(credential) = row.credential
-                && !credentials.contains(&credential)
-            {
-                credentials.push(credential);
-            }
+            add(row.credential);
             plugins.push(row.id);
+        }
+        // A plugin storing a library's or a backup's files calls with their credential
+        // (`plugin_provider`), not its row's: signed in again too.
+        if !plugins.is_empty() {
+            let libraries = self.store.get_libraries().await.unwrap_or_default();
+            for library in libraries {
+                if library
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugins.contains(plugin))
+                {
+                    add(library.credentials);
+                }
+            }
+            let backups = self.store.get_backups().await.unwrap_or_default();
+            for backup in backups {
+                if backup
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugins.contains(plugin))
+                {
+                    add(backup.credentials);
+                }
+            }
         }
         (plugins, credentials)
     }

@@ -220,12 +220,17 @@ impl ModelController {
         let mut installed_plugins = self.store.get_plugins(query.clone()).await?;
         let all_plugins = &self.plugin_manager.plugins;
         for plugin in all_plugins.read().await.iter() {
-            let existing = installed_plugins
+            // Every row of its file: one file may be installed several times (each with
+            // its own credential and libraries).
+            let mut installed = false;
+            for existing in installed_plugins
                 .iter_mut()
-                .find(|r| r.path == plugin.filename);
-            if let Some(existing) = existing {
+                .filter(|r| r.path == plugin.filename)
+            {
                 enrich_from_infos(existing, plugin);
-            } else if lists_not_installed(&query, plugin, &installed_paths) {
+                installed = true;
+            }
+            if !installed && lists_not_installed(&query, plugin, &installed_paths) {
                 installed_plugins.push(plugin.into());
             }
         }
