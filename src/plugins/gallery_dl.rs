@@ -224,12 +224,15 @@ async fn run_once(
         .map(|gate| gate.credential.clone())
         .unwrap_or_else(|| site.category.clone());
     let result = async {
-        call.options = crate::tools::gallery_dl::credentials::credential_options(
+        // The credential's options, then the run's own.
+        let mut options = crate::tools::gallery_dl::credentials::credential_options(
             &site,
             credential.as_ref(),
             &file_id,
         )
         .await?;
+        options.append(&mut call.options);
+        call.options = options;
         run::run(&turn, &call).await
     }
     .await;
@@ -277,21 +280,21 @@ async fn lookup(
     }
     let (posts, read) = page_of(person.page_key.as_deref(), &accounts);
     let credential = input.credential.as_ref();
-    let run = |url: String| {
+    let run = |url: String, options: Vec<(String, String)>| {
         let call = GalleryDlRun {
             url,
             posts: Some(posts),
-            ..Default::default()
+            options,
         };
         run_in_turn(site, call, credential, gate, plugin)
     };
     let (outputs, started) = read_accounts(&read, |account| {
         let url = accounts[account].clone();
         async move {
-            let (output, started) = run(url.clone()).await;
+            let (output, started) = run(url.clone(), vec![]).await;
             match (&output, all_posts_url(site, &url)) {
                 (Ok(read), Some(all)) if read.listed == 0 && read.stopped.is_none() => {
-                    (run(all).await.0, started)
+                    (run(all, all_posts_options()).await.0, started)
                 }
                 _ => (output, started),
             }
@@ -320,6 +323,13 @@ fn all_posts_url(site: &GalleryDlSite, profile: &str) -> Option<String> {
     let (_, path) = profile.split_once("://")?.1.split_once('/')?;
     (site.category == "twitter" && !path.is_empty() && !path.contains(['/', '?', '#']))
         .then(|| format!("{profile}/tweets"))
+}
+
+/// The options of a read of all the posts: a post without files counts too (the site's
+/// `text-tweets`), so a page is its 12 latest posts, whatever an account posted lately,
+/// and costs a few calls to the site.
+fn all_posts_options() -> Vec<(String, String)> {
+    vec![("text-tweets".into(), "true".into())]
 }
 
 /// What each account answers, with its place among the person's, and when the first was

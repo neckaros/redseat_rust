@@ -146,7 +146,9 @@ space (a leading `@` aside), is left out. No link: not applicable.
 
 On Twitter a profile is its media tab, which the site answers empty for some accounts
 whose posts hold files: a profile that lists no post (and wasn't stopped) is read again
-from all its posts (`<profile>/tweets`, more calls to the site, so only then).
+from all its posts (`<profile>/tweets`, only then: more calls to the site). Its posts
+without files count too (`text-tweets`), so a page is the 12 latest posts, some with no
+file, and costs a few calls however long the account posted no file.
 
 ### Links of people
 
