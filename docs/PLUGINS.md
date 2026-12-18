@@ -142,6 +142,108 @@ A plugin that imports these functions only loads on a server that offers them.
 Server code can use the same cache type, `tools::cache::MemoryCache`; the plugins' instance
 is `PluginManager::cache`.
 
+## HTTP calls (host function)
+
+`rs_http_request` makes an HTTP call for the plugin, on the server, with reqwest
+(`src/plugins/host/http.rs`). Same namespace as the cache functions. It does what
+Extism's own HTTP can't: a header with several values, cookies kept across redirects
+(Extism drops the `Cookie` header on a redirect), and the site session of a site the
+plugin declares (see "Site sessions" below).
+
+| Function | Argument | Result |
+|----------|----------|--------|
+| `rs_http_request` | JSON `RsHttpRequest` | JSON `RsHttpResponse` |
+
+Both types are in the shared crate (`rs_plugin_common_interfaces::http`, also at its
+root):
+
+- `RsHttpRequest { method, url, headers, body, noRedirect }`: `method` is `GET` when
+  empty (any case: `post` is `POST`); `url` is `http` or `https`; `headers` is a list of
+  `[name, value]` pairs, sent in order, a name given twice sending both values; `body` is
+  the body's bytes in standard base64 (`RsHttpRequest::body` encodes them); `noRedirect`
+  answers a redirect itself instead of following it.
+- `RsHttpResponse { status, url, headers, body }`: any status is an answer (a 404, a 500,
+  a 3xx with `noRedirect`); `url` is the link that answered once redirects were followed;
+  `headers` lists every header in order, each value of a name repeated (every
+  `Set-Cookie`), names in lowercase; `body` is the body's bytes in standard base64
+  (`RsHttpResponse::bytes`, `text`, `json` read it). A gzip body comes decoded.
+
+**Redirects** are followed by the server, 10 at most (more is an error). A 303 makes
+any method but `HEAD` a `GET`, a 301 or 302 makes a `POST` one; such a hop sends no body
+nor the request's `Content-Type`/`Content-Length`. A 307 or 308 keeps the method and the
+body. The cookies the answers set along the way go to the later hops of the same call,
+to the hosts they are for: with a `Domain` attribute (the host or one of its parents,
+any other ignored) to that domain and its subdomains, without one to their host only.
+An expired one (`Max-Age` of 0 or less, a past `Expires`) removes the one of its name.
+They are never kept after the call: a plugin keeps what it needs from the `Set-Cookie`
+headers it gets back. The request's own headers go to every hop, except its `Cookie`
+and `Authorization`, sent only to the request's own host. Each hop sends one `Cookie`
+header: the request's own cookies, then those set along the way, these winning for the
+same name.
+
+**Sessions.** A hop to a host covered by one of the domains the plugin declares in its
+infos (`PluginInformation::domains`, each covering its subdomains: `a.example` covers
+`www.a.example`) gets the session stored for that host, if any
+(`SiteSessions::for_url`), as the server's own reads do (`apply_site_session`): its
+cookies join the `Cookie` header, the request's own and those set along the way winning
+for the same name, and its user agent replaces any other. A host no declared domain
+covers gets no session, even when one is stored. A declared domain that isn't one a
+session can be stored for (an IP address, `localhost`, a top-level domain alone) is
+ignored. Without a session, a hop without `User-Agent` gets the server's default one.
+The plugin never sees the session: only the answer comes back.
+
+The domains are read from the plugin's `infos` once it is compiled (`compile_plugin` in
+`src/plugins/mod.rs`): a call made by `infos` itself gets no session. The host
+functions' context is shared by every instance of the plugin, so all of them see the
+domains.
+
+**Limits.** A call, all its hops, takes at most 60 s, or the plugin call's timeout if
+shorter (30 s, `PLUGIN_CALL_TIMEOUT`). A body over 32 MiB is an error, never a cut one.
+
+**Errors.** An invalid request (a URL that isn't `http` or `https`, an invalid method,
+header or base64 body), a network failure, a timeout, too many redirects, a redirect to
+another scheme or a body over the limit is an error of the host function: Extism fails
+the plugin's call with it (`rs_http_request: …` in its message), the plugin can't catch
+it. Nothing else is: a 428 or a 401 is an answer, which the plugin reads and answers
+with its own code as before ("Credentials" above). There is no host filtering: a plugin
+reaches any host, as with Extism's HTTP.
+
+The call runs as a task of the server's runtime; the plugin's thread, a blocking one
+(calls run in `spawn_blocking`), waits for its answer. One client serves every plugin
+(redirects followed by the code above, gzip on).
+
+In a Rust plugin:
+
+```rust
+use extism_pdk::{host_fn, Json};
+use rs_plugin_common_interfaces::{RsHttpRequest, RsHttpResponse};
+
+#[host_fn]
+extern "ExtismHost" {
+    fn rs_http_request(req: Json<RsHttpRequest>) -> Json<RsHttpResponse>;
+}
+
+let Json(response) = unsafe {
+    rs_http_request(Json(
+        RsHttpRequest::get("https://www.a.example/api")
+            .header("Accept", "application/json")
+            .header("Cookie", "lang=en"),
+    ))
+}?;
+let value: serde_json::Value = response.json()?;
+```
+
+And in its infos, the sites it reads:
+
+```rust
+PluginInformation {
+    domains: vec!["a.example".to_string()],
+    ..Default::default()
+}
+```
+
+A plugin that imports this function only loads on a server that offers it.
+
 
 ## Site sessions
 
@@ -194,9 +296,12 @@ takes `a.b.example`'s, `c.b.example` takes `b.example`'s, and `xb.example` takes
 (`a.example.` is `a.example`); another scheme (`mailto:`, `ftp://`) or a bare host with
 a user has none. An IP address takes no session.
 
-**Plugins** never read a session: its cookies stay on the server. Only the server's own
-reads send them (below). A host function making a plugin's HTTP calls on the server,
-with the session added for the domains the plugin declares, comes later.
+**Plugins** never see a session: its cookies stay on the server. A plugin gets one only
+through `rs_http_request`, for the domains it declares in its infos
+(`PluginInformation::domains`): the server adds it to the calls it makes for the plugin
+to those hosts, and the plugin gets the answer only ("HTTP calls (host function)"
+above). Its calls through Extism's own HTTP never carry one. The server's own reads send
+them too (below).
 
 **The server's own reads** use the session of the host of the request's link, with the
 same two rules everywhere: reqwest reads (`add_request_headers` in

@@ -3,9 +3,14 @@
 use std::{sync::Arc, time::Duration};
 
 use extism::{Function, PTR, UserData, convert::Json, host_fn};
+use rs_plugin_common_interfaces::http::{RsHttpRequest, RsHttpResponse};
 use serde::Deserialize;
 
-use crate::tools::cache::MemoryCache;
+use crate::{model::site_sessions::SiteSessions, tools::cache::MemoryCache};
+
+pub mod http;
+
+use self::http::PluginHttp;
 
 /// Server cache budget shared by all plugins.
 const PLUGIN_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -25,6 +30,9 @@ pub fn plugin_cache() -> MemoryCache {
 pub struct PluginHostContext {
     cache: Arc<MemoryCache>,
     scope: String,
+    /// The HTTP calls of `rs_http_request`, with the domains the plugin declares once its
+    /// infos are read.
+    http: PluginHttp,
 }
 
 /// Argument of `rs_cache_set`.
@@ -36,14 +44,23 @@ pub struct PluginCacheSet {
     pub ttl_seconds: u64,
 }
 
-fn context(
+fn lock_context<T>(
     user_data: &UserData<PluginHostContext>,
-) -> Result<(Arc<MemoryCache>, String), extism::Error> {
+    read: impl FnOnce(&PluginHostContext) -> T,
+) -> Result<T, extism::Error> {
     let context = user_data.get()?;
     let context = context
         .lock()
         .map_err(|_| extism::Error::msg("plugin host context unavailable"))?;
-    Ok((context.cache.clone(), context.scope.clone()))
+    Ok(read(&context))
+}
+
+fn context(
+    user_data: &UserData<PluginHostContext>,
+) -> Result<(Arc<MemoryCache>, String), extism::Error> {
+    lock_context(user_data, |context| {
+        (context.cache.clone(), context.scope.clone())
+    })
 }
 
 host_fn!(rs_cache_get(user_data: PluginHostContext; key: String) -> Json<Option<String>> {
@@ -65,25 +82,83 @@ host_fn!(rs_cache_remove(user_data: PluginHostContext; key: String) {
     Ok(())
 });
 
+host_fn!(rs_http_request(user_data: PluginHostContext; request: Json<RsHttpRequest>) -> Json<RsHttpResponse> {
+    // A copy: the context isn't held during the call, so the plugin's other instances
+    // make theirs meanwhile.
+    let http = lock_context(&user_data, |context| context.http.clone())?;
+    let Json(request) = request;
+    Ok(Json(http.request_blocking(request)?))
+});
+
 fn scoped_key(scope: &str, key: &str) -> String {
     format!("plugin:{scope}:{key}")
 }
 
-/// Host functions for the plugin loaded from `scope` (its file name).
-pub fn plugin_host_functions(cache: Arc<MemoryCache>, scope: &str) -> Vec<Function> {
-    let user_data = UserData::new(PluginHostContext {
-        cache,
-        scope: scope.to_string(),
-    });
-    vec![
-        Function::new(
-            "rs_cache_get",
-            [PTR],
-            [PTR],
-            user_data.clone(),
-            rs_cache_get,
-        ),
-        Function::new("rs_cache_set", [PTR], [], user_data.clone(), rs_cache_set),
-        Function::new("rs_cache_remove", [PTR], [], user_data, rs_cache_remove),
-    ]
+/// The host functions of one plugin, and their shared context: every instance made from
+/// the compiled plugin gets these same functions, so a change of the context (the domains
+/// declared in its infos) reaches all of them.
+pub struct PluginHost {
+    functions: Vec<Function>,
+    context: UserData<PluginHostContext>,
+}
+
+impl PluginHost {
+    /// Host functions for the plugin loaded from `scope` (its file name). Called from the
+    /// blocking thread building the plugin: `rs_http_request` makes its calls on that
+    /// thread's tokio runtime.
+    pub fn new(cache: Arc<MemoryCache>, scope: &str) -> crate::Result<Self> {
+        let http = PluginHttp::new(
+            http::server_http_client()?,
+            tokio::runtime::Handle::try_current().ok(),
+            SiteSessions::server(),
+        );
+        Ok(Self::with_http(cache, scope, http))
+    }
+
+    /// The same, the HTTP calls made with `http` (a client and sessions of a test).
+    pub(crate) fn with_http(cache: Arc<MemoryCache>, scope: &str, http: PluginHttp) -> Self {
+        let context = UserData::new(PluginHostContext {
+            cache,
+            scope: scope.to_string(),
+            http,
+        });
+        let functions = vec![
+            Function::new("rs_cache_get", [PTR], [PTR], context.clone(), rs_cache_get),
+            Function::new("rs_cache_set", [PTR], [], context.clone(), rs_cache_set),
+            Function::new(
+                "rs_cache_remove",
+                [PTR],
+                [],
+                context.clone(),
+                rs_cache_remove,
+            ),
+            Function::new(
+                "rs_http_request",
+                [PTR],
+                [PTR],
+                context.clone(),
+                rs_http_request,
+            ),
+        ];
+        Self { functions, context }
+    }
+
+    /// The functions to build the plugin with.
+    pub fn functions(&self) -> Vec<Function> {
+        self.functions.clone()
+    }
+
+    /// The sites the plugin declares in its infos: `rs_http_request` adds their sessions
+    /// from now on, in every instance of the plugin.
+    pub fn declare_domains(&self, domains: &[String]) -> crate::Result<()> {
+        let context = self
+            .context
+            .get()
+            .map_err(|error| crate::Error::Error(error.to_string()))?;
+        let mut context = context
+            .lock()
+            .map_err(|_| crate::Error::Error("plugin host context unavailable".to_string()))?;
+        context.http.declare_domains(domains);
+        Ok(())
+    }
 }

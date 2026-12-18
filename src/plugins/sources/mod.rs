@@ -66,6 +66,10 @@ pub fn is_missing_file_error(error: &crate::Error) -> bool {
     }
 }
 
+/// The user agent of the server's reads (and of the plugins' `rs_http_request` calls)
+/// to a host without a session, when the request has none.
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36";
+
 const STREAM_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 // This is an idle timeout, not a limit on the total duration of a large transfer.
 pub(super) const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -353,7 +357,10 @@ impl RsRequestHeader for RequestBuilder {
             headers.insert(key, val);
         }
         if !headers.contains_key(reqwest::header::USER_AGENT) {
-            headers.insert(reqwest::header::USER_AGENT, reqwest::header::HeaderValue::from_str("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36").map_err(|_| Error::UnableToFormatHeaders)?);
+            headers.insert(
+                reqwest::header::USER_AGENT,
+                reqwest::header::HeaderValue::from_static(DEFAULT_USER_AGENT),
+            );
         }
         let request = self.headers(headers);
         Ok(request)

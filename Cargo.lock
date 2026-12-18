@@ -5378,6 +5378,7 @@ dependencies = [
  "axum-extra",
  "axum-server",
  "axum-server-dual-protocol",
+ "base64 0.22.1",
  "bytemuck",
  "bytes",
  "cbc",
@@ -5678,9 +5679,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.68.0"
+version = "0.69.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e640c3915d1c812787fdc19b4d0cfba2bc1bb31d5e8b9da6b5f6e40521a14ac4"
+checksum = "2f3b53b95bfb4b53ba8d1c714a643849557129a55ffe70faa0d8fe6934fc8bb5"
 dependencies = [
  "base64 0.22.1",
  "regex",
