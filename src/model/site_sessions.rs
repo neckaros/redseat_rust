@@ -429,6 +429,10 @@ impl ModelController {
         // database written and memory not, nor the checks it passes open.
         run_to_end(async move {
             let (plugins, credentials) = mc.plugins_signed_in_by(&session.domain).await;
+            // Held from the refusals' clear in memory to their clear in the database: a
+            // call started after the first refused again is written after the second
+            // (`record_credential_refusal` takes it too), never erased by it.
+            let sign_ins = mc.library_sign_ins.changes.lock().await;
             let solved = {
                 let _changes = mc.site_sessions.changes.lock().await;
                 session.stored = now().timestamp_millis();
@@ -448,7 +452,8 @@ impl ModelController {
                         }
                     })
             };
-            mc.clear_credential_refusals(&credentials).await;
+            mc.clear_credential_refusals_locked(&credentials).await;
+            drop(sign_ins);
             // Their work goes on.
             mc.restart_solved(solved);
             Ok(session)

@@ -40,7 +40,7 @@ pub struct LibrarySignIns {
     /// Held by a credential change, a refusal stored and a refresh of these lists, from
     /// their reads to their writes: an older read never replaces a newer one, and a
     /// refusal is never stored over a credential changed meanwhile.
-    changes: Arc<tokio::sync::Mutex<()>>,
+    pub(super) changes: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LibrarySignIns {
@@ -290,11 +290,13 @@ impl ModelController {
     /// store, and the libraries' sign-ins read again. Their refusal in memory is cleared
     /// before, with the blockers' lock (`Blockers::session_signed_in`); a refusal stored
     /// meanwhile is of a call that met it before, cleared here too.
-    pub(super) async fn clear_credential_refusals(&self, credentials: &[String]) {
+    ///
+    /// The caller holds `library_sign_ins.changes`: from the clear in memory to this one,
+    /// so a refusal met after the clear is written after this, never erased by it.
+    pub(super) async fn clear_credential_refusals_locked(&self, credentials: &[String]) {
         if credentials.is_empty() {
             return;
         }
-        let _changes = self.library_sign_ins.changes.lock().await;
         for credential in credentials {
             if let Err(error) = self.store.clear_credential_refused(credential).await {
                 log_error(
