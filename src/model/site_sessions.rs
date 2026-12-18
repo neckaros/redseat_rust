@@ -127,7 +127,7 @@ impl Drop for TestSessionGuard {
 }
 
 /// Whether a host is an IP address: v4, or v6 (bracketed in a URL).
-fn is_ip_host(host: &str) -> bool {
+pub(crate) fn is_ip_host(host: &str) -> bool {
     host.starts_with('[') || host.parse::<std::net::IpAddr>().is_ok()
 }
 

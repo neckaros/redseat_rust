@@ -82,7 +82,7 @@ pub fn plugin_ran(error: &(extism::Error, i32)) -> bool {
 }
 
 // Plugin exports resolve metadata and transfer URLs; media bytes are streamed separately.
-const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
 
 impl LoadedPlugin {
@@ -280,7 +280,8 @@ pub struct PluginManager {
     /// Credentials a plugin refused: no call is made with them.
     pub credential_refusals: Arc<CredentialRefusals>,
     /// The sites' sessions, the server's (the controller shares them). Plugins never
-    /// read them: only the server's own reads send them.
+    /// read them: the server's own reads send them, and the plugins' `rs_http_request`
+    /// calls to the domains they declare (see `host::http`).
     pub site_sessions: SiteSessions,
     /// The open blockers: a call resolved for a work opens and honors them.
     pub blockers: Blockers,
@@ -297,17 +298,31 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<LoadedPlugin> 
         .and_then(|name| name.to_str())
         .ok_or_else(|| Error::Error(format!("Invalid plugin file name: {:?}", path)))?
         .to_string();
-    let manifest = Manifest::new([path.clone()])
+    let host = host::PluginHost::new(cache, &filename)?;
+    compile_plugin(Manifest::new([path.clone()]), filename, path, host)
+}
+
+/// Compiles the plugin of `manifest` with `host`'s functions and reads its infos.
+fn compile_plugin(
+    manifest: Manifest,
+    filename: String,
+    path: PathBuf,
+    host: host::PluginHost,
+) -> Result<LoadedPlugin> {
+    let manifest = manifest
         .with_allowed_host("*")
         .with_timeout(PLUGIN_CALL_TIMEOUT);
     let compiled = CompiledPlugin::new(
         PluginBuilder::new(manifest)
             .with_wasi(true)
             .with_http_response_headers(true)
-            .with_functions(host::plugin_host_functions(cache, &filename)),
+            .with_functions(host.functions()),
     )?;
     let mut plugin = ExtismPlugin::new_from_compiled(&compiled)?;
     let Json(infos) = plugin.call::<&str, Json<PluginInformation>>("infos", "")?;
+    // Known only now: the context is shared by the functions of every instance, this one
+    // and those `PluginInstances` makes later from `compiled`.
+    host.declare_domains(&infos.domains)?;
     let max_instances = plugin_instance_limit(infos.max_instances);
     Ok(LoadedPlugin {
         filename,
