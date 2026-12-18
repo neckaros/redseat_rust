@@ -127,8 +127,43 @@ mod source_filter_tests {
     }
 }
 
+#[cfg(test)]
+mod infos_tests {
+    use super::{Plugin, enrich_from_infos};
+    use crate::{plugins::taggers::loaded_plugin, tools::tagging::builtin::BuiltinTagger};
+    use rs_plugin_common_interfaces::PluginSignIn;
+
+    #[test]
+    fn a_plugin_reports_the_sites_it_reads_and_its_sign_in_need() {
+        let mut loaded = loaded_plugin(BuiltinTagger::WdV3);
+        loaded.infos.domains = vec!["a.example".to_string()];
+        loaded.infos.sign_in = PluginSignIn::Required;
+        // Installed: its row, enriched from the loaded plugin.
+        let mut row = Plugin::default();
+        enrich_from_infos(&mut row, &loaded);
+        assert_eq!(row.domains, ["a.example"]);
+        assert_eq!(row.sign_in, PluginSignIn::Required);
+        // Not installed: listed from the loaded plugin itself.
+        let listed: Plugin = (&loaded).into();
+        assert_eq!(listed.domains, ["a.example"]);
+        assert_eq!(listed.sign_in, PluginSignIn::Required);
+    }
+}
+
 /// Merge WASM-defined params with DB-stored params.
 /// Starts from WASM params (full schema), then overrides values from DB where name matches.
+/// What a plugin row reports of its loaded plugin's infos: its description, credential,
+/// parameters (merged with the row's), the sites it reads and how much it needs a sign-in
+/// on them, so an app shows Sign in by default when it is required.
+fn enrich_from_infos(plugin: &mut Plugin, loaded: &LoadedPlugin) {
+    plugin.description = loaded.infos.description.clone();
+    plugin.credential_type = loaded.infos.credential_kind.clone();
+    plugin.credential_help = loaded.infos.credential_help.clone();
+    plugin.params = merge_params(&loaded.infos.settings, &plugin.params);
+    plugin.domains = loaded.infos.domains.clone();
+    plugin.sign_in = loaded.infos.sign_in;
+}
+
 fn merge_params(wasm_params: &[CustomParam], db_params: &[CustomParam]) -> Vec<CustomParam> {
     wasm_params
         .iter()
@@ -159,14 +194,11 @@ impl ModelController {
     }
 
     /// Enrich a plugin with WASM runtime data (description, credential_type,
-    /// credential_help, merged params)
+    /// credential_help, merged params, the sites it reads and its sign-in need)
     async fn enrich_plugin(&self, plugin: &mut Plugin) {
         let all_plugins = self.plugin_manager.plugins.read().await;
         if let Some(wasm) = all_plugins.iter().find(|p| p.filename == plugin.path) {
-            plugin.description = wasm.infos.description.clone();
-            plugin.credential_type = wasm.infos.credential_kind.clone();
-            plugin.credential_help = wasm.infos.credential_help.clone();
-            plugin.params = merge_params(&wasm.infos.settings, &plugin.params);
+            enrich_from_infos(plugin, wasm);
         }
     }
 
@@ -188,15 +220,17 @@ impl ModelController {
         let mut installed_plugins = self.store.get_plugins(query.clone()).await?;
         let all_plugins = &self.plugin_manager.plugins;
         for plugin in all_plugins.read().await.iter() {
-            let existing = installed_plugins
+            // Every row of its file: one file may be installed several times (each with
+            // its own credential and libraries).
+            let mut installed = false;
+            for existing in installed_plugins
                 .iter_mut()
-                .find(|r| r.path == plugin.filename);
-            if let Some(existing) = existing {
-                existing.description = plugin.infos.description.clone();
-                existing.credential_type = plugin.infos.credential_kind.clone();
-                existing.credential_help = plugin.infos.credential_help.clone();
-                existing.params = merge_params(&plugin.infos.settings, &existing.params);
-            } else if lists_not_installed(&query, plugin, &installed_paths) {
+                .filter(|r| r.path == plugin.filename)
+            {
+                enrich_from_infos(existing, plugin);
+                installed = true;
+            }
+            if !installed && lists_not_installed(&query, plugin, &installed_paths) {
                 installed_plugins.push(plugin.into());
             }
         }

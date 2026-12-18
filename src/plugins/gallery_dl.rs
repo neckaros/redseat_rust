@@ -348,7 +348,7 @@ async fn run_once(
     // blocker. A run stopped after a few posts too.
     if let Some(error) = failure {
         if let Some(gate) = &gate {
-            gate.after_call(&plugin, &call_error(error.clone()));
+            gate.after_call(&plugin, &call_error(error.clone()), blockers.as_ref());
         }
         if let Some(gate) = &blockers {
             gate.after_call(&call_error(error.clone()));

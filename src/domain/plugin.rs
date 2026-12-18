@@ -63,6 +63,8 @@ impl From<&LoadedPlugin> for Plugin {
             credential_type: value.infos.credential_kind.clone(),
             credential_help: value.infos.credential_help.clone(),
             params: value.infos.settings.clone(),
+            domains: value.infos.domains.clone(),
+            sign_in: value.infos.sign_in,
         }
     }
 }

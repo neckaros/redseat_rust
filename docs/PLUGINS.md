@@ -61,7 +61,9 @@ account or forbidden content. Then (`src/plugins/credentials.rs`):
 - any change of the credential (`PATCH /credentials/:id`, even with an empty body)
   is signing in again: it clears `refused`, and the libraries' `signIn` with it.
   A refusal is of the value the call was made with: a call still running with the
-  old value when the credential changes can't refuse the new one.
+  old value when the credential changes can't refuse the new one. Storing a site
+  session for a domain a plugin declares signs in again too, the value unchanged
+  ("Site sessions" below): a 401 of a call made before it refuses nothing;
 - the refusal is checked again once a call has its plugin instance, and recorded
   before it lets go of it: a call waiting for an instance behind one that got 401
   doesn't send the credential either;
@@ -272,14 +274,22 @@ if let Some(error) = response.error {
 let value: serde_json::Value = response.json()?;
 ```
 
-And in its infos, the sites it reads:
+And in its infos, the sites it reads, and how much it needs the user signed in on them
+(`sign_in`: `None` by default, when its domains serve only for the sessions of anti-bot
+checks; `Optional` when the site shows more signed in; `Required` when it is read only
+signed in):
 
 ```rust
 PluginInformation {
     domains: vec!["a.example".to_string()],
+    sign_in: PluginSignIn::Required,
     ..Default::default()
 }
 ```
+
+The server's plugin list (`GET /plugins`, `Plugin`) reports both (`domains`, `signIn`),
+read from the loaded plugin's infos: an app shows the plugin's Sign in by default when it
+is `required`, signing in on the site through a session stored for one of its domains.
 
 A plugin that imports this function only loads on a server that offers it.
 
@@ -368,6 +378,32 @@ session was stored doesn't answer the reads after it. The same goes for a yt-dlp
 download, whose session is read once for its key and its command; a manifest's fallback
 is the request's own, never given the session of the manifest's host.
 
+**Signing a plugin in.** A plugin declaring a domain gets its session on its
+`rs_http_request` calls, so it can work without any token: a person signs in once in
+the app's browser, which stores the site session. Storing a session for a domain
+(`PUT /sessions`) therefore signs in the plugins whose calls it reaches: those
+declaring that domain, a parent of it (a plugin declaring `a.example`, a session of
+`www.a.example`) or a subdomain of it (a plugin declaring `www.a.example`, a session
+of `a.example`), the declared domains normalized as `rs_http_request` does them
+(invalid ones ignored). A plugin declaring nothing, or another site, is not
+concerned. A plugin row is matched to its loaded plugin by its `path`, as for its
+calls. For each plugin row signed in:
+
+- its `signIn` blocker is solved, open or not, and its waiting work runs again; a
+  `signIn` met with its credential by another plugin is solved too, as when the
+  credential changes;
+- its credential, when it has one, is no longer refused: `refused` and
+  `refusedReason` cleared in memory and in the database, the libraries' `signIn`
+  read again (their `library` event), so its calls run again at once. Its value is
+  unchanged;
+- a 401 of a call that started before is stale: it opens nothing, and refuses the
+  credential again neither (a refusal of a call checks it with the blockers' lock, and
+  the refusal is cleared in memory with it held, see "Blockers").
+
+Removing a session (`DELETE /sessions/:domain`), or a session dropped because its
+check came back, changes nothing for sign-ins: the plugin's next 401 opens its
+sign-in again, as before.
+
 **Solving a check.** Storing a session (`PUT /sessions`) closes the `verify` blockers
 its reads would use it for (`SiteSessions::for_url`): those of its domain and of its
 subdomains. One plain rule, no `www.` special case: a session of `www.a.example`
@@ -399,8 +435,10 @@ A **blocker** is something only a person can do before some server work can go o
   solved by storing a site session for it (above);
 - `signIn`: sign in for a plugin (`{type: "signIn", plugin, credential?, reason?}`),
   its credential refused (401, above) or missing, solved by changing the credential
-  (any `PATCH /credentials/:id` closes the `signIn` blockers of the plugins using it)
-  or by giving the plugin one (`PATCH /plugins/:id` with `credential`).
+  (any `PATCH /credentials/:id` closes the `signIn` blockers of the plugins using it),
+  by giving the plugin one (`PATCH /plugins/:id` with `credential`), or by storing a
+  site session for a domain the plugin declares (`PUT /sessions`, "Signing a plugin
+  in" above), which also clears the refusal of its credential.
 
 **Where they come from.** Few places:
 
@@ -428,13 +466,14 @@ check, each import of the queue. What it met is stale when its need was closed s
 its blocker solved or dismissed, its plugin's credential changed or given (open or
 not), the credential it was met with changed (whichever plugin used it: a library's or
 a backup's credential for a provider too), a session stored for its domain or a parent
-of it. The latest of these says how: a session stored or a credential changed after a
+of it, a session signing its plugin in (as a change of its credential). The latest of these says how: a session stored or a credential changed after a
 dismissal solves it, a dismissal after them dismisses it. A stale signal opens no
 blocker and drops no session: work that met it runs again at once when the need was
 solved, and fails at once when it was dismissed, and says nothing of waiting (its run
 again or its failure tells). So a late 428 from a call that started before
-`PUT /sessions`, or a 401 of a call made with the old credential, never closes the
-door that was just opened.
+`PUT /sessions`, or a 401 of a call made with the old credential (or before a session
+signed its plugin in), never closes the door that was just opened, nor refuses the
+credential again.
 
 **One per need.** There is one open blocker per domain (`verify`) or plugin (`signIn`),
 whatever the work that meets it. It lists the work waiting on it (`waiting`: its kind,

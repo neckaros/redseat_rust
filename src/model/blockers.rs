@@ -17,16 +17,18 @@
 //! the site session a check came back on. Each waiting entry holds what people see of
 //! the work ([`BlockedWork`]) and what runs it again ([`BlockedJob`]): solving a
 //! blocker (a session stored for its domain, its credential changed, a credential
-//! given to its plugin) closes it and runs its jobs again in the background, in order;
-//! dismissing it fails them as they failed before blockers.
+//! given to its plugin, a session stored for a domain its plugin declares,
+//! [`Blockers::session_signed_in`]) closes it and runs its jobs again in the
+//! background, in order; dismissing it fails them as they failed before blockers.
 //!
 //! **Stale signals.** A call or a work (each request, search or item of it) notes when it
 //! starts ([`Blockers::seen`]). What it met is stale when its need was closed or solved
 //! since: its blocker closed (solved or dismissed), its plugin's credential changed or
 //! given, the credential it was met with changed, a session stored for its domain (or a
-//! parent of it); the latest of them says how. A stale signal opens nothing and drops no
-//! session: the work runs again at once (solved) or fails at once (dismissed), see
-//! [`Blockers::join`].
+//! parent of it), a session signing its plugin in; the latest of them says how. A stale
+//! signal opens nothing and drops no session: the work runs again at once (solved) or
+//! fails at once (dismissed), see [`Blockers::join`]. A stale 401 refuses no credential
+//! either ([`BlockerGate::unless_signed_in_since`]).
 
 use std::{
     collections::HashMap,
@@ -205,6 +207,18 @@ pub fn session_solves(session_domain: &str, domain: &str) -> bool {
     covers(session_domain, domain)
 }
 
+/// Whether a session of `session_domain` reaches the calls of a plugin declaring
+/// `declared` (its infos' `domains`, normalized as `rs_http_request` does them, the
+/// invalid ones ignored): a declared domain covers the session's (the plugin's calls to
+/// the session's domain carry it), or the session's covers a declared one (its calls to
+/// that domain take the session of its parent, `SiteSessions::for_url`).
+pub fn session_reaches(session_domain: &str, declared: &[String]) -> bool {
+    declared
+        .iter()
+        .filter_map(|domain| normalize_domain(domain).ok())
+        .any(|domain| covers(&domain, session_domain) || covers(session_domain, &domain))
+}
+
 /// The check at `url`, as a need: None when it can't open a blocker ([`check_domain`]).
 pub fn verify_need(url: &str) -> Option<BlockerNeed> {
     let url = url.trim();
@@ -310,6 +324,9 @@ struct State {
     epoch: u64,
     /// By need key, its last close (or solve with no blocker open): when, and how.
     closed: HashMap<String, (u64, Closed)>,
+    /// By need key, its last solve: a dismissal after it doesn't hide it from a call
+    /// started before it ([`State::solved_since`]).
+    solved: HashMap<String, u64>,
     /// By session domain, when a session was last stored for it.
     sessions: HashMap<String, u64>,
     /// By credential id, when it was last changed.
@@ -342,6 +359,25 @@ impl State {
         latest
             .filter(|(epoch, _)| *epoch > seen.0)
             .map(|(_, closed)| closed)
+    }
+
+    /// Whether the need was solved since `seen`, whatever closed it after: its own
+    /// solve, a session stored for its domain, a change of its credential.
+    fn solved_since(&self, need: &BlockerNeed, seen: Seen) -> bool {
+        let done = match need {
+            BlockerNeed::Verify { domain, .. } => self.session_stored_at(domain),
+            BlockerNeed::SignIn {
+                credential: Some(credential),
+                ..
+            } => self.credentials.get(credential).copied(),
+            BlockerNeed::SignIn {
+                credential: None, ..
+            } => None,
+        };
+        [self.solved.get(&need_key(need)).copied(), done]
+            .into_iter()
+            .flatten()
+            .any(|epoch| epoch > seen.0)
     }
 
     /// When a session solving checks of `domain` was last stored.
@@ -524,19 +560,34 @@ impl Blockers {
         keys: &[String],
         closes: impl Fn(&StoredBlocker) -> bool,
         how: Closed,
-        done: Option<Done>,
+        done: &[Done],
+    ) -> Vec<StoredBlocker> {
+        self.close_then(keys, closes, how, done, || {})
+    }
+
+    /// [`Self::close_with`], running `then` once it is recorded, the lock still held: no
+    /// call starts ([`Self::seen`]) nor meets a need ([`Self::unless_solved_since`])
+    /// between the two.
+    fn close_then(
+        &self,
+        keys: &[String],
+        closes: impl Fn(&StoredBlocker) -> bool,
+        how: Closed,
+        done: &[Done],
+        then: impl FnOnce(),
     ) -> Vec<StoredBlocker> {
         let mut state = self.write();
         state.epoch += 1;
         let epoch = state.epoch;
-        match done {
-            Some(Done::Session(domain)) => {
-                state.sessions.insert(domain.to_string(), epoch);
+        for done in done {
+            match done {
+                Done::Session(domain) => {
+                    state.sessions.insert(domain.to_string(), epoch);
+                }
+                Done::Credential(credential) => {
+                    state.credentials.insert(credential.to_string(), epoch);
+                }
             }
-            Some(Done::Credential(credential)) => {
-                state.credentials.insert(credential.to_string(), epoch);
-            }
-            None => {}
         }
         let mut closing: Vec<String> = (state.open.iter())
             .filter(|(key, blocker)| keys.contains(key) || closes(blocker))
@@ -545,6 +596,9 @@ impl Blockers {
         closing.extend(keys.iter().cloned());
         for key in &closing {
             state.closed.insert(key.clone(), (epoch, how));
+            if how == Closed::Solved {
+                state.solved.insert(key.clone(), epoch);
+            }
         }
         let mut closed: Vec<StoredBlocker> = (closing.iter())
             .filter_map(|key| state.open.remove(key))
@@ -553,12 +607,13 @@ impl Blockers {
         for blocker in &closed {
             self.notify(ElementAction::Deleted, blocker, Seen(epoch));
         }
+        then();
         closed
     }
 
     /// Dismisses the open blocker of this id: it, when it was open.
     pub fn dismiss(&self, id: &str) -> Option<StoredBlocker> {
-        let closed = self.close_with(&[], |blocker| blocker.id == id, Closed::Dismissed, None);
+        let closed = self.close_with(&[], |blocker| blocker.id == id, Closed::Dismissed, &[]);
         closed.into_iter().next()
     }
 
@@ -569,19 +624,52 @@ impl Blockers {
         keys: &[String],
         closes: impl Fn(&StoredBlocker) -> bool,
     ) -> Vec<StoredBlocker> {
-        self.close_with(keys, closes, Closed::Solved, None)
+        self.close_with(keys, closes, Closed::Solved, &[])
     }
 
     /// A session was stored for `domain`: the checks it solves (those of its domain and
     /// subdomains) are closed, and the signals met before it are stale. Those closed.
     pub fn session_stored(&self, domain: &str) -> Vec<StoredBlocker> {
-        self.close_with(
-            &[],
-            |blocker| {
-                matches!(&blocker.need, BlockerNeed::Verify { domain: checked, .. } if session_solves(domain, checked))
+        self.session_signed_in(domain, &[], &[], || {})
+    }
+
+    /// A session was stored for `domain` ([`Self::session_stored`]), and it signs in
+    /// `plugins` (plugin row ids: those declaring a domain it reaches,
+    /// [`session_reaches`]): their sign-ins are solved, open or not, as when their
+    /// credentials (`credentials`) change ([`Self::credential_changed`]), so a 401 met
+    /// before by a call made with one of them is stale. `signed_in` (the refusals of
+    /// those credentials cleared) runs with the lock held: a call either started after
+    /// it, or meets its 401 as stale ([`BlockerGate::unless_signed_in_since`]). Those
+    /// closed.
+    pub fn session_signed_in(
+        &self,
+        domain: &str,
+        plugins: &[String],
+        credentials: &[String],
+        signed_in: impl FnOnce(),
+    ) -> Vec<StoredBlocker> {
+        let keys: Vec<String> = plugins.iter().map(|plugin| sign_in_key(plugin)).collect();
+        let mut done = vec![Done::Session(domain)];
+        done.extend(
+            credentials
+                .iter()
+                .map(|credential| Done::Credential(credential)),
+        );
+        self.close_then(
+            &keys,
+            |blocker| match &blocker.need {
+                BlockerNeed::Verify {
+                    domain: checked, ..
+                } => session_solves(domain, checked),
+                BlockerNeed::SignIn {
+                    credential: Some(used),
+                    ..
+                } => credentials.contains(used),
+                BlockerNeed::SignIn { .. } => false,
             },
             Closed::Solved,
-            Some(Done::Session(domain)),
+            &done,
+            signed_in,
         )
     }
 
@@ -596,13 +684,23 @@ impl Blockers {
                 matches!(&blocker.need, BlockerNeed::SignIn { credential: Some(used), .. } if used == credential)
             },
             Closed::Solved,
-            Some(Done::Credential(credential)),
+            &[Done::Credential(credential)],
         )
     }
 
     /// Whether a session solving checks of `domain` was stored since `seen`.
     pub fn session_stored_since(&self, domain: &str, seen: Seen) -> bool {
         self.read().session_stored_since(domain, seen)
+    }
+
+    /// Runs `met` (what a call meeting `need` does) unless the need was solved since the
+    /// call started at `seen`, the lock held: a solve running something with the lock
+    /// ([`Self::session_signed_in`]) comes wholly before or after it.
+    pub fn unless_solved_since(&self, need: &BlockerNeed, seen: Seen, met: impl FnOnce()) {
+        let state = self.read();
+        if !state.solved_since(need, seen) {
+            met();
+        }
     }
 
     fn replace_all(&self, blockers: Vec<StoredBlocker>) {
@@ -689,6 +787,23 @@ impl BlockerGate {
             None if error.1 == CHECK_REQUIRED => verify_need(&error.0.to_string()),
             None => None,
         }
+    }
+
+    /// Runs `refuse` (a 401 refusing the call's credential, `plugins::credentials`)
+    /// unless the call is stale: its plugin's sign-in or its credential solved since it
+    /// started (a session signing it in, the credential changed). Checked and run with
+    /// the blockers' lock: a session signing the plugin in clears the refusals with it
+    /// held, so a 401 met before never refuses the credential again after that.
+    pub fn unless_signed_in_since(&self, refuse: impl FnOnce()) {
+        let Some(plugin) = &self.plugin else {
+            return refuse();
+        };
+        let need = BlockerNeed::SignIn {
+            plugin: plugin.clone(),
+            credential: self.credential.clone(),
+            reason: None,
+        };
+        self.blockers.unless_solved_since(&need, self.seen, refuse);
     }
 
     /// Opens the blocker a failed call needs a person for, unless it is stale.
@@ -1382,6 +1497,123 @@ mod tests {
         assert!(blockers.sign_in_blocking("p1").is_some());
     }
 
+    #[test]
+    fn a_session_reaches_the_plugins_declaring_its_domain_a_parent_or_a_child_of_it() {
+        let declared = |domains: &[&str]| -> Vec<String> {
+            domains.iter().map(|domain| domain.to_string()).collect()
+        };
+        assert!(session_reaches("a.example", &declared(&["a.example"])));
+        // Its calls to www.a.example take the session of a.example.
+        assert!(session_reaches("a.example", &declared(&["www.a.example"])));
+        // Its calls to www.a.example are covered by a.example.
+        assert!(session_reaches("www.a.example", &declared(&["a.example"])));
+        // Normalized as `rs_http_request` does.
+        assert!(session_reaches("a.example", &declared(&[" .A.example"])));
+        assert!(!session_reaches("a.example", &declared(&["other.example"])));
+        assert!(!session_reaches("a.example", &declared(&["xa.example"])));
+        assert!(!session_reaches("a.example", &declared(&[])));
+        // An invalid domain is ignored.
+        assert!(!session_reaches(
+            "a.example",
+            &declared(&["https://a.example/"])
+        ));
+        assert!(!session_reaches("a.example", &declared(&["example"])));
+    }
+
+    #[test]
+    fn a_dismissal_after_a_sign_in_keeps_a_401_met_before_it_stale() {
+        use crate::plugins::credentials::{CredentialGate, CredentialRefusals};
+        let blockers = Blockers::default();
+        let refusals = Arc::new(CredentialRefusals::default());
+        let gate = |credential: &str| {
+            BlockerGate {
+                blockers: blockers.clone(),
+                plugin: Some("p1".into()),
+                credential: Some(credential.into()),
+                seen: Seen::default(),
+            }
+            .started()
+        };
+        let stale = gate("c1");
+        // Signed in: no credential changed (the plugin's solve alone).
+        blockers.session_signed_in("a.example", &["p1".to_string()], &[], || {});
+        // A call made after meets a 401 with another credential, then it is dismissed.
+        let after = gate("c2");
+        after.after_call(&(extism::Error::msg("sign in"), 401));
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        let opened = blockers.list().remove(0);
+        assert!(blockers.dismiss(&opened.id).is_some());
+        // The call made before the sign-in comes back: still stale, nothing refused.
+        let credential = CredentialGate {
+            credential: "c1".into(),
+            fingerprint: 1,
+            refusals: refusals.clone(),
+        };
+        let refused = (extism::Error::msg("session ended"), 401);
+        credential.after_call("site", &refused, Some(&stale));
+        stale.after_call(&refused);
+        assert!(!refusals.is_refused("c1", 1));
+        assert!(blockers.list().is_empty());
+    }
+
+    #[test]
+    fn a_session_signing_a_plugin_in_makes_a_401_met_before_stale() {
+        use crate::plugins::credentials::{CredentialGate, CredentialRefusals};
+        let blockers = Blockers::default();
+        let refusals = Arc::new(CredentialRefusals::default());
+        let gate = |plugin: &str| {
+            BlockerGate {
+                blockers: blockers.clone(),
+                plugin: Some(plugin.into()),
+                credential: Some("c1".into()),
+                seen: Seen::default(),
+            }
+            .started()
+        };
+        let credential = CredentialGate {
+            credential: "c1".into(),
+            fingerprint: 1,
+            refusals: refusals.clone(),
+        };
+        let call = gate("p1");
+        // Another plugin using the same credential (a library's).
+        let other_call = gate("p2");
+        open(&blockers, sign_in("p1", Some("c1")));
+        refusals.set_refused("c1", 1);
+        let mut cleared = false;
+        let closed = blockers.session_signed_in(
+            "a.example",
+            &["p1".to_string()],
+            &["c1".to_string()],
+            || {
+                refusals.clear("c1");
+                cleared = true;
+            },
+        );
+        assert!(cleared);
+        assert_eq!(closed.len(), 1);
+        assert!(blockers.list().is_empty());
+        // The 401s of calls made before come back: nothing opens, nothing is refused.
+        let refused = (extism::Error::msg("session ended"), 401);
+        for call in [&call, &other_call] {
+            credential.after_call("site", &refused, Some(call));
+            call.after_call(&refused);
+        }
+        assert!(blockers.list().is_empty());
+        assert!(!refusals.is_refused("c1", 1));
+        // A call made after it is refused, and opens the sign-in.
+        let call = call.started();
+        credential.after_call("site", &refused, Some(&call));
+        call.after_call(&refused);
+        assert!(refusals.is_refused("c1", 1));
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        // A session signing no plugin in leaves sign-ins as they are.
+        let before = blockers.seen();
+        blockers.session_stored("a.example");
+        assert!(blockers.sign_in_blocking("p1").is_some());
+        assert!(blockers.open(sign_in("p3", None), before).is_some());
+    }
+
     fn admin() -> ConnectedUser {
         ConnectedUser::ServerAdmin
     }
@@ -1768,6 +2000,220 @@ mod tests {
         .unwrap();
         assert!(mc.blockers.list().is_empty());
         assert_eq!(runs(&mc, 1).await, vec![check("f-plugin-given")]);
+    }
+
+    /// A plugin row `id` (its file `<id>.wasm`, enabled for `library`), with its loaded
+    /// plugin declaring `domains`.
+    async fn plugin_declaring(
+        mc: &ModelController,
+        id: &str,
+        domains: &[&str],
+        credential: Option<&str>,
+    ) -> crate::domain::plugin::LoadedPlugin {
+        use crate::domain::plugin::{LoadedPlugin, PluginForAdd, PluginForInsert};
+        let filename = format!("{id}.wasm");
+        mc.store
+            .add_plugin(PluginForInsert {
+                id: id.into(),
+                plugin: PluginForAdd {
+                    name: id.into(),
+                    path: filename.clone(),
+                    capabilities: vec![],
+                    repo: None,
+                    repov: None,
+                    version: 1,
+                    description: String::new(),
+                    credential_type: None,
+                    settings: Default::default(),
+                    libraries: vec!["library".into()],
+                    credential: credential.map(str::to_string),
+                    params: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let mut loaded =
+            crate::plugins::taggers::loaded_plugin(crate::tools::tagging::BuiltinTagger::WdV3);
+        loaded.infos.name = id.into();
+        loaded.infos.domains = domains.iter().map(|domain| domain.to_string()).collect();
+        let loaded = LoadedPlugin {
+            path: std::path::PathBuf::from(&filename),
+            filename,
+            ..loaded
+        };
+        mc.plugin_manager.plugins.write().await.push(loaded.clone());
+        loaded
+    }
+
+    async fn token_credential(mc: &ModelController) -> crate::domain::credential::Credential {
+        use crate::model::credentials::CredentialForAdd;
+        mc.add_credential(
+            CredentialForAdd {
+                name: "site".into(),
+                source: "plugin:site.wasm".into(),
+                kind: rs_plugin_common_interfaces::CredentialType::Token,
+                login: None,
+                password: Some("token".into()),
+                settings: serde_json::json!({}),
+                user_ref: None,
+                refresh_token: None,
+                expires: None,
+            },
+            &admin(),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_session_stored_signs_in_the_plugins_declaring_its_domain() {
+        let mc = started().await;
+        for (id, domains) in [
+            ("p-bare", &["a.example"][..]),
+            ("p-www", &["www.a.example"][..]),
+            ("p-other", &["other.example"][..]),
+            ("p-none", &[][..]),
+            ("p-parent", &["b.example"][..]),
+        ] {
+            plugin_declaring(&mc, id, domains, None).await;
+            mc.wait_on(
+                mc.blockers.seen(),
+                sign_in(id, None),
+                work(BlockedWorkKind::FollowCheck, id),
+                check(&format!("f-{id}")),
+            );
+        }
+        let open = |mc: &ModelController| -> Vec<String> {
+            let mut open: Vec<String> = (mc.blockers.list().into_iter())
+                .filter_map(|blocker| match blocker.need {
+                    BlockerNeed::SignIn { plugin, .. } => Some(plugin),
+                    _ => None,
+                })
+                .collect();
+            open.sort();
+            open
+        };
+        mc.set_site_session(session("a.example"), &admin())
+            .await
+            .unwrap();
+        assert_eq!(open(&mc), ["p-none", "p-other", "p-parent"]);
+        let mut ran = runs(&mc, 2).await;
+        ran.sort_by_key(|job| format!("{job:?}"));
+        assert_eq!(ran, vec![check("f-p-bare"), check("f-p-www")]);
+        // A session of a subdomain of what a plugin declares reaches its calls too.
+        mc.set_site_session(session("www.b.example"), &admin())
+            .await
+            .unwrap();
+        assert_eq!(open(&mc), ["p-none", "p-other"]);
+        assert_eq!(runs(&mc, 3).await.len(), 3);
+        mc.blockers_written().await;
+        assert_eq!(mc.store.get_blockers().await.unwrap().len(), 2);
+
+        // Removing a session changes nothing: the next 401 opens the sign-in again.
+        mc.remove_site_session("a.example", &admin()).await.unwrap();
+        assert_eq!(open(&mc), ["p-none", "p-other"]);
+        open_sign_in_after_call(&mc, "p-bare");
+        assert_eq!(open(&mc), ["p-bare", "p-none", "p-other"]);
+    }
+
+    /// A call of the plugin `id` started now answering 401.
+    fn open_sign_in_after_call(mc: &ModelController, id: &str) {
+        BlockerGate {
+            blockers: mc.blockers.clone(),
+            plugin: Some(id.into()),
+            credential: None,
+            seen: Seen::default(),
+        }
+        .started()
+        .after_call(&(extism::Error::msg("sign in"), 401));
+    }
+
+    #[tokio::test]
+    async fn a_session_signs_in_the_credentials_its_plugins_store_libraries_with() {
+        let mc = started().await;
+        let row = token_credential(&mc).await;
+        let storage = token_credential(&mc).await;
+        let unrelated = token_credential(&mc).await;
+        plugin_declaring(&mc, "p-storage", &["a.example"], Some(&row.id)).await;
+        plugin_declaring(&mc, "p-elsewhere", &["other.example"], None).await;
+        for (id, plugin, credential) in [
+            ("stored", "p-storage", &storage),
+            ("elsewhere", "p-elsewhere", &unrelated),
+        ] {
+            mc.store
+                .add_library(crate::domain::library::ServerLibrary {
+                    root: Some(format!("/{id}")),
+                    id: id.into(),
+                    name: id.into(),
+                    plugin: Some(plugin.into()),
+                    credentials: Some(credential.id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        let (plugins, mut credentials) = mc.plugins_signed_in_by("a.example").await;
+        assert_eq!(plugins, ["p-storage"]);
+        credentials.sort();
+        let mut expected = vec![row.id.clone(), storage.id.clone()];
+        expected.sort();
+        // The library it stores calls with its own credential: signed in again too.
+        assert_eq!(credentials, expected);
+    }
+
+    #[tokio::test]
+    async fn a_session_stored_clears_the_refused_credential_of_the_plugins_it_signs_in() {
+        use crate::plugins::credentials::fingerprint;
+        let mc = started().await;
+        let credential = token_credential(&mc).await;
+        let other = token_credential(&mc).await;
+        let loaded = plugin_declaring(&mc, "p-refused", &["a.example"], Some(&credential.id)).await;
+        plugin_declaring(&mc, "p-elsewhere", &["other.example"], Some(&other.id)).await;
+        let refusals = mc.plugin_manager.credential_refusals.clone();
+        for refused in [&credential, &other] {
+            mc.store
+                .set_credential_refused(&refused.id, 5, "session ended".into())
+                .await
+                .unwrap();
+            refusals.set_refused(&refused.id, fingerprint(refused));
+        }
+        mc.refresh_library_sign_ins().await;
+        assert_eq!(mc.library_sign_ins.of("library").len(), 2);
+        open(&mc.blockers, sign_in("p-refused", Some(&credential.id)));
+        // A call made with it before the session: its 401 comes back after.
+        let with = crate::domain::plugin::PluginWithCredential {
+            plugin: mc.store.get_plugin("p-refused").await.unwrap().unwrap(),
+            credential: Some(credential.clone()),
+        };
+        let call = mc.plugin_manager.for_call(&loaded, &with);
+        let call_blockers = call.blockers.as_ref().unwrap().started();
+
+        mc.set_site_session(session("www.a.example"), &admin())
+            .await
+            .unwrap();
+        assert!(mc.blockers.list().is_empty());
+        assert!(!refusals.is_refused(&credential.id, fingerprint(&credential)));
+        let stored = mc
+            .store
+            .get_credential(&credential.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((stored.refused, stored.refused_reason), (None, None));
+        let sign_ins = mc.library_sign_ins.of("library");
+        assert_eq!(sign_ins.len(), 1);
+        assert_eq!(sign_ins[0].plugin, "p-elsewhere");
+        // The other plugin's credential stays refused.
+        assert!(refusals.is_refused(&other.id, fingerprint(&other)));
+        let stored = mc.store.get_credential(&other.id).await.unwrap().unwrap();
+        assert_eq!(stored.refused, Some(5));
+
+        // The stale 401: nothing refused again, nothing opened.
+        let refused = (extism::Error::msg("session ended"), 401);
+        (call.credential.as_ref().unwrap()).after_call("site", &refused, Some(&call_blockers));
+        call_blockers.after_call(&refused);
+        assert!(!refusals.is_refused(&credential.id, fingerprint(&credential)));
+        assert!(mc.blockers.list().is_empty());
     }
 
     #[tokio::test]

@@ -18,8 +18,9 @@ use crate::{domain::blocker::SiteSession, tools::clock::now};
 
 use super::{
     ModelController,
-    blockers::Seen,
+    blockers::{Seen, session_reaches},
     error::{Error, Result},
+    plugins::PluginQuery,
     users::{ConnectedUser, UserRole},
 };
 
@@ -427,6 +428,11 @@ impl ModelController {
         // Its own task: a caller gone meanwhile (a request cancelled) never leaves the
         // database written and memory not, nor the checks it passes open.
         run_to_end(async move {
+            let (plugins, credentials) = mc.plugins_signed_in_by(&session.domain).await;
+            // Held from the refusals' clear in memory to their clear in the database: a
+            // call started after the first refused again is written after the second
+            // (`record_credential_refusal` takes it too), never erased by it.
+            let sign_ins = mc.library_sign_ins.changes.lock().await;
             let solved = {
                 let _changes = mc.site_sessions.changes.lock().await;
                 session.stored = now().timestamp_millis();
@@ -434,14 +440,86 @@ impl ModelController {
                 mc.site_sessions.insert(session.clone());
                 // The checks it passes are done, and a check met by a call started
                 // before it is stale: told with the change, so a check opening never
-                // drops this session (see `drop_site_session_for`).
-                mc.blockers.session_stored(&session.domain)
+                // drops this session (see `drop_site_session_for`). The plugins it
+                // signs in too: their sign-ins are done, a 401 met before is stale, and
+                // their credentials' refusals are cleared in memory with it, so their
+                // calls run again at once.
+                let refusals = mc.plugin_manager.credential_refusals.clone();
+                mc.blockers
+                    .session_signed_in(&session.domain, &plugins, &credentials, || {
+                        for credential in &credentials {
+                            refusals.clear(credential);
+                        }
+                    })
             };
+            mc.clear_credential_refusals_locked(&credentials).await;
+            drop(sign_ins);
             // Their work goes on.
             mc.restart_solved(solved);
             Ok(session)
         })
         .await
+    }
+
+    /// The plugins a session of `domain` signs in: the plugin rows whose loaded plugin
+    /// (found by the row's `path`, as `PluginManager::plugin_for_call` does) declares a
+    /// domain the session reaches ([`session_reaches`]): their ids, and the ids of their
+    /// credentials. None when the rows can't be read (logged).
+    pub(super) async fn plugins_signed_in_by(&self, domain: &str) -> (Vec<String>, Vec<String>) {
+        let rows = match self.store.get_plugins(PluginQuery::default()).await {
+            Ok(rows) => rows,
+            Err(error) => {
+                crate::tools::log::log_error(
+                    crate::tools::log::LogServiceType::Plugin,
+                    format!("Unable to read the plugins a session of {domain} signs in: {error:#}"),
+                );
+                return (vec![], vec![]);
+            }
+        };
+        let mut plugins = vec![];
+        let mut credentials: Vec<String> = vec![];
+        let mut add = |credential: Option<String>| {
+            if let Some(credential) = credential
+                && !credentials.contains(&credential)
+            {
+                credentials.push(credential);
+            }
+        };
+        for row in rows {
+            let Some(loaded) = self.plugin_manager.plugin_by_filename(&row.path).await else {
+                continue;
+            };
+            if !session_reaches(domain, &loaded.infos.domains) {
+                continue;
+            }
+            add(row.credential);
+            plugins.push(row.id);
+        }
+        // A plugin storing a library's or a backup's files calls with their credential
+        // (`plugin_provider`), not its row's: signed in again too.
+        if !plugins.is_empty() {
+            let libraries = self.store.get_libraries().await.unwrap_or_default();
+            for library in libraries {
+                if library
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugins.contains(plugin))
+                {
+                    add(library.credentials);
+                }
+            }
+            let backups = self.store.get_backups().await.unwrap_or_default();
+            for backup in backups {
+                if backup
+                    .plugin
+                    .as_ref()
+                    .is_some_and(|plugin| plugins.contains(plugin))
+                {
+                    add(backup.credentials);
+                }
+            }
+        }
+        (plugins, credentials)
     }
 
     /// Drops the session the reads of `domain` use, when there is one: its site asked

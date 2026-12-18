@@ -162,15 +162,31 @@ impl CredentialGate {
             })
     }
 
-    /// Records a 401 answer as a refusal of the credential.
-    pub fn after_call(&self, plugin: &str, error: &(extism::Error, i32)) {
-        if error.1 == CREDENTIAL_REFUSED {
+    /// Records a 401 answer as a refusal of the credential, unless the call is stale
+    /// (`blockers`, the call's gate: its plugin signed in or its credential changed since
+    /// it started, `BlockerGate::unless_signed_in_since`). A session signing the plugin
+    /// in clears its refusal without changing its value: without this, a 401 met before
+    /// with that same value would refuse it again.
+    pub fn after_call(
+        &self,
+        plugin: &str,
+        error: &(extism::Error, i32),
+        blockers: Option<&BlockerGate>,
+    ) {
+        if error.1 != CREDENTIAL_REFUSED {
+            return;
+        }
+        let refuse = || {
             self.refusals.refuse(
                 &self.credential,
                 self.fingerprint,
                 plugin,
                 error.0.to_string(),
-            );
+            )
+        };
+        match blockers {
+            Some(gate) => gate.unless_signed_in_since(refuse),
+            None => refuse(),
         }
     }
 }
@@ -448,10 +464,10 @@ mod tests {
             refusals: refusals.clone(),
         };
         for code in [403, 404, 429, 500] {
-            gate.after_call("site", &(extism::Error::msg("no"), code));
+            gate.after_call("site", &(extism::Error::msg("no"), code), None);
         }
         assert!(!refusals.is_refused("c", 1));
-        gate.after_call("site", &(extism::Error::msg("session ended"), 401));
+        gate.after_call("site", &(extism::Error::msg("session ended"), 401), None);
         assert!(refusals.is_refused("c", 1));
     }
 

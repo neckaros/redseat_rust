@@ -220,7 +220,7 @@ impl LoadedPlugin {
                 let result = plugin.call_get_error_code::<I, O>(function, input);
                 if let Err(error) = &result {
                     if let Some(gate) = &gate {
-                        gate.after_call(&name, error);
+                        gate.after_call(&name, error, blockers.as_ref());
                     }
                     if let Some(gate) = &blockers {
                         gate.after_call(error);
