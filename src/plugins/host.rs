@@ -87,7 +87,7 @@ host_fn!(rs_http_request(user_data: PluginHostContext; request: Json<RsHttpReque
     // make theirs meanwhile.
     let http = lock_context(&user_data, |context| context.http.clone())?;
     let Json(request) = request;
-    Ok(Json(http.request_blocking(request)?))
+    Ok(Json(http.request_blocking(request)))
 });
 
 fn scoped_key(scope: &str, key: &str) -> String {

@@ -162,11 +162,12 @@ root):
   `[name, value]` pairs, sent in order, a name given twice sending both values; `body` is
   the body's bytes in standard base64 (`RsHttpRequest::body` encodes them); `noRedirect`
   answers a redirect itself instead of following it.
-- `RsHttpResponse { status, url, headers, body }`: any status is an answer (a 404, a 500,
+- `RsHttpResponse { status, url, headers, body, error }`: any status is an answer (a 404, a 500,
   a 3xx with `noRedirect`); `url` is the link that answered once redirects were followed;
   `headers` lists every header in order, each value of a name repeated (every
   `Set-Cookie`), names in lowercase; `body` is the body's bytes in standard base64
-  (`RsHttpResponse::bytes`, `text`, `json` read it). A gzip body comes decoded.
+  (`RsHttpResponse::bytes`, `text`, `json` read it). A gzip body comes decoded. `error`
+  is set, with status 0, only when the call got no answer (see Errors).
 
 **Redirects** are followed by the server, 10 at most (more is an error). A 303 makes
 any method but `HEAD` a `GET`, a 301 or 302 makes a `POST` one; such a hop sends no body
@@ -202,9 +203,11 @@ shorter (30 s, `PLUGIN_CALL_TIMEOUT`). A body over 32 MiB is an error, never a c
 
 **Errors.** An invalid request (a URL that isn't `http` or `https`, an invalid method,
 header or base64 body), a network failure, a timeout, too many redirects, a redirect to
-another scheme or a body over the limit is an error of the host function: Extism fails
-the plugin's call with it (`rs_http_request: …` in its message), the plugin can't catch
-it. Nothing else is: a 428 or a 401 is an answer, which the plugin reads and answers
+another scheme or a body over the limit is a call without answer: status 0, `url`
+the request's, and `error` saying why (`rs_http_request: …`). The plugin handles it as
+a failed request of its own: the host function itself never fails, so neither does the
+plugin's whole call (Extism can't let a plugin catch a host function's error). Nothing
+else is: a 428 or a 401 is an answer, which the plugin reads and answers
 with its own code as before ("Credentials" above). There is no host filtering: a plugin
 reaches any host, as with Extism's HTTP.
 
@@ -215,7 +218,7 @@ The call runs as a task of the server's runtime; the plugin's thread, a blocking
 In a Rust plugin:
 
 ```rust
-use extism_pdk::{host_fn, Json};
+use extism_pdk::{host_fn, Json, WithReturnCode};
 use rs_plugin_common_interfaces::{RsHttpRequest, RsHttpResponse};
 
 #[host_fn]
@@ -230,6 +233,10 @@ let Json(response) = unsafe {
             .header("Cookie", "lang=en"),
     ))
 }?;
+if let Some(error) = response.error {
+    // No answer: a network failure, a timeout...
+    return Err(WithReturnCode::new(extism_pdk::Error::msg(error), 500));
+}
 let value: serde_json::Value = response.json()?;
 ```
 

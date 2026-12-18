@@ -109,15 +109,16 @@ impl PluginHttp {
 
     /// Makes the call from the plugin's thread, a blocking one (plugin calls run in
     /// `spawn_blocking`): the call runs as a task of the server's runtime, this thread
-    /// waits for its answer. No runtime worker is blocked and no runtime is made.
-    pub fn request_blocking(
-        &self,
-        request: RsHttpRequest,
-    ) -> Result<RsHttpResponse, extism::Error> {
-        let runtime = self
-            .runtime
-            .as_ref()
-            .ok_or_else(|| extism::Error::msg("rs_http_request: no runtime to make the call"))?;
+    /// waits for its answer. No runtime worker is blocked and no runtime is made. A call
+    /// that gets no answer is one too: status 0 and its `error`, so the plugin handles it
+    /// as a failed request of its own instead of its whole call failing.
+    pub fn request_blocking(&self, request: RsHttpRequest) -> RsHttpResponse {
+        let url = request.url.clone();
+        let failed =
+            |error: &str| RsHttpResponse::failed(&url, format!("rs_http_request: {error}"));
+        let Some(runtime) = self.runtime.as_ref() else {
+            return failed("no runtime to make the call");
+        };
         let (sender, receiver) = mpsc::sync_channel(1);
         let http = self.clone();
         runtime.spawn(async move {
@@ -132,10 +133,11 @@ impl PluginHttp {
             // The plugin's thread waits for it; gone only if that thread panicked.
             let _ = sender.send(result);
         });
-        receiver
-            .recv()
-            .map_err(|_| extism::Error::msg("rs_http_request: the call was dropped"))?
-            .map_err(|error| extism::Error::msg(format!("rs_http_request: {error}")))
+        match receiver.recv() {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => failed(&error),
+            Err(_) => failed("the call was dropped"),
+        }
     }
 }
 
@@ -574,6 +576,7 @@ async fn read_response(
         url,
         headers,
         body: STANDARD.encode(body),
+        error: None,
     })
 }
 
@@ -1087,20 +1090,20 @@ mod tests {
         let response =
             tokio::task::spawn_blocking(move || http.request_blocking(RsHttpRequest::get(url)))
                 .await
-                .unwrap()
                 .unwrap();
         let echo = Echo::read(&response);
         assert_eq!(echo.values("user-agent"), ["Browser/1"]);
 
         let no_runtime = PluginHttp::new(site.client.clone(), None, SiteSessions::default());
         let url = site.url("a.example", "/echo");
-        let error = tokio::task::spawn_blocking(move || {
+        let response = tokio::task::spawn_blocking(move || {
             no_runtime.request_blocking(RsHttpRequest::get(url))
         })
         .await
-        .unwrap()
-        .unwrap_err();
-        assert!(error.to_string().contains("no runtime"), "{error}");
+        .unwrap();
+        assert_eq!(response.status, 0);
+        let error = response.error.unwrap_or_default();
+        assert!(error.contains("no runtime"), "{error}");
     }
 
     /// A wasm plugin (text format) whose `infos` declare `domains` and allow two
@@ -1209,18 +1212,12 @@ mod tests {
         let response = call(plugin.clone(), site.url("other.example", "/echo")).await;
         assert_eq!(Echo::read(&response).values("user-agent"), ["Plugin/1"]);
 
-        // An error of the call fails the plugin's call.
-        let error = plugin
-            .call::<_, extism::convert::Json<RsHttpResponse>>(
-                "fetch",
-                extism::convert::Json(RsHttpRequest::get("ftp://a.example/")),
-            )
-            .await
-            .unwrap_err();
-        assert!(
-            format!("{error:?}").contains("only http and https"),
-            "{error:?}"
-        );
+        // A call without answer is one the plugin gets: status 0 and why.
+        let response = call(plugin.clone(), "ftp://a.example/".to_string()).await;
+        assert_eq!(response.status, 0);
+        assert_eq!(response.url, "ftp://a.example/");
+        let error = response.error.unwrap_or_default();
+        assert!(error.contains("only http and https"), "{error}");
     }
 
     #[test]
