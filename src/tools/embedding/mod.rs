@@ -45,6 +45,15 @@ impl From<std::io::Error> for EmbeddingError {
     }
 }
 
+impl From<crate::tools::model_files::ModelFileError> for EmbeddingError {
+    fn from(error: crate::tools::model_files::ModelFileError) -> Self {
+        match error {
+            crate::tools::model_files::ModelFileError::Io(error) => Self::Io(error),
+            crate::tools::model_files::ModelFileError::Download(message) => Self::Download(message),
+        }
+    }
+}
+
 impl<R> From<ort::Error<R>> for EmbeddingError {
     fn from(error: ort::Error<R>) -> Self {
         Self::Model(error.to_string())

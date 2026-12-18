@@ -18,6 +18,7 @@ tools/
 ├── convert/            # Format converters (HEIC, JXL, RAW)
 ├── gallery_dl/         # gallery-dl binary, site list, runs (docs/GALLERY_DL.md)
 ├── tagging/            # AI image tagging models (docs/TAGGING.md)
+├── model_files.rs      # Pinned, SHA-256 checked model downloads (embedding, tagging)
 └── video_tools/ytdl.rs # YT-DLP integration
 ```
 

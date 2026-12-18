@@ -209,3 +209,64 @@ impl SqliteStore {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashMap, sync::RwLock};
+
+    use rs_plugin_common_interfaces::PluginType;
+
+    use crate::{
+        domain::plugin::{PluginForAdd, PluginForInsert, PluginForUpdate},
+        model::{
+            plugins::{PluginQuery, taggers::TaggingModel},
+            store::{SqliteStore, sql::migrate_database},
+        },
+        plugins::taggers::loaded_plugin,
+        tools::tagging::BuiltinTagger,
+    };
+
+    /// Installed and given a library, a built-in tagger's row is what the media
+    /// prediction finds for that library, and it runs the built-in.
+    #[tokio::test]
+    async fn a_builtin_assigned_to_a_library() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        migrate_database(&connection).await.unwrap();
+        let store = SqliteStore {
+            server_store: connection,
+            libraries_stores: RwLock::new(HashMap::new()),
+        };
+        let tagger = BuiltinTagger::RamPlus;
+        store
+            .add_plugin(PluginForInsert {
+                id: "ram".into(),
+                plugin: PluginForAdd::from(&loaded_plugin(tagger)),
+            })
+            .await
+            .unwrap();
+        let query = |library: &str| PluginQuery {
+            kind: Some(PluginType::ImageClassification),
+            library: Some(library.to_string()),
+            ..Default::default()
+        };
+        assert!(store.get_plugins(query("photos")).await.unwrap().is_empty());
+
+        store
+            .update_plugin(
+                "ram",
+                PluginForUpdate {
+                    add_libraries: Some(vec!["photos".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let found = store.get_plugins(query("photos")).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            TaggingModel::of_plugin(&found[0], std::path::Path::new("plugins")),
+            TaggingModel::Builtin(tagger)
+        );
+        assert!(store.get_plugins(query("other")).await.unwrap().is_empty());
+    }
+}

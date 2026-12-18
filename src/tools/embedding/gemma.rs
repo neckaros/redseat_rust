@@ -12,7 +12,6 @@ use std::{
     sync::Mutex,
 };
 
-use futures::StreamExt;
 use image::imageops::FilterType;
 #[cfg(feature = "gpu")]
 use ort::ep::{self, ExecutionProvider};
@@ -21,13 +20,11 @@ use ort::{
     session::{Session, builder::GraphOptimizationLevel},
     value::{Tensor, TensorRef},
 };
-use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
-use tokio::io::AsyncWriteExt;
 
 use super::{
-    Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError, EmbeddingResult,
-    Report, l2_normalize,
+    super::model_files, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError,
+    EmbeddingResult, Report, l2_normalize,
 };
 
 /// Vision tokens per image. Part of the embedder id: another budget is another space.
@@ -116,71 +113,8 @@ pub async fn ensure_files(
 ) -> EmbeddingResult<()> {
     tokio::fs::create_dir_all(directory).await?;
     for (name, remote, sha256) in FILES {
-        let destination = directory.join(name);
-        if destination.exists() {
-            continue;
-        }
-        on_progress(format!("Downloading embedding model file: {name}"));
-        // Download to .tmp first so an interrupted transfer never looks complete.
-        let temporary = directory.join(format!("{name}.tmp"));
         let url = format!("{BASE_URL}{remote}");
-        match download_file(&url, &temporary, sha256, on_progress).await {
-            Ok(()) => tokio::fs::rename(&temporary, &destination).await?,
-            Err(error) => {
-                let _ = tokio::fs::remove_file(&temporary).await;
-                return Err(error);
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn download_file(
-    url: &str,
-    destination: &Path,
-    sha256: &str,
-    on_progress: &(dyn Fn(String) + Send + Sync),
-) -> EmbeddingResult<()> {
-    let download_error =
-        |error: reqwest::Error| EmbeddingError::Download(format!("{url}: {error}"));
-    let response = reqwest::get(url).await.map_err(download_error)?;
-    if !response.status().is_success() {
-        return Err(EmbeddingError::Download(format!(
-            "{url}: HTTP {}",
-            response.status()
-        )));
-    }
-
-    let total_size = response.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(destination).await?;
-    let mut stream = response.bytes_stream();
-    let mut downloaded: u64 = 0;
-    let mut last_percent: u64 = 0;
-    let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(download_error)?;
-        file.write_all(&chunk).await?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-        if total_size > 0 {
-            let percent = downloaded * 100 / total_size;
-            if percent >= last_percent + 10 {
-                on_progress(format!("Downloading {}: {percent}%", destination.display()));
-                last_percent = percent;
-            }
-        }
-    }
-    file.flush().await?;
-    if total_size > 0 && downloaded != total_size {
-        return Err(EmbeddingError::Download(format!(
-            "{url}: received {downloaded} of {total_size} bytes"
-        )));
-    }
-    let received = format!("{:x}", hasher.finalize());
-    if received != sha256 {
-        return Err(EmbeddingError::Download(format!(
-            "{url}: checksum {received} does not match the expected {sha256}"
-        )));
+        model_files::ensure_file(directory, name, &url, sha256, on_progress).await?;
     }
     Ok(())
 }

@@ -20,10 +20,12 @@ use ort::{
 };
 use serde::{Deserialize, Serialize};
 
+pub mod builtin;
 pub mod description;
 pub mod labels;
 pub mod preprocess;
 
+pub use builtin::{BuiltinTagger, Readiness};
 pub use description::{
     ColorOrder, ModelDescription, Normalization, OutputActivation, SquareMode, TagListFormat,
     TensorLayout, Thresholds,
@@ -36,6 +38,8 @@ pub enum TaggingError {
     Io(std::io::Error),
     /// The tag list of the model is missing.
     TagListNotFound(PathBuf),
+    /// The files of a built-in model could not be fetched.
+    Download(String),
     /// The runtime failed to load or run the model.
     Model(String),
     Image(String),
@@ -49,6 +53,7 @@ impl fmt::Display for TaggingError {
             Self::TagListNotFound(path) => {
                 write!(f, "tagging model tag list not found: {}", path.display())
             }
+            Self::Download(message) => write!(f, "tagging model download failed: {message}"),
             Self::Model(message) => write!(f, "tagging model error: {message}"),
             Self::Image(message) => write!(f, "tagging image error: {message}"),
             Self::InvalidInput(message) => write!(f, "tagging invalid input: {message}"),

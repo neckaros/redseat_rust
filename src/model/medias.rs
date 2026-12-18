@@ -101,7 +101,7 @@ use crate::{
         },
     },
     routes::mw_range::RangeDefinition,
-    server::get_server_port,
+    server::{get_server_local_path, get_server_port},
     tools::{
         auth::{ClaimsLocal, sign_local},
         encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter},
@@ -109,7 +109,7 @@ use crate::{
         image_tools::{self, ImageSize, resize_image_reader},
         log::{LogServiceType, log_error, log_info, log_warn},
         rar::{count_rar_pages, is_image_name, read_rar_page},
-        tagging::{ModelDescription, PredictionTagResult, Tagger, TaggingFiles},
+        tagging::{PredictionTagResult, Readiness, Tagger},
         video_tools::{self, VideoTime, concat_videos, probe_video},
         zip_range::{count_zip_pages_from_request, extract_zip_page_from_request, ranged_link},
     },
@@ -119,7 +119,7 @@ use rs_plugin_common_interfaces::domain::ItemWithRelations;
 use super::{
     ModelController, RunningConvert, VideoConvertQueueElement,
     error::{Error, Result},
-    plugins::PluginQuery,
+    plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
 };
@@ -3857,6 +3857,34 @@ impl ModelController {
                 ))?
                 .item;
 
+            // The models that can run now, before reading the media: none while every
+            // built-in still downloads its files, and the media is left as it is.
+            let plugins_dir = get_plugin_fodler().await?;
+            let models_dir = get_server_local_path().await?.join("models");
+            let models: Vec<_> = plugins
+                .iter()
+                .filter_map(
+                    |plugin| match TaggingModel::of_plugin(plugin, &plugins_dir) {
+                        // Tags of a custom model at `ai/<name>`, of a built-in one in its folder.
+                        TaggingModel::Custom { files, description } => {
+                            Some((files, description, None))
+                        }
+                        TaggingModel::Builtin(tagger) => match tagger.prepare(&models_dir) {
+                            Readiness::Ready => Some((
+                                tagger.tagging_files(&models_dir),
+                                tagger.description(),
+                                Some(tagger.id()),
+                            )),
+                            // Skipped while its files download (logged when it starts).
+                            Readiness::Downloading => None,
+                        },
+                    },
+                )
+                .collect();
+            if models.is_empty() {
+                return Ok(vec![]);
+            }
+
             let loaded_video_images = if media.kind == FileType::Video && video_images.is_none() {
                 Some(
                     self.video_processing_images(library_id, media_id, requesting_user)
@@ -3891,27 +3919,16 @@ impl ModelController {
             } else {
                 vec![photo_image.as_deref().unwrap_or_default()]
             };
-            for plugin in plugins.clone() {
-                let mut path = get_plugin_fodler().await?;
-                path.push(&plugin.path);
-                // Tag ids start with the model's file name, as they always did.
-                let id_prefix = path
-                    .file_stem()
-                    .map(|stem| stem.to_string_lossy().to_string())
-                    .unwrap_or_else(|| plugin.path.clone());
-                let description = ModelDescription::custom(
-                    id_prefix,
-                    plugin.settings.bgr.unwrap_or(false),
-                    plugin.settings.normalize.unwrap_or(false),
-                );
-                let model = Tagger::load_async(TaggingFiles::beside(path), description).await?;
+            for (files, description, folder) in models {
+                // One model loaded at a time, let go once it tagged the images.
+                let model = Tagger::load_async(files, description).await?;
                 for buffer in &images {
                     // Highest probability first.
                     let mut prediction = model.clone().tag_image_async(buffer.to_vec()).await?;
                     if insert_tags {
                         for tag in &prediction {
                             let db_tag = self
-                                .get_ai_tag(&library_id, tag.tag.clone(), &requesting_user)
+                                .get_ai_tag(&library_id, tag.tag.clone(), folder, &requesting_user)
                                 .await?;
                             self.update_media(
                                 &library_id,

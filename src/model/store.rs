@@ -22,6 +22,34 @@ pub struct SqliteStore {
     libraries_stores: RwLock<HashMap<String, Arc<SqliteLibraryStore>>>,
 }
 
+impl SqliteStore {
+    /// An in-memory server database, migrated, with one in-memory library database,
+    /// `library_id`. For tests only.
+    #[cfg(test)]
+    pub async fn in_memory(library_id: &str) -> Self {
+        let server_store = Connection::open_in_memory()
+            .await
+            .expect("in-memory database");
+        sql::migrate_database(&server_store)
+            .await
+            .expect("server database migrated");
+        let library = SqliteLibraryStore::new(
+            Connection::open_in_memory()
+                .await
+                .expect("in-memory library database"),
+        )
+        .await
+        .expect("library database migrated");
+        Self {
+            server_store,
+            libraries_stores: RwLock::new(HashMap::from([(
+                library_id.to_string(),
+                Arc::new(library),
+            )])),
+        }
+    }
+}
+
 pub(crate) struct DatabaseSnapshot {
     _directory: TempDir,
     path: PathBuf,

@@ -302,12 +302,12 @@ impl SqliteLibraryStore {
                 Some(parent.id.clone())
             } else {
                 let id = nanoid!();
+                // A folder: the alternative names are the last element's.
                 self.add_tag(TagForInsert {
                     id: id.clone(),
                     name: element.to_string(),
                     parent: previous_parent,
                     generated: template.generated.unwrap_or(false),
-                    alt: template.alt.clone(),
                     ..Default::default()
                 })
                 .await?;
