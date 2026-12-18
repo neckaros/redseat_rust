@@ -144,6 +144,10 @@ skipped); an id that is already a link is used as it is. The profile link must b
 the site (see Process): an id that is a link elsewhere, or that has `/ ? # @ : \` or a
 space (a leading `@` aside), is left out. No link: not applicable.
 
+On Twitter a profile is its media tab, which the site answers empty for some accounts
+whose posts hold files: a profile that lists no post (and wasn't stopped) is read again
+from all its posts (`<profile>/tweets`, more calls to the site, so only then).
+
 ### Links of people
 
 A link pasted on a person (`add_social_url`, and the library's `plugins/url/parse`) is
