@@ -17,6 +17,75 @@ use crate::{
     tools::array_tools::replace_add_remove_from_array,
 };
 
+/// Prefixes of the AI tag ids written among alternative names before they moved to
+/// `otherids`. Ids under another prefix (a custom model named after its file) are moved
+/// when `get_ai_tag` finds them.
+const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
+
+/// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
+fn is_known_ai_id(entry: &str) -> bool {
+    let Some((prefix, number)) = entry.split_once(':') else {
+        return false;
+    };
+    KNOWN_AI_ID_PREFIXES.contains(&prefix)
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Migration step: every alternative name that is an AI tag id under a known prefix
+/// moves into the tag's `otherids`, appended when missing. The other alternative names
+/// stay in their order. A tag whose `otherids` cannot be read is left as it is.
+/// Returns the number of tags changed.
+pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let conditions = KNOWN_AI_ID_PREFIXES
+        .iter()
+        .map(|prefix| format!("alt LIKE '%{prefix}:%'"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let candidates = {
+        let mut query = conn.prepare(&format!(
+            "SELECT id, alt, otherids FROM tags WHERE {conditions}"
+        ))?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut changed = 0;
+    for (id, alt, otherids) in candidates {
+        let alts: Vec<String> = from_pipe_separated_optional(alt).unwrap_or_default();
+        let (ids, kept): (Vec<String>, Vec<String>) =
+            alts.into_iter().partition(|alt| is_known_ai_id(alt));
+        if ids.is_empty() {
+            continue;
+        }
+        let mut otherids = match otherids.as_deref().map(str::trim) {
+            None | Some("") => vec![],
+            Some(json) => match serde_json::from_str::<Vec<String>>(json) {
+                Ok(otherids) => otherids,
+                Err(_) => continue,
+            },
+        };
+        for ai_id in ids {
+            if !otherids.contains(&ai_id) {
+                otherids.push(ai_id);
+            }
+        }
+        // No alternative name left: no empty separator either.
+        let alt = (!kept.is_empty()).then(|| kept.join("|"));
+        conn.execute(
+            "UPDATE tags SET alt = ?, otherids = ? WHERE id = ?",
+            params![alt, OtherIds::from(otherids), id],
+        )?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 impl SqliteLibraryStore {
     fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
         Ok(Tag {
@@ -696,5 +765,156 @@ mod tests {
             store.get_tag("c").await.unwrap().unwrap().path,
             "/Parent/TagXXé/Renamed/"
         );
+    }
+
+    async fn insert_raw_tags(
+        store: &SqliteLibraryStore,
+        tags: &[(&str, Option<&str>, Option<&str>)],
+    ) {
+        let tags: Vec<(String, Option<String>, Option<String>)> = tags
+            .iter()
+            .map(|(id, alt, otherids)| {
+                (
+                    id.to_string(),
+                    alt.map(str::to_string),
+                    otherids.map(str::to_string),
+                )
+            })
+            .collect();
+        store
+            .connection
+            .call(move |conn| {
+                for (id, alt, otherids) in tags {
+                    conn.execute(
+                        "INSERT INTO tags (id, name, alt, otherids, path) VALUES (?, ?, ?, ?, '/')",
+                        params![id, id, alt, otherids],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn raw_tags(store: &SqliteLibraryStore) -> Vec<(String, Option<String>, Option<String>)> {
+        store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare("SELECT id, alt, otherids FROM tags ORDER BY id")?;
+                let rows =
+                    query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn run_ai_id_migration(store: &SqliteLibraryStore) -> usize {
+        store
+            .connection
+            .call(|conn| Ok(move_ai_ids_to_otherids(conn)?))
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn known_ai_ids_are_a_known_prefix_and_digits() {
+        for id in ["wd-v1-4-tags:475775", "wd-v3:212816", "ram-plus:17"] {
+            assert!(is_known_ai_id(id), "{id}");
+        }
+        for alt in [
+            "wd-v3:",
+            "wd-v3:12a",
+            "custom-model:12",
+            "WD-V3:12",
+            "dog",
+            "wd-v3",
+            " wd-v3:12",
+        ] {
+            assert!(!is_known_ai_id(alt), "{alt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_migration_moves_known_ai_ids_to_otherids() {
+        let store =
+            SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+                .await
+                .unwrap();
+        insert_raw_tags(
+            &store,
+            &[
+                ("a-only-id", Some("wd-v1-4-tags:4939"), None),
+                (
+                    "b-mixed",
+                    Some("0|bathtub|wd-v1-4-tags:8696|wd-v1-4-tags:372"),
+                    None,
+                ),
+                (
+                    "c-builtin",
+                    Some("wd-v3:5|dog alt|ram-plus:17"),
+                    Some("[\"@someone\"]"),
+                ),
+                ("d-already", Some("ram-plus:17"), Some("[\"ram-plus:17\"]")),
+                ("e-other-prefix", Some("custom-model:7|cat"), None),
+                ("f-not-an-id", Some("wd-v3:12a|wd-v3:"), Some("[]")),
+                ("g-no-alt", None, Some("[\"tmdb:18\"]")),
+                ("h-bad-otherids", Some("wd-v3:5"), Some("not json")),
+            ],
+        )
+        .await;
+
+        assert_eq!(run_ai_id_migration(&store).await, 4);
+        let tags = raw_tags(&store).await;
+        let expected: Vec<(String, Option<String>, Option<String>)> = [
+            ("a-only-id", None, Some("[\"wd-v1-4-tags:4939\"]")),
+            (
+                "b-mixed",
+                Some("0|bathtub"),
+                Some("[\"wd-v1-4-tags:8696\",\"wd-v1-4-tags:372\"]"),
+            ),
+            (
+                "c-builtin",
+                Some("dog alt"),
+                Some("[\"@someone\",\"wd-v3:5\",\"ram-plus:17\"]"),
+            ),
+            ("d-already", None, Some("[\"ram-plus:17\"]")),
+            ("e-other-prefix", Some("custom-model:7|cat"), None),
+            ("f-not-an-id", Some("wd-v3:12a|wd-v3:"), Some("[]")),
+            ("g-no-alt", None, Some("[\"tmdb:18\"]")),
+            ("h-bad-otherids", Some("wd-v3:5"), Some("not json")),
+        ]
+        .into_iter()
+        .map(|(id, alt, otherids)| (id.into(), alt.map(Into::into), otherids.map(Into::into)))
+        .collect();
+        assert_eq!(tags, expected);
+        // Moved ids are found through `otherids`.
+        let found = store
+            .get_tag_by_otherids(OtherIds(vec!["wd-v1-4-tags:372".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "b-mixed");
+        // A second run changes nothing.
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        assert_eq!(raw_tags(&store).await, expected);
+    }
+
+    #[tokio::test]
+    async fn the_migration_leaves_a_library_without_ai_ids_untouched() {
+        let store =
+            SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        let tags = [
+            ("dog", Some("doggy|puppy"), None),
+            ("drama", None, Some("[\"tmdb:18\"]")),
+            ("empty", Some(""), None),
+        ];
+        insert_raw_tags(&store, &tags).await;
+        let before = raw_tags(&store).await;
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        assert_eq!(raw_tags(&store).await, before);
     }
 }

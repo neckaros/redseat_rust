@@ -545,6 +545,24 @@ impl SqliteLibraryStore {
                         format!("Update Library Database to version: {}", version),
                     );
                 }
+                if version < 70 {
+                    // AI tag ids move from the alternative names to `otherids`.
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "070 - AI TAG IDS IN OTHERIDS.sql"
+                    )))?;
+                    let moved = tags::move_ai_ids_to_otherids(&tx)?;
+                    version = 70;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!(
+                            "Update Library Database to version: {} ({} AI tags given their ids in otherids)",
+                            version, moved
+                        ),
+                    );
+                }
 
                 // VACUUM is expensive on large media libraries; schema startup
                 // should be read-only once the database is current.
