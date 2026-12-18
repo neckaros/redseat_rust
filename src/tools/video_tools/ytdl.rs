@@ -420,8 +420,10 @@ static DOWNLOADS: LazyLock<SharedRuns<String, Arc<YtdlDownload>, String>> =
     LazyLock::new(|| SharedRuns::new(DOWNLOAD_KEEP, DOWNLOADS_KEPT));
 
 /// What tells a download from another: what yt-dlp is given of the request (its link,
-/// manifest, headers, cookies and referer), hashed.
+/// manifest, headers, cookies and referer, with the server's session of its host),
+/// hashed: a session stored, replaced or removed meanwhile starts another download.
 pub fn download_key(request: &RsRequest) -> String {
+    let request = with_site_session(request);
     key_of(&serde_json::json!([
         request.url,
         request.manifest,
@@ -1163,6 +1165,24 @@ mod tests {
         ] {
             assert_ne!(key, download_key(&other));
         }
+    }
+
+    #[test]
+    fn a_download_is_not_shared_across_a_session_change() {
+        use crate::{domain::blocker::SiteSession, model::site_sessions::SiteSessions};
+        let request = RsRequest {
+            url: "https://www.ytdl-key-session.example/v/1".into(),
+            ..Default::default()
+        };
+        let before = download_key(&request);
+        // A domain of this test only: the server's sessions are shared by the tests.
+        SiteSessions::server().insert_for_tests(SiteSession {
+            domain: "ytdl-key-session.example".into(),
+            user_agent: "Browser/1".into(),
+            cookies: vec![],
+            stored: 1,
+        });
+        assert_ne!(before, download_key(&request));
     }
 
     #[tokio::test]
