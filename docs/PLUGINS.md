@@ -269,18 +269,28 @@ A **blocker** is something only a person can do before some server work can go o
   never read by the fallback without the credential. Only a plugin run for that link
   counts: one whose credential is refused, or that waits for its sign-in without one,
   answers 401 at once for any link without running, which tells nothing of the link,
-  so it doesn't. A plugin's `request_permanent` answering 401 or 428 makes a link to
-  keep (a virtual library) wait the same way when no plugin makes it permanent;
+  so it doesn't (the call says so: `plugins::plugin_ran`, the gate's answer being an
+  `AnsweredAtOnce` error, whenever it was checked, at the call's start or once it had
+  its instance or turn). A plugin's `request_permanent` answering 401 or 428 makes a
+  link to keep (a virtual library) wait the same way when no plugin makes it
+  permanent, and a link to keep on a domain whose check is awaited waits for it, no
+  plugin run;
 - a plugin call answering 401 or 428 (above);
 - the reads and calls stopped at once while a blocker is open (below).
 
-**Stale signals.** A call, a request or a work notes when it starts. What it met is
-stale when its need was closed since: its blocker solved or dismissed, its plugin's
-credential changed or given (open or not), a session stored for its domain or a parent
-of it. A stale signal opens no blocker and drops no session: work that met it runs
-again at once when the need was solved, and fails at once when it was dismissed. So a
-late 428 from a call that started before `PUT /sessions`, or a 401 of a call made with
-the old credential, never closes the door that was just opened.
+**Stale signals.** A call, a request or a work notes when it starts: each request of a
+download (an album as a whole), each search and each item imported of a follow's
+check, each import of the queue. What it met is stale when its need was closed since:
+its blocker solved or dismissed, its plugin's credential changed or given (open or
+not), the credential it was met with changed (whichever plugin used it: a library's or
+a backup's credential for a provider too), a session stored for its domain or a parent
+of it. The latest of these says how: a session stored or a credential changed after a
+dismissal solves it, a dismissal after them dismisses it. A stale signal opens no
+blocker and drops no session: work that met it runs again at once when the need was
+solved, and fails at once when it was dismissed, and says nothing of waiting (its run
+again or its failure tells). So a late 428 from a call that started before
+`PUT /sessions`, or a 401 of a call made with the old credential, never closes the
+door that was just opened.
 
 **One per need.** There is one open blocker per domain (`verify`) or plugin (`signIn`),
 whatever the work that meets it. It lists the work waiting on it (`waiting`: its kind,

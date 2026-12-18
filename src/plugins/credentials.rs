@@ -154,7 +154,9 @@ impl CredentialGate {
             .is_refused(&self.credential, self.fingerprint)
             .then(|| {
                 (
-                    extism::Error::msg(format!("sign in again: {plugin}'s credential was refused")),
+                    super::answered_at_once(format!(
+                        "sign in again: {plugin}'s credential was refused"
+                    )),
                     CREDENTIAL_REFUSED,
                 )
             })
@@ -200,7 +202,7 @@ impl PluginManager {
             plugin.with_credential(&self.credential_refusals, with.credential.as_ref());
         plugin.blockers = Some(BlockerGate {
             blockers: self.blockers.clone(),
-            plugin: with.plugin.id.clone(),
+            plugin: Some(with.plugin.id.clone()),
             credential: with
                 .credential
                 .as_ref()
@@ -306,7 +308,7 @@ mod tests {
         let blockers = Blockers::default();
         let gate = BlockerGate {
             blockers: blockers.clone(),
-            plugin: "p1".into(),
+            plugin: Some("p1".into()),
             credential: None,
             seen: Default::default(),
         };
@@ -314,30 +316,64 @@ mod tests {
             blockers: Some(gate),
             ..site_plugin()
         };
-        assert!(!plugin.answers_at_once());
-        let (_, code) = plugin
+        let failed = plugin
             .call_get_error_code::<(), ()>("refuse", ())
             .await
             .unwrap_err();
-        assert_eq!(code, 401);
+        assert_eq!(failed.1, 401);
+        // The plugin ran: its 401 tells of the call's input.
+        assert!(crate::plugins::plugin_ran(&failed));
         assert!(blockers.sign_in_blocking("p1").is_some());
         // Its sign-in open and no credential: answered at once, the spin never run.
-        assert!(plugin.answers_at_once());
         let started = Instant::now();
-        let (error, code) = plugin
+        let failed = plugin
             .call_get_error_code::<(), ()>("spin", ())
             .await
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert_eq!(code, 401);
-        assert_eq!(error.to_string(), "sign in: site has no credential");
+        assert_eq!(failed.1, 401);
+        assert_eq!(failed.0.to_string(), "sign in: site has no credential");
+        assert!(!crate::plugins::plugin_ran(&failed));
 
         // A credential refused answers at once too.
         let refusals = Arc::new(CredentialRefusals::default());
         let with = site_plugin().with_credential(&refusals, Some(&credential("c")));
-        assert!(!with.answers_at_once());
         refusals.set_refused("c", fingerprint(&credential("c")));
-        assert!(with.answers_at_once());
+        let failed = with
+            .call_get_error_code::<(), ()>("refuse", ())
+            .await
+            .unwrap_err();
+        assert_eq!(failed.1, 401);
+        assert!(!crate::plugins::plugin_ran(&failed));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_queued_while_its_credential_is_refused_says_the_plugin_did_not_run() {
+        let refusals = Arc::new(CredentialRefusals::default());
+        let plugin = site_plugin().with_credential(&refusals, Some(&credential("c")));
+        // The only instance is busy (the spin ends at the plugin's 2 s time limit).
+        let busy = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move { plugin.call_get_error_code::<(), ()>("spin", ()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // A call for another input starts, its credential not refused yet: it waits for
+        // the instance, and the credential is refused meanwhile.
+        let queued = {
+            let plugin = plugin.clone();
+            tokio::spawn(async move { plugin.call_get_error_code::<(), ()>("refuse", ()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        refusals.set_refused("c", fingerprint(&credential("c")));
+        assert!(busy.await.unwrap().is_err());
+        // Its 401 is the gate's, once it had the instance: the plugin never ran.
+        let failed = queued.await.unwrap().unwrap_err();
+        assert_eq!(failed.1, 401);
+        assert_eq!(
+            failed.0.to_string(),
+            "sign in again: site's credential was refused"
+        );
+        assert!(!crate::plugins::plugin_ran(&failed));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

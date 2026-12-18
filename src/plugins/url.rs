@@ -24,7 +24,7 @@ use crate::{
     domain::{blocker::BlockerNeed, plugin::PluginWithCredential, progress::RsProgressCallback},
     error::RsResult,
     model::blockers::{
-        CHECK_REQUIRED, Seen, plugin_need, request_check, verify_need, waiting_for_check,
+        Blockers, CHECK_REQUIRED, Seen, plugin_need, request_check, verify_need, waiting_for_check,
     },
     plugins::credentials::CREDENTIAL_REFUSED,
     plugins::sources::{AsyncReadPinBox, FileStreamResult},
@@ -38,7 +38,7 @@ use crate::{
 };
 
 use super::{
-    PluginManager, plugin_call_error,
+    PluginManager, plugin_call_error, plugin_ran,
     sources::{RsRequestHeader, SourceRead},
 };
 
@@ -222,17 +222,21 @@ fn plain_file(url: &str, content_type: Option<&str>) -> bool {
 
 /// The fallback, for a request no plugin takes: a page of a site gallery-dl reads (one
 /// of a gallery-dl site's domains) is read by gallery-dl without credential, when
-/// [`GalleryDlFallback`] allows its site; otherwise, or when gallery-dl can't read it,
-/// [`unclaimed`].
+/// [`GalleryDlFallback`] allows its site (an anti-bot check it meets opens its blocker
+/// in `blockers`); otherwise, or when gallery-dl can't read it, [`unclaimed`].
 async fn fallback(
     request: RsRequest,
     content_type: Option<&str>,
     gallery_dl: &GalleryDlFallback,
+    blockers: &Blockers,
 ) -> RsRequest {
     if !plain_file(&request.url, content_type)
-        && let Some(read) =
-            super::gallery_dl::process_unclaimed(&request, |site| gallery_dl.allows(&site.category))
-                .await
+        && let Some(read) = super::gallery_dl::process_unclaimed(
+            &request,
+            |site| gallery_dl.allows(&site.category),
+            blockers,
+        )
+        .await
     {
         return read;
     }
@@ -342,6 +346,31 @@ mod blocker_tests {
                 action: RsUserAction::Verify,
                 url: "https://www.a.example/check".into(),
             })
+        );
+    }
+
+    #[tokio::test]
+    async fn a_link_to_keep_on_a_domain_waiting_for_its_check_waits_for_it() {
+        let manager = manager().await;
+        let need = verify_need("https://www.a.example/check").unwrap();
+        manager.blockers.open(need.clone(), manager.blockers.seen());
+        let request = RsRequest {
+            permanent: false,
+            ..RsRequest::from_url("https://cdn.a.example/video/1")
+        };
+        let error = manager
+            .request_permanent(request, vec![], None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(crate::model::blockers::blocker_need(&error), Some(need));
+        // Another domain: no plugin makes it permanent.
+        let other = RsRequest::from_url("https://b.example/video/1");
+        assert_eq!(
+            manager
+                .request_permanent(other, vec![], None, None)
+                .await
+                .unwrap(),
+            None
         );
     }
 
@@ -857,7 +886,13 @@ impl PluginManager {
                     request = processed;
                     if !changed {
                         return Ok(SourceRead::Request(
-                            fallback(request, content_type.as_deref(), &gallery_dl).await,
+                            fallback(
+                                request,
+                                content_type.as_deref(),
+                                &gallery_dl,
+                                &self.blockers,
+                            )
+                            .await,
                         ));
                     }
                 }
@@ -869,7 +904,13 @@ impl PluginManager {
                 }
                 (None, None) => {
                     return Ok(SourceRead::Request(
-                        fallback(request, content_type.as_deref(), &gallery_dl).await,
+                        fallback(
+                            request,
+                            content_type.as_deref(),
+                            &gallery_dl,
+                            &self.blockers,
+                        )
+                        .await,
                     ));
                 }
             }
@@ -879,7 +920,13 @@ impl PluginManager {
         }
         let content_type = probe(&mut request).await;
         Ok(SourceRead::Request(
-            fallback(request, content_type.as_deref(), &gallery_dl).await,
+            fallback(
+                request,
+                content_type.as_deref(),
+                &gallery_dl,
+                &self.blockers,
+            )
+            .await,
         ))
     }
 
@@ -887,7 +934,8 @@ impl PluginManager {
     /// plugin that took it. `None` when no plugin takes it, with the sign-in a plugin
     /// claiming the link wants: one run for it that answered 401 (a plugin whose
     /// credential is refused, or that waits for its sign-in without one, answers 401
-    /// at once for any link, unrun: that tells nothing of the link).
+    /// at once for any link, unrun: that tells nothing of the link, see
+    /// [`plugin_ran`]).
     async fn run_request_plugins(
         &self,
         request: &RsRequest,
@@ -917,7 +965,6 @@ impl PluginManager {
                     .map(PluginCredential::from),
                 params: build_plugin_params(plugin_with_cred),
             };
-            let answers_at_once = plugin.answers_at_once();
             let res = plugin
                 .call_get_error_code::<Json<RsRequestPluginRequest>, Json<RsRequest>>(
                     "process",
@@ -947,7 +994,8 @@ impl PluginManager {
                     processed_request = Some(res);
                 }
                 // Run for this link, the plugin wants a sign-in.
-                Err((error, CREDENTIAL_REFUSED)) if !answers_at_once => {
+                Err(failed) if failed.1 == CREDENTIAL_REFUSED && plugin_ran(&failed) => {
+                    let error = failed.0;
                     let credential = plugin_with_cred.credential.as_ref().map(|c| c.id.as_str());
                     sign_in = plugin_need(
                         &plugin_with_cred.plugin.id,
@@ -985,6 +1033,10 @@ impl PluginManager {
         if request.permanent {
             Ok(Some(request))
         } else {
+            // Its domain's anti-bot check is awaited: it waits for it, no plugin run.
+            if let Some(need) = self.blockers.verify_blocking(&request.url) {
+                return Err(crate::model::error::Error::Blocked(need).into());
+            }
             let plugins = Self::filter_plugins_by_target(plugins, &target, None)?;
             // A plugin run for the link that wants a sign-in (401) or a check (428): the
             // request waits for it when no plugin makes it permanent.
@@ -1011,7 +1063,6 @@ impl PluginManager {
                             crate::tools::log::LogServiceType::Plugin,
                             format!("call plugin request permanent  {:?}", plugin.infos.name),
                         );
-                        let answers_at_once = plugin.answers_at_once();
                         let res = plugin
                             .call_get_error_code::<Json<RsRequestPluginRequest>, Json<RsRequest>>(
                                 "request_permanent",
@@ -1047,7 +1098,8 @@ impl PluginManager {
                                 code,
                                 &error.to_string(),
                             );
-                            if code != CREDENTIAL_REFUSED || !answers_at_once {
+                            // Answered at once, unrun: that tells nothing of the link.
+                            if plugin_ran(&(error, code)) {
                                 blocked = need.or(blocked);
                             }
                         }

@@ -140,8 +140,9 @@ A check, like a refused credential, a rate limit and the time limit, ends the re
 the run at once (no other queued link is tried). A run stopped by a check or a refused
 credential (428, 401) after a few posts answers that failure, not the posts it read: a
 lookup's partial page is never kept as what the person has (`docs/PLUGINS.md`, "Medias
-of a person, kept"), and the work waits for the blocker. A run stopped by a rate limit
-or the time limit keeps what it read. A site plugin's lookup answering 428 opens a
+of a person, kept"), and the work waits for the blocker. Like any failed run, it is
+never kept for the next calls: once the blocker is solved, the same run runs again. A
+run stopped by a rate limit or the time limit keeps what it read. A site plugin's lookup answering 428 opens a
 verify blocker on the link's domain; its `process` answering 428 is the request waiting
 for the check (`requireUser` + `verify`), as is the fallback's (below). While that check
 is awaited, a run of a link of its domain answers 428 at once, gallery-dl not started.
@@ -303,6 +304,8 @@ Not when the request was aimed at a plugin, nor when a plugin of that site
 (`gallery-dl:<category>`) is among the plugins the request could use: its answer (a
 refused credential, a rate limit, a failure) stands, the fallback never goes around
 it. A challenge page (428) makes the request wait for the check (`requireUser` +
-`verify` on the link). When gallery-dl can't read it, the usual fallback (yt-dlp for a
+`verify` on the link), its blocker opened before the site's turn is let go of, as a
+plugin's run does: a fallback run waiting for the turn doesn't ask the site (a 401
+opens nothing: the fallback has no sign-in). When gallery-dl can't read it, the usual fallback (yt-dlp for a
 page). The link is
 looked up in the list of sites: other links never wait for gallery-dl.

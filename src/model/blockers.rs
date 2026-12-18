@@ -20,11 +20,13 @@
 //! given to its plugin) closes it and runs its jobs again in the background, in order;
 //! dismissing it fails them as they failed before blockers.
 //!
-//! **Stale signals.** A call or a work notes when it starts ([`Blockers::seen`]). What it
-//! met is stale when its need was closed or solved since: its blocker closed (solved or
-//! dismissed), its plugin's credential changed or given, a session stored for its domain
-//! (or a parent of it). A stale signal opens nothing and drops no session: the work runs
-//! again at once (solved) or fails at once (dismissed), see [`Blockers::join`].
+//! **Stale signals.** A call or a work (each request, search or item of it) notes when it
+//! starts ([`Blockers::seen`]). What it met is stale when its need was closed or solved
+//! since: its blocker closed (solved or dismissed), its plugin's credential changed or
+//! given, the credential it was met with changed, a session stored for its domain (or a
+//! parent of it); the latest of them says how. A stale signal opens nothing and drops no
+//! session: the work runs again at once (solved) or fails at once (dismissed), see
+//! [`Blockers::join`].
 
 use std::{
     collections::HashMap,
@@ -310,29 +312,59 @@ struct State {
     closed: HashMap<String, (u64, Closed)>,
     /// By session domain, when a session was last stored for it.
     sessions: HashMap<String, u64>,
+    /// By credential id, when it was last changed.
+    credentials: HashMap<String, u64>,
 }
 
 impl State {
-    /// How the need was closed since `seen`, when it was: its last close, or a session
-    /// stored since for its domain or a parent of it (solved).
+    /// How the need was closed since `seen`, when it was: by the latest of its last
+    /// close, a session stored since for its domain or a parent of it, and a change
+    /// since of the credential it was met with (both solve it).
     fn closed_since(&self, need: &BlockerNeed, seen: Seen) -> Option<Closed> {
-        if let Some((epoch, closed)) = self.closed.get(&need_key(need))
-            && *epoch > seen.0
-        {
-            return Some(*closed);
-        }
+        let closed = self.closed.get(&need_key(need)).copied();
         let solved = match need {
-            BlockerNeed::Verify { domain, .. } => self.session_stored_since(domain, seen),
-            BlockerNeed::SignIn { .. } => false,
+            BlockerNeed::Verify { domain, .. } => self.session_stored_at(domain),
+            BlockerNeed::SignIn {
+                credential: Some(credential),
+                ..
+            } => self.credentials.get(credential).copied(),
+            BlockerNeed::SignIn {
+                credential: None, ..
+            } => None,
         };
-        solved.then_some(Closed::Solved)
+        let latest = match (closed, solved) {
+            (Some((closed_at, _)), Some(solved_at)) if solved_at > closed_at => {
+                Some((solved_at, Closed::Solved))
+            }
+            (Some(closed), _) => Some(closed),
+            (None, solved) => solved.map(|solved_at| (solved_at, Closed::Solved)),
+        };
+        latest
+            .filter(|(epoch, _)| *epoch > seen.0)
+            .map(|(_, closed)| closed)
+    }
+
+    /// When a session solving checks of `domain` was last stored.
+    fn session_stored_at(&self, domain: &str) -> Option<u64> {
+        (self.sessions.iter())
+            .filter(|(session, _)| session_solves(session, domain))
+            .map(|(_, epoch)| *epoch)
+            .max()
     }
 
     fn session_stored_since(&self, domain: &str, seen: Seen) -> bool {
-        self.sessions
-            .iter()
-            .any(|(session, epoch)| *epoch > seen.0 && session_solves(session, domain))
+        self.session_stored_at(domain)
+            .is_some_and(|epoch| epoch > seen.0)
     }
+}
+
+/// What a person did that solves needs, open or not.
+#[derive(Debug, Clone, Copy)]
+enum Done<'a> {
+    /// A session stored for this domain.
+    Session(&'a str),
+    /// This credential changed.
+    Credential(&'a str),
 }
 
 /// The open blockers, by need, shared by every clone.
@@ -485,20 +517,26 @@ impl Blockers {
     }
 
     /// Closes, as `how`, the open blockers `closes` picks and those of `keys`, and
-    /// records the close of every one of them and of `keys` (none open too), and of a
-    /// session stored for `session`: the blockers closed, oldest first.
+    /// records the close of every one of them and of `keys` (none open too), and what
+    /// a person did (`done`): the blockers closed, oldest first.
     fn close_with(
         &self,
         keys: &[String],
         closes: impl Fn(&StoredBlocker) -> bool,
         how: Closed,
-        session: Option<&str>,
+        done: Option<Done>,
     ) -> Vec<StoredBlocker> {
         let mut state = self.write();
         state.epoch += 1;
         let epoch = state.epoch;
-        if let Some(domain) = session {
-            state.sessions.insert(domain.to_string(), epoch);
+        match done {
+            Some(Done::Session(domain)) => {
+                state.sessions.insert(domain.to_string(), epoch);
+            }
+            Some(Done::Credential(credential)) => {
+                state.credentials.insert(credential.to_string(), epoch);
+            }
+            None => {}
         }
         let mut closing: Vec<String> = (state.open.iter())
             .filter(|(key, blocker)| keys.contains(key) || closes(blocker))
@@ -543,7 +581,22 @@ impl Blockers {
                 matches!(&blocker.need, BlockerNeed::Verify { domain: checked, .. } if session_solves(domain, checked))
             },
             Closed::Solved,
-            Some(domain),
+            Some(Done::Session(domain)),
+        )
+    }
+
+    /// A credential was changed: the sign-ins met with it are closed, those of `keys`
+    /// (the plugins using it) too, open or not, and the signals met with it before are
+    /// stale, whichever plugin used it (a library's or a backup's credential too).
+    /// Those closed.
+    pub fn credential_changed(&self, credential: &str, keys: &[String]) -> Vec<StoredBlocker> {
+        self.close_with(
+            keys,
+            |blocker| {
+                matches!(&blocker.need, BlockerNeed::SignIn { credential: Some(used), .. } if used == credential)
+            },
+            Closed::Solved,
+            Some(Done::Credential(credential)),
         )
     }
 
@@ -572,12 +625,13 @@ impl Blockers {
 /// What a plugin call resolved for a work (`PluginManager::for_call`) knows to open and
 /// honor blockers: a 401 opens the plugin's sign-in, a 428 a check; while the plugin's
 /// sign-in is open and it has no credential, its calls answer 401 at once (one with a
-/// credential refused is stopped by its refusal, see `plugins::credentials`).
+/// credential refused is stopped by its refusal, see `plugins::credentials`). A call of
+/// no plugin (gallery-dl's fallback, [`Self::checks`]) opens only checks.
 #[derive(Debug, Clone)]
 pub struct BlockerGate {
     pub blockers: Blockers,
-    /// The plugin's id (its plugin row).
-    pub plugin: String,
+    /// The plugin's id (its plugin row), none for a call of no plugin.
+    pub plugin: Option<String>,
     /// The id of the credential the call is made with.
     pub credential: Option<String>,
     /// When the call started ([`Self::started`]): a need closed since is stale, its
@@ -586,6 +640,17 @@ pub struct BlockerGate {
 }
 
 impl BlockerGate {
+    /// The gate of a call of no plugin starting now: its 428 opens the check, a 401
+    /// opens nothing (it has no sign-in).
+    pub fn checks(blockers: &Blockers) -> Self {
+        Self {
+            blockers: blockers.clone(),
+            plugin: None,
+            credential: None,
+            seen: blockers.seen(),
+        }
+    }
+
     /// The gate of a call starting now.
     pub fn started(&self) -> Self {
         Self {
@@ -594,27 +659,36 @@ impl BlockerGate {
         }
     }
 
-    /// The answer of a call blocked at once, the plugin not run.
+    /// The answer of a call blocked at once, the plugin not run
+    /// (`plugins::answered_at_once`).
     pub fn blocked_error(&self, plugin_name: &str) -> Option<(extism::Error, i32)> {
         if self.credential.is_some() {
             return None;
         }
-        self.blockers.sign_in_blocking(&self.plugin).map(|_| {
-            (
-                extism::Error::msg(format!("sign in: {plugin_name} has no credential")),
-                crate::plugins::credentials::CREDENTIAL_REFUSED,
-            )
-        })
+        self.blockers
+            .sign_in_blocking(self.plugin.as_deref()?)
+            .map(|_| {
+                (
+                    crate::plugins::answered_at_once(format!(
+                        "sign in: {plugin_name} has no credential"
+                    )),
+                    crate::plugins::credentials::CREDENTIAL_REFUSED,
+                )
+            })
     }
 
     /// The need of a failed call, when it needs a person.
     pub fn need(&self, error: &(extism::Error, i32)) -> Option<BlockerNeed> {
-        plugin_need(
-            &self.plugin,
-            self.credential.as_deref(),
-            error.1,
-            &error.0.to_string(),
-        )
+        match &self.plugin {
+            Some(plugin) => plugin_need(
+                plugin,
+                self.credential.as_deref(),
+                error.1,
+                &error.0.to_string(),
+            ),
+            None if error.1 == CHECK_REQUIRED => verify_need(&error.0.to_string()),
+            None => None,
+        }
     }
 
     /// Opens the blocker a failed call needs a person for, unless it is stale.
@@ -697,19 +771,28 @@ impl ModelController {
 
     /// The work, started at `seen`, joins the blocker of the need (opened when there is
     /// none). When the need was closed since (see the module), its job runs again at
-    /// once (solved) or fails at once (dismissed), in the background.
-    pub fn wait_on(&self, seen: Seen, need: BlockerNeed, work: BlockedWork, job: BlockedJob) {
-        let closed = match self.blockers.join(need.clone(), seen, work, job.clone()) {
-            Joined::Waiting(_) => return,
-            Joined::Closed(closed) => closed,
-        };
-        let mc = self.clone();
-        tokio::spawn(async move {
-            match closed {
-                Closed::Solved => mc.run_blocked_job(job).await,
-                Closed::Dismissed => mc.fail_blocked_job(job, &dismissed_message(&need)).await,
-            }
-        });
+    /// once (solved) or fails at once (dismissed), in the background. What became of
+    /// it: a work telling people it waits says so only when it joined
+    /// ([`Joined::Waiting`]); otherwise its run again or its failure tells, and a
+    /// waiting message sent after it would come last.
+    pub fn wait_on(
+        &self,
+        seen: Seen,
+        need: BlockerNeed,
+        work: BlockedWork,
+        job: BlockedJob,
+    ) -> Joined {
+        let joined = self.blockers.join(need.clone(), seen, work, job.clone());
+        if let Joined::Closed(closed) = joined {
+            let mc = self.clone();
+            tokio::spawn(async move {
+                match closed {
+                    Closed::Solved => mc.run_blocked_job(job).await,
+                    Closed::Dismissed => mc.fail_blocked_job(job, &dismissed_message(&need)).await,
+                }
+            });
+        }
+        joined
     }
 
     /// The open blockers (admins only).
@@ -1174,11 +1257,91 @@ mod tests {
     }
 
     #[test]
+    fn a_session_stored_after_a_dismissal_solves_what_was_met_before_both() {
+        let blockers = Blockers::default();
+        let before = blockers.seen();
+        let id = open(&blockers, verify("a.example"));
+        assert!(blockers.dismiss(&id).is_some());
+        // No blocker open: the session only records its store, later than the dismissal.
+        assert!(blockers.session_stored("a.example").is_empty());
+        assert_eq!(
+            blockers.join(
+                verify("a.example"),
+                before,
+                work(BlockedWorkKind::FollowCheck, "A"),
+                check("f1")
+            ),
+            Joined::Closed(Closed::Solved)
+        );
+        // Dismissed after the session: the dismissal is the latest.
+        let id = open(&blockers, verify("b.example"));
+        let before = blockers.seen();
+        blockers.session_stored("b.example");
+        let id_again = open(&blockers, verify("b.example"));
+        assert_ne!(id, id_again);
+        assert!(blockers.dismiss(&id_again).is_some());
+        assert_eq!(
+            blockers.join(
+                verify("b.example"),
+                before,
+                work(BlockedWorkKind::FollowCheck, "B"),
+                check("f2")
+            ),
+            Joined::Closed(Closed::Dismissed)
+        );
+        assert!(blockers.list().is_empty());
+    }
+
+    #[test]
+    fn a_sign_in_met_with_a_credential_changed_since_is_stale_whatever_the_plugin() {
+        let blockers = Blockers::default();
+        let before = blockers.seen();
+        // A provider plugin using a library's credential: not among the plugins whose
+        // own credential it is, none open.
+        assert!(blockers.credential_changed("c1", &[]).is_empty());
+        assert_eq!(blockers.open(sign_in("provider", Some("c1")), before), None);
+        // Another credential, or none, is not concerned.
+        assert!(
+            blockers
+                .open(sign_in("other", Some("c2")), before)
+                .is_some()
+        );
+        assert!(blockers.open(sign_in("bare", None), before).is_some());
+        // Dismissed after the change: the dismissal is the latest.
+        let id = open(&blockers, sign_in("provider", Some("c1")));
+        let met = blockers.seen();
+        blockers.credential_changed("c1", &[]);
+        assert!(blockers.list().iter().all(|blocker| blocker.id != id));
+        let id = open(&blockers, sign_in("provider", Some("c1")));
+        blockers.dismiss(&id);
+        assert_eq!(
+            blockers.join(
+                sign_in("provider", Some("c1")),
+                met,
+                work(BlockedWorkKind::FollowCheck, "A"),
+                check("f1")
+            ),
+            Joined::Closed(Closed::Dismissed)
+        );
+    }
+
+    #[test]
+    fn a_call_of_no_plugin_opens_only_checks() {
+        let blockers = Blockers::default();
+        let gate = BlockerGate::checks(&blockers);
+        assert!(gate.blocked_error("site").is_none());
+        gate.after_call(&(extism::Error::msg("sign in"), 401));
+        assert!(blockers.list().is_empty());
+        gate.after_call(&(extism::Error::msg("https://www.a.example/check"), 428));
+        assert!(blockers.verify_blocking("https://a.example/").is_some());
+    }
+
+    #[test]
     fn a_plugin_without_credential_waiting_for_a_sign_in_answers_at_once() {
         let blockers = Blockers::default();
         let gate = BlockerGate {
             blockers: blockers.clone(),
-            plugin: "p1".into(),
+            plugin: Some("p1".into()),
             credential: None,
             seen: Seen::default(),
         }
@@ -1204,7 +1367,7 @@ mod tests {
         let blockers = Blockers::default();
         let gate = BlockerGate {
             blockers: blockers.clone(),
-            plugin: "p1".into(),
+            plugin: Some("p1".into()),
             credential: Some("c1".into()),
             seen: Seen::default(),
         }
@@ -1629,12 +1792,13 @@ mod tests {
         mc.set_site_session(session("a.example"), &admin())
             .await
             .unwrap();
-        mc.wait_on(
+        let joined = mc.wait_on(
             seen,
             verify("a.example"),
             work(BlockedWorkKind::FollowCheck, "A"),
             check("f-blocker-dismissed"),
         );
+        assert_eq!(joined, Joined::Closed(Closed::Solved));
         assert_eq!(runs(&mc, 1).await, vec![check("f-blocker-dismissed")]);
         assert!(mc.blockers.list().is_empty());
         assert!(mc.dismiss_blocker(&id, &admin()).await.is_err());
@@ -1643,12 +1807,13 @@ mod tests {
         let seen = mc.blockers.seen();
         let id = open(&mc.blockers, sign_in("p1", None));
         mc.dismiss_blocker(&id, &admin()).await.unwrap();
-        mc.wait_on(
+        let joined = mc.wait_on(
             seen,
             sign_in("p1", None),
             work(BlockedWorkKind::QueueImport, "A post"),
             queue_import("q-blocker-dismissed"),
         );
+        assert_eq!(joined, Joined::Closed(Closed::Dismissed));
         let mut failed = None;
         for _ in 0..200 {
             failed = store

@@ -119,7 +119,7 @@ use rs_plugin_common_interfaces::domain::ItemWithRelations;
 
 use super::{
     ModelController, RunningConvert, VideoConvertQueueElement,
-    blockers::{BlockedJob, JobPrincipal, Seen, blocker_need, request_check, waiting_message},
+    blockers::{BlockedJob, JobPrincipal, Joined, blocker_need, request_check, waiting_message},
     error::{Error, Result},
     plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
@@ -177,11 +177,11 @@ fn video_processing_times(duration_seconds: f64) -> Vec<f64> {
         .collect()
 }
 
-/// How the requests of a download meeting a blocker wait on it: the download started
-/// at `seen`, run again as `principal`.
+/// How the requests of a download meeting a blocker wait on it: run again as
+/// `principal`. Each request (an album as a whole) notes when it starts
+/// (`Blockers::seen`): what it meets is stale only when its need was closed since.
 #[derive(Debug, Clone)]
 pub(super) struct DownloadWait {
-    seen: Seen,
     principal: JobPrincipal,
 }
 
@@ -2290,14 +2290,10 @@ impl ModelController {
         requesting_user: &ConnectedUser,
         join: bool,
     ) -> RsResult<Vec<Media>> {
-        // When it starts: a blocker closed since makes what it meets stale.
         let wait = join
             .then(|| JobPrincipal::of(requesting_user))
             .flatten()
-            .map(|principal| DownloadWait {
-                seen: self.blockers.seen(),
-                principal,
-            });
+            .map(|principal| DownloadWait { principal });
         let (mc, library_id, user) = (self.clone(), library_id.to_owned(), requesting_user.clone());
         tokio::spawn(async move {
             mc.download_library_url_now(&library_id, files, &user, wait.as_ref())
@@ -2316,6 +2312,8 @@ impl ModelController {
     ) -> RsResult<Vec<Media>> {
         let people = asked_people(&files);
         let album = files.group.then(|| files.clone());
+        // When the album starts: a blocker closed since makes what it meets stale.
+        let seen = self.blockers.seen();
         match self
             .download_library_url_new(library_id, files, requesting_user, join)
             .await
@@ -2328,7 +2326,7 @@ impl ModelController {
                             library: Some(library_id.to_string()),
                             name: album.group_filename.clone(),
                         };
-                        self.wait_on(wait.seen, need, work, wait.job(library_id, album));
+                        self.wait_on(seen, need, work, wait.job(library_id, album));
                     }
                     return Err(error);
                 }
@@ -2506,6 +2504,8 @@ impl ModelController {
 
         // Each request ends with an event a caller follows, like a file downloaded.
         for request in files.requests.clone() {
+            // When it starts: a blocker closed since makes what it meets stale.
+            let seen = self.blockers.seen();
             let waiting = Self::one_request_download(&files, request.clone());
             let media_id = request.media_id.clone();
             let upload_id = (request.upload_id.clone())
@@ -2548,9 +2548,9 @@ impl ModelController {
                     } else if let Some(need) = blocker_need(&error) {
                         // Waits for a person, run again once done: not a failure.
                         let message = waiting_message(&need);
-                        if let Some(wait) = join {
+                        let joined = join.map(|wait| {
                             self.wait_on(
-                                wait.seen,
+                                seen,
                                 need,
                                 BlockedWork {
                                     kind: BlockedWorkKind::Download,
@@ -2558,9 +2558,16 @@ impl ModelController {
                                     name: filename.clone(),
                                 },
                                 wait.job(library_id, waiting),
-                            );
+                            )
+                        });
+                        // Its need closed since it started: its run again or its failure
+                        // tells, a waiting message after it would come last.
+                        if !matches!(joined, Some(Joined::Closed(_))) {
+                            self.send_upload_progress(ended(
+                                RsProgressType::Failed(message),
+                                filename,
+                            ));
                         }
-                        self.send_upload_progress(ended(RsProgressType::Failed(message), filename));
                     } else {
                         log_error(
                             LogServiceType::Source,
@@ -3061,6 +3068,8 @@ impl ModelController {
         let mut first_error = None;
 
         for mut request in files.requests.clone() {
+            // When it starts: a blocker closed since makes what it meets stale.
+            let seen = self.blockers.seen();
             if request.upload_id.is_none() {
                 request.upload_id = Some(request.media_id.clone().unwrap_or_else(|| nanoid!()));
             }
@@ -3112,9 +3121,9 @@ impl ModelController {
                     } else {
                         // Waiting for a person, run again once done: not a failure.
                         let need = blocker_need(&error);
-                        if let (Some(need), Some(wait)) = (&need, join) {
-                            self.wait_on(
-                                wait.seen,
+                        let joined = match (&need, join) {
+                            (Some(need), Some(wait)) => Some(self.wait_on(
+                                seen,
                                 need.clone(),
                                 BlockedWork {
                                     kind: BlockedWorkKind::Download,
@@ -3122,18 +3131,23 @@ impl ModelController {
                                     name: filename.clone(),
                                 },
                                 wait.job(library_id, waiting),
-                            );
+                            )),
+                            _ => None,
+                        };
+                        // Its need closed since it started: its run again or its failure
+                        // tells, a waiting message after it would come last.
+                        if !matches!(joined, Some(Joined::Closed(_))) {
+                            self.send_individual_download_failure(
+                                library_id,
+                                &upload_id,
+                                filename,
+                                &request_url,
+                                &error,
+                                need.as_ref().map(waiting_message),
+                                &tx_progress,
+                            )
+                            .await;
                         }
-                        self.send_individual_download_failure(
-                            library_id,
-                            &upload_id,
-                            filename,
-                            &request_url,
-                            &error,
-                            need.as_ref().map(waiting_message),
-                            &tx_progress,
-                        )
-                        .await;
                     }
 
                     if first_error.is_none() {

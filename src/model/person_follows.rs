@@ -60,7 +60,7 @@ use rs_plugin_common_interfaces::{
 
 use super::{
     ModelController,
-    blockers::{BlockedJob, blocker_need, plugin_need, waiting_message},
+    blockers::{BlockedJob, Seen, blocker_need, plugin_need, waiting_message},
     error::{Error, Result},
     plugins::PluginQuery,
     store::sql::library::person_follows::{PersonFollowCheck, StoredPersonFollow},
@@ -189,7 +189,7 @@ impl Failure {
 }
 
 /// A blocker met, with the work that waits on it once its claim is let go of.
-type Blocked = (BlockerNeed, BlockedWork);
+type Blocked = (BlockerNeed, BlockedWork, Seen);
 
 /// What runs a follow's check again once its blocker is done.
 fn follow_job(library_id: &str, follow: &str) -> BlockedJob {
@@ -813,14 +813,13 @@ impl ModelController {
     /// Meeting a blocker, it waits on it once its claim is let go of (a solve meanwhile
     /// runs it again, see `model::blockers`).
     pub async fn check_person_follow(&self, library_id: &str, id: &str) -> RsResult<()> {
-        let seen = self.blockers.seen();
         let blocked = {
             let Some(_checking) = Claim::new(&CHECKING, id) else {
                 return Ok(());
             };
             self.check_claimed(library_id, id).await?
         };
-        if let Some((need, work)) = blocked {
+        if let Some((need, work, seen)) = blocked {
             self.wait_on(seen, need, work, follow_job(library_id, id));
         }
         Ok(())
@@ -844,6 +843,8 @@ impl ModelController {
         };
         let now = now();
         let person_name = person.name.clone();
+        // When the search starts: a blocker closed since makes what it meets stale.
+        let searched = self.blockers.seen();
         let found = match self.find_for_follow(library_id, &follow, person).await {
             Ok(found) => found,
             Err(failure) => {
@@ -854,7 +855,7 @@ impl ModelController {
                         library: Some(library_id.to_string()),
                         name: Some(person_name),
                     };
-                    return Ok(Some((need, work)));
+                    return Ok(Some((need, work, searched)));
                 }
                 if failure.code == 429 {
                     pause_plugin(&follow.plugin);
@@ -975,6 +976,8 @@ impl ModelController {
         let mut refused = false;
         let mut blocked = None;
         for item in found {
+            // When it starts: a blocker closed since makes what it meets stale.
+            let seen = self.blockers.seen();
             let (ids, failed) = self
                 .import_content(library_id, &follow.person, &follow.plugin, item.content)
                 .await;
@@ -992,7 +995,7 @@ impl ModelController {
                         library: Some(library_id.to_string()),
                         name: item.name.clone(),
                     };
-                    blocked = Some((need, work));
+                    blocked = Some((need, work, seen));
                     break;
                 }
                 Some(Failure {

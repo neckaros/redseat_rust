@@ -54,6 +54,33 @@ pub mod token;
 
 pub use url::PluginTarget;
 
+/// The failure of a call answered at once, the plugin not run: its credential refused,
+/// or none while it waits for its sign-in (see [`answered_at_once`]).
+#[derive(Debug)]
+pub struct AnsweredAtOnce(String);
+
+impl std::fmt::Display for AnsweredAtOnce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for AnsweredAtOnce {}
+
+/// The error of a call a gate answers at once, the plugin not run: such a failure tells
+/// nothing of the call's input (a link of another site gets it too), see
+/// [`plugin_ran`].
+pub fn answered_at_once(message: String) -> extism::Error {
+    extism::Error::new(AnsweredAtOnce(message))
+}
+
+/// Whether a failed call ran the plugin, rather than a gate answering it at once (a
+/// refused credential, a sign-in awaited, checked when the call starts and again once
+/// it has its instance or turn).
+pub fn plugin_ran(error: &(extism::Error, i32)) -> bool {
+    error.0.downcast_ref::<AnsweredAtOnce>().is_none()
+}
+
 // Plugin exports resolve metadata and transfer URLs; media bytes are streamed separately.
 const PLUGIN_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
@@ -140,15 +167,6 @@ impl LoadedPlugin {
             );
         }
         result
-    }
-
-    /// Whether a call now answers 401 at once, the plugin not run: its credential is
-    /// refused, or it has none and waits for its sign-in. Such a 401 tells nothing of
-    /// the call's input (a link of another site gets it too).
-    pub fn answers_at_once(&self) -> bool {
-        let name = &self.infos.name;
-        (self.credential.as_ref()).is_some_and(|gate| gate.refused_error(name).is_some())
-            || (self.blockers.as_ref()).is_some_and(|gate| gate.blocked_error(name).is_some())
     }
 
     /// Whether the plugin has `function` (a wasm export, or one of a gallery-dl site's).
