@@ -17,6 +17,81 @@ use crate::{
     tools::array_tools::replace_add_remove_from_array,
 };
 
+/// Prefixes of the AI tag ids written among alternative names before they moved to
+/// `otherids`. Ids under another prefix (a custom model named after its file) are moved
+/// when `get_ai_tag` finds them.
+const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
+
+/// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
+fn is_known_ai_id(entry: &str) -> bool {
+    let Some((prefix, number)) = entry.split_once(':') else {
+        return false;
+    };
+    KNOWN_AI_ID_PREFIXES.contains(&prefix)
+        && !number.is_empty()
+        && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The `alt` column of a list of alternative names: empty segments dropped, `NULL` when
+/// none is left (never an empty string or a lone separator).
+fn alts_column(alts: Vec<String>) -> Option<String> {
+    let alts: Vec<String> = alts
+        .into_iter()
+        .filter(|alt| !alt.trim().is_empty())
+        .collect();
+    (!alts.is_empty()).then(|| alts.join("|"))
+}
+
+/// Migration step: every alternative name that is an AI tag id under a known prefix
+/// moves into the tag's `otherids`, appended when missing. The other alternative names
+/// stay in their order, empty segments dropped, `NULL` when none is left. A tag whose `otherids` cannot be read is left as it is.
+/// Returns the number of tags changed.
+pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
+    let conditions = KNOWN_AI_ID_PREFIXES
+        .iter()
+        .map(|prefix| format!("alt LIKE '%{prefix}:%'"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let candidates = {
+        let mut query = conn.prepare(&format!(
+            "SELECT id, alt, otherids FROM tags WHERE {conditions}"
+        ))?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut update = conn.prepare("UPDATE tags SET alt = ?, otherids = ? WHERE id = ?")?;
+    let mut changed = 0;
+    for (id, alt, otherids) in candidates {
+        let alts: Vec<String> = from_pipe_separated_optional(alt).unwrap_or_default();
+        let (ids, kept): (Vec<String>, Vec<String>) =
+            alts.into_iter().partition(|alt| is_known_ai_id(alt));
+        if ids.is_empty() {
+            continue;
+        }
+        let mut otherids = match otherids.as_deref().map(str::trim) {
+            None | Some("") => vec![],
+            Some(json) => match serde_json::from_str::<Vec<String>>(json) {
+                Ok(otherids) => otherids,
+                Err(_) => continue,
+            },
+        };
+        for ai_id in ids {
+            if !otherids.contains(&ai_id) {
+                otherids.push(ai_id);
+            }
+        }
+        update.execute(params![alts_column(kept), OtherIds::from(otherids), id])?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
 impl SqliteLibraryStore {
     fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
         Ok(Tag {
@@ -99,29 +174,65 @@ impl SqliteLibraryStore {
         Ok(row)
     }
 
-    /// Returns the first tag whose stored `otherids` JSON overlaps any entry in the provided list.
-    /// Each stored entry looks like `"platform:value"` inside a JSON array, so we match with LIKE `%"entry"%`.
+    /// The first tag whose `otherids` hold one of the entries: an exact (case-sensitive)
+    /// match of a text element of the stored JSON array, never a pattern. A row whose
+    /// `otherids` is not a JSON array is skipped.
     pub async fn get_tag_by_otherids(&self, otherids: OtherIds) -> Result<Option<Tag>> {
         if otherids.0.is_empty() {
             return Ok(None);
         }
         let row = self.connection.call(move |conn| {
-            let conditions = otherids.0.iter()
-                .map(|_| "otherids LIKE ?")
-                .collect::<Vec<_>>()
-                .join(" OR ");
+            let placeholders = vec!["?"; otherids.0.len()].join(", ");
+            // `json_each` and `json_type` fail on malformed JSON: such a row gives NULL,
+            // no element, through the CASE (evaluated lazily).
             let sql = format!(
-                "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE {}",
-                conditions
+                "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags
+                 WHERE EXISTS (SELECT 1 FROM json_each(
+                     CASE WHEN json_valid(tags.otherids) THEN
+                         CASE json_type(tags.otherids) WHEN 'array' THEN tags.otherids END
+                     END
+                 ) WHERE type = 'text' AND value IN ({placeholders}))
+                 ORDER BY added, id LIMIT 1"
             );
-            let like_params: Vec<String> = otherids.0.iter()
-                .map(|entry| format!("%\"{}\"%" , entry))
-                .collect();
             let mut query = conn.prepare(&sql)?;
-            let row = query.query_row(params_from_iter(like_params.iter()), Self::row_to_tag).optional()?;
+            let row = query.query_row(params_from_iter(otherids.0.iter()), Self::row_to_tag).optional()?;
             Ok(row)
         }).await?;
         Ok(row)
+    }
+
+    /// The folder `name` under `parent` (a root tag when `None`), for a path: matched on
+    /// its name only (case-insensitive), never on an alternative name.
+    pub async fn get_child_tag_by_name(
+        &self,
+        parent: Option<String>,
+        name: &str,
+    ) -> Result<Option<Tag>> {
+        let name = name.to_string();
+        let row = self.connection.call(move |conn| {
+            let mut query = conn.prepare(
+                "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags
+                 WHERE name = ?1 COLLATE NOCASE AND parent IS ?2 ORDER BY added, id LIMIT 1",
+            )?;
+            Ok(query.query_row(params![name, parent], Self::row_to_tag).optional()?)
+        }).await?;
+        Ok(row)
+    }
+
+    /// Whether other tags have this one as their parent (a folder).
+    pub async fn tag_has_children(&self, tag_id: &str) -> Result<bool> {
+        let tag_id = tag_id.to_string();
+        let has = self
+            .connection
+            .call(move |conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tags WHERE parent = ?)",
+                    [tag_id],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?;
+        Ok(has)
     }
 
     pub async fn update_tag(&self, tag_id: &str, update: TagForUpdate) -> Result<()> {
@@ -163,8 +274,13 @@ impl SqliteLibraryStore {
             where_query.add_update(&update.kind, "type");
 
             let alts = replace_add_remove_from_array(existing_tag.alt.clone(), update.alt, update.add_alts, update.remove_alts);
-            let v = to_pipe_separated_optional(alts);
-            where_query.add_update(&v, "alt");
+            // Empty segments dropped; no alternative name left: NULL, not "".
+            let v = alts.clone().and_then(alts_column);
+            if alts.is_some() && v.is_none() {
+                where_query.add_nullify("alt");
+            } else {
+                where_query.add_update(&v, "alt");
+            }
 
             where_query.add_update(&update.thumb, "thumb");
             where_query.add_update(&update.params, "params");
@@ -178,16 +294,19 @@ impl SqliteLibraryStore {
             let otherids: Option<OtherIds> = otherids.map(OtherIds::from);
             where_query.add_update(&otherids, "otherids");
 
-            let generated = Some(update.generated.unwrap_or_default());
-            where_query.add_update(&generated, "generated");
+            // Left out: kept as it is.
+            where_query.add_update(&update.generated, "generated");
 
 
 
             where_query.add_where(QueryWhereType::Equal("id", &id));
 
 
-            let update_sql = format!("UPDATE Tags SET {} {}", where_query.format_update(), where_query.format());
-            tx.execute(&update_sql, where_query.values())?;
+            // Nothing to set (a merge's `migrate_to` alone): no UPDATE.
+            if !where_query.format_update().is_empty() {
+                let update_sql = format!("UPDATE Tags SET {} {}", where_query.format_update(), where_query.format());
+                tx.execute(&update_sql, where_query.values())?;
+            }
 
             if let Some(migrate_to) = &update.migrate_to {
                 tx.execute("UPDATE or IGNORE media_tag_mapping SET tag_ref = ? where tag_ref = ?", params![&migrate_to, id])?;
@@ -290,15 +409,11 @@ impl SqliteLibraryStore {
         for element in path {
             let previous_parent = parent.clone();
 
-            let tag_by_name_and_parent = self
-                .get_tags(TagQuery::new_with_name_and_parent(
-                    element,
-                    previous_parent.clone(),
-                ))
-                .await?
-                .into_iter()
-                .nth(0);
-            parent = if let Some(parent) = tag_by_name_and_parent {
+            // A folder by its name only, a root tag first.
+            let folder = self
+                .get_child_tag_by_name(previous_parent.clone(), element)
+                .await?;
+            parent = if let Some(parent) = folder {
                 Some(parent.id.clone())
             } else {
                 let id = nanoid!();
@@ -319,14 +434,12 @@ impl SqliteLibraryStore {
         all_names.insert(0, last_element.to_string());
 
         for name in all_names {
+            // `get_tags` sets no parent condition for `None`: checked here.
             let tag_by_name_and_parent = self
-                .get_tags(TagQuery::new_with_name_and_parent(
-                    &name,
-                    parent.as_ref().and_then(|t| Some(t.clone())),
-                ))
+                .get_tags(TagQuery::new_with_name_and_parent(&name, parent.clone()))
                 .await?
                 .into_iter()
-                .nth(0);
+                .find(|tag| tag.parent == parent);
             if let Some(tag) = tag_by_name_and_parent {
                 return Ok(tag);
             }
@@ -695,6 +808,329 @@ mod tests {
         assert_eq!(
             store.get_tag("c").await.unwrap().unwrap().path,
             "/Parent/TagXXé/Renamed/"
+        );
+    }
+
+    async fn insert_raw_tags(
+        store: &SqliteLibraryStore,
+        tags: &[(&str, Option<&str>, Option<&str>)],
+    ) {
+        let tags: Vec<(String, Option<String>, Option<String>)> = tags
+            .iter()
+            .map(|(id, alt, otherids)| {
+                (
+                    id.to_string(),
+                    alt.map(str::to_string),
+                    otherids.map(str::to_string),
+                )
+            })
+            .collect();
+        store
+            .connection
+            .call(move |conn| {
+                for (id, alt, otherids) in tags {
+                    conn.execute(
+                        "INSERT INTO tags (id, name, alt, otherids, path) VALUES (?, ?, ?, ?, '/')",
+                        params![id, id, alt, otherids],
+                    )?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn raw_tags(store: &SqliteLibraryStore) -> Vec<(String, Option<String>, Option<String>)> {
+        store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare("SELECT id, alt, otherids FROM tags ORDER BY id")?;
+                let rows =
+                    query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn run_ai_id_migration(store: &SqliteLibraryStore) -> usize {
+        store
+            .connection
+            .call(|conn| Ok(move_ai_ids_to_otherids(conn)?))
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn known_ai_ids_are_a_known_prefix_and_digits() {
+        for id in ["wd-v1-4-tags:475775", "wd-v3:212816", "ram-plus:17"] {
+            assert!(is_known_ai_id(id), "{id}");
+        }
+        for alt in [
+            "wd-v3:",
+            "wd-v3:12a",
+            "custom-model:12",
+            "WD-V3:12",
+            "dog",
+            "wd-v3",
+            " wd-v3:12",
+        ] {
+            assert!(!is_known_ai_id(alt), "{alt}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_migration_moves_known_ai_ids_to_otherids() {
+        let store =
+            SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+                .await
+                .unwrap();
+        insert_raw_tags(
+            &store,
+            &[
+                ("a-only-id", Some("wd-v1-4-tags:4939"), None),
+                (
+                    "b-mixed",
+                    Some("0|bathtub|wd-v1-4-tags:8696|wd-v1-4-tags:372"),
+                    None,
+                ),
+                (
+                    "c-builtin",
+                    Some("wd-v3:5|dog alt|ram-plus:17"),
+                    Some("[\"@someone\"]"),
+                ),
+                ("d-already", Some("ram-plus:17"), Some("[\"ram-plus:17\"]")),
+                ("e-other-prefix", Some("custom-model:7|cat"), None),
+                ("f-not-an-id", Some("wd-v3:12a|wd-v3:"), Some("[]")),
+                ("g-no-alt", None, Some("[\"tmdb:18\"]")),
+                ("h-bad-otherids", Some("wd-v3:5"), Some("not json")),
+                ("i-empty-segments", Some("|wd-v1-4-tags:4939|"), None),
+                ("j-empty-kept", Some("|cat||wd-v3:5|"), None),
+            ],
+        )
+        .await;
+
+        assert_eq!(run_ai_id_migration(&store).await, 6);
+        let tags = raw_tags(&store).await;
+        let expected: Vec<(String, Option<String>, Option<String>)> = [
+            ("a-only-id", None, Some("[\"wd-v1-4-tags:4939\"]")),
+            (
+                "b-mixed",
+                Some("0|bathtub"),
+                Some("[\"wd-v1-4-tags:8696\",\"wd-v1-4-tags:372\"]"),
+            ),
+            (
+                "c-builtin",
+                Some("dog alt"),
+                Some("[\"@someone\",\"wd-v3:5\",\"ram-plus:17\"]"),
+            ),
+            ("d-already", None, Some("[\"ram-plus:17\"]")),
+            ("e-other-prefix", Some("custom-model:7|cat"), None),
+            ("f-not-an-id", Some("wd-v3:12a|wd-v3:"), Some("[]")),
+            ("g-no-alt", None, Some("[\"tmdb:18\"]")),
+            ("h-bad-otherids", Some("wd-v3:5"), Some("not json")),
+            ("i-empty-segments", None, Some("[\"wd-v1-4-tags:4939\"]")),
+            ("j-empty-kept", Some("cat"), Some("[\"wd-v3:5\"]")),
+        ]
+        .into_iter()
+        .map(|(id, alt, otherids)| (id.into(), alt.map(Into::into), otherids.map(Into::into)))
+        .collect();
+        assert_eq!(tags, expected);
+        // Moved ids are found through `otherids`.
+        let found = store
+            .get_tag_by_otherids(OtherIds(vec!["wd-v1-4-tags:372".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "b-mixed");
+        // A second run changes nothing.
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        assert_eq!(raw_tags(&store).await, expected);
+    }
+
+    #[tokio::test]
+    async fn the_migration_leaves_a_library_without_ai_ids_untouched() {
+        let store =
+            SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+                .await
+                .unwrap();
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        let tags = [
+            ("dog", Some("doggy|puppy"), None),
+            ("drama", None, Some("[\"tmdb:18\"]")),
+            ("empty", Some(""), None),
+        ];
+        insert_raw_tags(&store, &tags).await;
+        let before = raw_tags(&store).await;
+        assert_eq!(run_ai_id_migration(&store).await, 0);
+        assert_eq!(raw_tags(&store).await, before);
+    }
+
+    async fn new_store() -> SqliteLibraryStore {
+        SqliteLibraryStore::new(tokio_rusqlite::Connection::open_in_memory().await.unwrap())
+            .await
+            .unwrap()
+    }
+
+    async fn user_version(store: &SqliteLibraryStore) -> usize {
+        store
+            .connection
+            .call(|conn| Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_version_69_library_moves_its_ai_ids_through_migrate() {
+        let store = new_store().await;
+        let latest = user_version(&store).await;
+        assert!(latest >= 70);
+        // Back to version 69, with the ids still among alternative names.
+        store
+            .connection
+            .call(|conn| Ok(conn.pragma_update(None, "user_version", 69)?))
+            .await
+            .unwrap();
+        insert_raw_tags(
+            &store,
+            &[
+                (
+                    "mixed",
+                    Some("0|bathtub|wd-v1-4-tags:8696|wd-v1-4-tags:372"),
+                    None,
+                ),
+                ("only", Some("|ram-plus:17|"), Some("[\"tmdb:18\"]")),
+                ("none", Some("doggy|puppy"), None),
+            ],
+        )
+        .await;
+
+        store.migrate().await.unwrap();
+        assert_eq!(user_version(&store).await, latest);
+        let expected: Vec<(String, Option<String>, Option<String>)> = [
+            (
+                "mixed",
+                Some("0|bathtub"),
+                Some("[\"wd-v1-4-tags:8696\",\"wd-v1-4-tags:372\"]"),
+            ),
+            ("none", Some("doggy|puppy"), None),
+            ("only", None, Some("[\"tmdb:18\",\"ram-plus:17\"]")),
+        ]
+        .into_iter()
+        .map(|(id, alt, otherids)| (id.into(), alt.map(Into::into), otherids.map(Into::into)))
+        .collect();
+        assert_eq!(raw_tags(&store).await, expected);
+        let found = store
+            .get_tag_by_otherids(OtherIds(vec!["wd-v1-4-tags:8696".into()]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, "mixed");
+        // Current: a second migrate changes nothing.
+        store.migrate().await.unwrap();
+        assert_eq!(raw_tags(&store).await, expected);
+    }
+
+    #[tokio::test]
+    async fn otherids_match_whole_entries_exactly() {
+        let store = new_store().await;
+        insert_raw_tags(
+            &store,
+            &[
+                ("builtin", None, Some("[\"wd-v3:1\"]")),
+                ("quoted", None, Some(r#"["x", "a\"b:2"]"#)),
+                ("number", None, Some("[1]")),
+                ("bad", None, Some("not json")),
+                ("object", None, Some(r#"{"wd_v3:1": "wd_v3:1"}"#)),
+                ("text", None, Some("\"wd_v3:1\"")),
+            ],
+        )
+        .await;
+        let store = &store;
+        let find = move |id: &str| {
+            let otherids = OtherIds(vec![id.to_string()]);
+            async move {
+                store
+                    .get_tag_by_otherids(otherids)
+                    .await
+                    .unwrap()
+                    .map(|tag| tag.id)
+            }
+        };
+        assert_eq!(find("wd-v3:1").await.as_deref(), Some("builtin"));
+        // `_` is no wildcard, the case counts, a part of an entry is no entry.
+        assert_eq!(find("wd_v3:1").await, None);
+        assert_eq!(find("WD-V3:1").await, None);
+        assert_eq!(find("wd-v3:").await, None);
+        assert_eq!(find("%").await, None);
+        // Only text elements.
+        assert_eq!(find("1").await, None);
+        // JSON escaping is followed.
+        assert_eq!(find("a\"b:2").await.as_deref(), Some("quoted"));
+        // Any of several entries.
+        let any = store
+            .get_tag_by_otherids(OtherIds(vec!["x:1".into(), "wd-v3:1".into()]))
+            .await
+            .unwrap()
+            .map(|tag| tag.id);
+        assert_eq!(any.as_deref(), Some("builtin"));
+    }
+
+    #[tokio::test]
+    async fn names_with_alt_match_whole_names_without_wildcards() {
+        let store = new_store().await;
+        insert_raw_tags(&store, &[("dashed", Some("my-model:1|Doggy"), None)]).await;
+        let store = &store;
+        let find = move |name: &str| {
+            let query = TagQuery::new_with_name(name);
+            async move {
+                store
+                    .get_tags(query)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|tag| tag.id)
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert!(find("my_model:1").await.is_empty());
+        assert!(find("my-model:%").await.is_empty());
+        assert!(find("model:1").await.is_empty());
+        assert_eq!(find("my-model:1").await, ["dashed"]);
+        // Case-insensitive, as before.
+        assert_eq!(find("doggy").await, ["dashed"]);
+        assert_eq!(find("DASHED").await, ["dashed"]);
+    }
+
+    #[tokio::test]
+    async fn an_update_keeps_generated_and_writes_no_empty_alt() {
+        let store = new_store().await;
+        store
+            .add_tag(TagForInsert {
+                id: "t".into(),
+                name: "t".into(),
+                alt: Some(vec!["a".into(), "".into()]),
+                generated: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store
+            .update_tag(
+                "t",
+                TagForUpdate {
+                    remove_alts: Some(vec!["a".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let tag = store.get_tag("t").await.unwrap().unwrap();
+        assert!(tag.generated);
+        assert_eq!(
+            raw_tags(&store).await,
+            [("t".to_string(), None, None)],
+            "alt NULL"
         );
     }
 }

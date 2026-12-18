@@ -177,6 +177,9 @@ pub struct ModelController {
     /// Serializes migration creation against file mutations within each library. Mutations
     /// hold a read guard; creating the durable job briefly holds the matching write guard.
     pub library_encryption_gates: Arc<RwLock<HashMap<String, Arc<RwLock<()>>>>>,
+    /// One lock per library, held by `get_ai_tag` from its lookups to its writes, so two
+    /// medias tagged at once never make the same AI tag or folder twice.
+    pub ai_tag_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 
     /// Broadcast channel for SSE events
     pub sse_tx: broadcast::Sender<SseEvent>,
@@ -214,6 +217,7 @@ impl ModelController {
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
             library_encryption_gates: Arc::new(RwLock::new(HashMap::new())),
+            ai_tag_locks: Arc::new(RwLock::new(HashMap::new())),
             convert_queue: Arc::new(RwLock::new(VecDeque::new())),
             convert_current: Arc::new(RwLock::new(false)),
             convert_current_process: Arc::new(RwLock::new(None)),

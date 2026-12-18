@@ -3927,9 +3927,12 @@ impl ModelController {
                     let mut prediction = model.clone().tag_image_async(buffer.to_vec()).await?;
                     if insert_tags {
                         for tag in &prediction {
-                            let db_tag = self
+                            let Some(db_tag) = self
                                 .get_ai_tag(&library_id, tag.tag.clone(), folder, &requesting_user)
-                                .await?;
+                                .await?
+                            else {
+                                continue;
+                            };
                             self.update_media(
                                 &library_id,
                                 media_id.to_string(),

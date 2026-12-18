@@ -1,0 +1,3 @@
+-- AI tag ids (<model>:<tag id>) move from the alternative names (alt) to otherids.
+-- Splitting a pipe-separated column into a JSON array is done in Rust, in the same
+-- transaction: move_ai_ids_to_otherids in src/model/store/sql/library/tags.rs.
