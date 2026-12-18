@@ -495,9 +495,20 @@ struct JarCookie {
     path: String,
     /// `Secure`: to https links only.
     secure: bool,
+    /// When it expires (a positive `Max-Age` from when it was set, a future `Expires`):
+    /// from then on a tombstone too, the call outliving it.
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl JarCookie {
+    /// Its value, unless it was removed or has expired at `now`.
+    fn live_value(&self, now: chrono::DateTime<chrono::Utc>) -> Option<&str> {
+        match self.expires_at {
+            Some(expires_at) if expires_at <= now => None,
+            _ => self.value.as_deref(),
+        }
+    }
+
     /// Whether it goes to `url`: its host is the cookie's domain, or a subdomain of it
     /// unless the cookie is host-only or the host an IP address; its path matches the
     /// cookie's; and it is https when the cookie is `Secure`.
@@ -542,23 +553,32 @@ impl CallJar {
     /// The `name=value` pairs of the cookies for `url`, the longer paths first (RFC 6265
     /// §5.4), then in the order they were first set.
     fn pairs_for(&self, url: &Url) -> Vec<(String, String)> {
-        let mut cookies: Vec<&JarCookie> = self
+        self.pairs_at(url, chrono::Utc::now())
+    }
+
+    fn pairs_at(&self, url: &Url, now: chrono::DateTime<chrono::Utc>) -> Vec<(String, String)> {
+        let mut cookies: Vec<(&JarCookie, &str)> = self
             .0
             .iter()
-            .filter(|cookie| cookie.value.is_some() && cookie.goes_to(url))
+            .filter(|cookie| cookie.goes_to(url))
+            .filter_map(|cookie| Some((cookie, cookie.live_value(now)?)))
             .collect();
-        cookies.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
+        cookies.sort_by_key(|(cookie, _)| std::cmp::Reverse(cookie.path.len()));
         cookies
             .into_iter()
-            .filter_map(|cookie| Some((cookie.name.clone(), cookie.value.clone()?)))
+            .map(|(cookie, value)| (cookie.name.clone(), value.to_string()))
             .collect()
     }
 
-    /// The names of the cookies removed along the way for `url`.
+    /// The names of the cookies removed along the way, or expired since, for `url`.
     fn removed_for(&self, url: &Url) -> Vec<String> {
+        self.removed_at(url, chrono::Utc::now())
+    }
+
+    fn removed_at(&self, url: &Url, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
         self.0
             .iter()
-            .filter(|cookie| cookie.value.is_none() && cookie.goes_to(url))
+            .filter(|cookie| cookie.live_value(now).is_none() && cookie.goes_to(url))
             .map(|cookie| cookie.name.clone())
             .collect()
     }
@@ -620,11 +640,15 @@ fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
         return None;
     }
     // Max-Age wins over Expires.
-    let expired = match (max_age, expires) {
-        (Some(seconds), _) => seconds <= 0,
-        (None, Some(expires)) => expires <= chrono::Utc::now(),
-        (None, None) => false,
+    let now = chrono::Utc::now();
+    let expires_at = match (max_age, expires) {
+        (Some(seconds), _) => Some(
+            now.checked_add_signed(chrono::TimeDelta::seconds(seconds.min(i32::MAX as i64)))
+                .unwrap_or(now),
+        ),
+        (None, expires) => expires,
     };
+    let expired = expires_at.is_some_and(|expires_at| expires_at <= now);
     let (domain, host_only) = match domain {
         None => (host.clone(), true),
         // An IP address has no parent: only its exact self, never its subdomains.
@@ -647,6 +671,7 @@ fn parse_set_cookie(set_cookie: &str, url: &Url) -> Option<JarCookie> {
         host_only,
         path: path.unwrap_or_else(|| default_path(url)),
         secure,
+        expires_at,
     })
 }
 
@@ -1564,6 +1589,37 @@ mod tests {
         assert_eq!(response.status, 0);
         let error = response.error.unwrap_or_default();
         assert!(error.contains("isn't a JSON RsHttpRequest"), "{error}");
+    }
+
+    #[test]
+    fn a_cookie_expiring_during_the_call_is_no_longer_sent() {
+        let url = Url::parse("https://a.example/").unwrap();
+        let mut jar = CallJar::default();
+        jar.store(
+            &url,
+            [
+                HeaderValue::from_static("short=1; Max-Age=1"),
+                HeaderValue::from_static("long=1; Max-Age=3600"),
+                HeaderValue::from_static("dated=1; Expires=Fri, 01 Jan 2100 00:00:00 GMT"),
+                HeaderValue::from_static("session=1"),
+            ]
+            .iter(),
+        );
+        let now = chrono::Utc::now();
+        let names = |pairs: Vec<(String, String)>| {
+            pairs.into_iter().map(|(name, _)| name).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(jar.pairs_at(&url, now)),
+            ["short", "long", "dated", "session"]
+        );
+        // Two seconds later: the short one is gone, and stops the others of its name.
+        let later = now + chrono::TimeDelta::seconds(2);
+        assert_eq!(
+            names(jar.pairs_at(&url, later)),
+            ["long", "dated", "session"]
+        );
+        assert_eq!(jar.removed_at(&url, later), ["short"]);
     }
 
     #[test]

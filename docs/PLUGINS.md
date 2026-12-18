@@ -197,7 +197,8 @@ them (RFC 6265):
   the same domain);
 - **expiry**: an expired one (`Max-Age` of 0 or less, a past `Expires`; `Max-Age` wins)
   removes the one of its name, domain and path, and stops the request's own cookie and
-  the session's of that name on the hops it would have gone to. `Expires` is read as
+  the session's of that name on the hops it would have gone to. One that expires during
+  the call (a short `Max-Age`) does the same on the hops after. `Expires` is read as
   browsers do (RFC 6265 §5.1.1): a weekday right or wrong, short or full, `GMT` or
   `UTC`, a two-digit year, an offset ignored.
 
