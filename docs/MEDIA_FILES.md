@@ -97,7 +97,7 @@ event. Migration 69 moves the shown names that had been kept as person ids into 
 medias' `user_name`, and leaves the same tagging for the accounts people already have
 to be done once (`pending_tasks`, `account_medias`): the task reading people's links
 does it once the plugins and gallery-dl's sites are loaded (an account written as its
-profile link needs them).
+profile link needs them), trying again every minute after a failure.
 
 ## Stored images
 
