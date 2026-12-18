@@ -22,7 +22,7 @@ use std::{
 use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential, PluginInformation, PluginType, RsFileType,
     domain::{
-        blocker::SiteSession,
+        blocker::{BlockerNeed, SiteSession},
         gallery_dl::{GalleryDlLogin, GalleryDlSite},
     },
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
@@ -31,7 +31,10 @@ use rs_plugin_common_interfaces::{
 use serde::Serialize;
 
 use super::credentials::CredentialGate;
-use crate::model::site_sessions::SiteSessions;
+use crate::model::{
+    blockers::{Blockers, CHECK_REQUIRED, verify_need, waiting_for_check},
+    site_sessions::SiteSessions,
+};
 use crate::tools::{
     file_tools::{filename_from_path, get_mime_from_filename},
     gallery_dl::{
@@ -189,6 +192,10 @@ async fn run_in_turn(
     plugin: &str,
 ) -> (Result<Arc<GalleryDlOutput>, CallError>, Instant) {
     let called = Instant::now();
+    // Its site's anti-bot check is awaited: not run, it answers the check at once.
+    if let Some(BlockerNeed::Verify { url, .. }) = Blockers::server().verify_blocking(&call.url) {
+        return (Err((extism::Error::msg(url), CHECK_REQUIRED)), called);
+    }
     // The server's session of the link's host: its cookies and user agent go with the
     // credential's (see `credentials::credential_options`).
     let session = SiteSessions::server().for_url(&call.url);
@@ -346,7 +353,8 @@ fn all_posts_options() -> Vec<(String, String)> {
 }
 
 /// What each account answers, with its place among the person's, and when the first was
-/// read. A refused credential, a rate limit or the time limit ([`run::ends_reads`]) ends
+/// read. A refused credential, an anti-bot check, a rate limit or the time limit
+/// ([`run::ends_reads`]) ends
 /// it at once, also one met after a few posts when an account is left to read; another
 /// failure (an account renamed, private) is logged and the others read. No post read: the
 /// failure, rather one that isn't a 404 (nothing found, kept as such).
@@ -573,6 +581,10 @@ pub async fn process_unclaimed(
     let name = format!("{} (gallery-dl)", site.name);
     match process(&site, request.clone(), None, None, &name).await.0 {
         Ok(processed) => Some(processed),
+        // The site wants an anti-bot check: the request waits for it.
+        Err((error, CHECK_REQUIRED)) if verify_need(&error.to_string()).is_some() => {
+            Some(waiting_for_check(request.clone(), &error.to_string()))
+        }
         Err((error, code)) => {
             if code != 404 {
                 log_error(
@@ -1048,7 +1060,7 @@ mod tests {
         for answers in [vec![Err(500), Err(404)], vec![Err(404), Err(500)]] {
             assert_eq!(read(answers).await, (Err(500), both.clone()));
         }
-        for code in [401, 429, 504] {
+        for code in [401, 428, 429, 504] {
             let answers = vec![Err(code), Ok(some.clone())];
             assert_eq!(read(answers).await, (Err(code), vec![0]));
             // Met after a post: no other account is asked.
@@ -1198,6 +1210,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_link_waiting_for_its_check_is_never_run() {
+        let site = GalleryDlSite {
+            category: "checked".into(),
+            name: "Checked".into(),
+            domains: vec!["https://gallery-waiting.example/".into()],
+            login: GalleryDlLogin::Login,
+            ..Default::default()
+        };
+        Blockers::server().open(verify_need("https://gallery-waiting.example/check").unwrap());
+        let input = serde_json::to_vec(&RsRequestPluginRequest {
+            request: RsRequest::from_url("https://gallery-waiting.example/p/1"),
+            credential: None,
+            params: None,
+        })
+        .unwrap();
+        let started = Instant::now();
+        let (result, _) = call(&site, "process", &input, None, "Checked").await;
+        let (error, code) = result.unwrap_err();
+        assert_eq!(code, CHECK_REQUIRED);
+        assert_eq!(error.to_string(), "https://gallery-waiting.example/check");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
     async fn calls_without_a_run() {
         let site = bluesky();
         // A function gallery-dl plugins don't have.
@@ -1265,6 +1301,7 @@ mod tests {
             infos: plugin_infos(&site),
             runtime: PluginRuntime::GalleryDl(Arc::new(site)),
             credential: None,
+            blockers: None,
         }
         .with_credential(&refusals, Some(&credential));
         let request = RsRequestPluginRequest {

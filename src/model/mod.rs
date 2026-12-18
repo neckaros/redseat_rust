@@ -1,4 +1,5 @@
 pub mod backups;
+pub mod blockers;
 pub mod credentials;
 pub mod error;
 pub mod libraries;
@@ -176,6 +177,9 @@ pub struct ModelController {
     /// The sites' sessions, by domain: the plugin manager's, the
     /// server's in production ([`site_sessions::SiteSessions::server`]).
     pub site_sessions: site_sessions::SiteSessions,
+    /// The open blockers and the work waiting on them: the plugin manager's, the
+    /// server's in production ([`blockers::Blockers::server`]).
+    pub blockers: blockers::Blockers,
     /// Held by a library update from its write to its event, so the cache and the
     /// event never come from an older read than the ones of another update. One
     /// lock for all libraries: updates are rare and short.
@@ -218,6 +222,7 @@ impl ModelController {
         let (sse_tx, _) = broadcast::channel::<SseEvent>(1024);
         Self {
             site_sessions: plugin_manager.site_sessions.clone(),
+            blockers: plugin_manager.blockers.clone(),
             store: Arc::new(store),
             plugin_manager: Arc::new(plugin_manager),
             trakt: Arc::new(TraktContext::from_env()),
@@ -259,6 +264,7 @@ impl ModelController {
         let mut plugin_manager = PluginManager::new().await.expect("plugin manager");
         // Its own sessions: a test never changes the server's.
         plugin_manager.site_sessions = site_sessions::SiteSessions::default();
+        plugin_manager.blockers = blockers::Blockers::default();
         Self::unstarted(store, plugin_manager)
     }
 
@@ -285,6 +291,7 @@ impl ModelController {
         });
 
         mc.load_site_sessions().await?;
+        mc.start_blockers().await?;
         mc.cache_update_all_libraries().await?;
         mc.start_credential_refusals().await?;
         mc.migrate_history_ids().await?;

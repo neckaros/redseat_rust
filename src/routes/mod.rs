@@ -17,6 +17,7 @@ pub use rs_plugin_common_interfaces::lookup::{
 };
 
 pub mod backups;
+pub mod blockers;
 pub mod credentials;
 pub mod image_cache;
 pub mod infos;

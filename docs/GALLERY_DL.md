@@ -81,8 +81,8 @@ skipped), its files follow (`[3, url, {fields}]`, with `_http_headers` when a do
 needs headers). A run reading no post but links to read instead (Queue messages, a
 profile answering its media page) runs again on them, in order, until one reads posts:
 gallery-dl's `-J` fails with `output.jsonl`. At most 4 links a level, 2 levels; the
-links of every link of a level make the next. A refused credential, a rate limit or the
-time limit (401, 429, 504) ends it at once; another link's failure is kept and the next
+links of every link of a level make the next. A refused credential, an anti-bot check,
+a rate limit or the time limit (401, 428, 429, 504) ends it at once; another link's failure is kept and the next
 link tried; nothing read: the last failure.
 
 - One run at a time per site (the site's turn, which also guards its cookies file); a
@@ -126,10 +126,18 @@ the failure is the `[-1, {"error", "message"}]` message.
 |---|---|
 | 401 | `AuthenticationError`, `AuthRequired`; `AbortExtraction` with `redirect to login`, `challenge page` or `home page`; `HttpError` `'401` |
 | 404 | `NotFoundError`; `HttpError` `'404`; `AbortExtraction` with `NotFound` or `Unable to resolve handle`; a link it doesn't read (exit 64) |
+| 428 | `ChallengeError`: an anti-bot check page. The message is the link that met it (where a person passes the check), as plugins answer it: see docs/PLUGINS.md "An anti-bot check: 428" |
 | 429 | `HttpError` `'429`; `Rate limit exceeded`; a rate limit wait (above) |
-| 403 | `ChallengeError` (an anti-bot page); `AuthorizationError` (a private or protected resource, the session valid); `HttpError` `'403` (not a refused credential, see docs/PLUGINS.md) |
+| 403 | `AuthorizationError` (a private or protected resource, the session valid); `HttpError` `'403` (not a refused credential, see docs/PLUGINS.md) |
 | 504 | the 2-minute limit |
 | 500 | anything else |
+
+A check, like a refused credential, a rate limit and the time limit, ends the reads of
+the run at once (no other queued link is tried). A site plugin's lookup answering 428
+opens a verify blocker on the link's domain; its `process` answering 428 is the request
+waiting for the check (`requireUser` + `verify`), as is the fallback's (below). While
+that check is awaited, a run of a link of its domain answers 428 at once, gallery-dl not
+started. See docs/PLUGINS.md "Blockers".
 
 ## Lookup
 
@@ -286,5 +294,7 @@ most specific site when several match): processed by gallery-dl, without credent
 Not when the request was aimed at a plugin, nor when a plugin of that site
 (`gallery-dl:<category>`) is among the plugins the request could use: its answer (a
 refused credential, a rate limit, a failure) stands, the fallback never goes around
-it. When gallery-dl can't read it, the usual fallback (yt-dlp for a page). The link is
+it. A challenge page (428) makes the request wait for the check (`requireUser` +
+`verify` on the link). When gallery-dl can't read it, the usual fallback (yt-dlp for a
+page). The link is
 looked up in the list of sites: other links never wait for gallery-dl.

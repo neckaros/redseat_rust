@@ -14,10 +14,14 @@ use std::{
 
 use rs_plugin_common_interfaces::request::{RsCookie, RsRequest};
 
-use crate::{domain::blocker::SiteSession, tools::clock::now};
+use crate::{
+    domain::blocker::{BlockerNeed, SiteSession},
+    tools::clock::now,
+};
 
 use super::{
     ModelController,
+    blockers::session_solves,
     error::{Error, Result},
     users::{ConnectedUser, UserRole},
 };
@@ -424,15 +428,46 @@ impl ModelController {
         let mut session = session_to_store(session)?;
         let mc = self.clone();
         // Its own task: a caller gone meanwhile (a request cancelled) never leaves the
-        // database written and memory not.
+        // database written and memory not, nor the checks it passes open.
         run_to_end(async move {
-            let _changes = mc.site_sessions.changes.lock().await;
-            session.stored = now().timestamp_millis();
-            mc.store.upsert_site_session(session.clone()).await?;
-            mc.site_sessions.insert(session.clone());
+            {
+                let _changes = mc.site_sessions.changes.lock().await;
+                session.stored = now().timestamp_millis();
+                mc.store.upsert_site_session(session.clone()).await?;
+                mc.site_sessions.insert(session.clone());
+            }
+            // The checks it passes are done: their work goes on.
+            mc.solve_blockers(|blocker| {
+                matches!(&blocker.need, BlockerNeed::Verify { domain, .. } if session_solves(&session.domain, domain))
+            });
             Ok(session)
         })
         .await
+    }
+
+    /// Drops the session of the host of `url`, when there is one: its site asked for
+    /// the check again (a verify blocker opened), so it stopped working.
+    pub(super) async fn drop_site_session_for(&self, url: &str) {
+        let _changes = self.site_sessions.changes.lock().await;
+        let Some(session) = self.site_sessions.for_url(url) else {
+            return;
+        };
+        match self.store.remove_site_session(&session.domain).await {
+            Ok(_) => {
+                self.site_sessions.remove(&session.domain);
+                crate::tools::log::log_info(
+                    crate::tools::log::LogServiceType::Plugin,
+                    format!("The session of {} stopped working: dropped", session.domain),
+                );
+            }
+            Err(error) => crate::tools::log::log_error(
+                crate::tools::log::LogServiceType::Plugin,
+                format!(
+                    "Unable to drop the session of {}: {error:#}",
+                    session.domain
+                ),
+            ),
+        }
     }
 
     /// Removes the session of the domain (normalized as when stored): the session

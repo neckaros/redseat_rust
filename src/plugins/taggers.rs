@@ -33,6 +33,7 @@ pub fn loaded_plugin(tagger: BuiltinTagger) -> LoadedPlugin {
         infos: plugin_infos(tagger),
         runtime: PluginRuntime::Tagger(tagger),
         credential: None,
+        blockers: None,
         filename,
     }
 }

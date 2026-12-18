@@ -303,6 +303,11 @@ impl RsRequestHeader for RequestBuilder {
         request: &RsRequest,
         range: &Option<RangeDefinition>,
     ) -> RsResult<Self> {
+        // A host whose anti-bot check is awaited is not asked: the read waits for it.
+        if let Some(need) = crate::model::blockers::Blockers::server().verify_blocking(&request.url)
+        {
+            return Err(Error::Blocked(need).into());
+        }
         // The server's session of the link's host, when it has one: its cookies with the
         // request's own, its user agent instead of any other.
         let request: &RsRequest = &crate::model::site_sessions::with_site_session(request);
@@ -677,7 +682,18 @@ impl SourceRead {
                         .into_response(library_id, range, None, Some((mc, user)))
                         .await
                 }
-                RsRequestStatus::FinalPrivate => {
+                // A host with a site session is never a redirect: only the server can
+                // pass its site's check.
+                RsRequestStatus::FinalPublic if !has_site_session(&request.url) => {
+                    let mut headers = axum::http::HeaderMap::new();
+                    if let Ok(url) = HeaderValue::from_str(&request.url) {
+                        headers.append(axum::http::header::LOCATION, url);
+                    }
+                    let status = axum::http::StatusCode::SEE_OTHER;
+                    let body = Body::empty();
+                    Ok((status, headers, body).into_response())
+                }
+                RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic => {
                     // The request's headers, cookies and referer, as a download sends them.
                     // A page or a playlist: yt-dlp reads it, never streamed as a file. An
                     // error page (403, 404…) is the host's answer: forwarded as it is.
@@ -743,16 +759,6 @@ impl SourceRead {
 
                     Ok((status, response_headers, body).into_response())
                 }
-                RsRequestStatus::FinalPublic => {
-                    println!("final public");
-                    let mut headers = axum::http::HeaderMap::new();
-                    if let Ok(url) = HeaderValue::from_str(&request.url) {
-                        headers.append(axum::http::header::LOCATION, url);
-                    }
-                    let status = axum::http::StatusCode::SEE_OTHER;
-                    let body = Body::empty();
-                    Ok((status, headers, body).into_response())
-                }
                 // Not final yet: what reading it takes, then read that.
                 _ => {
                     let request = processable(request)?;
@@ -777,6 +783,13 @@ impl SourceRead {
             },
         }
     }
+}
+
+/// Whether the server has a session for the host of `url` (see `model::site_sessions`).
+fn has_site_session(url: &str) -> bool {
+    crate::model::site_sessions::SiteSessions::server()
+        .for_url(url)
+        .is_some()
 }
 
 /// A request the server can process now: `requireAdd` and `requireUser` wait for the
@@ -1402,6 +1415,38 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 403);
+    }
+}
+
+#[cfg(test)]
+mod blocked_read_tests {
+    use super::RsRequestHeader;
+    use crate::model::{
+        blockers::{Blockers, blocker_need, verify_need},
+        error::Error,
+    };
+    use rs_plugin_common_interfaces::RsRequest;
+
+    #[test]
+    fn a_read_of_a_host_waiting_for_its_check_is_never_sent() {
+        // The server's blockers: a domain no other test uses.
+        let need = verify_need("https://www.read-waiting.example/check").unwrap();
+        Blockers::server().open(need.clone());
+        let request = RsRequest::from_url("https://media.read-waiting.example/file.mp4");
+        let error = reqwest::Client::new()
+            .get(&request.url)
+            .add_request_headers(&request, &None)
+            .unwrap_err();
+        assert!(matches!(&error, crate::Error::Model(Error::Blocked(blocked)) if *blocked == need));
+        assert_eq!(blocker_need(&error), Some(need));
+        // Another host is read.
+        let other = RsRequest::from_url("https://read-free.example/file.mp4");
+        assert!(
+            reqwest::Client::new()
+                .get(&other.url)
+                .add_request_headers(&other, &None)
+                .is_ok()
+        );
     }
 }
 

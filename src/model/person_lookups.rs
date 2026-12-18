@@ -51,6 +51,7 @@ use tokio::{
 
 use super::{
     ModelController,
+    blockers::{BlockedJob, plugin_need},
     image_files::{IMAGE_EXTENSION, MAX_IMAGE_BYTES},
     medias::origin_file,
     person_follows::{person_media_query, seen_key},
@@ -59,7 +60,11 @@ use super::{
     users::ConnectedUser,
 };
 use crate::{
-    domain::{library::LibraryRole, plugin::PluginWithCredential},
+    domain::{
+        blocker::{BlockedWork, BlockedWorkKind},
+        library::LibraryRole,
+        plugin::PluginWithCredential,
+    },
     error::RsResult,
     plugins::url::LookupSourceResults,
     server::{get_server_folder_path_array, get_server_local_path},
@@ -336,15 +341,23 @@ impl ModelController {
             .await?
             .filter(|plugin| plugin_matches_sources(plugin, search.sources.as_deref()));
         let person_id = person.id.clone();
+        let person_name = person.name.clone();
         let query = person_media_query(person, search.name.clone(), search.page_key.clone());
         let (tx, rx) = mpsc::channel(16);
         for plugin in plugins {
             let (mc, tx, query) = (self.clone(), tx.clone(), query.clone());
             let (library_id, person_id) = (library_id.to_string(), person_id.clone());
+            let person_name = person_name.clone();
             let refresh = search.refresh;
             tokio::spawn(async move {
                 let found = mc
-                    .kept_person_media(&library_id, &person_id, query, plugin, refresh)
+                    .kept_person_media(
+                        &library_id,
+                        (&person_id, &person_name),
+                        query,
+                        plugin,
+                        refresh,
+                    )
                     .await;
                 if let Some(mut found) = found {
                     let marked =
@@ -404,11 +417,13 @@ impl ModelController {
         Ok(())
     }
 
-    /// What is kept of one plugin's results, else what it answers now.
+    /// What is kept of one plugin's results, else what it answers now. A read that met
+    /// a blocker (a sign-in, an anti-bot check) waits on it: the blocker's close tells
+    /// the client to search again.
     async fn kept_person_media(
         &self,
         library_id: &str,
-        person_id: &str,
+        (person_id, person_name): (&str, &str),
         query: RsLookupQuery,
         plugin: PluginWithCredential,
         refresh: bool,
@@ -428,12 +443,27 @@ impl ModelController {
             kept => kept.flatten(),
         };
         let name = plugin.plugin.name.clone();
+        let (plugin_id, credential) = (
+            plugin.plugin.id.clone(),
+            plugin.credential.as_ref().map(|c| c.id.clone()),
+        );
         match self
             .read_person_media(library_id, person_id, query, plugin)
             .await
         {
             Ok(found) => found,
             Err((error, code)) => {
+                if let Some(need) = plugin_need(&plugin_id, credential.as_deref(), code, &error) {
+                    self.wait_on(
+                        need,
+                        BlockedWork {
+                            kind: BlockedWorkKind::PersonSearch,
+                            library: Some(library_id.to_string()),
+                            name: Some(person_name.to_string()),
+                        },
+                        BlockedJob::None,
+                    );
+                }
                 if code != 404 {
                     log_error(
                         LogServiceType::Plugin,

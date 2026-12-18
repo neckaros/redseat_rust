@@ -21,9 +21,12 @@ use std::{
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::domain::{
-    credential::Credential,
-    plugin::{LoadedPlugin, PluginWithCredential},
+use crate::{
+    domain::{
+        credential::Credential,
+        plugin::{LoadedPlugin, PluginWithCredential},
+    },
+    model::blockers::BlockerGate,
 };
 
 use super::PluginManager;
@@ -193,7 +196,17 @@ impl PluginManager {
     /// `plugin` (a loaded plugin), to call with the credential of `with`. Every call
     /// made with a credential goes through here.
     pub fn for_call(&self, plugin: &LoadedPlugin, with: &PluginWithCredential) -> LoadedPlugin {
-        plugin.with_credential(&self.credential_refusals, with.credential.as_ref())
+        let mut plugin =
+            plugin.with_credential(&self.credential_refusals, with.credential.as_ref());
+        plugin.blockers = Some(BlockerGate {
+            blockers: self.blockers.clone(),
+            plugin: with.plugin.id.clone(),
+            credential: with
+                .credential
+                .as_ref()
+                .map(|credential| credential.id.clone()),
+        });
+        plugin
     }
 
     /// The loaded plugin behind `with`, to call with its credential.
@@ -264,6 +277,7 @@ mod tests {
                 compiled, plugin, 1,
             ))),
             credential: None,
+            blockers: None,
         }
     }
 

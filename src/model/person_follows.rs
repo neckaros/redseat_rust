@@ -60,13 +60,18 @@ use rs_plugin_common_interfaces::{
 
 use super::{
     ModelController,
+    blockers::{BlockedJob, blocker_need, plugin_need, waiting_message},
     error::{Error, Result},
     plugins::PluginQuery,
     store::sql::library::person_follows::{PersonFollowCheck, StoredPersonFollow},
     users::ConnectedUser,
 };
 use crate::{
-    domain::{library::LibraryRole, plugin::PluginWithCredential},
+    domain::{
+        blocker::{BlockedWork, BlockedWorkKind, BlockerNeed},
+        library::LibraryRole,
+        plugin::PluginWithCredential,
+    },
     error::{RsError, RsResult},
     plugins::credentials::{CREDENTIAL_REFUSED, fingerprint},
     routes::{bind_downloads_to_person, sse::SseEvent},
@@ -144,8 +149,52 @@ fn now() -> i64 {
     get_time().as_millis() as i64
 }
 
-/// Why an import failed, and the plugin's code (429: rate limited).
-type Failure = (String, i32);
+/// Why a check or an import failed: the message, the plugin's code (429: rate
+/// limited), and what a person must do first when it met a blocker (it then waits on
+/// it, no failure).
+#[derive(Debug, Clone, PartialEq)]
+struct Failure {
+    message: String,
+    code: i32,
+    blocked: Option<BlockerNeed>,
+}
+
+impl Failure {
+    fn new(message: impl Into<String>, code: i32) -> Self {
+        Self {
+            message: message.into(),
+            code,
+            blocked: None,
+        }
+    }
+
+    /// The failure of a call of `plugin`: its message and code, and the blocker they
+    /// say it met (401, 428).
+    fn of_plugin(plugin: &PluginWithCredential, (message, code): (String, i32)) -> Self {
+        let credential = plugin.credential.as_ref().map(|c| c.id.as_str());
+        Self {
+            blocked: plugin_need(&plugin.plugin.id, credential, code, &message),
+            message,
+            code,
+        }
+    }
+
+    fn blocked(need: BlockerNeed) -> Self {
+        Self {
+            message: waiting_message(&need),
+            code: 0,
+            blocked: Some(need),
+        }
+    }
+}
+
+/// What runs a follow's check again once its blocker is done.
+fn follow_job(library_id: &str, follow: &str) -> BlockedJob {
+    BlockedJob::CheckFollow {
+        library: library_id.to_string(),
+        follow: follow.to_string(),
+    }
+}
 
 /// Leaves a plugin that answered 429 alone for [`RATE_LIMIT_PAUSE`].
 fn pause_plugin(plugin: &str) {
@@ -449,7 +498,7 @@ enum Outcome {
     /// A post of several files (the request resolved, with its files): each is added
     /// on its own.
     Files(RsRequest),
-    Failed(String),
+    Failed(Failure),
 }
 
 fn outcome(result: RsResult<Vec<String>>) -> Outcome {
@@ -458,7 +507,10 @@ fn outcome(result: RsResult<Vec<String>>) -> Outcome {
         // A title added by hand already.
         Err(RsError::Model(Error::Duplicate(_, _))) => Outcome::Added(vec![]),
         Err(RsError::Model(Error::NeedFileSelection(resolved))) => Outcome::Files(resolved),
-        Err(error) => Outcome::Failed(format!("{error:#}")),
+        Err(error) => match blocker_need(&error) {
+            Some(need) => Outcome::Failed(Failure::blocked(need)),
+            None => Outcome::Failed(Failure::new(format!("{error:#}"), 500)),
+        },
     }
 }
 
@@ -571,23 +623,25 @@ impl ModelController {
         library_id: &str,
         follow: &PersonFollow,
         person: Person,
-    ) -> std::result::Result<Vec<Item>, (String, i32)> {
+    ) -> std::result::Result<Vec<Item>, Failure> {
         let search = self
             .follow_search(library_id)
             .await
-            .map_err(|error| (format!("{error:#}"), 404))?;
+            .map_err(|error| Failure::new(format!("{error:#}"), 404))?;
         let (plugin, _) = self
             .follow_plugin(library_id, &search, &follow.plugin)
             .await
-            .map_err(|error| (format!("{error:#}"), 404))?;
+            .map_err(|error| Failure::new(format!("{error:#}"), 404))?;
+        let failed = |error| Failure::of_plugin(&plugin, error);
         match search {
             FollowSearch::Media => {
                 // Read now, and kept for the person's page: see `person_lookups`.
                 let person_id = person.id.clone();
                 let query = person_media_query(person, None, None);
                 let found = self
-                    .read_person_media(library_id, &person_id, query, plugin)
-                    .await?;
+                    .read_person_media(library_id, &person_id, query, plugin.clone())
+                    .await
+                    .map_err(failed)?;
                 Ok(items(found.map(|found| found.results).unwrap_or_default()))
             }
             FollowSearch::Titles(kind) => {
@@ -596,8 +650,9 @@ impl ModelController {
                 };
                 let found = self
                     .plugin_manager
-                    .lookup_metadata_one(query, plugin)
-                    .await?;
+                    .lookup_metadata_one(query, plugin.clone())
+                    .await
+                    .map_err(failed)?;
                 Ok(title_items(
                     found.map(|found| found.results).unwrap_or_default(),
                 ))
@@ -724,6 +779,10 @@ impl ModelController {
                 continue;
             };
             for stored in store.get_due_person_follows(now).await? {
+                // Waiting on a blocker: checked again once it is done.
+                if (self.blockers).is_waiting(&follow_job(&library.id, &stored.follow.id)) {
+                    continue;
+                }
                 if !busy.insert(stored.follow.plugin.clone()) {
                     continue;
                 }
@@ -766,14 +825,33 @@ impl ModelController {
             return Ok(());
         };
         let now = now();
+        let person_name = person.name.clone();
         let found = match self.find_for_follow(library_id, &follow, person).await {
             Ok(found) => found,
-            Err((message, code)) => {
-                if code == 429 {
+            Err(failure) => {
+                // Met a blocker: it stays due, no failure, checked again once done.
+                if let Some(need) = failure.blocked {
+                    self.wait_on(
+                        need,
+                        BlockedWork {
+                            kind: BlockedWorkKind::FollowCheck,
+                            library: Some(library_id.to_string()),
+                            name: Some(person_name),
+                        },
+                        follow_job(library_id, &follow.id),
+                    );
+                    return Ok(());
+                }
+                if failure.code == 429 {
                     pause_plugin(&follow.plugin);
                 }
-                let Some(check) = failed_check(now, stored.started, follow.failures, message, code)
-                else {
+                let Some(check) = failed_check(
+                    now,
+                    stored.started,
+                    follow.failures,
+                    failure.message,
+                    failure.code,
+                ) else {
                     return Ok(());
                 };
                 return self
@@ -882,7 +960,29 @@ impl ModelController {
             added.extend(ids);
             match failed {
                 None => done.push(item.key),
-                Some((error, code)) => {
+                // Met a blocker: the rest waits for it to be done (the follow stays
+                // due, checked again then), no failure.
+                Some(Failure {
+                    blocked: Some(need),
+                    ..
+                }) => {
+                    self.wait_on(
+                        need,
+                        BlockedWork {
+                            kind: BlockedWorkKind::AutoImport,
+                            library: Some(library_id.to_string()),
+                            name: item.name.clone(),
+                        },
+                        follow_job(library_id, &follow.id),
+                    );
+                    refused = true;
+                    break;
+                }
+                Some(Failure {
+                    message: error,
+                    code,
+                    ..
+                }) => {
                     log_error(
                         LogServiceType::Scheduler,
                         format!("Adding {} for a person followed failed: {error}", item.key),
@@ -932,7 +1032,12 @@ impl ModelController {
                 for request in requests {
                     let (ids, error) = self.add_followed(library_id, person_id, request).await;
                     added.extend(ids);
-                    failed = error.map(|error| (error, 500)).or(failed);
+                    let blocked = error.as_ref().is_some_and(|error| error.blocked.is_some());
+                    failed = error.or(failed);
+                    // A blocker met: the rest of the post waits for it too.
+                    if blocked {
+                        break;
+                    }
                 }
                 (added, failed)
             }
@@ -946,10 +1051,11 @@ impl ModelController {
                 };
                 match outcome(self.add_found_title(library_id, title).await) {
                     Outcome::Added(ids) => (ids, None),
-                    Outcome::Failed(error) => (vec![], Some((error, 500))),
-                    Outcome::Files(_) => {
-                        (vec![], Some(("A title has no files to choose".into(), 500)))
-                    }
+                    Outcome::Failed(failure) => (vec![], Some(failure)),
+                    Outcome::Files(_) => (
+                        vec![],
+                        Some(Failure::new("A title has no files to choose", 500)),
+                    ),
                 }
             }
         }
@@ -965,16 +1071,23 @@ impl ModelController {
         plugin: &str,
         found: RsLookupMetadataResultWrapper,
     ) -> std::result::Result<RsLookupMetadataResultWrapper, Failure> {
-        let failed = |error: RsError| (format!("{error:#}"), 500);
+        let failed = |error: RsError| Failure::new(format!("{error:#}"), 500);
         let details = match title_ids_query(&found.metadata) {
             Some(query) => {
                 let search = self.follow_search(library_id).await.map_err(failed)?;
                 let (plugin, _) =
                     (self.follow_plugin(library_id, &search, plugin).await).map_err(failed)?;
-                let details = (self.plugin_manager.lookup_metadata_one(query, plugin).await)
-                    .map_err(|(error, code)| {
-                        (format!("The title's details ({code}): {error}"), code)
-                    })?;
+                let details = (self
+                    .plugin_manager
+                    .lookup_metadata_one(query, plugin.clone()))
+                .await
+                .map_err(|(error, code)| {
+                    let failure = Failure::of_plugin(&plugin, (error, code));
+                    Failure {
+                        message: format!("The title's details ({code}): {}", failure.message),
+                        ..failure
+                    }
+                })?;
                 details.map(|details| details.results).unwrap_or_default()
             }
             None => vec![],
@@ -1073,9 +1186,35 @@ impl ModelController {
         user: &ConnectedUser,
     ) -> RsResult<Vec<PersonQueued>> {
         user.check_library_role(library_id, LibraryRole::Write)?;
+        let claimed = self.claim_for_import(library_id, &ids.ids).await?;
+        let items: Vec<PersonQueued> = claimed.iter().map(|(item, _)| item.clone()).collect();
+        let (mc, library_id) = (self.clone(), library_id.to_string());
+        tokio::spawn(async move { mc.import_claimed(&library_id, claimed).await });
+        Ok(items)
+    }
+
+    /// Imports queued items now, one after the other (a blocker done, its imports run
+    /// again), but those being imported already.
+    pub(super) async fn import_queued_now(
+        &self,
+        library_id: &str,
+        ids: Vec<String>,
+    ) -> RsResult<()> {
+        let claimed = self.claim_for_import(library_id, &ids).await?;
+        self.import_claimed(library_id, claimed).await;
+        Ok(())
+    }
+
+    /// The queued items `ids` claimed for an import, but those claimed already, each
+    /// `Updated` (`importing`).
+    async fn claim_for_import(
+        &self,
+        library_id: &str,
+        ids: &[String],
+    ) -> RsResult<Vec<(PersonQueued, Claim)>> {
         let store = self.store.get_library_store(library_id)?;
         // Claimed before they are read: one dismissed meanwhile is not imported.
-        let mut claims = claim_queued(&ids.ids);
+        let mut claims = claim_queued(ids);
         let claimed: Vec<(PersonQueued, Claim)> =
             (store.get_person_queued(claimed_ids(&claims)).await?)
                 .into_iter()
@@ -1088,19 +1227,62 @@ impl ModelController {
                 .collect();
         drop(claims);
         let items: Vec<PersonQueued> = claimed.iter().map(|(item, _)| item.clone()).collect();
-        self.send_person_queue(library_id, ElementAction::Updated, items.clone());
-        let (mc, library_id) = (self.clone(), library_id.to_string());
-        tokio::spawn(async move {
-            for (item, claim) in claimed {
-                if let Err(error) = mc.import_queued(&library_id, item, claim).await {
-                    log_error(
-                        LogServiceType::Scheduler,
-                        format!("Import of a queued item failed: {error:#}"),
-                    );
-                }
+        self.send_person_queue(library_id, ElementAction::Updated, items);
+        Ok(claimed)
+    }
+
+    async fn import_claimed(&self, library_id: &str, claimed: Vec<(PersonQueued, Claim)>) {
+        for (item, claim) in claimed {
+            if let Err(error) = self.import_queued(library_id, item, claim).await {
+                log_error(
+                    LogServiceType::Scheduler,
+                    format!("Import of a queued item failed: {error:#}"),
+                );
             }
-        });
-        Ok(items)
+        }
+    }
+
+    /// A queued item whose blocker was dismissed: its import failed with `message`.
+    pub(super) async fn fail_waiting_import(
+        &self,
+        library_id: &str,
+        id: &str,
+        message: &str,
+    ) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        let Some(claim) = Claim::new(&IMPORTING, id) else {
+            return Ok(());
+        };
+        let Some(mut item) = store.get_person_queued(vec![id.to_string()]).await?.pop() else {
+            return Ok(());
+        };
+        store
+            .set_person_queued_error(id, Some(message.to_string()))
+            .await?;
+        drop(claim);
+        item.importing = false;
+        item.last_error = Some(message.to_string());
+        self.send_person_queue(library_id, ElementAction::Updated, vec![item]);
+        Ok(())
+    }
+
+    /// A follow whose blocker was dismissed: its check failed with `message`.
+    pub(super) async fn fail_waiting_check(
+        &self,
+        library_id: &str,
+        id: &str,
+        message: &str,
+    ) -> RsResult<()> {
+        let store = self.store.get_library_store(library_id)?;
+        let Some(stored) = store.get_person_follow(id).await? else {
+            return Ok(());
+        };
+        let failures = stored.follow.failures;
+        let Some(check) = failed_check(now(), stored.started, failures, message.to_string(), 500)
+        else {
+            return Ok(());
+        };
+        self.record_check(library_id, id, check, vec![]).await
     }
 
     async fn import_queued(
@@ -1116,10 +1298,29 @@ impl ModelController {
             let (_, failed) = self
                 .import_content(library_id, &item.person, &item.plugin, item.content.clone())
                 .await;
-            if let Some((_, 429)) = failed {
+            if let Some(Failure { code: 429, .. }) = failed {
                 pause_plugin(&item.plugin);
             }
-            failed.map(|(error, _)| error)
+            // Met a blocker: it stays queued, waiting, imported again once done.
+            if let Some(Failure {
+                blocked: Some(need),
+                ..
+            }) = &failed
+            {
+                self.wait_on(
+                    need.clone(),
+                    BlockedWork {
+                        kind: BlockedWorkKind::QueueImport,
+                        library: Some(library_id.to_string()),
+                        name: item.name.clone(),
+                    },
+                    BlockedJob::QueueImport {
+                        library: library_id.to_string(),
+                        item: item.id.clone(),
+                    },
+                );
+            }
+            failed.map(|failure| failure.message)
         };
         match failed {
             None => {
@@ -1164,11 +1365,11 @@ impl ModelController {
         library_id: &str,
         person_id: &str,
         request: RsRequest,
-    ) -> (Vec<String>, Option<String>) {
+    ) -> (Vec<String>, Option<Failure>) {
         let result = self.download_followed(library_id, person_id, request).await;
         let resolved = match outcome(result) {
             Outcome::Added(medias) => return (medias, None),
-            Outcome::Failed(error) => return (vec![], Some(error)),
+            Outcome::Failed(failure) => return (vec![], Some(failure)),
             Outcome::Files(resolved) => resolved,
         };
         let (mut added, mut failed) = (vec![], None);
@@ -1180,8 +1381,16 @@ impl ModelController {
             let result = self.download_followed(library_id, person_id, one).await;
             match outcome(result) {
                 Outcome::Added(medias) => added.extend(medias),
-                Outcome::Failed(error) => failed = Some(error),
-                Outcome::Files(_) => failed = Some("A file of the post has files".into()),
+                Outcome::Failed(failure) => {
+                    let blocked = failure.blocked.is_some();
+                    failed = Some(failure);
+                    if blocked {
+                        break;
+                    }
+                }
+                Outcome::Files(_) => {
+                    failed = Some(Failure::new("A file of the post has files", 500))
+                }
             }
         }
         (added, failed)
@@ -1199,8 +1408,9 @@ impl ModelController {
             ..Default::default()
         }];
         bind_downloads_to_person(&mut groups, person_id);
+        // The import waits on a blocker met, not the download.
         let medias = self
-            .download_library_url(library_id, groups.remove(0), &ConnectedUser::ServerAdmin)
+            .download_for_import(library_id, groups.remove(0), &ConnectedUser::ServerAdmin)
             .await?;
         Ok(medias.into_iter().map(|media| media.id).collect())
     }
@@ -1210,6 +1420,46 @@ impl ModelController {
 mod tests {
     use super::*;
     use rs_plugin_common_interfaces::request::RsRequestFiles;
+
+    #[test]
+    fn an_import_meeting_a_blocker_waits_on_it() {
+        let need = BlockerNeed::Verify {
+            domain: "a.example".into(),
+            url: "https://a.example/check".into(),
+        };
+        let blocked = outcome(Err(Error::Blocked(need.clone()).into()));
+        assert_eq!(blocked, Outcome::Failed(Failure::blocked(need)));
+        let failed = outcome(Err(Error::NotFound("gone".into()).into()));
+        assert!(matches!(
+            failed,
+            Outcome::Failed(Failure {
+                blocked: None,
+                code: 500,
+                ..
+            })
+        ));
+        // A plugin's 401 or 428 is a blocker, another code a failure.
+        let plugin = PluginWithCredential {
+            plugin: crate::domain::plugin::Plugin {
+                id: "p1".into(),
+                ..Default::default()
+            },
+            credential: None,
+        };
+        let refused = Failure::of_plugin(&plugin, ("session ended".into(), 401));
+        assert!(
+            matches!(refused.blocked, Some(BlockerNeed::SignIn { ref plugin, credential: None, .. }) if plugin == "p1")
+        );
+        let check = Failure::of_plugin(&plugin, ("https://www.a.example/c".into(), 428));
+        assert!(
+            matches!(check.blocked, Some(BlockerNeed::Verify { ref domain, .. }) if domain == "a.example")
+        );
+        assert!(
+            Failure::of_plugin(&plugin, ("slow down".into(), 429))
+                .blocked
+                .is_none()
+        );
+    }
 
     #[test]
     fn checks_are_daily_and_wait_longer_after_failures() {

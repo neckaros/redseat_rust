@@ -71,6 +71,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `tagging_progress` | Progress of a background tagging pass of one model over a library | Library read access |
 | `person_follows` | People followed on a lookup plugin: followed, unfollowed, mode changed, checked (with what a check added) | Library read access |
 | `person_queue` | The people import queue: items queued, being imported or failing to, imported or dismissed | Library read access |
+| `blockers` | Something only a person can do (an anti-bot check, a sign-in) met by server work: opened, its waiting work changed, closed (solved or dismissed) | Server admin only (`is_admin`, a share token is never one) |
 
 `GET /libraries/:libraryId/books/:id/metadata/refresh` refreshes a book from
 metadata plugins and emits a `books` event with `action: "Updated"` when scalar
@@ -362,9 +363,12 @@ Each change sends a `person_follows` event:
 - A check that failed (the plugin unreachable, rate limited) has `failures` (in a row)
   and `lastError`; the next check waits longer each time, up to 8 days. A follow whose
   person was deleted is removed (`deleted`).
-- A follow whose plugin's credential was refused (401, see `docs/PLUGINS.md`) is not
-  checked and stays due, with no failure and no event: it is checked at the first
-  pass once an admin signs in again. The library's `signIn` names the plugin.
+- A check meeting a blocker (the plugin's credential refused or missing, 401, or an
+  anti-bot check, 428, see `docs/PLUGINS.md`) waits on it ("Blockers" below): the
+  follow stays due, with no failure and no event, is not checked again meanwhile, and
+  is checked as soon as the blocker is solved. A refused credential is also named in
+  the library's `signIn`. An auto import meeting one stops there (the items not added
+  stay unseen) and waits on it the same way.
 
 ### People import queue
 
@@ -399,6 +403,11 @@ the items being imported. Each change sends a `person_queue` event:
 - `added`: a check queued it. `updated`: its import started (`importing`), or failed
   (`lastError`, it stays queued). `deleted`: imported or dismissed, or its person was
   deleted.
+- An import meeting a blocker (an anti-bot check, a sign-in) waits on it ("Blockers"
+  below): it stays queued, `updated` with `lastError` saying what it waits for
+  (`Waiting for an anti-bot check on a.example`), and is imported again by the server
+  once the blocker is solved. Dismissing the blocker fails it (`lastError`
+  `Dismissed: ...`).
 - `content` is what importing adds: `requests` (a post, added as the person's lookup
   add does, tagged with them) or `metadata` (`result`, a book, movie or show found by
   a metadata source, created with its people, series and tags).
@@ -449,6 +458,60 @@ headers, cookies and body stay on the server: the client sends its own request a
 `selectedFile` set. A spawned download answers
 nothing else, so a client follows these events. An album (`group: true`) is the
 exception: its events carry an `uploadId` of its own, and a failure sends no event.
+
+A request meeting a blocker (an anti-bot check on its site, a sign-in for its plugin,
+"Blockers" below) is not failed: it waits on the blocker and the server downloads it
+again, under the same `uploadId` and media id, once the blocker is solved. Its event is
+`Failed` with a message saying what it waits for (`Waiting for an anti-bot check on
+a.example`, `Waiting for a sign-in for the plugin <id>`), the event having no other way
+to say it; a download answering at once answers 409 (a check, as a request waiting for
+the user, `docs/PLUGINS.md`). An album waits as a whole, without event. Dismissing the
+blocker sends the usual `Failed` (`Dismissed: ...`).
+
+### Blockers
+
+What only a person can do before some server work can go on (`docs/PLUGINS.md`,
+"Blockers"): pass an anti-bot check on a domain (`verify`), or sign in for a plugin
+(`signIn`). `GET /blockers` lists the open ones (admins only). Each change sends a
+`blockers` event, to admins only:
+
+```json
+{
+  "blockers": {
+    "blockers": [{
+      "action": "added",
+      "blocker": {
+        "id": "<blocker id>",
+        "need": {"type": "verify", "domain": "a.example", "url": "https://www.a.example/check"},
+        "opened": 1765086400000,
+        "waiting": [{"kind": "queueImport", "library": "<library id>", "name": "A post"}]
+      }
+    }]
+  }
+}
+```
+
+- `added`: work met it for the first time. `updated`: work joined it (the same work
+  twice is listed once). `deleted`: it was solved (a session stored for the domain, the
+  credential changed, a credential given to the plugin) and its work restarted, or an
+  admin dismissed it (`DELETE /blockers/:id`) and its work failed.
+- A `signIn` need is `{"type": "signIn", "plugin": "<plugin id>", "credential":
+  "<credential id>", "reason": "<the site's message>"}`, without `credential` when the
+  plugin has none.
+
+How each kind of waiting work (`kind`) behaves:
+
+| Kind | While it waits | Once solved | Dismissed |
+|---|---|---|---|
+| `download` | `upload_progress` `Failed` saying what it waits for (above) | downloaded again, same ids | `Failed` |
+| `queueImport` | stays queued, `lastError` saying what it waits for | imported again | `lastError`, as a failed import |
+| `autoImport` | the follow stays due, the rest of its items unseen | the follow is checked again | its check counts a failure |
+| `followCheck` | the follow stays due, not checked, no failure | checked again | its check counts a failure |
+| `personSearch` | the plugin's results are left out of the answer (what was kept answers) | nothing runs: the blocker's `deleted` tells a client to search again | nothing |
+
+A read meeting a `verify` blocker (playing a source) answers 409 with a readiness
+waiting for the check (`docs/MEDIA_FILES.md`); it opens the blocker but doesn't wait on
+it: the player asks again.
 
 ## TypeScript Client Examples
 

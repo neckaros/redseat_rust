@@ -22,7 +22,7 @@ use crate::{
         plugin::{LoadedPlugin, PluginRuntime},
     },
     error::RsResult,
-    model::{ModelController, site_sessions::SiteSessions},
+    model::{ModelController, blockers::Blockers, site_sessions::SiteSessions},
     server::get_server_folder_path_array,
     tools::{
         cache::MemoryCache,
@@ -57,7 +57,9 @@ const PLUGIN_SLOW_CALL_THRESHOLD: Duration = Duration::from_secs(5);
 impl LoadedPlugin {
     /// Calls `function` with `input`: a wasm export, or the server's code of a
     /// gallery-dl site (same JSON in and out). Every plugin call goes through here: a
-    /// refused credential is never sent (see `credentials`).
+    /// refused credential is never sent (see `credentials`), and a call resolved for a
+    /// work opens the blocker its failure needs a person for and is stopped at once by
+    /// its plugin's open sign-in (see `model::blockers::BlockerGate`).
     pub async fn call_get_error_code<I, O>(
         &self,
         function: &'static str,
@@ -74,6 +76,11 @@ impl LoadedPlugin {
             .and_then(|gate| gate.refused_error(&plugin_name))
         {
             return Err(refused);
+        }
+        if let Some(blocked) =
+            (self.blockers.as_ref()).and_then(|gate| gate.blocked_error(&plugin_name))
+        {
+            return Err(blocked);
         }
         let queued_at = Instant::now();
         let (result, started) = match &self.runtime {
@@ -103,6 +110,9 @@ impl LoadedPlugin {
                 Instant::now(),
             ),
         };
+        if let (Err(error), Some(gate)) = (&result, &self.blockers) {
+            gate.after_call(error);
+        }
         let queued_for = started.duration_since(queued_at);
         let elapsed = started.elapsed();
         if let Err((error, _)) = &result {
@@ -221,6 +231,8 @@ pub struct PluginManager {
     /// The sites' sessions, the server's (the controller shares them). Plugins never
     /// read them: only the server's own reads send them.
     pub site_sessions: SiteSessions,
+    /// The open blockers: a call resolved for a work opens and honors them.
+    pub blockers: Blockers,
 }
 
 pub async fn get_plugin_fodler() -> crate::Result<PathBuf> {
@@ -256,6 +268,7 @@ fn build_plugin(path: PathBuf, cache: Arc<MemoryCache>) -> Result<LoadedPlugin> 
             max_instances,
         ))),
         credential: None,
+        blockers: None,
     })
 }
 
@@ -341,6 +354,7 @@ impl PluginManager {
             cache: Arc::new(host::plugin_cache()),
             credential_refusals: Arc::new(CredentialRefusals::default()),
             site_sessions: SiteSessions::server(),
+            blockers: Blockers::server(),
         })
     }
 
@@ -398,6 +412,7 @@ impl PluginManager {
             infos: gallery_dl::plugin_infos(&site),
             runtime: PluginRuntime::GalleryDl(Arc::new(site)),
             credential: None,
+            blockers: None,
             filename,
         };
         let infos = plugin.infos.clone();
@@ -507,6 +522,7 @@ mod tests {
                 instances::PLUGIN_DEFAULT_INSTANCES,
             ))),
             credential: None,
+            blockers: None,
         };
 
         let second_plugin = plugin.clone();
@@ -542,6 +558,7 @@ mod tests {
                 max_instances,
             ))),
             credential: None,
+            blockers: None,
         }
     }
 

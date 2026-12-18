@@ -64,12 +64,29 @@ account or forbidden content. Then (`src/plugins/credentials.rs`):
   old value when the credential changes can't refuse the new one.
 - the refusal is checked again once a call has its plugin instance, and recorded
   before it lets go of it: a call waiting for an instance behind one that got 401
-  doesn't send the credential either.
+  doesn't send the credential either;
+- it opens a `signIn` blocker for the plugin (with the credential and the plugin's
+  message as `reason`), and the work that met it waits on it instead of failing (see
+  "Blockers" below). A plugin answering 401 while it has no credential opens one too,
+  without `credential`: until it is given one (`PATCH /plugins/:id` with a
+  `credential`, which closes the blocker) or the blocker is dismissed, its calls made
+  for a work answer 401 at once.
 
 Both rules hold for every call made with a credential (lookups, metadata, requests,
 providers, conversions), wasm or gallery-dl, in one place: `LoadedPlugin::call_get_error_code`, on a plugin
 resolved for the call with `PluginManager::for_call` (or `plugin_for_call`). Calls
 made without the credential (`parse`, `expand`, `exchange_token`) are not concerned.
+
+### An anti-bot check: 428
+
+A plugin answers **428** when the site answered its request with an anti-bot check
+page, the message being the URL where a person passes the check (`http` or `https`;
+a 428 without a URL is a failure like another). It opens a `verify` blocker on that
+URL's domain (its host, without a leading `www.`), and the work that met it waits on it
+(see "Blockers" below). This is for every call but request processing: a request
+plugin's `process` answers `requireUser` + `verify` instead (a 428 from `process`, as a
+gallery-dl site's, is taken as that). Same place as 401:
+`LoadedPlugin::call_get_error_code` (`model::blockers::BlockerGate`).
 
 ## Server cache (host functions)
 
@@ -200,6 +217,77 @@ session was stored doesn't answer the reads after it. The same goes for a yt-dlp
 download, whose session is read once for its key and its command; a manifest's fallback
 is the request's own, never given the session of the manifest's host.
 
+**Solving a check.** Storing a session (`PUT /sessions`) closes the `verify` blockers
+it covers: those of its domain (without a leading `www.`) and of its subdomains. Their
+waiting work runs again (see "Blockers" below).
+
+**A session that stopped working.** When a `verify` blocker opens for a URL a stored
+session covers (`SiteSessions::for_url`), the site asked for the check again although
+the session went with the request: that session is dropped, from memory and the
+database.
+
+**Never a redirect.** A request to a host with a session is never `finalPublic`: only
+the server can pass that site's check, so a client sent to the site would get the check
+page. `PluginManager::request` turns such an answer (a plugin's, the fallback's, or a
+request final already) into `finalPrivate`, and a read of a `finalPublic` request to
+such a host streams it instead of redirecting (`SourceRead::into_response`).
+
+## Blockers
+
+A **blocker** is something only a person can do before some server work can go on
+(`src/model/blockers.rs`, `Blocker` of the shared crate):
+
+- `verify`: pass the anti-bot check of a domain (`{type: "verify", domain, url}`),
+  solved by storing a site session for it (above);
+- `signIn`: sign in for a plugin (`{type: "signIn", plugin, credential?, reason?}`),
+  its credential refused (401, above) or missing, solved by changing the credential
+  (any `PATCH /credentials/:id` closes the `signIn` blockers of the plugins using it)
+  or by giving the plugin one (`PATCH /plugins/:id` with `credential`).
+
+**Where they come from.** Few places:
+
+- request processing answering `requireUser` + `verify` (`PluginManager::request`, a
+  plugin's answer, a gallery-dl site's `process` or the fallback meeting a challenge
+  page, see `docs/GALLERY_DL.md`): it opens the blocker, and a read of that request
+  answers 409 as before (a player shows Verify), with no waiting work;
+- a plugin call answering 401 or 428 (above);
+- the reads and calls stopped at once while a blocker is open (below).
+
+**One per need.** There is one open blocker per domain (`verify`) or plugin (`signIn`),
+whatever the work that meets it. It lists the work waiting on it (`waiting`: its kind,
+library and name). The server keeps, beside each, what runs it again (a download, an
+import of the queue, a follow's check); the same job meeting it twice waits once. The
+open blockers are kept in memory and in the server database (`Blockers` table), so
+waiting work survives a restart.
+
+**Stopped at once.** While a `verify` blocker is open, nothing is asked of its domain
+or its subdomains: request processing of a link there answers `requireUser` + `verify`
+without running a plugin, the server's reads (files, ranges, thumbnails, probes,
+uploads) and gallery-dl's runs answer that they wait for it (a read answers 409 with a
+readiness waiting for the check), and yt-dlp's infos of a download are not read. Plugin
+calls other than request processing don't say which site they ask, so a lookup still
+runs; a follow's check waiting on a blocker is not checked again until it closes. While
+a `signIn` blocker is open, a refused credential stops the calls (above), and a plugin
+without credential answers 401 at once.
+
+**Solving and restarting.** When a person solves a blocker, the server closes it and
+runs its waiting work again by itself, in the background: in order, one at a time for
+each blocker, through the same code as the first time. Work meeting a blocker again
+just waits on it again.
+
+**Dismissing.** An admin can close a blocker without solving it: its waiting work then
+fails as it did before blockers (a download's `Failed` event, an import of the queue
+failing with why, a follow's check counting a failure).
+
+| Route | What it does |
+|-------|--------------|
+| `GET /blockers` | The open blockers, oldest first, with their waiting work |
+| `DELETE /blockers/:id` | Dismisses the blocker (404 when it is not open); answers the blocker closed |
+
+Admins only (`is_admin`, as `/sessions`: a share token of a file is never enough). The
+`blockers` SSE event tells when one opens, its waiting work changes, or it closes
+(`docs/SSE.md`, "Blockers"), as does how each kind of work behaves while it waits.
+
 ## Lookup plugins and people followed
 
 A person can be followed on a plugin of their searches (`src/model/person_follows.rs`,
@@ -226,8 +314,9 @@ has not seen yet. For this to work a plugin should:
   titles wait, and the queue's imports from it fail until then). Any other error counts as a failed check (the follow shows it),
   for a metadata plugin too, and 404 as finding nothing;
 - answer 401 when the site refused its credential (see "A refused credential"
-  above): its follows then stay due, with no failure counted, and are checked at the
-  first pass once someone signs in again.
+  above), and 428 with the check's URL when the site wants an anti-bot check ("An
+  anti-bot check: 428"): its follows then wait on the blocker, due, with no failure
+  counted, and are checked again once it is solved.
 
 ## Requests
 
@@ -247,8 +336,9 @@ A page link a plugin hands to another plugin is `unprocessed`.
 
 `requireUser` comes with `requireUser: {action, url}`:
 
-- `verify`: an anti-bot check on the URL's domain. Once solved, the same request is
-  processed again.
+- `verify`: an anti-bot check on the URL's domain. It opens a `verify` blocker on that
+  domain ("Blockers" above). Once solved (a session stored for the domain), the same
+  request is processed again: a download waiting on it is run again by the server.
 - `browser`: only the user's own browser can get the file (a login, a site that blocks
   servers). The app opens the URL in the user's browser; the request stops there.
 
@@ -271,7 +361,8 @@ and thumbnails.
   of sites, so other links never wait for it. Otherwise, or when gallery-dl can't read
   it: a plain file (known by what its URL answers to a quick `HEAD`, or by its
   extension) is `finalPublic`, unless it carries a referer, cookies or headers (a
-  client can't send them). Anything else is `finalPrivate`, read by the server: a page
+  client can't send them) or its host has a site session ("Site sessions" above).
+  Anything else is `finalPrivate`, read by the server: a page
   (`text/html`) or a playlist (`.m3u8`, `.mpd`) goes to yt-dlp. A request with a
   `manifest` goes to yt-dlp without being opened ("A streaming manifest", below).
 

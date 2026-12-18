@@ -1,6 +1,7 @@
 use std::{path::PathBuf, sync::Arc};
 
 use crate::{
+    model::blockers::BlockerGate,
     plugins::{credentials::CredentialGate, instances::PluginInstances},
     tools::tagging::BuiltinTagger,
 };
@@ -35,6 +36,10 @@ pub struct LoadedPlugin {
     /// (`PluginManager::for_call`).
     #[serde(skip_serializing)]
     pub credential: Option<CredentialGate>,
+    /// The blockers its calls open and honor, when resolved for a call
+    /// (`PluginManager::for_call`).
+    #[serde(skip_serializing)]
+    pub blockers: Option<BlockerGate>,
 }
 
 impl From<&LoadedPlugin> for Plugin {

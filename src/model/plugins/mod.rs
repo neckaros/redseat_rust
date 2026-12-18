@@ -318,7 +318,14 @@ impl ModelController {
             self.set_tagging_starts_for_assignment(path, libraries, update.only_new_medias)
                 .await?;
         }
+        let given_credential = update.credential.is_some();
         self.store.update_plugin(plugin_id, update).await?;
+        // Given a credential: its sign-in is done.
+        if given_credential {
+            self.solve_blockers(|blocker| {
+                matches!(&blocker.need, crate::domain::blocker::BlockerNeed::SignIn { plugin, .. } if plugin == plugin_id)
+            });
+        }
         if let Some((_, libraries)) = &newly_assigned {
             self.queue_tagging_passes(libraries).await;
         }
