@@ -43,7 +43,7 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 | `normalization` | `None` (0 to 255), `Centered` (`(v - 127) / 128`), `MeanStd` (`(v / 255 - mean) / std`, in the model's channel order; `Normalization::IMAGENET`) |
 | `square` | `Pad` (default: resized so the long side fits, then padded with white), `Resize` (stretched), `CenterCrop` (the centred square, the rest lost) |
 | `activation` | `Probabilities` (already 0 to 1) or `Logits` (a sigmoid is applied) |
-| `tag_list` | `WdCsv` (`tag_id,name,category[,count]`, a header line is skipped; category 9 rating, 4 character, anything else general) or `PlainList` (one name per line) |
+| `tag_list` | `WdCsv` (`tag_id,name,category[,count]`, a first line whose id is a word is a header and skipped, an empty first line is not; category 9 rating, 4 character, anything else general) or `PlainList` (one name per line) |
 | `thresholds` | A `global` threshold and one per category; a tag's own threshold, from a thresholds file, wins over both |
 
 Transparent parts of an image are put on white before anything else. In a tag name `_`

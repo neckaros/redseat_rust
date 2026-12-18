@@ -35,13 +35,14 @@ pub fn parse_tag_list(
 
 fn parse_wd_csv(content: &str, id_prefix: &str) -> Vec<Option<PredictionTag>> {
     let mut lines = content.lines().peekable();
-    // A header (`tag_id,name,category,count`) has no number for an id.
+    // A header (`tag_id,name,category,count`) has a word for an id. An empty first row
+    // is not one: it holds the place of the first output score.
     if let Some(first) = lines.peek() {
         let fields = split_csv_line(first);
-        if fields
-            .first()
-            .is_some_and(|id| id.trim().parse::<i64>().is_err())
-        {
+        if fields.first().is_some_and(|id| {
+            let id = id.trim();
+            !id.is_empty() && id.parse::<i64>().is_err()
+        }) {
             lines.next();
         }
     }
@@ -159,6 +160,19 @@ mod tests {
         assert_eq!(names(&tags), [Some("general"), Some("1girl")]);
         assert_eq!(tags[0].as_ref().unwrap().index, 0);
         assert_eq!(tags[1].as_ref().unwrap().id, "wd-v3:212816");
+    }
+
+    #[test]
+    fn wd_csv_empty_first_row_keeps_its_place() {
+        for first in ["", ",,,"] {
+            let tags = parse_tag_list(
+                &format!("{first}\n9999999,general,9,1\n212816,1girl,0,4\n"),
+                TagListFormat::WdCsv,
+                "wd-v3",
+            );
+            assert_eq!(names(&tags), [None, Some("general"), Some("1girl")]);
+            assert_eq!(tags[1].as_ref().unwrap().index, 1);
+        }
     }
 
     #[test]
