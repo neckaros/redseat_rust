@@ -182,7 +182,9 @@ given by `src/plugins/gallery_dl.rs`):
 
 - **cookies**: the session's are added to the request's. A cookie the request already
   carries with the same name and domain (a leading dot and case aside), or with the same
-  name and no domain (it goes to every host), is kept: the request's own wins. For
+  name and no domain (it goes to every host), is kept: the request's own wins. A
+  `Cookie` header in the request's `headers` counts as its own cookies (without
+  domain) and leaves its headers, so one `Cookie` header goes with all of them. For
   gallery-dl the request's cookies are those of the site's cookies credential, and
   both go in the site's cookies file (a session's cookie without expiry gets a far one:
   gallery-dl drops it otherwise);

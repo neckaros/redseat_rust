@@ -193,11 +193,25 @@ fn cookie_domain(cookie: &RsCookie) -> String {
 
 /// The request with the session: the session's cookies added to its own, except one
 /// with the name of one of its own for the same domain (or one of its own without
-/// domain, which goes to every host): the request's own wins. Its user agent is the
-/// session's, whatever header it had (the check needs that exact one).
+/// domain, which goes to every host): the request's own wins. Its own include those of
+/// a `Cookie` header it carries, which then leaves its headers (as cookies without
+/// domain): one `Cookie` header goes, never one replacing the session's. Its user
+/// agent is the session's, whatever header it had (the check needs that exact one).
 pub fn apply_site_session(request: &RsRequest, session: &SiteSession) -> RsRequest {
     let mut request = request.clone();
-    let own = request.cookies.take().unwrap_or_default();
+    let (cookie_headers, headers): (Vec<(String, String)>, Vec<(String, String)>) = request
+        .headers
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .partition(|(name, _)| name.trim().eq_ignore_ascii_case("cookie"));
+    request.headers = Some(headers);
+    let mut own = request.cookies.take().unwrap_or_default();
+    own.extend(
+        cookie_headers
+            .iter()
+            .flat_map(|(_, value)| header_cookies(value)),
+    );
     let added: Vec<RsCookie> = session
         .cookies
         .iter()
@@ -222,6 +236,22 @@ pub fn apply_site_session(request: &RsRequest, session: &SiteSession) -> RsReque
     headers.push(("User-Agent".to_string(), session.user_agent.clone()));
     request.headers = Some(headers);
     request
+}
+
+/// The cookies of a `Cookie` header (`a=1; b=2`), without domain.
+fn header_cookies(value: &str) -> Vec<RsCookie> {
+    value
+        .split(';')
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| RsCookie {
+                name: name.to_string(),
+                value: value.trim().to_string(),
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 /// The request as the server sends it: with the server's session of its link's host
@@ -487,6 +517,44 @@ mod tests {
             bare.headers.unwrap(),
             vec![("User-Agent".to_string(), "Browser/1".to_string())]
         );
+    }
+
+    #[test]
+    fn a_cookie_header_of_the_request_joins_the_session_cookies() {
+        let mut site = session("a.example");
+        site.cookies = vec![
+            cookie(".a.example", "clearance", "session"),
+            cookie(".a.example", "sid", "session"),
+        ];
+        let request = RsRequest {
+            url: "https://a.example/file".into(),
+            headers: Some(vec![
+                ("Cookie".into(), "sid=own; lang=fr".into()),
+                ("X-Other".into(), "1".into()),
+            ]),
+            ..Default::default()
+        };
+        let applied = apply_site_session(&request, &site);
+        let cookies: Vec<(String, String)> = applied
+            .cookies
+            .unwrap()
+            .into_iter()
+            .map(|c| (c.name, c.value))
+            .collect();
+        let expected: Vec<(String, String)> =
+            [("sid", "own"), ("lang", "fr"), ("clearance", "session")]
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v.to_string()))
+                .collect();
+        assert_eq!(cookies, expected);
+        // The header left: the reads send one `Cookie` header, of all of them.
+        let headers = applied.headers.unwrap();
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("cookie"))
+        );
+        assert!(headers.contains(&("X-Other".to_string(), "1".to_string())));
     }
 
     #[tokio::test]
