@@ -477,11 +477,11 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
      go.
   3. The model's rows of what it did in the library (`media_tagging`) and its start
      date go: assigned again, it starts clean, as a model never assigned.
-- The tags deleted are found unused in the same transaction, so they are deleted
-  without the cascade of a tag deleted (which reads the whole tag table for each tag):
-  triggers are switched off for that one statement. The index of migration 073 on the
-  medias' mappings (`tag_ref`) keeps the rest quick: on a library of 30,000 medias with
-  240,000 scores over 5,000 tags, the removal takes about 3 seconds in a debug build.
+- The tags deleted are found unused in the same transaction, then deleted as any tag
+  (their delete triggers run). The index of migration 073 on the medias' mappings
+  (`tag_ref`) keeps it quick enough: on a library of 30,000 medias with 240,000 scores
+  over 5,000 tags, the removal takes about 9 seconds in a debug build (the ignored test
+  `removing_a_models_tags_from_a_large_library_is_quick`).
 - Each tag deleted gets a deletion record. The events are few: `tags` (`Deleted`) and
   `medias` (`Updated`), 100 items each at most (see `SSE.md`).
 
