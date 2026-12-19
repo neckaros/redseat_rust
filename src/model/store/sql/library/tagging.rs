@@ -6,7 +6,7 @@ use rusqlite::{OptionalExtension, params};
 
 use rs_plugin_common_interfaces::domain::other_ids::OtherIds;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::{
@@ -303,14 +303,30 @@ pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::R
              WHERE media_ref = ?2 AND tag_ref = ?3 AND model IS NULL",
     )?;
     let mut filled = 0;
+    let mut changed: HashSet<String> = HashSet::new();
     for (media, tag) in scores {
         let model = mapping_model(
             tag_models.get(&tag).map(Vec::as_slice).unwrap_or_default(),
             tagged.get(&media).map(Vec::as_slice).unwrap_or_default(),
         );
-        if let Some(model) = model {
-            filled += update.execute(params![model, media, tag])?;
+        if let Some(model) = model
+            && update.execute(params![model, media, tag])? > 0
+        {
+            filled += 1;
+            changed.insert(media);
         }
+    }
+    // An UPDATE of a mapping fires no trigger: the medias whose scores were given their
+    // model are marked modified here, in one statement, so clients syncing by `modified`
+    // read their tags again (with `model`).
+    if !changed.is_empty() {
+        let ids = serde_json::to_string(&changed.into_iter().collect::<Vec<_>>())
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        tx.execute(
+            "UPDATE medias SET modified = round((julianday('now') - 2440587.5) * 86400.0 * 1000)
+             WHERE id IN (SELECT value FROM json_each(?1))",
+            [ids],
+        )?;
     }
     Ok(filled)
 }
@@ -1948,10 +1964,13 @@ mod tests {
             &store,
             "DROP INDEX idx_media_tag_mapping_model;
              ALTER TABLE media_tag_mapping DROP COLUMN model;
+             UPDATE medias SET modified = 1;
              PRAGMA user_version = 73;",
         )
         .await;
         store.migrate().await.unwrap();
+        // The medias whose scores got their model are modified, the others not.
+        assert_eq!(modified_medias(&store).await, ["m1", "m2", "m3", "m5"]);
         let models = store
             .connection
             .call(|conn| {
@@ -2347,13 +2366,16 @@ mod tests {
         // A score given a model meanwhile keeps it.
         execute(
             &store,
-            "UPDATE media_tag_mapping SET model = 'other' WHERE media_ref = 'm2'",
+            "UPDATE media_tag_mapping SET model = 'other' WHERE media_ref = 'm2';
+             UPDATE medias SET modified = 1;",
         )
         .await;
         store
             .apply_tagging_legacy(vec!["mine.onnx".into()])
             .await
             .unwrap();
+        // Only the media whose scores the legacy step attributed is modified.
+        assert_eq!(modified_medias(&store).await, ["m1"]);
         let expected: Vec<(String, String, Option<String>)> = [
             ("m1", "both", Some("mine")),
             ("m1", "cat", Some("mine")),
@@ -2535,5 +2557,21 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// The medias modified since `modified` was set to 1, sorted.
+    async fn modified_medias(store: &SqliteLibraryStore) -> Vec<String> {
+        store
+            .connection
+            .call(|conn| {
+                let mut query =
+                    conn.prepare("SELECT id FROM medias WHERE modified > 1 ORDER BY id")?;
+                let ids = query
+                    .query_map([], |row| row.get(0))?
+                    .collect::<rusqlite::Result<Vec<String>>>()?;
+                Ok(ids)
+            })
+            .await
+            .unwrap()
     }
 }

@@ -108,7 +108,10 @@ after the migrations): while its legacy marker (`tagging_legacy_pending`) is the
 migration skips the backfill, and `apply_tagging_legacy` runs it in the transaction that
 writes those `legacy` rows, every model known (run before, a tag holding `wd-v3:1` and
 `custom:5` would look like `wd-v3`'s alone, its scores given `wd-v3` for good). A
-mapping or tag without an id (an old database's) is skipped.
+mapping or tag without an id (an old database's) is skipped. The medias whose scores it
+gives a model are marked modified, in the same transaction and one statement (an UPDATE
+of a mapping fires no trigger), so clients syncing by `modified` read their tags again,
+with `model`.
 
 ### Tagged again
 
