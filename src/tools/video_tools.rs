@@ -49,11 +49,105 @@ lazy_static! {
     static ref FFPROBE_LOCK: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
 }
 
+/// Limits of the FFmpeg downloads: a server that stops answering fails the download
+/// instead of keeping the server without FFmpeg until a restart; a slow one that keeps
+/// sending is fine.
+const FFMPEG_DOWNLOAD_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const FFMPEG_DOWNLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Client of the FFmpeg downloads: GitHub's API refuses a request without user agent.
 fn ffmpeg_download_client() -> RsResult<reqwest::Client> {
     Ok(reqwest::Client::builder()
         .user_agent(concat!("redseat-rust/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(FFMPEG_DOWNLOAD_CONNECT_TIMEOUT)
+        .read_timeout(FFMPEG_DOWNLOAD_READ_TIMEOUT)
         .build()?)
+}
+
+/// A file or folder of an FFmpeg download in the server's temp folder, removed when
+/// dropped: a failed download leaves nothing either.
+struct DownloadTemp(PathBuf);
+
+impl Drop for DownloadTemp {
+    fn drop(&mut self) {
+        let _ = if self.0.is_dir() {
+            std::fs::remove_dir_all(&self.0)
+        } else {
+            std::fs::remove_file(&self.0)
+        };
+    }
+}
+
+/// Downloads `url` into `path`.
+async fn download_to(client: &reqwest::Client, url: &str, path: &Path) -> RsResult<()> {
+    let mut response = client.get(url).send().await?.error_for_status()?;
+    let mut file = tokio::io::BufWriter::new(File::create(path).await?);
+    while let Some(chunk) = response.chunk().await? {
+        file.write_all(&chunk).await?;
+    }
+    file.flush().await?;
+    Ok(())
+}
+
+/// The folder an archive was extracted to (its only entry).
+async fn first_folder(extracted: &Path) -> RsResult<PathBuf> {
+    Ok(tokio::fs::read_dir(extracted)
+        .await?
+        .next_entry()
+        .await?
+        .ok_or::<RsError>("Unable to decompress".into())?
+        .path())
+}
+
+/// Installs the downloaded `ffmpeg` and `ffprobe` beside the server. Only once both are
+/// in place are the copies an older server kept in its working folder removed: a failed
+/// download keeps whatever FFmpeg there was.
+async fn install_binaries(ffmpeg: &Path, ffprobe: &Path) -> RsResult<()> {
+    for (binary, target) in [
+        (ffmpeg, VideoCommandBuilder::get_ffmpeg_path()),
+        (ffprobe, VideoCommandBuilder::get_ffprobe_path()),
+    ] {
+        install_binary(binary, &target).await?;
+        remove_legacy_copy(&target).await;
+    }
+    Ok(())
+}
+
+/// Copies `binary` beside `target` first, then renames it over: a failure never leaves a
+/// partial binary. Executable on unix.
+async fn install_binary(binary: &Path, target: &Path) -> RsResult<()> {
+    let name = target
+        .file_name()
+        .ok_or::<RsError>("FFmpeg target has no file name".into())?
+        .to_string_lossy();
+    let staged = target.with_file_name(format!("{name}.new"));
+    tokio::fs::copy(binary, &staged).await?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tokio::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).await?;
+    }
+    if let Err(error) = tokio::fs::rename(&staged, target).await {
+        let _ = tokio::fs::remove_file(&staged).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+/// Removes the copy of `target`'s binary an older server kept in its working folder,
+/// unless the working folder is where `target` is.
+async fn remove_legacy_copy(target: &Path) {
+    let Some(name) = target.file_name() else {
+        return;
+    };
+    let legacy = Path::new(name);
+    if let (Ok(legacy_path), Ok(target_path)) =
+        (std::fs::canonicalize(legacy), std::fs::canonicalize(target))
+    {
+        if legacy_path != target_path {
+            let _ = tokio::fs::remove_file(legacy_path).await;
+        }
+    }
 }
 
 /// The `latest` release of FFmpeg-Builds (formerly BtbN/FFmpeg-Builds), which builds
@@ -346,9 +440,7 @@ impl VideoCommandBuilder {
     #[cfg(target_os = "windows")]
     pub async fn download() -> RsResult<()> {
         let _lock = FFMPEG_LOCK.write().await;
-        let _lock = FFPROBE_LOCK.write().await;
-        tokio::fs::remove_file(Path::new("ffmpeg.exe")).await;
-        tokio::fs::remove_file(Path::new("ffprobe.exe")).await;
+        let _probe_lock = FFPROBE_LOCK.write().await;
 
         #[cfg(target_arch = "x86_64")]
         const PLATFORM: &str = "win64";
@@ -356,51 +448,14 @@ impl VideoCommandBuilder {
         const PLATFORM: &str = "winarm64";
         let url = latest_ffmpeg_builds_url(PLATFORM, "zip").await?;
 
-        let path = get_server_temp_file_path().await?;
-        let mut file = tokio::fs::File::create(&path).await?;
-        let mut file_buff = tokio::io::BufWriter::new(file);
-        let mut response = ffmpeg_download_client()?
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?;
-
-        while let Some(chunk) = response.chunk().await? {
-            file_buff.write_all(&chunk).await?;
-        }
-        file_buff.flush().await?;
-
-        let extract_path = get_server_temp_file_path().await?;
-        tokio::fs::create_dir(&extract_path);
-        tools::compression::unpack_zip(path.clone(), PathBuf::from(&extract_path)).await?;
-        let root_folder = tokio::fs::read_dir(&extract_path)
-            .await?
-            .next_entry()
-            .await?
-            .ok_or::<RsError>("Unable to decompress".into())?;
-        let mut bin_folder = root_folder.path();
-        bin_folder.push("bin");
-        let mut path_ffmpeg = bin_folder.clone();
-        path_ffmpeg.push("ffmpeg.exe");
-        let mut path_ffprobe = bin_folder.clone();
-        path_ffprobe.push("ffprobe.exe");
-        println!("full path: {:?}", path_ffmpeg);
-
-        let mut ffmpeg_target = VideoCommandBuilder::get_ffmpeg_path();
-        let mut ffprobe_target = VideoCommandBuilder::get_ffprobe_path();
-        tokio::fs::copy(&path_ffmpeg, &ffmpeg_target).await?;
-        tokio::fs::copy(&path_ffprobe, &ffprobe_target).await?;
-
-        let mut ffmpeg_target = VideoCommandBuilder::get_ffmpeg_path();
-        let mut ffprobe_target = VideoCommandBuilder::get_ffprobe_path();
-
-        tokio::fs::copy(path_ffmpeg, ffmpeg_target).await?;
-        tokio::fs::copy(path_ffprobe, ffprobe_target).await?;
-
-        tokio::fs::remove_file(path).await?;
-        tokio::fs::remove_dir_all(extract_path).await?;
-
-        Ok(())
+        let client = ffmpeg_download_client()?;
+        let archive = DownloadTemp(get_server_temp_file_path().await?);
+        download_to(&client, &url, &archive.0).await?;
+        let extracted = DownloadTemp(get_server_temp_file_path().await?);
+        tokio::fs::create_dir_all(&extracted.0).await?;
+        tools::compression::unpack_zip(archive.0.clone(), extracted.0.clone()).await?;
+        let bin = first_folder(&extracted.0).await?.join("bin");
+        install_binaries(&bin.join("ffmpeg.exe"), &bin.join("ffprobe.exe")).await
     }
 
     #[cfg(target_os = "windows")]
@@ -433,74 +488,27 @@ impl VideoCommandBuilder {
 
     #[cfg(target_os = "macos")]
     pub async fn download() -> RsResult<()> {
-        use std::os::unix::fs::PermissionsExt;
-
-        use crate::tools::file_tools::executable_dir;
-
         let _lock = FFMPEG_LOCK.write().await;
-        tokio::fs::remove_file(Path::new("ffmpeg")).await;
-        tokio::fs::remove_file(Path::new("ffprobe")).await;
+        let _probe_lock = FFPROBE_LOCK.write().await;
+
         let client = ffmpeg_download_client()?;
         let ffmpeg_url = latest_evermeet_url(&client, "ffmpeg").await?;
         let ffprobe_url = latest_evermeet_url(&client, "ffprobe").await?;
 
-        let path = get_server_temp_file_path().await?;
-        let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = client.get(&ffmpeg_url).send().await?.error_for_status()?;
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk).await?;
+        let extracted = DownloadTemp(get_server_temp_file_path().await?);
+        tokio::fs::create_dir_all(&extracted.0).await?;
+        for url in [ffmpeg_url, ffprobe_url] {
+            let archive = DownloadTemp(get_server_temp_file_path().await?);
+            download_to(&client, &url, &archive.0).await?;
+            tools::compression::unpack_7z(archive.0.clone(), extracted.0.clone()).await?;
         }
-
-        let extract_path = get_server_temp_file_path().await?;
-        tokio::fs::create_dir(&extract_path);
-        tools::compression::unpack_7z(path.clone(), extract_path.clone()).await?;
-
-        tokio::fs::remove_file(&path).await?;
-        let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = client.get(&ffprobe_url).send().await?.error_for_status()?;
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk).await?;
-        }
-        tools::compression::unpack_7z(path.clone(), extract_path.clone()).await?;
-
-        let mut path_ffmpeg = extract_path.clone();
-        path_ffmpeg.push("ffmpeg");
-        let mut path_ffprobe = extract_path.clone();
-        path_ffprobe.push("ffprobe");
-        println!("full path: {:?}", path_ffmpeg);
-
-        let mut ffmpeg_target = VideoCommandBuilder::get_ffmpeg_path();
-        let mut ffprobe_target = VideoCommandBuilder::get_ffprobe_path();
-        tokio::fs::copy(&path_ffmpeg, &ffmpeg_target).await?;
-        tokio::fs::copy(&path_ffprobe, &ffprobe_target).await?;
-
-        // Get the current permissions
-        let mut perms = std::fs::metadata(&ffmpeg_target)?.permissions();
-        // Add executable bit
-        perms.set_mode(perms.mode() | 0o744);
-        // Apply the new permissions
-        std::fs::set_permissions(&ffmpeg_target, perms)?;
-
-        // Get the current permissions
-        let mut perms = std::fs::metadata(&ffprobe_target)?.permissions();
-        // Add executable bit
-        perms.set_mode(perms.mode() | 0o744);
-        // Apply the new permissions
-        std::fs::set_permissions(&ffprobe_target, perms)?;
-
-        tokio::fs::remove_file(path).await?;
-        tokio::fs::remove_dir_all(extract_path).await?;
-
-        Ok(())
+        install_binaries(&extracted.0.join("ffmpeg"), &extracted.0.join("ffprobe")).await
     }
 
     #[cfg(target_os = "linux")]
     pub async fn download() -> RsResult<()> {
-        use std::os::unix::fs::PermissionsExt;
-
         let _lock = FFMPEG_LOCK.write().await;
-        tokio::fs::remove_file(Path::new("ffmpeg")).await;
-        tokio::fs::remove_file(Path::new("ffprobe")).await;
+        let _probe_lock = FFPROBE_LOCK.write().await;
 
         #[cfg(target_arch = "x86_64")]
         const PLATFORM: &str = "linux64";
@@ -508,57 +516,14 @@ impl VideoCommandBuilder {
         const PLATFORM: &str = "linuxarm64";
         let url = latest_ffmpeg_builds_url(PLATFORM, "tar.xz").await?;
 
-        let path = get_server_temp_file_path().await?;
-        let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = ffmpeg_download_client()?
-            .get(&url)
-            .send()
-            .await?
-            .error_for_status()?;
-
-        while let Some(chunk) = response.chunk().await? {
-            file.write_all(&chunk).await?;
-        }
-
-        let extract_path = get_server_temp_file_path().await?;
-        tokio::fs::create_dir(&extract_path);
-        tools::compression::unpack_tar_xz(&path, PathBuf::from(&extract_path)).await?;
-        let root_folder = tokio::fs::read_dir(&extract_path)
-            .await?
-            .next_entry()
-            .await?
-            .ok_or::<RsError>("Unable to decompress".into())?;
-        let mut bin_folder = root_folder.path();
-        bin_folder.push("bin");
-        let mut path_ffmpeg = bin_folder.clone();
-        path_ffmpeg.push("ffmpeg");
-        let mut path_ffprobe = bin_folder.clone();
-        path_ffprobe.push("ffprobe");
-        println!("full path: {:?}", path_ffmpeg);
-
-        let mut ffmpeg_target = VideoCommandBuilder::get_ffmpeg_path();
-        let mut ffprobe_target = VideoCommandBuilder::get_ffprobe_path();
-        tokio::fs::copy(&path_ffmpeg, &ffmpeg_target).await?;
-        tokio::fs::copy(&path_ffprobe, &ffprobe_target).await?;
-
-        // Get the current permissions
-        let mut perms = std::fs::metadata(&ffmpeg_target)?.permissions();
-        // Add executable bit
-        perms.set_mode(perms.mode() | 0o744);
-        // Apply the new permissions
-        std::fs::set_permissions(&ffmpeg_target, perms)?;
-
-        // Get the current permissions
-        let mut perms = std::fs::metadata(&ffprobe_target)?.permissions();
-        // Add executable bit
-        perms.set_mode(perms.mode() | 0o744);
-        // Apply the new permissions
-        std::fs::set_permissions(&ffprobe_target, perms)?;
-
-        tokio::fs::remove_file(path).await;
-        tokio::fs::remove_dir_all(root_folder.path()).await;
-
-        Ok(())
+        let client = ffmpeg_download_client()?;
+        let archive = DownloadTemp(get_server_temp_file_path().await?);
+        download_to(&client, &url, &archive.0).await?;
+        let extracted = DownloadTemp(get_server_temp_file_path().await?);
+        tokio::fs::create_dir_all(&extracted.0).await?;
+        tools::compression::unpack_tar_xz(&archive.0, extracted.0.clone()).await?;
+        let bin = first_folder(&extracted.0).await?.join("bin");
+        install_binaries(&bin.join("ffmpeg"), &bin.join("ffprobe")).await
     }
 
     /// `run_file` kills ffmpeg and fails once `token` is cancelled.
@@ -1589,6 +1554,36 @@ pub async fn concat_videos(segments: &[String], output: &str) -> RsResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_binary_is_installed_whole_over_the_old_one() {
+        let root = tempfile::tempdir().unwrap();
+        let downloaded = root.path().join("downloaded");
+        let target = root.path().join("ffmpeg");
+        std::fs::write(&downloaded, b"new").unwrap();
+        std::fs::write(&target, b"old").unwrap();
+
+        super::install_binary(&downloaded, &target).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(!root.path().join("ffmpeg.new").exists());
+
+        // A failed copy keeps the FFmpeg there was.
+        let missing = root.path().join("missing");
+        assert!(super::install_binary(&missing, &target).await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+    }
+
+    #[test]
+    fn a_failed_download_leaves_no_temp_file() {
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let extracted = root.path().join("extracted");
+        std::fs::write(&archive, b"part").unwrap();
+        std::fs::create_dir_all(extracted.join("bin")).unwrap();
+        drop(super::DownloadTemp(archive.clone()));
+        drop(super::DownloadTemp(extracted.clone()));
+        assert!(!archive.exists() && !extracted.exists());
+    }
+
     #[test]
     fn the_newest_ffmpeg_release_is_picked() {
         let names = [
