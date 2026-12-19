@@ -700,7 +700,11 @@ impl ModelController {
         let reset = store
             .reset_media_tagging(
                 plugin.path.clone(),
-                tagging_model_id_prefix(&plugin.path),
+                self.library_tagging_models(library_id)
+                    .await?
+                    .iter()
+                    .map(|model| tagging_model_id_prefix(&model.path))
+                    .collect(),
                 tagging_model_version(&plugin.path),
                 all,
             )

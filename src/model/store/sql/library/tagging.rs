@@ -389,13 +389,14 @@ impl SqliteLibraryStore {
     /// would not take it. The failures of the model are forgotten too, as with
     /// [`Self::clear_media_tagging_errors`]. Returns the medias made pending.
     ///
-    /// The model's ids still among alternative names (`prefix`, see
-    /// `move_model_ai_ids_to_otherids`) move first, so the tags it gave before are found
-    /// and replaced when it tags the medias again.
+    /// The ids still among alternative names of the models of `prefixes` (this model and
+    /// the others assigned to the library, see `move_model_ai_ids_to_otherids`) move
+    /// first, so the tags the model gave before are found and replaced when it tags the
+    /// medias again, and the tags another model also gave are known as shared.
     pub async fn reset_media_tagging(
         &self,
         model: String,
-        prefix: String,
+        prefixes: Vec<String>,
         version: String,
         all: bool,
     ) -> Result<usize> {
@@ -409,7 +410,8 @@ impl SqliteLibraryStore {
                     OUTDATED.to_string()
                 };
                 let tx = conn.transaction()?;
-                super::tags::move_model_ai_ids_to_otherids(&tx, &[prefix.as_str()])?;
+                let prefixes: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+                super::tags::move_model_ai_ids_to_otherids(&tx, &prefixes)?;
                 let reset = tx.execute(
                     &format!(
                         "DELETE FROM media_tagging AS t WHERE t.model = ?1 AND {which}
@@ -478,9 +480,13 @@ impl SqliteLibraryStore {
             .connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                // Its ids still among alternative names (a custom model's, from before ids
-                // were kept apart) are found by id below once moved.
-                super::tags::move_model_ai_ids_to_otherids(&tx, &[prefix.as_str()])?;
+                // Its ids and the other models' still among alternative names (a custom
+                // model's, from before ids were kept apart) are found by id below once
+                // moved: the model's tags, and the shared ones another model keeps.
+                let prefixes: Vec<&str> = std::iter::once(prefix.as_str())
+                    .chain(other_prefixes.iter().map(String::as_str))
+                    .collect();
+                super::tags::move_model_ai_ids_to_otherids(&tx, &prefixes)?;
                 // 1. The model's mappings.
                 let medias = {
                     let model_tags =
@@ -988,7 +994,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), false)
+                .reset_media_tagging(model.into(), vec!["wd-v3".into()], "v2".into(), false)
                 .await
                 .unwrap(),
             1
@@ -1008,7 +1014,7 @@ mod tests {
         store.set_tagging_start(model.into(), None).await.unwrap();
         assert_eq!(
             store
-                .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), true)
+                .reset_media_tagging(model.into(), vec!["wd-v3".into()], "v2".into(), true)
                 .await
                 .unwrap(),
             3
@@ -1027,7 +1033,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), true)
+            .reset_media_tagging(model.into(), vec!["wd-v3".into()], "v2".into(), true)
             .await
             .unwrap();
         assert!(pending(&store, "other.onnx", "custom").await.len() == 3);
@@ -1386,7 +1392,7 @@ mod tests {
         store
             .reset_media_tagging(
                 "my-model.onnx".into(),
-                "my-model".into(),
+                vec!["my-model".into()],
                 "custom".into(),
                 true,
             )
@@ -1418,6 +1424,40 @@ mod tests {
         assert_eq!(removed.medias, ["a"]);
         assert!(mappings(&store).await.is_empty());
         assert!(tag_ids(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_shared_tag_keeps_its_mapping_when_the_other_models_id_is_an_alternative_name() {
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "ai", None, true, &[]).await;
+        tag(&store, "cat", Some("ai"), true, &[]).await;
+        // Both custom models' ids among its alternative names, from before ids were kept
+        // apart: `other-model` is still assigned and may have given it.
+        store
+            .connection
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE tags SET alt = 'my-model:6|other-model:7' WHERE id = 'cat'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        map(&store, "a", "cat", Some(50)).await;
+        let removed = store
+            .remove_model_tags(
+                "my-model.onnx".into(),
+                "my-model".into(),
+                vec!["other-model".into()],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(removed.medias.is_empty());
+        assert_eq!(mappings(&store).await, pairs(&[("a", "cat")]));
+        assert_eq!(tag_ids(&store).await, ["ai", "cat"]);
     }
 
     /// A library of tens of thousands of medias: the removal stays quick. Slow to set
