@@ -64,7 +64,7 @@ nothing from `crate::model`, the routes or the store, and has its own error type
 A media can be tagged again by a model: re-tagged (see "Re-tagging"), processed again,
 or tagged by hand (`/predict` writing its tags). Before writing, the model's earlier
 tags are taken off the media: every mapping with a model's score (2 to 100, never a
-person's choice, a confidence of none or 1) to a tag holding an id of this model
+person's choice, a confidence of none or 1, nor 0 or -1) to a tag holding an id of this model
 (`<model id>:...`, an exact element of `otherids`; `wd-v3` never matches `wd-v3x:1`).
 A tag that also holds an id of another model assigned to the library keeps its
 mapping: that model may have given it (two AI tags of two models merged into one). A
@@ -72,11 +72,23 @@ tag without any id of the model (made before ids were written and never found ag
 is not recognized as its own and keeps its mapping. Nothing is taken off a media with
 no image to look at.
 
+Before that, the ids of the models assigned to the library still among alternative
+names (a custom model's, written before ids were kept apart, under a prefix migration
+070 did not know) move to `otherids`, as before a re-tag: the model's earlier tags are
+found by id and replaced, and a tag another model shares is known as shared. This is
+done once per library and set of assigned models for the server run
+(`TaggingService::moved_ai_ids`), not for every media.
+
 The model runs first. Its earlier tags are taken off, the new ones written and the
 media recorded as done under the library's tagging write gate (`tagging_write_gates`),
 once checked that the model is still assigned to the library. A removal of the model's
 tags (below) holds the same gate: a model taken off the library while it ran on a
-media writes nothing back, and records nothing.
+media writes nothing back, and records nothing (`ModelTagging::NoLongerAssigned`). A
+failure to read a media's images is recorded under the gate too, only while the model
+is still assigned: no failure row comes back after a removal.
+
+With events on (`/predict`), the tags added each send their media event; a media that
+only lost tags (the model now sees none of them) gets one event of its own.
 
 ## AI tags
 
@@ -119,9 +131,11 @@ case-insensitive, and `_` or `%` in it are no wildcards.
 tag twice.
 
 Giving a tag its id keeps it generated or not, as it was; so does any store update that
-leaves `generated` out (`merge_tag` keeps its target's). Only the API's tag update
-(`PATCH /libraries/:libraryid/tags/:id`) still makes a tag not generated when the request
-leaves `generated` out: a person's edit makes the tag theirs. Moving the last alternative
+leaves `generated` out. The API's tag update (`PATCH /libraries/:libraryid/tags/:id`)
+still makes a tag not generated when the request leaves `generated` out: a person's edit
+makes the tag theirs. So does a merge (`PATCH .../tags/:id/merge`, `merge_tag`, only run
+for a person's request): the tag receiving it is no longer generated, and removing a
+model's tags keeps it. Moving the last alternative
 name out leaves `alt` `NULL`, never an empty string.
 
 **Merging into one's own tag.** Merging an AI tag into another tag (`merge_tag`) copies
@@ -142,7 +156,7 @@ left as it is. A library without such ids is not changed.
 **One folder per built-in model.** Two built-in models never share a tag by name:
 `ai/wd-v3/dog` and `ai/ram-plus/dog` are two tags. To see them as one, merge one into
 the other, or both into a tag of one's own; a media given the tag by both keeps the
-higher score (step 4 of "How a media is tagged"). Custom models keep `ai/<name>`, so the
+higher score (step 5 of "How a media is tagged"). Custom models keep `ai/<name>`, so the
 tags they made before are found by path and given their id.
 
 ## The model description
@@ -363,7 +377,9 @@ its models one after the other, by plugin path:
 - Medias are read 20 at a time from the queue. The images of the next 2 medias are
   read while the model is on the current one; each media is tagged and recorded in
   the order of the queue. Taking the model off the library stops the pass once the
-  media in progress is done (`stopped`), and so does deleting the library.
+  media in progress is done (`stopped`), and so does deleting the library. A media
+  whose write finds the model taken off meanwhile is neither counted as tagged nor
+  announced, and the pass stops there (`stopped`).
 - After 5 failures in a row (a file that cannot be decoded, or a media deleted while
   the pass ran, does not count) the pass leaves the model until the next pass
   (`interrupted`). So does a chunk that comes back unchanged: nothing in it could be
@@ -480,7 +496,8 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
      deleted when they are the model's AI tags: `generated` (a tag a person edited, or
      one an AI tag was merged into, is theirs and stays, only its scores go), without
      child tags, holding no id other than the model's (another model's id, or a
-     plugin's, keeps it), and carrying an id of the model or sitting directly in its
+     plugin's, keeps it, and so do `otherids` that are not a JSON array: they may hold
+     anything; NULL, empty or `[]` hold none), and carrying an id of the model or sitting directly in its
      built-in folder (`ai/<model id>`, for the tags made before ids were written).
      Then the model's folder is deleted if left empty, and `ai` if left empty, each
      only while still the folder the models made: `generated` and holding no other
@@ -490,14 +507,21 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
   3. The model's rows of what it did in the library (`media_tagging`) and its start
      date go: assigned again, it starts clean, as a model never assigned.
 - The tags deleted are found unused in the same transaction, then deleted as any tag
-  (their delete triggers run; since migration 073 the cascade finds a tag's children by
-  the exact prefix of their path, never a `LIKE` pattern, so a name with `_` or `%`
-  such as `long_hair` takes no other tag with it). The index of migration 073 on the
-  medias' mappings
-  (`tag_ref`) keeps it quick enough: on a library of 30,000 medias with 240,000 scores
-  over 5,000 tags, the removal takes about 9 seconds in a debug build (the ignored test
+  (their delete triggers run). Since migration 073 a tag's cascade trigger runs only
+  for a tag with children (`WHEN` one has it as `parent`, the index `idx_tags_parent`),
+  and finds them by the exact prefix of their path, never a `LIKE` pattern (a name with
+  `_` or `%` such as `long_hair` takes no other tag with it). A path names no tag
+  alone (no unique name among siblings, `/` may be in a name): the childless tags a
+  removal deletes never scan it, so a generated `ai` next to a person's `AI`, or an AI
+  tag `a/b` next to a folder `a` holding `b`, takes nothing else. `remove_tag` (the
+  tags route) deletes a tag's descendants by `parent`, deepest first, before the tag.
+  With the index of migration 073 on the medias' mappings (`tag_ref`), on a library of
+  30,000 medias with 240,000 scores over 5,000 tags, the removal takes about 2 seconds
+  in a debug build, nearly all of it deleting the scores (the ignored test
   `removing_a_models_tags_from_a_large_library_is_quick`).
-- Each tag deleted gets a deletion record. The events are few: `tags` (`Deleted`) and
+- Each tag deleted gets a deletion record, written in the same transaction. The
+  library's tagging write gate is let go once the store is done, before the events
+  and the status are read. The events are few: `tags` (`Deleted`) and
   `medias` (`Updated`), 100 items each at most (see `SSE.md`).
 
 ## Testing with a real model

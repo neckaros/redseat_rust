@@ -5,7 +5,13 @@
 use rusqlite::{OptionalExtension, params};
 
 use super::{Result, SqliteLibraryStore};
-use crate::{domain::tag::Tag, tools::get_time};
+use crate::{
+    domain::{
+        deleted::{RsDeleted, RsDeletedExt},
+        tag::Tag,
+    },
+    tools::get_time,
+};
 
 pub use crate::domain::tagging::MediaTaggingCounts;
 
@@ -43,8 +49,8 @@ fn pending_filter() -> String {
 }
 
 /// Condition on `media_tag_mapping mt` of a score given by a model: 2 to 100. None or 1
-/// is a person's choice.
-const AI_SCORE: &str = "mt.confidence IS NOT NULL AND mt.confidence != 1";
+/// is a person's choice, and nothing else (0, -1) is a model's.
+const AI_SCORE: &str = "mt.confidence BETWEEN 2 AND 100";
 
 /// The `otherids` of `tags t` as a JSON array, NULL when they are none or not one (as
 /// `get_tag_by_otherids`: `json_each` fails on malformed JSON, the CASE never reaches it).
@@ -57,12 +63,14 @@ const HAS_MODEL_ID: &str = "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid
     CASE json_type(t.otherids) WHEN 'array' THEN t.otherids END END) e
     WHERE e.type = 'text' AND substr(e.value, 1, length(?1) + 1) = ?1 || ':')";
 
-/// Condition on `tags t`: every id it holds is one of the model whose prefix is `?1`
-/// (or it holds none).
-const ONLY_MODEL_IDS: &str =
-    "NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.otherids) THEN
-    CASE json_type(t.otherids) WHEN 'array' THEN t.otherids END END) e
-    WHERE e.type != 'text' OR substr(e.value, 1, length(?1) + 1) != ?1 || ':')";
+/// Condition on `tags t`: every id it holds is one of the model whose prefix is `?1`,
+/// or it holds none (`otherids` NULL or empty). `otherids` that are not a JSON array
+/// (malformed, or another JSON value) may hold anything: never the model's alone.
+const ONLY_MODEL_IDS: &str = "(t.otherids IS NULL OR trim(t.otherids) = ''
+    OR (json_valid(t.otherids) AND json_type(t.otherids) = 'array'
+        AND NOT EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(t.otherids) THEN
+            CASE json_type(t.otherids) WHEN 'array' THEN t.otherids END END) e
+            WHERE e.type != 'text' OR substr(e.value, 1, length(?1) + 1) != ?1 || ':')))";
 
 /// Condition on `tags t`: no media, book, channel, movie or show has it, and no tag is
 /// under it. Lists read once per query (only the medias' mappings have an index on
@@ -87,12 +95,17 @@ fn model_tag_filter() -> String {
     )
 }
 
-/// Deletes tags found [`UNUSED`] in the same transaction. Their delete triggers run as
-/// for any tag: with no relation nor child tag, they have nothing to clean.
+/// Deletes tags found [`UNUSED`] in the same transaction, each with its deletion record
+/// (as `add_deleted` writes them). Their delete triggers run as for any tag: with no
+/// relation nor child tag, they have nothing to clean (and skip the scan of the tree).
 fn delete_unused_tags(tx: &rusqlite::Transaction, tags: &[Tag]) -> rusqlite::Result<()> {
     let mut delete = tx.prepare("DELETE FROM tags WHERE id = ?1")?;
+    let mut deleted =
+        tx.prepare("INSERT OR REPLACE INTO deleted (type, id, date) VALUES (?, ?, ?)")?;
     for tag in tags {
         delete.execute(params![tag.id])?;
+        let record = RsDeleted::tag(tag.id.clone());
+        deleted.execute(params![record.kind, record.id, record.date])?;
     }
     Ok(())
 }
@@ -428,6 +441,23 @@ impl SqliteLibraryStore {
         Ok(reset)
     }
 
+    /// Moves the ids of the models of `prefixes` still among alternative names to
+    /// `otherids` (see `move_model_ai_ids_to_otherids`), in one transaction. Returns the
+    /// tags changed.
+    pub async fn move_model_ai_ids(&self, prefixes: Vec<String>) -> Result<usize> {
+        let moved = self
+            .connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let prefixes: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+                let moved = super::tags::move_model_ai_ids_to_otherids(&tx, &prefixes)?;
+                tx.commit()?;
+                Ok(moved)
+            })
+            .await?;
+        Ok(moved)
+    }
+
     /// Before a model writes the tags it sees on a media: takes off the media the tags
     /// it gave it before, so a media tagged again keeps only what the model gives now.
     /// Only a mapping with a model's score (never a person's choice, a confidence of
@@ -466,7 +496,7 @@ impl SqliteLibraryStore {
     ///    generated (no person edited them), without child tags, holding no id but the
     ///    model's, and carrying one of its ids or sitting in its `folder` (`ai/<folder>`,
     ///    a built-in model); then that folder and `ai` when left empty, generated and
-    ///    holding no other id;
+    ///    holding no other id; each tag deleted with its deletion record;
     /// 3. what the model did in the library and its start date.
     pub async fn remove_model_tags(
         &self,
@@ -1484,6 +1514,174 @@ mod tests {
             tag_ids(&store).await,
             ["100 percent", "braid", "longXhair", "red"]
         );
+    }
+
+    async fn named_tag(
+        store: &SqliteLibraryStore,
+        id: &str,
+        name: &str,
+        parent: Option<&str>,
+        generated: bool,
+    ) {
+        store
+            .add_tag(crate::model::tags::TagForInsert {
+                id: id.into(),
+                name: name.into(),
+                parent: parent.map(str::to_string),
+                generated,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn execute(store: &SqliteLibraryStore, sql: &'static str) {
+        store
+            .connection
+            .call(move |conn| {
+                conn.execute_batch(sql)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_tag_deleted_never_takes_another_subtree_sharing_its_path() {
+        let store = library_store().await;
+        add_media(&store, "m", FileType::Photo, 1).await;
+        // A generated root `ai` next to a person's own `AI` holding a tag.
+        named_tag(&store, "ai", "ai", None, true).await;
+        named_tag(&store, "AI", "AI", None, false).await;
+        named_tag(&store, "AI-child", "child", Some("AI"), false).await;
+        // An AI tag `a/b` next to a folder `a` holding `b`, holding a tag.
+        named_tag(&store, "ab", "a/b", None, true).await;
+        named_tag(&store, "a", "a", None, false).await;
+        named_tag(&store, "b", "b", Some("a"), false).await;
+        named_tag(&store, "b-child", "child", Some("b"), false).await;
+        // Duplicate siblings, each holding a tag.
+        named_tag(&store, "p", "p", None, false).await;
+        named_tag(&store, "dup1", "dup", Some("p"), false).await;
+        named_tag(&store, "dup1-child", "child", Some("dup1"), false).await;
+        named_tag(&store, "dup2", "dup", Some("p"), false).await;
+        named_tag(&store, "dup2-child", "child", Some("dup2"), false).await;
+        // A tag `x/y` at the root, next to `x` holding `y` holding `z`.
+        named_tag(&store, "x", "x", None, false).await;
+        named_tag(&store, "y", "y", Some("x"), false).await;
+        named_tag(&store, "z", "z", Some("y"), false).await;
+        named_tag(&store, "xy", "x/y", None, false).await;
+        named_tag(&store, "xy-child", "child", Some("xy"), false).await;
+        for tag in [
+            "AI-child",
+            "b-child",
+            "dup1-child",
+            "dup2-child",
+            "xy-child",
+        ] {
+            map(&store, "m", tag, None).await;
+        }
+
+        // Childless tags deleted as a model's removal deletes them: their cascade
+        // trigger takes nothing else.
+        execute(&store, "DELETE FROM tags WHERE id IN ('ai', 'ab')").await;
+        assert_eq!(
+            tag_ids(&store).await,
+            [
+                "AI",
+                "AI-child",
+                "a",
+                "b",
+                "b-child",
+                "dup1",
+                "dup1-child",
+                "dup2",
+                "dup2-child",
+                "p",
+                "x",
+                "xy",
+                "xy-child",
+                "y",
+                "z"
+            ]
+        );
+        // `remove_tag` takes a tag's own descendants, by parent.
+        store.remove_tag("dup1".into()).await.unwrap();
+        store.remove_tag("x".into()).await.unwrap();
+        store.remove_tag("a".into()).await.unwrap();
+        assert_eq!(
+            tag_ids(&store).await,
+            [
+                "AI",
+                "AI-child",
+                "dup2",
+                "dup2-child",
+                "p",
+                "xy",
+                "xy-child"
+            ]
+        );
+        assert_eq!(
+            mappings(&store).await,
+            pairs(&[("m", "AI-child"), ("m", "dup2-child"), ("m", "xy-child")])
+        );
+        // With their relations.
+        store.remove_tag("AI".into()).await.unwrap();
+        assert_eq!(
+            mappings(&store).await,
+            pairs(&[("m", "dup2-child"), ("m", "xy-child")])
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_models_tags_keeps_unreadable_ids_and_scores_no_model_gives() {
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "ai", None, true, &[]).await;
+        tag(&store, "wd-v3", Some("ai"), true, &[]).await;
+        for id in ["malformed", "object", "empty", "zero", "minus", "dog"] {
+            tag(&store, id, Some("wd-v3"), true, &[]).await;
+        }
+        execute(
+            &store,
+            "UPDATE tags SET otherids = '[\"wd-v3:1\", tmdb:1' WHERE id = 'malformed';
+             UPDATE tags SET otherids = '{\"id\": \"tmdb:1\"}' WHERE id = 'object';
+             UPDATE tags SET otherids = '[]' WHERE id = 'empty';
+             UPDATE tags SET otherids = '[\"wd-v3:2\"]' WHERE id = 'zero';
+             UPDATE tags SET otherids = '[\"wd-v3:3\"]' WHERE id = 'minus';
+             UPDATE tags SET otherids = '[\"wd-v3:4\"]' WHERE id = 'dog';
+             INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES
+                ('a', 'zero', 0), ('a', 'minus', -1), ('a', 'dog', 2);",
+        )
+        .await;
+        let removed = store
+            .remove_model_tags(
+                "tagger:wd-v3".into(),
+                "wd-v3".into(),
+                vec![],
+                Some("wd-v3".into()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(removed.medias, ["a"]);
+        let mut deleted: Vec<String> = removed.tags.iter().map(|t| t.id.clone()).collect();
+        deleted.sort();
+        // Ids that cannot be read may be anyone's; 0 and -1 are no model's scores.
+        assert_eq!(deleted, ["dog", "empty"]);
+        assert_eq!(
+            mappings(&store).await,
+            pairs(&[("a", "minus"), ("a", "zero")])
+        );
+        // Each tag deleted has its deletion record, written with the removal.
+        let mut records: Vec<String> = store
+            .get_deleted(Default::default())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|record| record.kind == rs_plugin_common_interfaces::ElementType::Tag)
+            .map(|record| record.id)
+            .collect();
+        records.sort();
+        assert_eq!(records, ["dog", "empty"]);
     }
 
     /// A library of tens of thousands of medias: the removal stays quick. Slow to set

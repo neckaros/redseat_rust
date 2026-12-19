@@ -325,7 +325,8 @@ delete thousands of tags at once, so it sends few events rather than one per ite
   Each also gets a deletion record (`/deleted`) for clients that sync.
 - Then `medias` events (`Updated`) with the medias that lost tags, up to 100 medias
   each, as for the medias tagged with the people of their account. They are sent in
-  the background once the route has answered. Their `modified` moved forward, so a
+  the background once the route has answered, the medias of each read just before it
+  is sent (one event's medias in memory at a time). Their `modified` moved forward, so a
   client that missed them gets them by syncing on modified dates.
 - No event when nothing changed.
 
