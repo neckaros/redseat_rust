@@ -22,14 +22,17 @@ use crate::{
 /// when `get_ai_tag` finds them.
 const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
 
-/// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
-fn is_known_ai_id(entry: &str) -> bool {
+/// `<prefix>:<digits>`, one of `prefixes`: an AI tag id kept among alternative names.
+fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {
     let Some((prefix, number)) = entry.split_once(':') else {
         return false;
     };
-    KNOWN_AI_ID_PREFIXES.contains(&prefix)
-        && !number.is_empty()
-        && number.bytes().all(|b| b.is_ascii_digit())
+    prefixes.contains(&prefix) && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
+fn is_known_ai_id(entry: &str) -> bool {
+    is_ai_id_of(entry, &KNOWN_AI_ID_PREFIXES)
 }
 
 /// The `alt` column of a list of alternative names: empty segments dropped, `NULL` when
@@ -44,19 +47,33 @@ fn alts_column(alts: Vec<String>) -> Option<String> {
 
 /// Migration step: every alternative name that is an AI tag id under a known prefix
 /// moves into the tag's `otherids`, appended when missing. The other alternative names
-/// stay in their order, empty segments dropped, `NULL` when none is left. A tag whose `otherids` cannot be read is left as it is.
-/// Returns the number of tags changed.
+/// stay in their order, empty segments dropped, `NULL` when none is left. A tag whose
+/// `otherids` cannot be read is left as it is. Returns the number of tags changed.
 pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::Result<usize> {
-    let conditions = KNOWN_AI_ID_PREFIXES
-        .iter()
-        .map(|prefix| format!("alt LIKE '%{prefix}:%'"))
+    move_model_ai_ids_to_otherids(conn, &KNOWN_AI_ID_PREFIXES)
+}
+
+/// [`move_ai_ids_to_otherids`] for the ids of the models of `prefixes` (a custom model's
+/// ids the migration did not know): run before a model's tags are re-tagged or removed,
+/// which find them by id.
+pub(super) fn move_model_ai_ids_to_otherids(
+    conn: &rusqlite::Connection,
+    prefixes: &[&str],
+) -> rusqlite::Result<usize> {
+    if prefixes.is_empty() {
+        return Ok(0);
+    }
+    // `instr`, not `LIKE`: a custom model's prefix is a file name, never a pattern.
+    let conditions = (1..=prefixes.len())
+        .map(|i| format!("instr(alt, ?{i}) > 0"))
         .collect::<Vec<_>>()
         .join(" OR ");
+    let needles: Vec<String> = prefixes.iter().map(|prefix| format!("{prefix}:")).collect();
     let candidates = {
         let mut query = conn.prepare(&format!(
-            "SELECT id, alt, otherids FROM tags WHERE {conditions}"
+            "SELECT id, alt, otherids FROM tags WHERE alt IS NOT NULL AND ({conditions})"
         ))?;
-        let rows = query.query_map([], |row| {
+        let rows = query.query_map(rusqlite::params_from_iter(needles.iter()), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
@@ -70,7 +87,7 @@ pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::
     for (id, alt, otherids) in candidates {
         let alts: Vec<String> = from_pipe_separated_optional(alt).unwrap_or_default();
         let (ids, kept): (Vec<String>, Vec<String>) =
-            alts.into_iter().partition(|alt| is_known_ai_id(alt));
+            alts.into_iter().partition(|alt| is_ai_id_of(alt, prefixes));
         if ids.is_empty() {
             continue;
         }
@@ -93,7 +110,7 @@ pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::
 }
 
 impl SqliteLibraryStore {
-    fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
+    pub(super) fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
         Ok(Tag {
             id: row.get(0)?,
             name: row.get(1)?,
@@ -462,20 +479,63 @@ impl SqliteLibraryStore {
     }
 
     pub async fn remove_tag(&self, tag_id: String) -> Result<()> {
-        self.connection.call( move |conn| {
-            let tx = conn.transaction()?;
+        self.connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
 
-            let existing = tx.query_row("SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE id = ?", &[&tag_id],Self::row_to_tag)?;
+                // Its descendants by `parent`, never by path: a path names no tag alone (no
+                // UNIQUE(parent, name), `/` may be in a name). Their relations go first, then
+                // their rows, deepest first: each has no child left when its cascade trigger
+                // runs, nor has the tag itself.
+                let descendants: Vec<String> = {
+                    let mut query = tx.prepare(
+                        "WITH RECURSIVE descendants(id, depth) AS (
+                        SELECT id, 1 FROM tags WHERE parent = ?1
+                        UNION
+                        SELECT tags.id, descendants.depth + 1 FROM tags
+                            JOIN descendants ON tags.parent = descendants.id
+                    ) SELECT id FROM descendants GROUP BY id ORDER BY max(depth) DESC",
+                    )?;
+                    let rows = query.query_map([&tag_id], |row| row.get(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                {
+                    let mut deletes = [
+                        "media_tag_mapping",
+                        "book_tag_mapping",
+                        "channel_tag_mapping",
+                        "movie_tag_mapping",
+                        "serie_tag_mapping",
+                        "tags",
+                    ]
+                    .iter()
+                    .map(|table| {
+                        let column = if *table == "tags" { "id" } else { "tag_ref" };
+                        tx.prepare(&format!("DELETE FROM {table} WHERE {column} = ?1"))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for descendant in &descendants {
+                        for delete in deletes.iter_mut() {
+                            delete.execute([descendant])?;
+                        }
+                    }
+                }
 
-            tx.execute("DELETE FROM tags WHERE id = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM book_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM media_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM channel_tag_mapping WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM tags WHERE path like ?", &[&format!("{}%", existing.childs_path())])?;
+                tx.execute("DELETE FROM tags WHERE id = ?", [&tag_id])?;
+                tx.execute("DELETE FROM book_tag_mapping  WHERE tag_ref = ?", [&tag_id])?;
+                tx.execute(
+                    "DELETE FROM media_tag_mapping  WHERE tag_ref = ?",
+                    [&tag_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM channel_tag_mapping WHERE tag_ref = ?",
+                    [&tag_id],
+                )?;
 
-            tx.commit()?;
-            Ok(())
-        }).await?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 }

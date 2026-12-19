@@ -5,8 +5,8 @@ use crate::{
         ModelController,
         embeddings::is_undecodable_media,
         tagging::{
-            MediaTagger, TAGGING_MAX_ATTEMPTS, TaggingPassState, TaggingProgressMessage,
-            tagging_model_version,
+            MediaTagger, ModelTagging, TAGGING_MAX_ATTEMPTS, TaggingPassState,
+            TaggingProgressMessage, tagging_model_version,
         },
         users::ConnectedUser,
     },
@@ -299,11 +299,14 @@ impl TaggingTask {
                     pass.stopped = Some(TaggingPassState::Stopped);
                     return Ok(());
                 }
-                match self
-                    .tag_media(mc, pass, tagger, &store, &media_id, images)
-                    .await
-                {
-                    Ok(()) => {
+                match self.tag_media(mc, pass, tagger, &media_id, images).await {
+                    // Taken off the library while it ran: nothing written, and the pass
+                    // stops (as its next check would).
+                    Ok(ModelTagging::NoLongerAssigned(_)) => {
+                        pass.stopped = Some(TaggingPassState::Stopped);
+                        return Ok(());
+                    }
+                    Ok(ModelTagging::Tagged(_)) => {
                         pass.tagged += 1;
                         consecutive_failures = 0;
                         mc.send_media_tagged(&pass.library, &media_id).await;
@@ -345,16 +348,16 @@ impl TaggingTask {
         Ok(())
     }
 
-    /// Tags one media from its images, or records why it could not.
+    /// Tags one media from its images, or records why it could not (while the model is
+    /// still assigned).
     async fn tag_media(
         &self,
         mc: &ModelController,
         pass: &ModelPass,
         tagger: &dyn MediaTagger,
-        store: &crate::model::store::sql::library::SqliteLibraryStore,
         media_id: &str,
         images: RsResult<Vec<Vec<u8>>>,
-    ) -> RsResult<()> {
+    ) -> RsResult<ModelTagging> {
         let images = match images {
             Ok(images) if images.is_empty() => {
                 Err(RsError::Error("No image to tag the media from".to_string()))
@@ -364,18 +367,16 @@ impl TaggingTask {
         let images = match images {
             Ok(images) => images,
             Err(error) => {
+                // Recorded only while the model is still assigned (under the library's
+                // tagging write gate): none comes back after a removal of its tags.
                 if !matches!(
                     error,
                     RsError::Model(crate::model::error::Error::LibraryEncryptionUnavailable(_))
-                ) {
-                    store
-                        .mark_media_tagging_error(
-                            media_id.to_string(),
-                            pass.plugin.path.clone(),
-                            pass.version.clone(),
-                            format!("{:#}", error),
-                        )
-                        .await?;
+                ) && !mc
+                    .record_media_tagging_failure(&pass.library, media_id, &pass.plugin, &error)
+                    .await?
+                {
+                    return Ok(ModelTagging::NoLongerAssigned(vec![]));
                 }
                 return Err(error);
             }
@@ -391,7 +392,6 @@ impl TaggingTask {
             false,
             &ConnectedUser::ServerAdmin,
         )
-        .await?;
-        Ok(())
+        .await
     }
 }

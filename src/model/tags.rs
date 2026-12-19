@@ -510,6 +510,17 @@ impl ModelController {
             .await?
             .ok_or(Error::TagNotFound(into.to_owned()))?;
         let store = self.store.get_library_store(library_id)?;
+        // Merges are a person's requests (the tags route): the tag receiving one is theirs,
+        // no longer generated, as after an edit. Removing a model's tags keeps it.
+        store
+            .update_tag(
+                &into,
+                TagForUpdate {
+                    generated: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await?;
         if old_tag.name.to_lowercase() != new_tag.name.to_lowercase() {
             store
                 .update_tag(
@@ -638,18 +649,13 @@ impl ModelController {
                 "remove_tag".to_string(),
             ))?;
 
-        let mut children = self
-            .get_tags(
-                library_id,
-                TagQuery::new_with_path(existing.childs_path()),
-                requesting_user,
-            )
-            .await?;
+        // The tags deleted with it, by `parent` as the store finds them (never by path).
+        let mut children = store.get_tag_descendants(tag_id).await?;
         children.push(existing.clone());
         store.remove_tag(tag_id.to_string()).await?;
         self.add_deleted(
             library_id,
-            RsDeleted::serie(tag_id.to_owned()),
+            RsDeleted::tag(tag_id.to_owned()),
             requesting_user,
         )
         .await?;
@@ -1128,14 +1134,22 @@ mod ai_tag_tests {
     async fn an_update_without_generated_keeps_it() {
         let mc = ModelController::for_tests(LIBRARY).await;
         let dog = ai_tag(&mc, "wd-v3:1", "dog", Some("wd-v3")).await;
-        let puppy = ai_tag(&mc, "wd-v3:2", "puppy", Some("wd-v3")).await;
-        // Merging into an AI tag keeps it generated.
-        let merged = mc
-            .merge_tag(LIBRARY, puppy.id, dog.id.clone(), &ADMIN)
+        let cat = ai_tag(&mc, "wd-v3:3", "cat", Some("wd-v3")).await;
+        // A store update leaving it out keeps it (giving an id, an alternative name).
+        mc.store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .update_tag(
+                &cat.id,
+                TagForUpdate {
+                    add_alts: Some(vec!["kitty".into()]),
+                    ..Default::default()
+                },
+            )
             .await
             .unwrap();
-        assert!(merged.generated);
-        assert_eq!(ids(&merged), ["wd-v3:1", "wd-v3:2"]);
+        let cat = mc.get_tag(LIBRARY, cat.id, &ADMIN).await.unwrap().unwrap();
+        assert!(cat.generated);
         // So does any update leaving it out; one setting it changes it.
         let renamed = mc
             .update_tag(
@@ -1163,6 +1177,20 @@ mod ai_tag_tests {
             .await
             .unwrap();
         assert!(!adopted.generated);
+    }
+
+    #[tokio::test]
+    async fn a_tag_receiving_a_merge_is_no_longer_generated() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let dog = ai_tag(&mc, "wd-v3:1", "dog", Some("wd-v3")).await;
+        let puppy = ai_tag(&mc, "wd-v3:2", "puppy", Some("wd-v3")).await;
+        let merged = mc
+            .merge_tag(LIBRARY, puppy.id, dog.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+        // A person merged into it: theirs, with both ids.
+        assert!(!merged.generated);
+        assert_eq!(ids(&merged), ["wd-v3:1", "wd-v3:2"]);
     }
 
     #[tokio::test]

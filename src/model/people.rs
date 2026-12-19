@@ -1621,7 +1621,7 @@ impl ModelController {
     }
 
     /// Helper function to send media update events for affected media
-    async fn send_media_update_events(
+    pub(crate) async fn send_media_update_events(
         &self,
         library_id: &str,
         media_ids: &[String],
@@ -1636,26 +1636,26 @@ impl ModelController {
             Err(_) => return,
         };
 
-        let mut medias_to_send = Vec::new();
-        for media_id in media_ids {
-            if let Ok(Some(media)) = store
-                .get_media(media_id, requesting_user.user_id().ok())
-                .await
-            {
-                medias_to_send.push(MediaWithAction {
-                    media,
-                    action: ElementAction::Updated,
+        // Up to 100 medias an event, each read just before its event: a person's
+        // accounts may have posted thousands, a model tagged tens of thousands. Only one
+        // event's medias are held at a time, and the reads pace the events.
+        let user_id = requesting_user.user_id().ok();
+        for chunk in media_ids.chunks(MEDIAS_AN_EVENT) {
+            let mut medias = Vec::with_capacity(chunk.len());
+            for media_id in chunk {
+                if let Ok(Some(media)) = store.get_media(media_id, user_id.clone()).await {
+                    medias.push(MediaWithAction {
+                        media,
+                        action: ElementAction::Updated,
+                    });
+                }
+            }
+            if !medias.is_empty() {
+                self.send_media(MediasMessage {
+                    library: library_id.to_string(),
+                    medias,
                 });
             }
-        }
-
-        // Up to 100 medias an event: a person's accounts may have posted thousands.
-        while !medias_to_send.is_empty() {
-            let rest = medias_to_send.split_off(medias_to_send.len().min(MEDIAS_AN_EVENT));
-            self.send_media(MediasMessage {
-                library: library_id.to_string(),
-                medias: std::mem::replace(&mut medias_to_send, rest),
-            });
         }
     }
 

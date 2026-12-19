@@ -191,6 +191,10 @@ pub struct ModelController {
     /// One lock per library, held by `get_ai_tag` from its lookups to its writes, so two
     /// medias tagged at once never make the same AI tag or folder twice.
     pub ai_tag_locks: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// One gate per library between a model writing what it saw and the removal of a
+    /// model's tags: a write holds a read guard from its check that the model is still
+    /// assigned to its last record, the removal the write guard (see `model::tagging`).
+    pub tagging_write_gates: Arc<RwLock<HashMap<String, Arc<RwLock<()>>>>>,
 
     /// Broadcast channel for SSE events
     pub sse_tx: broadcast::Sender<SseEvent>,
@@ -234,6 +238,7 @@ impl ModelController {
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
             library_encryption_gates: Arc::new(RwLock::new(HashMap::new())),
             ai_tag_locks: Arc::new(RwLock::new(HashMap::new())),
+            tagging_write_gates: Arc::new(RwLock::new(HashMap::new())),
             convert_queue: Arc::new(RwLock::new(VecDeque::new())),
             convert_current: Arc::new(RwLock::new(false)),
             convert_current_process: Arc::new(RwLock::new(None)),

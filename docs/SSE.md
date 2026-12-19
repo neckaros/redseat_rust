@@ -313,7 +313,22 @@ The background tagging pass (see `docs/TAGGING.md` "The tagging pass") has its o
   be loaded; the reason is in the server log).
 - Nothing is sent for a model with no pending media, nor for a built-in model whose
   files are still downloading (its medias wait for a later pass).
-- Each media tagged also sends one `medias` event (`Updated`) with its new tags.
+- Each media tagged also sends one `medias` event (`Updated`) with its new tags (the
+  tags the model gave it before taken off).
+
+Removing a model's tags from a library
+(`DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags`, see
+`docs/TAGGING.md` "Removing a model's tags") can change tens of thousands of medias and
+delete thousands of tags at once, so it sends few events rather than one per item:
+
+- `tags` events (`Deleted`) with the tags deleted, up to 100 tags each, folders last.
+  Each also gets a deletion record (`/deleted`) for clients that sync.
+- Then `medias` events (`Updated`) with the medias that lost tags, up to 100 medias
+  each, as for the medias tagged with the people of their account. They are sent in
+  the background once the route has answered, the medias of each read just before it
+  is sent (one event's medias in memory at a time). Their `modified` moved forward, so a
+  client that missed them gets them by syncing on modified dates.
+- No event when nothing changed.
 
 ### People followed on a lookup plugin
 

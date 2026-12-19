@@ -4116,7 +4116,8 @@ impl ModelController {
                         notif,
                         requesting_user,
                     )
-                    .await?;
+                    .await?
+                    .into_predictions();
                 all_predictions.append(&mut prediction);
             }
 

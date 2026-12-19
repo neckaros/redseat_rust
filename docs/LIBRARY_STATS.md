@@ -41,7 +41,7 @@ refused, whatever it shares.
     "tagging": [
       { "plugin": "plugin-id", "path": "tagger:wd-v3", "name": "WD SwinV2 Tagger v3",
         "version": "wd-v3/385e7f992534", "model": "available",
-        "total": 69503, "done": 69000, "pending": 480, "failed": 3, "skipped": 20 }
+        "total": 69503, "done": 69000, "outdated": 0, "pending": 480, "failed": 3, "skipped": 20 }
     ]
   },
   "lastBackup": { "id": "backup-id", "name": "Nightly", "date": 1788641525855, "size": 448518320154 },
@@ -60,7 +60,7 @@ Sizes are in bytes, durations in seconds, dates in milliseconds since the epoch.
 | `processing.faces` | `pending`: medias the face scan has still to process. `failed`: medias it failed on, which it does not try again. `unassigned`: faces found but not attached to a person. |
 | `processing.embeddings` | The counts of `GET /libraries/:id/medias/embeddings/status`, see `EMBEDDINGS.md`. Present whether embeddings are on or not. |
 | `processing.encryption` | The body of `GET /libraries/:id/encryption`. |
-| `processing.tagging` | The models of `GET /libraries/:id/medias/tagging/status`, one per image classification model assigned to the library, with what each has tagged and still has to: see `TAGGING.md` "The tagging pass". Left out when no model is assigned. |
+| `processing.tagging` | The models of `GET /libraries/:id/medias/tagging/status`, one per image classification model assigned to the library, with what each has tagged and still has to: see `TAGGING.md` "The tagging pass". `outdated` counts the medias of `done` tagged by an older version of the model, tagged again only when asked (`TAGGING.md` "Re-tagging"). Left out when no model is assigned. |
 | `lastBackup` | The backup of this library that completed last. `size` is what the backup holds at its destination, every kept version included. Left out until a backup of the library has completed. |
 | `server` | What Redseat stores for the library on the server: `databaseSize` is the library database with its write-ahead log, `dataSize` the data folder (thumbnails, portraits, faces, caches): the `dataPath` setting, otherwise `.redseat` in the root of a path library and `libraries/<id>` in the server folder for the others. |
 

@@ -597,6 +597,18 @@ impl SqliteLibraryStore {
                     );
                 }
 
+                if version < 73 {
+                    conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "073 - TAG DELETE.sql"
+                    )))?;
+                    version = 73;
+                    conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
                 // VACUUM is expensive on large media libraries; schema startup
                 // should be read-only once the database is current.
                 if initial_version != version {

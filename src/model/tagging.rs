@@ -3,9 +3,12 @@
 //! not tagged yet, its status, and the start date of a model in a library ("only for
 //! new medias"). See `docs/TAGGING.md` "The tagging pass".
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use axum::async_trait;
@@ -25,6 +28,7 @@ use crate::{
         library::LibraryRole,
         media::{FileType, MediaForUpdate, MediaItemReference, MediaWithAction, MediasMessage},
         plugin::{Plugin, PluginForUpdate},
+        tag::{TagMessage, TagWithAction},
     },
     error::{RsError, RsResult},
     plugins::{get_plugin_fodler, sources::error::SourcesError},
@@ -34,7 +38,7 @@ use crate::{
         array_tools::replace_add_remove_from_array,
         get_time,
         image_tools::convert_image_reader,
-        log::{LogServiceType, log_error},
+        log::{LogServiceType, log_error, log_info},
         scheduler::{RsSchedulerWhen, RsTaskType, tagging::TaggingTask},
         tagging::{BuiltinTagger, PredictionTagResult, Readiness, Tagger, TaggingResult},
     },
@@ -45,8 +49,30 @@ pub use crate::domain::tagging::{
     TaggingProgressMessage,
 };
 
+/// Tags, or medias, in one event of a bulk change (removing a model's tags).
+const ITEMS_AN_EVENT: usize = 100;
+
 /// Failed attempts after which a media is no longer offered to a model.
 pub const TAGGING_MAX_ATTEMPTS: u32 = 3;
+
+/// What a model's run on a media came to ([`ModelController::tag_media_with_model`]).
+#[derive(Debug)]
+pub enum ModelTagging {
+    /// What the model saw: written, and recorded, when its tags were to be inserted.
+    Tagged(Vec<PredictionTagResult>),
+    /// The model was taken off the library while it ran: what it saw (none when it
+    /// failed) is neither written nor recorded.
+    NoLongerAssigned(Vec<PredictionTagResult>),
+}
+
+impl ModelTagging {
+    /// What the model saw, written or not.
+    pub fn into_predictions(self) -> Vec<PredictionTagResult> {
+        match self {
+            Self::Tagged(predictions) | Self::NoLongerAssigned(predictions) => predictions,
+        }
+    }
+}
 
 /// The version of every model installed by hand: replacing its file does not have the
 /// medias tagged again.
@@ -64,6 +90,32 @@ pub fn tagging_model_version(path: &str) -> String {
 /// model installed by hand (`ai/<name>`).
 fn tag_folder(path: &str) -> Option<&'static str> {
     BuiltinTagger::from_path(path).map(BuiltinTagger::id)
+}
+
+/// Runs a model on every image of a media, highest probability first per image. A
+/// model that fails on one of them gives nothing: the media is left as it was.
+async fn run_model(
+    tagger: &dyn MediaTagger,
+    images: &[&[u8]],
+) -> RsResult<Vec<PredictionTagResult>> {
+    let mut predictions = Vec::new();
+    for buffer in images {
+        predictions.append(&mut tagger.tag(buffer.to_vec()).await?);
+    }
+    Ok(predictions)
+}
+
+/// The start of the ids of the tags a model gives (`<prefix>:<tag id>`): its id for a
+/// built-in model, its file name for a model installed by hand (as
+/// `TaggingModel::of_plugin` names them).
+pub fn tagging_model_id_prefix(path: &str) -> String {
+    match BuiltinTagger::from_path(path) {
+        Some(tagger) => tagger.id().to_string(),
+        None => std::path::Path::new(path)
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.to_string()),
+    }
 }
 
 /// A loaded model.
@@ -177,6 +229,10 @@ pub struct TaggingService {
     /// once more.
     rerun: AtomicBool,
     pub backend: Arc<dyn TaggingBackend>,
+    /// The libraries, with the id prefixes of the models assigned then, whose ids still
+    /// among alternative names were moved to `otherids` during this server run: the tag
+    /// table is read once, not for every media a model writes on.
+    moved_ai_ids: tokio::sync::Mutex<HashSet<(String, Vec<String>)>>,
 }
 
 impl Default for TaggingService {
@@ -191,6 +247,7 @@ impl TaggingService {
             running: AtomicBool::new(false),
             rerun: AtomicBool::new(false),
             backend,
+            moved_ai_ids: tokio::sync::Mutex::new(HashSet::new()),
         }
     }
 }
@@ -359,16 +416,8 @@ impl ModelController {
         check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let plugin = self
-            .library_tagging_models(library_id)
-            .await?
-            .into_iter()
-            .find(|plugin| plugin.id == plugin_id)
-            .ok_or_else(|| {
-                SourcesError::UnableToFindPlugin(
-                    plugin_id.to_string(),
-                    "clear_tagging_start".to_string(),
-                )
-            })?;
+            .assigned_tagging_model(library_id, plugin_id, "clear_tagging_start")
+            .await?;
         let store = self.store.get_library_store(library_id)?;
         store.set_tagging_start(plugin.path.clone(), None).await?;
         if !self.cache_get_library_crypt(library_id).await {
@@ -488,6 +537,11 @@ impl ModelController {
     /// Tags a media with one model, from its images, and records that the model did
     /// (only when its tags are written and it had images to look at). A failure is
     /// recorded against the media, unless the library is briefly unreadable.
+    ///
+    /// The model runs first. What it saw is written, and recorded, under the library's
+    /// tagging write gate, once checked that the model is still assigned to the library:
+    /// a model taken off the library, its tags removed while it ran, writes nothing back
+    /// ([`ModelTagging::NoLongerAssigned`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn tag_media_with_model(
         &self,
@@ -499,22 +553,42 @@ impl ModelController {
         insert_tags: bool,
         notif: bool,
         requesting_user: &ConnectedUser,
-    ) -> RsResult<Vec<PredictionTagResult>> {
-        let result = self
-            .write_model_tags(
-                library_id,
-                media_id,
-                plugin,
-                tagger,
-                images,
-                insert_tags,
-                notif,
-                requesting_user,
-            )
-            .await;
+    ) -> RsResult<ModelTagging> {
+        let predictions = run_model(tagger, images).await;
         if !insert_tags {
-            return result;
+            return predictions.map(ModelTagging::Tagged);
         }
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.read().await;
+        let assigned = self.library_tagging_models(library_id).await?;
+        if !assigned.iter().any(|model| model.path == plugin.path) {
+            return Ok(ModelTagging::NoLongerAssigned(
+                predictions.unwrap_or_default(),
+            ));
+        }
+        let result = match predictions {
+            Ok(predictions) if images.is_empty() => Ok(predictions),
+            Ok(predictions) => {
+                // The ids of the library's models still among alternative names first:
+                // the tags the model gave before, and those another model shares, are
+                // found by id.
+                match self.move_tagging_ai_ids(library_id, &assigned).await {
+                    Ok(()) => self
+                        .write_model_tags(
+                            library_id,
+                            media_id,
+                            plugin,
+                            &predictions,
+                            notif,
+                            requesting_user,
+                        )
+                        .await
+                        .map(|()| predictions),
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        };
         let store = self.store.get_library_store(library_id)?;
         let version = tagging_model_version(&plugin.path);
         match &result {
@@ -536,54 +610,292 @@ impl ModelController {
                     .await?;
             }
         }
-        result
+        result.map(ModelTagging::Tagged)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Records a failed attempt of a model on a media whose images could not be read,
+    /// under the library's tagging write gate, only while the model is still assigned:
+    /// no failure row comes back after a removal of the model's tags. Returns whether it
+    /// was recorded.
+    pub async fn record_media_tagging_failure(
+        &self,
+        library_id: &str,
+        media_id: &str,
+        plugin: &Plugin,
+        error: &RsError,
+    ) -> RsResult<bool> {
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.read().await;
+        if !self
+            .library_tagging_models(library_id)
+            .await?
+            .iter()
+            .any(|model| model.path == plugin.path)
+        {
+            return Ok(false);
+        }
+        self.store
+            .get_library_store(library_id)?
+            .mark_media_tagging_error(
+                media_id.to_string(),
+                plugin.path.clone(),
+                tagging_model_version(&plugin.path),
+                format!("{:#}", error),
+            )
+            .await?;
+        Ok(true)
+    }
+
+    /// Moves the ids of the models `assigned` to the library still among alternative
+    /// names to `otherids`, once per library and set of models for the server run (see
+    /// `TaggingService::moved_ai_ids`).
+    async fn move_tagging_ai_ids(&self, library_id: &str, assigned: &[Plugin]) -> RsResult<()> {
+        let mut prefixes: Vec<String> = assigned
+            .iter()
+            .map(|model| tagging_model_id_prefix(&model.path))
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+        let key = (library_id.to_string(), prefixes);
+        // Held while moving: two medias written at once read the tag table once.
+        let mut moved = self.tagging.moved_ai_ids.lock().await;
+        if moved.contains(&key) {
+            return Ok(());
+        }
+        self.store
+            .get_library_store(library_id)?
+            .move_model_ai_ids(key.1.clone())
+            .await?;
+        moved.insert(key);
+        Ok(())
+    }
+
+    /// The tagging write gate of a library (see `tagging_write_gates`).
+    async fn tagging_write_gate(&self, library_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.tagging_write_gates.write().await;
+        gates.entry(library_id.to_string()).or_default().clone()
+    }
+
+    /// Writes what a model saw on a media. The tags the model gave the media before go
+    /// first (see [`ModelController::remove_media_model_tags`]): a media tagged again, by
+    /// a newer version or by hand, keeps only what the model gives now.
     async fn write_model_tags(
         &self,
         library_id: &str,
         media_id: &str,
         plugin: &Plugin,
-        tagger: &dyn MediaTagger,
-        images: &[&[u8]],
-        insert_tags: bool,
+        predictions: &[PredictionTagResult],
         notif: bool,
         requesting_user: &ConnectedUser,
-    ) -> RsResult<Vec<PredictionTagResult>> {
+    ) -> RsResult<()> {
+        let removed = self
+            .remove_media_model_tags(library_id, media_id, &plugin.path)
+            .await?;
         let folder = tag_folder(&plugin.path);
-        let mut all_predictions = Vec::new();
-        for buffer in images {
-            // Highest probability first.
-            let mut prediction = tagger.tag(buffer.to_vec()).await?;
-            if insert_tags {
-                for tag in &prediction {
-                    let Some(db_tag) = self
-                        .get_ai_tag(library_id, tag.tag.clone(), folder, requesting_user)
-                        .await?
-                    else {
-                        continue;
-                    };
-                    self.update_media(
-                        library_id,
-                        media_id.to_string(),
-                        MediaForUpdate {
-                            add_tags: Some(vec![MediaItemReference {
-                                id: db_tag.id,
-                                // 1 marks a person's choice: a model scores 2 to 100.
-                                conf: Some((tag.probability.round() as u16).clamp(2, 100)),
-                            }]),
-                            ..Default::default()
-                        },
-                        notif,
-                        requesting_user,
-                    )
-                    .await?;
-                }
-            }
-            all_predictions.append(&mut prediction);
+        let mut added = 0;
+        for tag in predictions {
+            let Some(db_tag) = self
+                .get_ai_tag(library_id, tag.tag.clone(), folder, requesting_user)
+                .await?
+            else {
+                continue;
+            };
+            self.update_media(
+                library_id,
+                media_id.to_string(),
+                MediaForUpdate {
+                    add_tags: Some(vec![MediaItemReference {
+                        id: db_tag.id,
+                        // 1 marks a person's choice: a model scores 2 to 100.
+                        conf: Some((tag.probability.round() as u16).clamp(2, 100)),
+                    }]),
+                    ..Default::default()
+                },
+                notif,
+                requesting_user,
+            )
+            .await?;
+            added += 1;
         }
-        Ok(all_predictions)
+        if notif && removed > 0 && added == 0 {
+            // Tags taken off and none added: no update sent an event of the media.
+            self.send_media_tagged(library_id, media_id).await;
+        }
+        Ok(())
+    }
+
+    /// The id prefixes of the models assigned to the library other than the one of
+    /// `path`: a tag holding one of their ids may have been given by them.
+    async fn other_tagging_prefixes(&self, library_id: &str, path: &str) -> RsResult<Vec<String>> {
+        Ok(self
+            .library_tagging_models(library_id)
+            .await?
+            .iter()
+            .filter(|plugin| plugin.path != path)
+            .map(|plugin| tagging_model_id_prefix(&plugin.path))
+            .collect())
+    }
+
+    /// Takes off the media the tags the model of `path` gave it: the mappings with a
+    /// model's score (never a person's choice) to the tags holding one of its ids, unless
+    /// the tag also holds an id of another model assigned to the library. Returns the
+    /// mappings removed.
+    async fn remove_media_model_tags(
+        &self,
+        library_id: &str,
+        media_id: &str,
+        path: &str,
+    ) -> RsResult<usize> {
+        let others = self.other_tagging_prefixes(library_id, path).await?;
+        let store = self.store.get_library_store(library_id)?;
+        Ok(store
+            .remove_media_model_tags(media_id.to_string(), tagging_model_id_prefix(path), others)
+            .await?)
+    }
+
+    /// An image classification model assigned to the library, by its plugin row id.
+    async fn assigned_tagging_model(
+        &self,
+        library_id: &str,
+        plugin_id: &str,
+        action: &str,
+    ) -> RsResult<Plugin> {
+        Ok(self
+            .library_tagging_models(library_id)
+            .await?
+            .into_iter()
+            .find(|plugin| plugin.id == plugin_id)
+            .ok_or_else(|| {
+                SourcesError::UnableToFindPlugin(plugin_id.to_string(), action.to_string())
+            })?)
+    }
+
+    /// Re-tagging, only when asked: the medias the model tagged in an older version (not
+    /// legacy), or with `all` every media it tagged, become pending again, their failures
+    /// forgotten, and a pass starts at once. Tagged again, a media loses the tags the
+    /// model gave it before (`write_model_tags`). A media added before the model's start
+    /// date is left as it is.
+    pub async fn retag_media_tagging(
+        &self,
+        library_id: &str,
+        plugin_id: &str,
+        all: bool,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<MediaTaggingStatus> {
+        check_library_wide_access(requesting_user)?;
+        requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
+        self.cache_check_library_notcrypt(library_id).await?;
+        let plugin = self
+            .assigned_tagging_model(library_id, plugin_id, "retag_media_tagging")
+            .await?;
+        let store = self.store.get_library_store(library_id)?;
+        let reset = store
+            .reset_media_tagging(
+                plugin.path.clone(),
+                self.library_tagging_models(library_id)
+                    .await?
+                    .iter()
+                    .map(|model| tagging_model_id_prefix(&model.path))
+                    .collect(),
+                tagging_model_version(&plugin.path),
+                all,
+            )
+            .await?;
+        log_info(
+            LogServiceType::Scheduler,
+            format!(
+                "{reset} medias of library {library_id} to tag again with {}",
+                plugin.path
+            ),
+        );
+        self.queue_tagging_pass(library_id).await?;
+        self.get_media_tagging_status(library_id, requesting_user)
+            .await
+    }
+
+    /// Takes the tags of a model off the library, once the model is no longer assigned to
+    /// it (taking a model off a library keeps its tags): its scores on the medias, the AI
+    /// tags this leaves empty and its folders, and what it did in the library with its
+    /// start date (see `docs/TAGGING.md` "Removing a model's tags"). Answers the status
+    /// of the models left.
+    pub async fn remove_tagging_model_tags(
+        &self,
+        library_id: &str,
+        plugin_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<MediaTaggingStatus> {
+        check_library_wide_access(requesting_user)?;
+        requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
+        let plugin = self
+            .store
+            .get_plugin(plugin_id)
+            .await?
+            .filter(|plugin| {
+                plugin
+                    .capabilities
+                    .contains(&PluginType::ImageClassification)
+            })
+            .ok_or_else(|| {
+                SourcesError::UnableToFindPlugin(
+                    plugin_id.to_string(),
+                    "remove_tagging_model_tags".to_string(),
+                )
+            })?;
+        // No write of the model goes on meanwhile: one that started before it was taken
+        // off the library has written and recorded what it saw, a later one sees it is
+        // no longer assigned (`tag_media_with_model`).
+        let gate = self.tagging_write_gate(library_id).await;
+        let removing = gate.write().await;
+        let assigned = self.library_tagging_models(library_id).await?;
+        if assigned.iter().any(|model| model.path == plugin.path) {
+            return Err(super::error::Error::TaggingModelStillAssigned(plugin.name).into());
+        }
+        let others = assigned
+            .iter()
+            .map(|model| tagging_model_id_prefix(&model.path))
+            .collect();
+        let store = self.store.get_library_store(library_id)?;
+        let removed = store
+            .remove_model_tags(
+                plugin.path.clone(),
+                tagging_model_id_prefix(&plugin.path),
+                others,
+                tag_folder(&plugin.path).map(str::to_string),
+            )
+            .await?;
+        drop(removing);
+        log_info(
+            LogServiceType::Other,
+            format!(
+                "Removed the tags of {} from library {library_id}: {} medias changed, {} tags deleted",
+                plugin.path,
+                removed.medias.len(),
+                removed.tags.len()
+            ),
+        );
+        // A few events, not one per media nor per tag: a model may have tagged tens of
+        // thousands of medias with thousands of tags.
+        for tags in removed.tags.chunks(ITEMS_AN_EVENT) {
+            self.send_tags(TagMessage {
+                library: library_id.to_string(),
+                tags: tags
+                    .iter()
+                    .map(|tag| TagWithAction {
+                        tag: tag.clone(),
+                        action: ElementAction::Deleted,
+                    })
+                    .collect(),
+            });
+        }
+        if !removed.medias.is_empty() {
+            let (mc, library) = (self.clone(), library_id.to_string());
+            tokio::spawn(async move {
+                mc.send_media_update_events(&library, &removed.medias, &ConnectedUser::ServerAdmin)
+                    .await;
+            });
+        }
+        self.get_media_tagging_status(library_id, requesting_user)
+            .await
     }
 
     /// One media event once a pass tagged a media, rather than one per tag.
@@ -632,29 +944,62 @@ mod tests {
     const PATH: &str = "fake.onnx";
     const ADMIN: ConnectedUser = ConnectedUser::ServerAdmin;
 
-    /// Tags every image `dog`; images of the medias in `unreadable` cannot be read.
+    /// Tags every image `dog` (or `predictions`); images of the medias in `unreadable`
+    /// cannot be read.
     #[derive(Default)]
     struct FakeBackend {
         loads: AtomicUsize,
+        /// The tags `(id, name)` the model gives every image; none: `dog`.
+        predictions: Mutex<Vec<(String, String)>>,
         broken: bool,
         unreadable: Mutex<Vec<String>>,
         /// No image can be read, as while the encryption of the library changes.
         locked: std::sync::atomic::AtomicBool,
+        /// Set: the model loaded next takes itself off the library as it tags.
+        unassign_while_tagging: Mutex<Option<ModelController>>,
     }
 
-    struct FakeTagger;
+    /// Takes the model off the library while it tags the first image, then sees `dog`.
+    struct UnassigningTagger(tokio::sync::Mutex<Option<ModelController>>);
+
+    #[async_trait]
+    impl MediaTagger for UnassigningTagger {
+        async fn tag(&self, image: Vec<u8>) -> TaggingResult<Vec<PredictionTagResult>> {
+            if let Some(mc) = self.0.lock().await.take() {
+                mc.update_plugin(
+                    PLUGIN,
+                    PluginForUpdate {
+                        remove_libraries: Some(vec![LIBRARY.into()]),
+                        ..Default::default()
+                    },
+                    &ADMIN,
+                )
+                .await
+                .unwrap();
+            }
+            FakeTagger(vec![("fake:1".into(), "dog".into())])
+                .tag(image)
+                .await
+        }
+    }
+
+    struct FakeTagger(Vec<(String, String)>);
 
     #[async_trait]
     impl MediaTagger for FakeTagger {
         async fn tag(&self, _image: Vec<u8>) -> TaggingResult<Vec<PredictionTagResult>> {
-            Ok(vec![PredictionTagResult {
-                probability: 87.4,
-                tag: PredictionTag {
-                    id: "fake:1".into(),
-                    name: "dog".into(),
-                    ..Default::default()
-                },
-            }])
+            Ok(self
+                .0
+                .iter()
+                .map(|(id, name)| PredictionTagResult {
+                    probability: 87.4,
+                    tag: PredictionTag {
+                        id: id.clone(),
+                        name: name.clone(),
+                        ..Default::default()
+                    },
+                })
+                .collect())
         }
     }
 
@@ -671,7 +1016,16 @@ mod tests {
             if self.broken {
                 return Err(RsError::Error("the model cannot load".into()));
             }
-            Ok(Arc::new(FakeTagger))
+            if let Some(mc) = self.unassign_while_tagging.lock().unwrap().take() {
+                return Ok(Arc::new(UnassigningTagger(tokio::sync::Mutex::new(Some(
+                    mc,
+                )))));
+            }
+            let mut predictions = self.predictions.lock().unwrap().clone();
+            if predictions.is_empty() {
+                predictions.push(("fake:1".into(), "dog".into()));
+            }
+            Ok(Arc::new(FakeTagger(predictions)))
         }
         async fn images(
             &self,
@@ -1114,6 +1468,550 @@ mod tests {
             states[..2],
             [TaggingPassState::Started, TaggingPassState::Failed]
         );
+    }
+
+    /// The tags `(id, name)` the model now gives every image.
+    fn sees(backend: &FakeBackend, tags: &[(&str, &str)]) {
+        *backend.predictions.lock().unwrap() = tags
+            .iter()
+            .map(|(id, name)| (id.to_string(), name.to_string()))
+            .collect();
+    }
+
+    async fn sorted_tags(mc: &ModelController, id: &str) -> Vec<String> {
+        let mut names = media_tags(mc, id).await;
+        names.sort();
+        names
+    }
+
+    async fn tag_media(mc: &ModelController, media: &str, tag: &str, conf: Option<u16>) {
+        mc.update_media(
+            LIBRARY,
+            media.to_string(),
+            MediaForUpdate {
+                add_tags: Some(vec![MediaItemReference {
+                    id: tag.to_string(),
+                    conf,
+                }]),
+                ..Default::default()
+            },
+            false,
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn new_tag(
+        mc: &ModelController,
+        name: &str,
+        parent: Option<String>,
+        generated: bool,
+        ids: &[&str],
+    ) -> String {
+        mc.add_tag(
+            LIBRARY,
+            crate::domain::tag::TagForAdd {
+                name: name.into(),
+                parent,
+                generated,
+                otherids: (!ids.is_empty()).then(|| {
+                    rs_plugin_common_interfaces::domain::other_ids::OtherIds(
+                        ids.iter().map(|id| id.to_string()).collect(),
+                    )
+                }),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn tag_named(mc: &ModelController, name: &str) -> Option<String> {
+        mc.get_tags(LIBRARY, Default::default(), &ADMIN)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|tag| tag.name == name)
+            .map(|tag| tag.id)
+    }
+
+    fn reader() -> ConnectedUser {
+        use crate::{
+            domain::library::{LibraryLimits, LibraryType},
+            model::users::{ServerUser, ServerUserLibrariesRights, UserRole},
+        };
+        ConnectedUser::Server(ServerUser {
+            id: "reader".to_string(),
+            name: "reader".to_string(),
+            role: UserRole::Read,
+            preferences: Default::default(),
+            libraries: vec![ServerUserLibrariesRights {
+                id: LIBRARY.to_string(),
+                name: "Tagging".to_string(),
+                kind: LibraryType::Photos,
+                roles: vec![LibraryRole::Read, LibraryRole::Write],
+                limits: LibraryLimits::default(),
+            }],
+        })
+    }
+
+    #[tokio::test]
+    async fn a_retag_tags_again_the_outdated_medias_or_all_replacing_only_the_models_scores() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        assign(&mc, false).await;
+        for id in ["a", "b"] {
+            add_media(&mc, id, FileType::Photo).await;
+        }
+        let task = TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        };
+        task.execute(mc.clone()).await.unwrap();
+        assert_eq!(sorted_tags(&mc, "a").await, ["dog"]);
+        assert_eq!(sorted_tags(&mc, "b").await, ["dog"]);
+        // b was tagged by an older version: done, outdated, not tagged again by itself.
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .mark_media_tagged("b".into(), PATH.into(), "custom-before".into())
+            .await
+            .unwrap();
+        let status = model_status(&mc).await;
+        assert_eq!(
+            (counts(&status), status.counts.outdated),
+            ((2, 2, 0, 0, 0), 1)
+        );
+        task.execute(mc.clone()).await.unwrap();
+        assert_eq!(model_status(&mc).await.counts.outdated, 1);
+
+        // A person's choices on a: the AI tag made theirs, and a tag of their own.
+        let dog = tag_named(&mc, "dog").await.unwrap();
+        let mine = new_tag(&mc, "mine", None, false, &[]).await;
+        tag_media(&mc, "a", &dog, None).await;
+        tag_media(&mc, "a", &mine, None).await;
+
+        // The model now sees a cat. By default only the outdated media is tagged again,
+        // and keeps only what the model gives now.
+        sees(&backend, &[("fake:2", "cat")]);
+        let status = mc
+            .retag_media_tagging(LIBRARY, PLUGIN, false, &ADMIN)
+            .await
+            .unwrap();
+        let model = &status.models[0];
+        assert_eq!((counts(model), model.counts.outdated), ((2, 1, 1, 0, 0), 0));
+        task.execute(mc.clone()).await.unwrap();
+        assert_eq!(sorted_tags(&mc, "b").await, ["cat"]);
+        assert_eq!(sorted_tags(&mc, "a").await, ["dog", "mine"]);
+
+        // Every media, a person's choices kept.
+        let status = mc
+            .retag_media_tagging(LIBRARY, PLUGIN, true, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(counts(&status.models[0]), (2, 0, 2, 0, 0));
+        sees(&backend, &[("fake:3", "bird")]);
+        task.execute(mc.clone()).await.unwrap();
+        assert_eq!(sorted_tags(&mc, "a").await, ["bird", "dog", "mine"]);
+        assert_eq!(sorted_tags(&mc, "b").await, ["bird"]);
+        assert_eq!(counts(&model_status(&mc).await), (2, 2, 0, 0, 0));
+
+        // Only a model of the library.
+        assert!(
+            mc.retag_media_tagging(LIBRARY, "another", false, &ADMIN)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_a_models_tags_waits_for_it_to_leave_and_keeps_what_is_not_only_its() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        assign(&mc, true).await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        for id in ["a", "b"] {
+            add_media(&mc, id, FileType::Photo).await;
+        }
+        sees(&backend, &[("fake:1", "dog"), ("fake:2", "cat")]);
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        assert_eq!(sorted_tags(&mc, "a").await, ["cat", "dog"]);
+        // Another model assigned to the library.
+        mc.store
+            .add_plugin(PluginForInsert {
+                id: "other-plugin".into(),
+                plugin: PluginForAdd {
+                    name: "Other".into(),
+                    path: "other.onnx".into(),
+                    capabilities: vec![PluginType::ImageClassification],
+                    repo: None,
+                    repov: None,
+                    version: 1,
+                    description: String::new(),
+                    credential_type: None,
+                    settings: Default::default(),
+                    libraries: vec![LIBRARY.into()],
+                    credential: None,
+                    params: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        let ai = tag_named(&mc, "ai").await.unwrap();
+        // A tag the other model may have given, one a person merged an AI tag into, a
+        // person's own tag, an AI tag a person chose, and an empty AI tag.
+        let shared = new_tag(&mc, "shared", None, true, &["fake:3", "other:3"]).await;
+        let validated = new_tag(&mc, "Validated", None, false, &["fake:4"]).await;
+        let mine = new_tag(&mc, "mine", None, false, &[]).await;
+        let chosen = new_tag(&mc, "chosen", Some(ai.clone()), true, &["fake:5"]).await;
+        new_tag(&mc, "empty", Some(ai), true, &["fake:6"]).await;
+        tag_media(&mc, "a", &shared, Some(50)).await;
+        tag_media(&mc, "a", &validated, Some(60)).await;
+        tag_media(&mc, "b", &mine, None).await;
+        tag_media(&mc, "b", &chosen, Some(1)).await;
+
+        // Refused while the model is assigned.
+        assert!(matches!(
+            mc.remove_tagging_model_tags(LIBRARY, PLUGIN, &ADMIN).await,
+            Err(RsError::Model(
+                super::super::error::Error::TaggingModelStillAssigned(_)
+            ))
+        ));
+        assert_eq!(
+            sorted_tags(&mc, "a").await,
+            ["Validated", "cat", "dog", "shared"]
+        );
+        mc.update_plugin(
+            PLUGIN,
+            PluginForUpdate {
+                remove_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        // Taken off the library, its tags stay until removed.
+        assert_eq!(
+            sorted_tags(&mc, "a").await,
+            ["Validated", "cat", "dog", "shared"]
+        );
+
+        let mut events = mc.sse_tx.subscribe();
+        let status = mc
+            .remove_tagging_model_tags(LIBRARY, PLUGIN, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(
+            status
+                .models
+                .iter()
+                .map(|m| m.path.as_str())
+                .collect::<Vec<_>>(),
+            ["other.onnx"]
+        );
+        // The validated tag loses the model's score, not its place.
+        assert_eq!(sorted_tags(&mc, "a").await, ["shared"]);
+        assert_eq!(sorted_tags(&mc, "b").await, ["chosen", "mine"]);
+        assert_eq!(tag_named(&mc, "Validated").await, Some(validated));
+        for gone in ["dog", "cat", "empty"] {
+            assert_eq!(tag_named(&mc, gone).await, None, "{gone}");
+        }
+        // `ai` still holds a tag.
+        assert!(tag_named(&mc, "ai").await.is_some());
+
+        // One tags event with the tags deleted, then medias events with the medias.
+        let mut deleted = Vec::new();
+        let mut medias = Vec::new();
+        let waited = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while medias.len() < 2 {
+                match events.recv().await.unwrap() {
+                    SseEvent::Tags(message) => deleted.extend(
+                        message
+                            .tags
+                            .into_iter()
+                            .filter(|t| t.action == ElementAction::Deleted)
+                            .map(|t| t.tag.name),
+                    ),
+                    SseEvent::Medias(message) => {
+                        medias.extend(message.medias.into_iter().map(|m| m.media.item.id))
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        assert!(waited.is_ok());
+        deleted.sort();
+        medias.sort();
+        assert_eq!(deleted, ["cat", "dog", "empty"]);
+        assert_eq!(medias, ["a", "b"]);
+
+        // What it did and its start date are gone: assigned again, it starts clean.
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        assert_eq!(store.get_tagging_start(PATH.into()).await.unwrap(), None);
+        assign(&mc, false).await;
+        let status = mc.get_media_tagging_status(LIBRARY, &ADMIN).await.unwrap();
+        let fake = status.models.iter().find(|m| m.path == PATH).unwrap();
+        assert_eq!(fake.start, None);
+        assert_eq!(counts(fake), (2, 0, 2, 0, 0));
+        // A model not of image classification, or unknown, is refused.
+        assert!(
+            mc.remove_tagging_model_tags(LIBRARY, "another", &ADMIN)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_taken_off_the_library_while_it_ran_writes_nothing_back() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        let plugin = mc.store.get_plugin(PLUGIN).await.unwrap().unwrap();
+        // Taken off (and its tags possibly removed) while it ran on the media.
+        mc.update_plugin(
+            PLUGIN,
+            PluginForUpdate {
+                remove_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        let images: [&[u8]; 1] = [&[1, 2, 3]];
+        let tagger = FakeTagger(vec![("fake:1".into(), "dog".into())]);
+        let predicted = mc
+            .tag_media_with_model(LIBRARY, "a", &plugin, &tagger, &images, true, false, &ADMIN)
+            .await
+            .unwrap();
+        // What it saw is answered, nothing written nor recorded.
+        assert!(
+            matches!(&predicted, ModelTagging::NoLongerAssigned(seen) if seen.len() == 1),
+            "{predicted:?}"
+        );
+        assert!(media_tags(&mc, "a").await.is_empty());
+        let counts = mc
+            .store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .count_media_tagging(
+                PATH.into(),
+                tagging_model_version(PATH),
+                TAGGING_MAX_ATTEMPTS,
+            )
+            .await
+            .unwrap();
+        assert_eq!((counts.done, counts.failed), (0, 0));
+    }
+
+    async fn add_other_model(mc: &ModelController) {
+        mc.store
+            .add_plugin(PluginForInsert {
+                id: "other-plugin".into(),
+                plugin: PluginForAdd {
+                    name: "Other".into(),
+                    path: "other.onnx".into(),
+                    capabilities: vec![PluginType::ImageClassification],
+                    repo: None,
+                    repov: None,
+                    version: 1,
+                    description: String::new(),
+                    credential_type: None,
+                    settings: Default::default(),
+                    libraries: vec![LIBRARY.into()],
+                    credential: None,
+                    params: vec![],
+                },
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn set_alt(mc: &ModelController, tag: &str, alt: &[&str]) {
+        mc.store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .update_tag(
+                tag,
+                crate::domain::tag::TagForUpdate {
+                    alt: Some(alt.iter().map(|alt| alt.to_string()).collect()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_model_writing_its_tags_first_finds_the_ids_left_among_alternative_names() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        add_other_model(&mc).await;
+        // Written before ids were kept apart, under prefixes the migration did not know:
+        // a tag the other model shares (its id an alternative name), and an earlier tag
+        // of this model with its id only among alternative names.
+        let shared = new_tag(&mc, "shared", None, true, &["fake:1"]).await;
+        set_alt(&mc, &shared, &["other:7"]).await;
+        let old = new_tag(&mc, "old", None, true, &[]).await;
+        set_alt(&mc, &old, &["Old", "fake:3"]).await;
+        tag_media(&mc, "a", &shared, Some(60)).await;
+        tag_media(&mc, "a", &old, Some(50)).await;
+
+        sees(&backend, &[("fake:2", "cat")]);
+        assign(&mc, false).await;
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        // The shared tag keeps its mapping, the model's earlier tag is replaced.
+        assert_eq!(sorted_tags(&mc, "a").await, ["cat", "shared"]);
+        let old = mc.get_tag(LIBRARY, old, &ADMIN).await.unwrap().unwrap();
+        assert_eq!(old.alt, Some(vec!["Old".to_string()]));
+        assert_eq!(
+            old.otherids.map(|ids| ids.into_vec()),
+            Some(vec!["fake:3".to_string()])
+        );
+    }
+
+    #[tokio::test]
+    async fn a_model_taken_off_while_the_pass_runs_counts_and_announces_nothing() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        *backend.unassign_while_tagging.lock().unwrap() = Some(mc.clone());
+        let mut events = mc.sse_tx.subscribe();
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        assert!(media_tags(&mc, "a").await.is_empty());
+        let mut progress = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                SseEvent::TaggingProgress(message) => {
+                    progress.push((message.state, message.processed, message.tagged))
+                }
+                SseEvent::Medias(message) => panic!("a media event: {message:?}"),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            progress,
+            [
+                (TaggingPassState::Started, 0, 0),
+                (TaggingPassState::Stopped, 0, 0)
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tag_an_ai_tag_was_merged_into_stays_when_the_models_tags_are_removed() {
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        let dog = tag_named(&mc, "dog").await.unwrap();
+        // A generated tag of another source, a person merges the AI tag into.
+        let imported = new_tag(&mc, "imported", None, true, &[]).await;
+        let target = new_tag(&mc, "Dog", Some(imported), true, &[]).await;
+        let merged = mc
+            .merge_tag(LIBRARY, dog, target.clone(), &ADMIN)
+            .await
+            .unwrap();
+        assert!(!merged.generated);
+        mc.update_plugin(
+            PLUGIN,
+            PluginForUpdate {
+                remove_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        mc.remove_tagging_model_tags(LIBRARY, PLUGIN, &ADMIN)
+            .await
+            .unwrap();
+        // The model's score goes, the tag stays.
+        assert!(media_tags(&mc, "a").await.is_empty());
+        assert_eq!(tag_named(&mc, "Dog").await, Some(target));
+    }
+
+    #[tokio::test]
+    async fn only_a_library_admin_retags_or_removes_a_models_tags() {
+        use crate::tools::auth::{ClaimsLocal, ClaimsLocalType};
+        let backend = Arc::new(FakeBackend::default());
+        let mc = controller(backend.clone()).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        TaggingTask {
+            specific_library: Some(LIBRARY.into()),
+        }
+        .execute(mc.clone())
+        .await
+        .unwrap();
+        let shared = ConnectedUser::Share(ClaimsLocal {
+            cr: "share".to_string(),
+            kind: ClaimsLocalType::File(LIBRARY.to_string(), "a".to_string()),
+            exp: ClaimsLocal::generate_seconds(3600),
+        });
+        for user in [reader(), shared] {
+            for all in [false, true] {
+                assert!(
+                    mc.retag_media_tagging(LIBRARY, PLUGIN, all, &user)
+                        .await
+                        .is_err()
+                );
+            }
+            assert!(
+                mc.remove_tagging_model_tags(LIBRARY, PLUGIN, &user)
+                    .await
+                    .is_err()
+            );
+        }
+        mc.update_plugin(
+            PLUGIN,
+            PluginForUpdate {
+                remove_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        assert!(
+            mc.remove_tagging_model_tags(LIBRARY, PLUGIN, &reader())
+                .await
+                .is_err()
+        );
+        // Nothing changed: the media keeps its tag and is still done.
+        assert_eq!(media_tags(&mc, "a").await, ["dog"]);
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        let counts = store
+            .count_media_tagging(PATH.into(), CUSTOM_VERSION.into(), TAGGING_MAX_ATTEMPTS)
+            .await
+            .unwrap();
+        assert_eq!(counts.done, 1);
     }
 
     #[test]
