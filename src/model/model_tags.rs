@@ -586,7 +586,7 @@ impl ModelController {
             self.write_otherids_changes(library_id, changes).await?;
         }
         for merged in &merges {
-            self.merge_tag(
+            self.merge_tag_locked(
                 library_id,
                 merged.clone(),
                 target.id.clone(),
@@ -686,22 +686,33 @@ impl ModelController {
         let target_list = self.required_model_tag_list(&target).await?;
         let source_list = self.model_tag_list_if_any(&source).await;
 
-        // Always the gate first, then the lock (see `move_model_tag`).
-        let gate = self.tagging_write_gate(library_id).await;
-        let _writing = gate.write().await;
-        let lock = self.ai_tag_lock(library_id).await;
-        let _guard = lock.lock().await;
         let store = self.store.get_library_store(library_id)?;
-        store
-            .move_model_ai_ids(vec![target_prefix.clone(), source_prefix.clone()])
-            .await?;
-        let candidates: Vec<ModelIdHolder> = store
-            .get_model_id_holders(source_prefix)
-            .await?
+        let prefixes = vec![source_prefix.clone(), target_prefix];
+        // A dry run takes no lock and writes nothing: the holders are read as applying
+        // finds them, the ids still among alternative names moved in a transaction rolled
+        // back. Applied: the gate first, then the lock (see `move_model_tag`), and the ids
+        // moved for good.
+        let (mut holders, _locks) = if request.dry_run {
+            (store.preview_model_id_holders(prefixes).await?, None)
+        } else {
+            let gate = self.tagging_write_gate(library_id).await;
+            let writing = gate.clone().write_owned().await;
+            let lock = self.ai_tag_lock(library_id).await;
+            let guard = lock.clone().lock_owned().await;
+            store.move_model_ai_ids(prefixes.clone()).await?;
+            let mut holders = Vec::new();
+            for prefix in prefixes {
+                holders.push(store.get_model_id_holders(prefix).await?);
+            }
+            (holders, Some((writing, guard)))
+        };
+        let target_holders = holders.pop().unwrap_or_default();
+        let candidates: Vec<ModelIdHolder> = holders
+            .pop()
+            .unwrap_or_default()
             .into_iter()
             .filter(|holder| !holder.generated)
             .collect();
-        let target_holders = store.get_model_id_holders(target_prefix).await?;
         let plan = plan_copy(
             &candidates,
             source_list.as_deref(),
@@ -736,7 +747,7 @@ impl ModelController {
             }
             self.write_otherids_changes(library_id, changes).await?;
             for (merged, into) in &plan.merges {
-                self.merge_tag(library_id, merged.clone(), into.clone(), requesting_user)
+                self.merge_tag_locked(library_id, merged.clone(), into.clone(), requesting_user)
                     .await?;
             }
             log_info(
@@ -756,7 +767,9 @@ impl ModelController {
             .library_tagging_models(library_id)
             .await?
             .iter()
-            .any(|model| model.path == source.path);
+            .any(|model| {
+                model.path == source.path || tagging_model_id_prefix(&model.path) == source_prefix
+            });
         Ok(ModelTagsCopyResult {
             copied: plan.copied,
             merged: plan.merged,
@@ -1800,5 +1813,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the library's tags hold and when they changed, to see that nothing moved.
+    async fn tags_state(
+        mc: &ModelController,
+    ) -> Vec<(String, Option<Vec<String>>, Vec<String>, u64)> {
+        let mut tags: Vec<_> = mc
+            .get_tags(LIBRARY, Default::default(), &ADMIN)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|tag| (tag.id.clone(), tag.alt.clone(), ids(&tag), tag.modified))
+            .collect();
+        tags.sort();
+        tags
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_takes_no_lock_writes_nothing_and_finds_what_applying_finds() {
+        let (mc, _) = controller().await;
+        // `old:1` still among the alternative names: the preview finds it.
+        let doggo = tag_at(&mc, &["Doggo"], false, &[]).await;
+        mc.store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .update_tag(
+                &doggo.id,
+                crate::domain::tag::TagForUpdate {
+                    alt: Some(vec!["old:1".into()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let before = tags_state(&mc).await;
+        // A model writing its tags holds the gate: a dry run does not wait for it.
+        let gate = mc.tagging_write_gate(LIBRARY).await;
+        let writing = gate.read().await;
+        let planned = tokio::time::timeout(std::time::Duration::from_secs(5), copy(&mc, OLD, true))
+            .await
+            .expect("a dry run waits for no lock");
+        drop(writing);
+        assert_eq!(
+            items(&planned.copied),
+            [item("Doggo", "old:1", Some("wd-v3:1"), None)]
+        );
+        assert_eq!(tags_state(&mc).await, before);
+        let applied = copy(&mc, OLD, false).await;
+        assert_eq!(items(&applied.copied), items(&planned.copied));
     }
 }

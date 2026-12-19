@@ -216,9 +216,11 @@ fn mapping_model(tag_models: &[String], media_models: &[(String, bool)]) -> Opti
 /// and none were always a person's or an import's) the model that gave them
 /// ([`mapping_model`]). The models are the known prefixes and those of the models that
 /// tagged medias of the library, whose ids still among alternative names move to
-/// `otherids` first. Run by the migration, then again by `apply_tagging_legacy` once
-/// the legacy rows of a library older than version 72 are written (the migrations run
-/// before it). A row given a model is never changed again. Returns the rows given one.
+/// `otherids` first. Run by the migration, except on a library older than version 72
+/// (its legacy marker still there): `apply_tagging_legacy` runs it once the legacy rows
+/// are written, with every model that tagged the medias known (the migrations run before
+/// it). A row given a model is never changed again; a mapping or tag without an id (an
+/// old database's) is skipped. Returns the rows given one.
 pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::Result<usize> {
     let mut prefixes: Vec<String> = super::tags::KNOWN_AI_ID_PREFIXES
         .iter()
@@ -254,7 +256,9 @@ pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::R
     super::tags::move_model_ai_ids_to_otherids(tx, &as_str)?;
     let mut tag_models: HashMap<String, Vec<String>> = HashMap::new();
     {
-        let mut rows = tx.prepare("SELECT id, otherids FROM tags WHERE otherids IS NOT NULL")?;
+        let mut rows = tx.prepare(
+            "SELECT id, otherids FROM tags WHERE otherids IS NOT NULL AND id IS NOT NULL",
+        )?;
         let rows = rows
             .query_map([], |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
@@ -286,7 +290,8 @@ pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::R
     let scores = {
         let mut rows = tx.prepare(
             "SELECT media_ref, tag_ref FROM media_tag_mapping
-             WHERE confidence BETWEEN 2 AND 99 AND model IS NULL",
+             WHERE confidence BETWEEN 2 AND 99 AND model IS NULL
+             AND media_ref IS NOT NULL AND tag_ref IS NOT NULL",
         )?;
         rows.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -308,6 +313,47 @@ pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::R
         }
     }
     Ok(filled)
+}
+
+/// The tags holding an id of the model whose prefix is `prefix`: one per tag and id (see
+/// `SqliteLibraryStore::get_model_id_holders`). `medias` counts the medias having the
+/// tag, a refusal (confidence -1) left out, as the media queries do.
+fn model_id_holders(
+    conn: &rusqlite::Connection,
+    prefix: &str,
+) -> rusqlite::Result<Vec<ModelIdHolder>> {
+    let mut query = conn.prepare(&format!(
+        "SELECT DISTINCT e.value, t.id, t.name, t.alt, t.path, t.parent, t.generated,
+            json_array_length(t.otherids) = 1,
+            EXISTS (SELECT 1 FROM tags c WHERE c.parent = t.id),
+            (SELECT count(*) FROM media_tag_mapping m WHERE m.tag_ref = t.id
+                AND (m.confidence IS NULL OR m.confidence != -1))
+         FROM tags t, json_each({OTHERIDS}) e
+         WHERE t.id IS NOT NULL AND {MODEL_ID_ENTRY}"
+    ))?;
+    query
+        .query_map(params![prefix], |row| {
+            let alt: Option<String> = row.get(3)?;
+            Ok(ModelIdHolder {
+                model_id: row.get(0)?,
+                id: row.get(1)?,
+                name: row.get(2)?,
+                alt: alt
+                    .unwrap_or_default()
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|alt| !alt.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                parent: row.get(5)?,
+                generated: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+                only_this_id: row.get(7)?,
+                has_children: row.get(8)?,
+                medias: row.get::<_, i64>(9)?.max(0) as u64,
+            })
+        })?
+        .collect()
 }
 
 /// What removing a model's tags from a library changed.
@@ -384,7 +430,7 @@ pub struct ModelIdHolder {
     /// The id is the only entry of its `otherids`.
     pub only_this_id: bool,
     pub has_children: bool,
-    /// Medias having the tag, all its mappings.
+    /// Medias having the tag, a refusal (confidence -1) left out.
     pub medias: u64,
 }
 
@@ -844,38 +890,30 @@ impl SqliteLibraryStore {
     pub async fn get_model_id_holders(&self, prefix: String) -> Result<Vec<ModelIdHolder>> {
         let holders = self
             .connection
+            .call(move |conn| Ok(model_id_holders(conn, &prefix)?))
+            .await?;
+        Ok(holders)
+    }
+
+    /// The holders of each model of `prefixes` as they are once the models' ids still
+    /// among alternative names have moved to `otherids` (`move_model_ai_ids`), without
+    /// writing anything: the move is made in a transaction rolled back. For a preview
+    /// (a dry run) that matches what applying finds.
+    pub async fn preview_model_id_holders(
+        &self,
+        prefixes: Vec<String>,
+    ) -> Result<Vec<Vec<ModelIdHolder>>> {
+        let holders = self
+            .connection
             .call(move |conn| {
-                let mut query = conn.prepare(&format!(
-                    "SELECT DISTINCT e.value, t.id, t.name, t.alt, t.path, t.parent, t.generated,
-                        json_array_length(t.otherids) = 1,
-                        EXISTS (SELECT 1 FROM tags c WHERE c.parent = t.id),
-                        (SELECT count(*) FROM media_tag_mapping m WHERE m.tag_ref = t.id)
-                     FROM tags t, json_each({OTHERIDS}) e
-                     WHERE {MODEL_ID_ENTRY}"
-                ))?;
-                let holders = query
-                    .query_map(params![prefix], |row| {
-                        let alt: Option<String> = row.get(3)?;
-                        Ok(ModelIdHolder {
-                            model_id: row.get(0)?,
-                            id: row.get(1)?,
-                            name: row.get(2)?,
-                            alt: alt
-                                .unwrap_or_default()
-                                .split('|')
-                                .map(str::trim)
-                                .filter(|alt| !alt.is_empty())
-                                .map(str::to_string)
-                                .collect(),
-                            path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                            parent: row.get(5)?,
-                            generated: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
-                            only_this_id: row.get(7)?,
-                            has_children: row.get(8)?,
-                            medias: row.get::<_, i64>(9)?.max(0) as u64,
-                        })
-                    })?
+                let tx = conn.transaction()?;
+                let as_str: Vec<&str> = prefixes.iter().map(String::as_str).collect();
+                super::tags::move_model_ai_ids_to_otherids(&tx, &as_str)?;
+                let holders = prefixes
+                    .iter()
+                    .map(|prefix| model_id_holders(&tx, prefix))
                     .collect::<rusqlite::Result<Vec<_>>>()?;
+                tx.rollback()?;
                 Ok(holders)
             })
             .await?;
@@ -2280,6 +2318,9 @@ mod tests {
         )
         .await;
         tag(&store, "dog", None, true, &["mine:8"]).await;
+        // A tag shared with a known model: only the model that tagged the media knows.
+        tag(&store, "both", None, true, &["wd-v3:1", "mine:9"]).await;
+        map(&store, "m1", "both", Some(55), None).await;
         map(&store, "m1", "cat", Some(60), None).await;
         map(&store, "m1", "dog", Some(70), None).await;
         map(&store, "m2", "dog", Some(80), None).await;
@@ -2295,7 +2336,8 @@ mod tests {
         )
         .await;
         store.migrate().await.unwrap();
-        // The migration knows no model of the library yet.
+        // The migration leaves the backfill to the legacy step: a model not known yet
+        // would make `both` look like `wd-v3`'s alone.
         assert!(
             mapping_models(&store)
                 .await
@@ -2313,6 +2355,7 @@ mod tests {
             .await
             .unwrap();
         let expected: Vec<(String, String, Option<String>)> = [
+            ("m1", "both", Some("mine")),
             ("m1", "cat", Some("mine")),
             ("m1", "dog", Some("mine")),
             ("m2", "dog", Some("other")),
@@ -2426,5 +2469,71 @@ mod tests {
             .unwrap();
         assert_eq!(written, 0);
         assert_eq!(mappings(&store).await, pairs(&[("a", "dog")]));
+    }
+
+    #[tokio::test]
+    async fn a_holders_medias_leave_out_the_medias_that_refused_the_tag() {
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        add_media(&store, "b", FileType::Photo, 2).await;
+        tag(&store, "dog", None, true, &["wd-v3:1"]).await;
+        map(&store, "a", "dog", Some(50), Some("wd-v3")).await;
+        execute(
+            &store,
+            "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES ('b', 'dog', -1)",
+        )
+        .await;
+        let holders = store.get_model_id_holders("wd-v3".into()).await.unwrap();
+        assert_eq!(
+            holders
+                .iter()
+                .map(|h| (h.id.as_str(), h.medias))
+                .collect::<Vec<_>>(),
+            [("dog", 1)]
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_74_skips_the_mappings_without_a_media_or_tag() {
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "dog", None, true, &["wd-v3:1"]).await;
+        map(&store, "a", "dog", Some(50), None).await;
+        execute(
+            &store,
+            "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (NULL, 'dog', 50);
+             INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES ('a', NULL, 50);
+             DROP INDEX idx_media_tag_mapping_model;
+             ALTER TABLE media_tag_mapping DROP COLUMN model;
+             PRAGMA user_version = 73;",
+        )
+        .await;
+        store.migrate().await.unwrap();
+        let rows: Vec<(Option<String>, Option<String>, Option<String>)> = store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT media_ref, tag_ref, model FROM media_tag_mapping
+                     ORDER BY media_ref, tag_ref",
+                )?;
+                let rows = query
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (None, Some("dog".to_string()), None),
+                (Some("a".to_string()), None, None),
+                (
+                    Some("a".to_string()),
+                    Some("dog".to_string()),
+                    Some("wd-v3".to_string())
+                ),
+            ]
+        );
     }
 }

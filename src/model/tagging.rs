@@ -842,8 +842,13 @@ impl ModelController {
         let gate = self.tagging_write_gate(library_id).await;
         let removing = gate.write().await;
         let assigned = self.library_tagging_models(library_id).await?;
-        if assigned.iter().any(|model| model.path == plugin.path) {
-            return Err(super::error::Error::TaggingModelStillAssigned(plugin.name).into());
+        // The removal works by id prefix: a model assigned with the same path, or another
+        // path of the same prefix (`wd-v3.onnx` and `tagger:wd-v3`), would lose its tags.
+        let prefix = tagging_model_id_prefix(&plugin.path);
+        if let Some(model) = assigned.iter().find(|model| {
+            model.path == plugin.path || tagging_model_id_prefix(&model.path) == prefix
+        }) {
+            return Err(super::error::Error::TaggingModelStillAssigned(model.name.clone()).into());
         }
         let others = assigned
             .iter()
@@ -853,7 +858,7 @@ impl ModelController {
         let removed = store
             .remove_model_tags(
                 plugin.path.clone(),
-                tagging_model_id_prefix(&plugin.path),
+                prefix,
                 others,
                 tag_folder(&plugin.path).map(str::to_string),
             )
@@ -2075,5 +2080,42 @@ mod tests {
         ] {
             assert_eq!(model_tag_id_of(id, prefix), None, "{id} of {prefix}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_refused_while_a_model_of_the_same_prefix_is_assigned() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        assign(&mc, false).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        let dog = new_tag(&mc, "dog", None, true, &["fake:1"]).await;
+        model_score(&mc, "a", &dog, 60, "fake").await;
+        // Another copy of the model, elsewhere, not assigned: the same prefix.
+        mc.store
+            .add_plugin(PluginForInsert {
+                id: "copy".into(),
+                plugin: PluginForAdd {
+                    name: "Copy".into(),
+                    path: "elsewhere/fake.onnx".into(),
+                    capabilities: vec![PluginType::ImageClassification],
+                    repo: None,
+                    repov: None,
+                    version: 1,
+                    description: String::new(),
+                    credential_type: None,
+                    settings: Default::default(),
+                    libraries: vec![],
+                    credential: None,
+                    params: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mc.remove_tagging_model_tags(LIBRARY, "copy", &ADMIN).await,
+            Err(RsError::Model(
+                super::super::error::Error::TaggingModelStillAssigned(name)
+            )) if name == "Fake"
+        ));
+        assert_eq!(sorted_tags(&mc, "a").await, ["dog"]);
     }
 }

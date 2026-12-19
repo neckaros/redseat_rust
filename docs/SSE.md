@@ -339,9 +339,11 @@ person's sends `tags` (`Deleted`) with the merged tag and (`Updated`) with the t
 received it, as a merge through the tags route does.
 
 Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Updated`)
-with the medias that had the merged tag, now on the tag that received it, up to 100
-medias each, in the background once the merge is done, as for a removal of a model's
-tags. Their `modified` moved forward too.
+with the medias that had the merged tag, now on the tag that received it, and `books`
+events (`Updated`) with the books that had it, up to 100 each, in the background once
+the merge is done, as for a removal of a model's tags. Their `modified` moved forward
+too. The tags deleted with the merged tag (its descendants) come in the same `tags`
+(`Deleted`) event.
 
 ### People followed on a lookup plugin
 

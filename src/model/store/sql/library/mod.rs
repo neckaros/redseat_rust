@@ -624,7 +624,21 @@ impl SqliteLibraryStore {
                     tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
                         "074 - MAPPING MODEL.sql"
                     )))?;
-                    let filled = tagging::backfill_mapping_models(&tx)?;
+                    // A library older than version 72 learns which models tagged its
+                    // medias only once the plugins are known: `apply_tagging_legacy`
+                    // runs the backfill then, with every model known. Run now, a model
+                    // not known yet would leave a tag holding its ids looking like a
+                    // tag of one other model.
+                    let legacy_pending: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM tagging_legacy_pending)",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    let filled = if legacy_pending {
+                        0
+                    } else {
+                        tagging::backfill_mapping_models(&tx)?
+                    };
                     version = 74;
                     tx.pragma_update(None, "user_version", version)?;
                     tx.commit()?;
