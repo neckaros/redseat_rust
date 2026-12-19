@@ -53,6 +53,13 @@ pub enum Error {
     /// Removing a model's tags from a library while the model is still assigned to it:
     /// the model's name.
     TaggingModelStillAssigned(String),
+    /// The tag list of a tagging model can't be read: the model's name, and why.
+    TaggingModelTagListUnavailable(String, String),
+    /// A request on a tagging model's tags that can't be done: what is wrong.
+    InvalidModelTag(String),
+    /// Assigning a tagging model to a library that already has a model of the same id
+    /// prefix (the same path or the same prefix): the name of the model already there.
+    TaggingModelPrefixAssigned(String),
     LibraryEncryptionInProgress(String),
     LibraryEncryptionUnavailable(String),
     InvalidLibraryEncryptionRequest(String),
@@ -197,6 +204,26 @@ impl Error {
                     message: format!(
                         "{name} is still assigned to this library: take it off the library first, then remove its tags"
                     ),
+                },
+            ),
+            Error::TaggingModelTagListUnavailable(name, reason) => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: format!("The tag list of {name} can't be read: {reason}"),
+                },
+            ),
+            Error::TaggingModelPrefixAssigned(name) => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: format!(
+                        "{name}, a model writing the same tags, is already assigned to this library: take it off the library first"
+                    ),
+                },
+            ),
+            Error::InvalidModelTag(message) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::Custom {
+                    message: message.clone(),
                 },
             ),
             Error::LibraryEncryptionInProgress(_) => (

@@ -40,7 +40,10 @@ use crate::{
         image_tools::convert_image_reader,
         log::{LogServiceType, log_error, log_info},
         scheduler::{RsSchedulerWhen, RsTaskType, tagging::TaggingTask},
-        tagging::{BuiltinTagger, PredictionTagResult, Readiness, Tagger, TaggingResult},
+        tagging::{
+            BuiltinTagger, PredictionTagResult, Readiness, TagList, Tagger, TaggingResult,
+            read_tag_list_async,
+        },
     },
 };
 
@@ -50,7 +53,7 @@ pub use crate::domain::tagging::{
 };
 
 /// Tags, or medias, in one event of a bulk change (removing a model's tags).
-const ITEMS_AN_EVENT: usize = 100;
+pub(super) const ITEMS_AN_EVENT: usize = 100;
 
 /// Failed attempts after which a media is no longer offered to a model.
 pub const TAGGING_MAX_ATTEMPTS: u32 = 3;
@@ -88,7 +91,7 @@ pub fn tagging_model_version(path: &str) -> String {
 
 /// The folder of a model's tags under `ai/`: its id for a built-in model, none for a
 /// model installed by hand (`ai/<name>`).
-fn tag_folder(path: &str) -> Option<&'static str> {
+pub(super) fn tag_folder(path: &str) -> Option<&'static str> {
     BuiltinTagger::from_path(path).map(BuiltinTagger::id)
 }
 
@@ -118,6 +121,15 @@ pub fn tagging_model_id_prefix(path: &str) -> String {
     }
 }
 
+/// The tag id of a model's id `<prefix>:<tag id>`, one plain rule everywhere a model's
+/// ids are recognized: the tag id is not empty and holds no `:`. A model whose file
+/// stem holds a `:` (`foo:bar`) thus never shares ids with the model `foo`.
+pub fn model_tag_id_of<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    id.strip_prefix(prefix)?
+        .strip_prefix(':')
+        .filter(|tag| !tag.is_empty() && !tag.contains(':'))
+}
+
 /// A loaded model.
 #[async_trait]
 pub trait MediaTagger: Send + Sync {
@@ -143,6 +155,9 @@ pub trait TaggingBackend: Send + Sync {
     /// Where the model stands, for the status. Starts nothing.
     async fn state(&self, plugin: &Plugin) -> RsResult<TaggingModelState>;
     async fn load(&self, plugin: &Plugin) -> RsResult<Arc<dyn MediaTagger>>;
+    /// The model's tag list, read without loading the model. A built-in model not
+    /// downloaded fetches only its tag list file; the model stays not downloaded.
+    async fn tag_list(&self, plugin: &Plugin) -> RsResult<Arc<TagList>>;
     /// The encoded images a media is tagged from.
     async fn images(
         &self,
@@ -210,6 +225,17 @@ impl TaggingBackend for OnnxTaggingBackend {
         };
         let tagger = Tagger::load_async(files, description).await?;
         Ok(Arc::new(OnnxTagger(tagger)))
+    }
+
+    async fn tag_list(&self, plugin: &Plugin) -> RsResult<Arc<TagList>> {
+        let (path, description) = match Self::model(plugin).await? {
+            TaggingModel::Custom { files, description } => (files.tags, description),
+            TaggingModel::Builtin(tagger) => (
+                tagger.ensure_tag_list(&models_dir().await?).await?,
+                tagger.description(),
+            ),
+        };
+        Ok(read_tag_list_async(path, description.tag_list, description.id_prefix).await?)
     }
 
     async fn images(
@@ -485,6 +511,88 @@ impl ModelController {
         Ok(Some((path, newly_assigned)))
     }
 
+    /// Refuses a plugin update that would assign an image classification model to a
+    /// library that already has a model of the same id prefix (see
+    /// [`Self::check_tagging_prefix_free_in`]). Checked on the libraries the update
+    /// assigns it to, and on all of them when it changes the path or makes the plugin an
+    /// image classification model.
+    pub(super) async fn check_tagging_prefix_free(
+        &self,
+        plugin_id: &str,
+        update: &PluginForUpdate,
+    ) -> super::error::Result<()> {
+        let Some(existing) = self.store.get_plugin(plugin_id).await? else {
+            return Ok(());
+        };
+        if !update
+            .capabilities
+            .as_ref()
+            .unwrap_or(&existing.capabilities)
+            .contains(&PluginType::ImageClassification)
+        {
+            return Ok(());
+        }
+        let libraries = replace_add_remove_from_array(
+            Some(existing.libraries.clone()),
+            update.libraries.clone(),
+            update.add_libraries.clone(),
+            update.remove_libraries.clone(),
+        )
+        .unwrap_or_default();
+        let path = update.path.clone().unwrap_or(existing.path.clone());
+        let was_a_model = existing
+            .capabilities
+            .contains(&PluginType::ImageClassification);
+        let checked: Vec<String> = if path != existing.path || !was_a_model {
+            libraries
+        } else {
+            libraries
+                .into_iter()
+                .filter(|library| !existing.libraries.contains(library))
+                .collect()
+        };
+        self.check_tagging_prefix_free_in(Some(plugin_id), &path, &checked)
+            .await
+    }
+
+    /// Refuses an image classification model of `path` assigned to `libraries` when one
+    /// of them already has a model of the same id prefix (the same path, or another path
+    /// of the same prefix: `wd-v3.onnx` and `tagger:wd-v3`), other than the plugin row
+    /// `own_id` itself. Two such models would replace each other's scores, and removing
+    /// one's tags would take the other's. For a plugin added and a plugin updated, before
+    /// anything is written.
+    pub(super) async fn check_tagging_prefix_free_in(
+        &self,
+        own_id: Option<&str>,
+        path: &str,
+        libraries: &[String],
+    ) -> super::error::Result<()> {
+        if libraries.is_empty() {
+            return Ok(());
+        }
+        let prefix = tagging_model_id_prefix(path);
+        let others = self
+            .store
+            .get_plugins(PluginQuery {
+                kind: Some(PluginType::ImageClassification),
+                ..Default::default()
+            })
+            .await?;
+        if let Some(other) = others.iter().find(|other| {
+            Some(other.id.as_str()) != own_id
+                && (other.path == path || tagging_model_id_prefix(&other.path) == prefix)
+                && other
+                    .libraries
+                    .iter()
+                    .any(|library| libraries.contains(library))
+        }) {
+            return Err(super::error::Error::TaggingModelPrefixAssigned(
+                other.name.clone(),
+            ));
+        }
+        Ok(())
+    }
+
     /// After a plugin update assigned a model to libraries: their pass starts at once.
     pub(super) async fn queue_tagging_passes(&self, libraries: &[String]) {
         for library_id in libraries {
@@ -671,14 +779,18 @@ impl ModelController {
     }
 
     /// The tagging write gate of a library (see `tagging_write_gates`).
-    async fn tagging_write_gate(&self, library_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+    pub(super) async fn tagging_write_gate(
+        &self,
+        library_id: &str,
+    ) -> Arc<tokio::sync::RwLock<()>> {
         let mut gates = self.tagging_write_gates.write().await;
         gates.entry(library_id.to_string()).or_default().clone()
     }
 
-    /// Writes what a model saw on a media. The tags the model gave the media before go
-    /// first (see [`ModelController::remove_media_model_tags`]): a media tagged again, by
-    /// a newer version or by hand, keeps only what the model gives now.
+    /// Writes what a model saw on a media. The scores the model gave the media before
+    /// are replaced in the same transaction as the new ones are written
+    /// (`replace_media_model_tags`): a media tagged again, by a newer version or by hand,
+    /// keeps only what the model gives now.
     async fn write_model_tags(
         &self,
         library_id: &str,
@@ -688,11 +800,11 @@ impl ModelController {
         notif: bool,
         requesting_user: &ConnectedUser,
     ) -> RsResult<()> {
-        let removed = self
-            .remove_media_model_tags(library_id, media_id, &plugin.path)
-            .await?;
+        requesting_user.check_library_role(library_id, LibraryRole::Write)?;
+        let store = self.store.get_library_store(library_id)?;
+        let prefix = tagging_model_id_prefix(&plugin.path);
         let folder = tag_folder(&plugin.path);
-        let mut added = 0;
+        let mut scores: Vec<(String, u16)> = Vec::new();
         for tag in predictions {
             let Some(db_tag) = self
                 .get_ai_tag(library_id, tag.tag.clone(), folder, requesting_user)
@@ -700,57 +812,22 @@ impl ModelController {
             else {
                 continue;
             };
-            self.update_media(
-                library_id,
-                media_id.to_string(),
-                MediaForUpdate {
-                    add_tags: Some(vec![MediaItemReference {
-                        id: db_tag.id,
-                        // 1 marks a person's choice: a model scores 2 to 100.
-                        conf: Some((tag.probability.round() as u16).clamp(2, 100)),
-                    }]),
-                    ..Default::default()
-                },
-                notif,
-                requesting_user,
-            )
-            .await?;
-            added += 1;
+            // 1 marks a person's choice: a model scores 2 to 100.
+            let score = (tag.probability.round() as u16).clamp(2, 100);
+            match scores.iter_mut().find(|(id, _)| *id == db_tag.id) {
+                Some((_, known)) => *known = (*known).max(score),
+                None => scores.push((db_tag.id, score)),
+            }
         }
-        if notif && removed > 0 && added == 0 {
-            // Tags taken off and none added: no update sent an event of the media.
+        // The old scores off and the new ones on in one transaction.
+        let (removed, added) = store
+            .replace_media_model_tags(media_id.to_string(), prefix, scores)
+            .await?;
+        if notif && (removed > 0 || added > 0) {
+            // One event of the media, whatever changed.
             self.send_media_tagged(library_id, media_id).await;
         }
         Ok(())
-    }
-
-    /// The id prefixes of the models assigned to the library other than the one of
-    /// `path`: a tag holding one of their ids may have been given by them.
-    async fn other_tagging_prefixes(&self, library_id: &str, path: &str) -> RsResult<Vec<String>> {
-        Ok(self
-            .library_tagging_models(library_id)
-            .await?
-            .iter()
-            .filter(|plugin| plugin.path != path)
-            .map(|plugin| tagging_model_id_prefix(&plugin.path))
-            .collect())
-    }
-
-    /// Takes off the media the tags the model of `path` gave it: the mappings with a
-    /// model's score (never a person's choice) to the tags holding one of its ids, unless
-    /// the tag also holds an id of another model assigned to the library. Returns the
-    /// mappings removed.
-    async fn remove_media_model_tags(
-        &self,
-        library_id: &str,
-        media_id: &str,
-        path: &str,
-    ) -> RsResult<usize> {
-        let others = self.other_tagging_prefixes(library_id, path).await?;
-        let store = self.store.get_library_store(library_id)?;
-        Ok(store
-            .remove_media_model_tags(media_id.to_string(), tagging_model_id_prefix(path), others)
-            .await?)
     }
 
     /// An image classification model assigned to the library, by its plugin row id.
@@ -847,8 +924,13 @@ impl ModelController {
         let gate = self.tagging_write_gate(library_id).await;
         let removing = gate.write().await;
         let assigned = self.library_tagging_models(library_id).await?;
-        if assigned.iter().any(|model| model.path == plugin.path) {
-            return Err(super::error::Error::TaggingModelStillAssigned(plugin.name).into());
+        // The removal works by id prefix: a model assigned with the same path, or another
+        // path of the same prefix (`wd-v3.onnx` and `tagger:wd-v3`), would lose its tags.
+        let prefix = tagging_model_id_prefix(&plugin.path);
+        if let Some(model) = assigned.iter().find(|model| {
+            model.path == plugin.path || tagging_model_id_prefix(&model.path) == prefix
+        }) {
+            return Err(super::error::Error::TaggingModelStillAssigned(model.name.clone()).into());
         }
         let others = assigned
             .iter()
@@ -858,7 +940,7 @@ impl ModelController {
         let removed = store
             .remove_model_tags(
                 plugin.path.clone(),
-                tagging_model_id_prefix(&plugin.path),
+                prefix,
                 others,
                 tag_folder(&plugin.path).map(str::to_string),
             )
@@ -883,6 +965,18 @@ impl ModelController {
                     .map(|tag| TagWithAction {
                         tag: tag.clone(),
                         action: ElementAction::Deleted,
+                    })
+                    .collect(),
+            });
+        }
+        for tags in removed.updated.chunks(ITEMS_AN_EVENT) {
+            self.send_tags(TagMessage {
+                library: library_id.to_string(),
+                tags: tags
+                    .iter()
+                    .map(|tag| TagWithAction {
+                        tag: tag.clone(),
+                        action: ElementAction::Updated,
                     })
                     .collect(),
             });
@@ -1026,6 +1120,9 @@ mod tests {
                 predictions.push(("fake:1".into(), "dog".into()));
             }
             Ok(Arc::new(FakeTagger(predictions)))
+        }
+        async fn tag_list(&self, _plugin: &Plugin) -> RsResult<Arc<TagList>> {
+            Err(RsError::Error("no tag list".into()))
         }
         async fn images(
             &self,
@@ -1484,6 +1581,16 @@ mod tests {
         names
     }
 
+    /// A score the model of id prefix `model` gave the media.
+    async fn model_score(mc: &ModelController, media: &str, tag: &str, conf: u16, model: &str) {
+        mc.store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .add_media_model_tags(media.into(), model.into(), vec![(tag.into(), conf)])
+            .await
+            .unwrap();
+    }
+
     async fn tag_media(mc: &ModelController, media: &str, tag: &str, conf: Option<u16>) {
         mc.update_media(
             LIBRARY,
@@ -1492,6 +1599,7 @@ mod tests {
                 add_tags: Some(vec![MediaItemReference {
                     id: tag.to_string(),
                     conf,
+                    model: None,
                 }]),
                 ..Default::default()
             },
@@ -1664,15 +1772,15 @@ mod tests {
             .await
             .unwrap();
         let ai = tag_named(&mc, "ai").await.unwrap();
-        // A tag the other model may have given, one a person merged an AI tag into, a
+        // A tag the other model gave a score, one a person merged an AI tag into, a
         // person's own tag, an AI tag a person chose, and an empty AI tag.
         let shared = new_tag(&mc, "shared", None, true, &["fake:3", "other:3"]).await;
         let validated = new_tag(&mc, "Validated", None, false, &["fake:4"]).await;
         let mine = new_tag(&mc, "mine", None, false, &[]).await;
         let chosen = new_tag(&mc, "chosen", Some(ai.clone()), true, &["fake:5"]).await;
         new_tag(&mc, "empty", Some(ai), true, &["fake:6"]).await;
-        tag_media(&mc, "a", &shared, Some(50)).await;
-        tag_media(&mc, "a", &validated, Some(60)).await;
+        model_score(&mc, "a", &shared, 50, "other").await;
+        model_score(&mc, "a", &validated, 60, "fake").await;
         tag_media(&mc, "b", &mine, None).await;
         tag_media(&mc, "b", &chosen, Some(1)).await;
 
@@ -1719,12 +1827,26 @@ mod tests {
         // The validated tag loses the model's score, not its place.
         assert_eq!(sorted_tags(&mc, "a").await, ["shared"]);
         assert_eq!(sorted_tags(&mc, "b").await, ["chosen", "mine"]);
-        assert_eq!(tag_named(&mc, "Validated").await, Some(validated));
+        assert_eq!(tag_named(&mc, "Validated").await, Some(validated.clone()));
         for gone in ["dog", "cat", "empty"] {
             assert_eq!(tag_named(&mc, gone).await, None, "{gone}");
         }
         // `ai` still holds a tag.
         assert!(tag_named(&mc, "ai").await.is_some());
+        // The tags kept lose the model's ids: assigned again, it starts as one never
+        // assigned.
+        for (id, left) in [
+            (&validated, None),
+            (&chosen, None),
+            (&shared, Some(vec!["other:3".to_string()])),
+        ] {
+            let tag = mc
+                .get_tag(LIBRARY, id.clone(), &ADMIN)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(tag.otherids.map(|ids| ids.into_vec()), left, "{}", tag.name);
+        }
 
         // One tags event with the tags deleted, then medias events with the medias.
         let mut deleted = Vec::new();
@@ -1863,8 +1985,10 @@ mod tests {
         set_alt(&mc, &shared, &["other:7"]).await;
         let old = new_tag(&mc, "old", None, true, &[]).await;
         set_alt(&mc, &old, &["Old", "fake:3"]).await;
-        tag_media(&mc, "a", &shared, Some(60)).await;
-        tag_media(&mc, "a", &old, Some(50)).await;
+        // A model not assigned gave the shared tag its score (the other one, assigned,
+        // replaces its own scores as it tags the media), this one the old tag's.
+        model_score(&mc, "a", &shared, 60, "third").await;
+        model_score(&mc, "a", &old, 50, "fake").await;
 
         sees(&backend, &[("fake:2", "cat")]);
         assign(&mc, false).await;
@@ -2023,5 +2147,220 @@ mod tests {
                 tagger.version()
             );
         }
+    }
+
+    #[test]
+    fn a_model_id_is_its_prefix_a_colon_and_a_tag_id() {
+        assert_eq!(model_tag_id_of("wd-v3:12", "wd-v3"), Some("12"));
+        assert_eq!(model_tag_id_of("foo:bar:7", "foo:bar"), Some("7"));
+        for (id, prefix) in [
+            ("foo:bar:7", "foo"),
+            ("foo:", "foo"),
+            ("foox:7", "foo"),
+            ("foo", "foo"),
+            ("wd-v3:1:2", "wd-v3"),
+        ] {
+            assert_eq!(model_tag_id_of(id, prefix), None, "{id} of {prefix}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_refused_while_a_model_of_the_same_prefix_is_assigned() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        assign(&mc, false).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        let dog = new_tag(&mc, "dog", None, true, &["fake:1"]).await;
+        model_score(&mc, "a", &dog, 60, "fake").await;
+        // Another copy of the model, elsewhere, not assigned: the same prefix.
+        mc.store
+            .add_plugin(PluginForInsert {
+                id: "copy".into(),
+                plugin: PluginForAdd {
+                    name: "Copy".into(),
+                    path: "elsewhere/fake.onnx".into(),
+                    capabilities: vec![PluginType::ImageClassification],
+                    repo: None,
+                    repov: None,
+                    version: 1,
+                    description: String::new(),
+                    credential_type: None,
+                    settings: Default::default(),
+                    libraries: vec![],
+                    credential: None,
+                    params: vec![],
+                },
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            mc.remove_tagging_model_tags(LIBRARY, "copy", &ADMIN).await,
+            Err(RsError::Model(
+                super::super::error::Error::TaggingModelStillAssigned(name)
+            )) if name == "Fake"
+        ));
+        assert_eq!(sorted_tags(&mc, "a").await, ["dog"]);
+    }
+
+    #[tokio::test]
+    async fn a_model_of_a_prefix_already_assigned_is_refused() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        assign(&mc, false).await;
+        for (id, path) in [("copy", "elsewhere/fake.onnx"), ("twin", PATH)] {
+            mc.store
+                .add_plugin(PluginForInsert {
+                    id: id.into(),
+                    plugin: PluginForAdd {
+                        name: id.into(),
+                        path: path.into(),
+                        capabilities: vec![PluginType::ImageClassification],
+                        repo: None,
+                        repov: None,
+                        version: 1,
+                        description: String::new(),
+                        credential_type: None,
+                        settings: Default::default(),
+                        libraries: vec![],
+                        credential: None,
+                        params: vec![],
+                    },
+                })
+                .await
+                .unwrap();
+            let assigning = |libraries: Vec<String>| PluginForUpdate {
+                add_libraries: Some(libraries),
+                ..Default::default()
+            };
+            // The same prefix, or the same path: refused, naming the model there.
+            assert!(
+                matches!(
+                    mc.update_plugin(id, assigning(vec![LIBRARY.into()]), &ADMIN).await,
+                    Err(crate::model::error::Error::TaggingModelPrefixAssigned(name)) if name == "Fake"
+                ),
+                "{id}"
+            );
+            assert!(
+                mc.store
+                    .get_plugin(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .libraries
+                    .is_empty()
+            );
+            // Another library has no such model.
+            mc.update_plugin(id, assigning(vec!["elsewhere".into()]), &ADMIN)
+                .await
+                .unwrap();
+            mc.update_plugin(
+                id,
+                PluginForUpdate {
+                    remove_libraries: Some(vec!["elsewhere".into()]),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        }
+        // Moving an assigned model to a path of that prefix is refused too.
+        mc.update_plugin(
+            "copy",
+            PluginForUpdate {
+                path: Some("unique.onnx".into()),
+                add_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            mc.update_plugin(
+                "copy",
+                PluginForUpdate {
+                    path: Some("again/fake.onnx".into()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await,
+            Err(crate::model::error::Error::TaggingModelPrefixAssigned(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_model_added_or_made_a_model_where_its_prefix_is_assigned_is_refused() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        // Assigned only for new medias: its start date must stay.
+        assign(&mc, true).await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        let start = store.get_tagging_start(PATH.into()).await.unwrap();
+        assert!(start.is_some());
+        let model = |path: &str, kind: PluginType, libraries: Vec<String>| PluginForAdd {
+            name: "Added".into(),
+            path: path.into(),
+            capabilities: vec![kind],
+            repo: None,
+            repov: None,
+            version: 1,
+            description: String::new(),
+            credential_type: None,
+            settings: Default::default(),
+            libraries,
+            credential: None,
+            params: vec![],
+        };
+        // Added already assigned, with the same path or the same prefix: refused before
+        // anything is written.
+        for path in [PATH, "elsewhere/fake.onnx"] {
+            assert!(
+                matches!(
+                    mc.add_plugin(
+                        model(path, PluginType::ImageClassification, vec![LIBRARY.into()]),
+                        &ADMIN
+                    )
+                    .await,
+                    Err(RsError::Model(
+                        super::super::error::Error::TaggingModelPrefixAssigned(name)
+                    )) if name == "Fake"
+                ),
+                "{path}"
+            );
+        }
+        assert_eq!(store.get_tagging_start(PATH.into()).await.unwrap(), start);
+        let plugins = mc.store.get_plugins(Default::default()).await.unwrap();
+        assert!(!plugins.iter().any(|plugin| plugin.name == "Added"));
+
+        // A row already listing the library, made an image classification model: refused.
+        let lookup = mc
+            .add_plugin(
+                model("other/fake.onnx", PluginType::Lookup, vec![LIBRARY.into()]),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            mc.update_plugin(
+                &lookup.id,
+                PluginForUpdate {
+                    capabilities: Some(vec![PluginType::ImageClassification]),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await,
+            Err(super::super::error::Error::TaggingModelPrefixAssigned(_))
+        ));
+        // Elsewhere, a model of another prefix is added.
+        mc.add_plugin(
+            model(
+                "unique.onnx",
+                PluginType::ImageClassification,
+                vec![LIBRARY.into()],
+            ),
+            &ADMIN,
+        )
+        .await
+        .unwrap();
     }
 }

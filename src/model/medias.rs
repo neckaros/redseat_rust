@@ -235,6 +235,7 @@ async fn people_to_tag(
             missing.push(MediaItemReference {
                 id: id.clone(),
                 conf: Some(100),
+                model: None,
             });
         }
     }
@@ -328,6 +329,7 @@ mod already_added_tests {
                 add_people: Some(vec![MediaItemReference {
                     id: "carol".into(),
                     conf: Some(100),
+                    model: None,
                 }]),
                 ..Default::default()
             }),

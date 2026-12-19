@@ -20,11 +20,12 @@ use crate::{
 /// Prefixes of the AI tag ids written among alternative names before they moved to
 /// `otherids`. Ids under another prefix (a custom model named after its file) are moved
 /// when `get_ai_tag` finds them.
-const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
+pub(super) const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
 
 /// `<prefix>:<digits>`, one of `prefixes`: an AI tag id kept among alternative names.
+/// The prefix is all before the last `:` (a model's file stem may hold one).
 fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {
-    let Some((prefix, number)) = entry.split_once(':') else {
+    let Some((prefix, number)) = entry.rsplit_once(':') else {
         return false;
     };
     prefixes.contains(&prefix) && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
@@ -33,6 +34,16 @@ fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {
 /// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
 fn is_known_ai_id(entry: &str) -> bool {
     is_ai_id_of(entry, &KNOWN_AI_ID_PREFIXES)
+}
+
+/// The `otherids` column of a tag: NULL, empty or blank hold none; anything else is
+/// read as a JSON array of text.
+pub(super) fn otherids_column(row: &Row, index: usize) -> rusqlite::Result<Option<OtherIds>> {
+    let text: Option<String> = row.get(index)?;
+    match text.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(_) => row.get(index),
+    }
 }
 
 /// The `alt` column of a list of alternative names: empty segments dropped, `NULL` when
@@ -71,7 +82,8 @@ pub(super) fn move_model_ai_ids_to_otherids(
     let needles: Vec<String> = prefixes.iter().map(|prefix| format!("{prefix}:")).collect();
     let candidates = {
         let mut query = conn.prepare(&format!(
-            "SELECT id, alt, otherids FROM tags WHERE alt IS NOT NULL AND ({conditions})"
+            "SELECT id, alt, otherids FROM tags
+             WHERE id IS NOT NULL AND alt IS NOT NULL AND ({conditions})"
         ))?;
         let rows = query.query_map(rusqlite::params_from_iter(needles.iter()), |row| {
             Ok((
@@ -109,6 +121,19 @@ pub(super) fn move_model_ai_ids_to_otherids(
     Ok(changed)
 }
 
+/// What a merge of a tag into another changed (see `SqliteLibraryStore::merge_tag`).
+#[derive(Debug, Default)]
+pub struct MergedTag {
+    /// The medias that had the merged tag, now on the target.
+    pub medias: Vec<String>,
+    /// The books that had it.
+    pub books: Vec<String>,
+    /// The merged tag, deleted.
+    pub deleted: Vec<Tag>,
+    /// Its descendants, now under the target (their paths changed).
+    pub moved: Vec<Tag>,
+}
+
 impl SqliteLibraryStore {
     pub(super) fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
         Ok(Tag {
@@ -123,7 +148,7 @@ impl SqliteLibraryStore {
             added: row.get(8)?,
             generated: row.get(9)?,
             path: row.get(10)?,
-            otherids: row.get(11)?,
+            otherids: otherids_column(row, 11)?,
         })
     }
 
@@ -252,16 +277,147 @@ impl SqliteLibraryStore {
         Ok(has)
     }
 
+    /// Merges the tag `old_id` into `into`, in one transaction: `into` becomes a person's
+    /// (not generated) and gets the old tag's name (when it differs), alternative names
+    /// and ids; the relations move (`update_tag`'s `migrate_to`); its child tags move
+    /// under `into` with their relations (as a tag move: their paths and their
+    /// descendants' follow; a name `into` already has among its children is kept beside
+    /// it, names are not unique among siblings); the old tag is deleted. Refused for
+    /// `into` being the tag itself or one of its descendants. Answers what moved and
+    /// what was deleted, for the events.
+    pub async fn merge_tag(&self, old_id: &str, into: &str) -> Result<MergedTag> {
+        let (old_id, into) = (old_id.to_string(), into.to_string());
+        let merged = self
+            .connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let read = |id: &str| {
+                    tx.query_row(
+                        "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE id = ?",
+                        [id],
+                        Self::row_to_tag,
+                    )
+                    .optional()
+                };
+                let Some(old) = read(&old_id)? else {
+                    return Ok(Err(Error::TagNotFound(old_id)));
+                };
+                let Some(target) = read(&into)? else {
+                    return Ok(Err(Error::TagNotFound(into)));
+                };
+                let descendants: Vec<Tag> = {
+                    let mut query = tx.prepare(
+                        "WITH RECURSIVE descendants(id) AS (
+                            SELECT id FROM tags WHERE parent = ?1
+                            UNION
+                            SELECT tags.id FROM tags JOIN descendants ON tags.parent = descendants.id
+                        ) SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids
+                          FROM tags WHERE id IN (SELECT id FROM descendants) AND id != ?1",
+                    )?;
+                    let rows = query.query_map([&old_id], Self::row_to_tag)?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                if into == old_id || descendants.iter().any(|tag| tag.id == into) {
+                    return Ok(Err(Error::InvalidIdForAction(
+                        "merge a tag into itself or one of its descendants".into(),
+                        into,
+                    )));
+                }
+                let refs = |table: &str, column: &str| -> rusqlite::Result<Vec<String>> {
+                    let mut query = tx.prepare(&format!(
+                        "SELECT DISTINCT {column} FROM {table} WHERE tag_ref = ? AND {column} IS NOT NULL"
+                    ))?;
+                    let rows = query.query_map([&old_id], |row| row.get::<_, String>(0))?;
+                    rows.collect()
+                };
+                let medias = refs("media_tag_mapping", "media_ref")?;
+                let books = refs("book_tag_mapping", "book_ref")?;
+
+                let mut add_alts = Vec::new();
+                if old.name.to_lowercase() != target.name.to_lowercase() {
+                    add_alts.push(old.name.clone());
+                }
+                add_alts.extend(old.alt.clone().unwrap_or_default());
+                // Its ids too, each appended when missing: the target can hold several ids
+                // of one model (AI tags) or of one plugin, and is found by any of them.
+                let add_otherids = old
+                    .otherids
+                    .clone()
+                    .map(|ids| ids.into_vec())
+                    .filter(|ids| !ids.is_empty());
+                let target = TagForUpdate {
+                    generated: Some(false),
+                    add_alts: (!add_alts.is_empty()).then_some(add_alts),
+                    add_otherids,
+                    ..Default::default()
+                };
+                if let Err(error) = Self::update_tag_tx(&tx, &into, target)? {
+                    return Ok(Err(error));
+                }
+                let relations = TagForUpdate {
+                    migrate_to: Some(into.clone()),
+                    ..Default::default()
+                };
+                if let Err(error) = Self::update_tag_tx(&tx, &old_id, relations)? {
+                    return Ok(Err(error));
+                }
+                // Its children move under the target, their subtrees with them.
+                for child in descendants.iter().filter(|tag| tag.parent.as_deref() == Some(old_id.as_str())) {
+                    let moved = TagForUpdate {
+                        parent: Some(into.clone()),
+                        ..Default::default()
+                    };
+                    if let Err(error) = Self::update_tag_tx(&tx, &child.id, moved)? {
+                        return Ok(Err(error));
+                    }
+                }
+                let mut moved = Vec::with_capacity(descendants.len());
+                for tag in &descendants {
+                    if let Some(tag) = read(&tag.id)? {
+                        moved.push(tag);
+                    }
+                }
+                Self::remove_tag_tx(&tx, &old_id)?;
+                tx.commit()?;
+                Ok(Ok(MergedTag {
+                    medias,
+                    books,
+                    deleted: vec![old],
+                    moved,
+                }))
+            })
+            .await??;
+        Ok(merged)
+    }
+
     pub async fn update_tag(&self, tag_id: &str, update: TagForUpdate) -> Result<()> {
         let id = tag_id.to_string();
-        self.connection.call(move |conn| {
-            let tx = conn.transaction()?;
+        self.connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                if let Err(error) = Self::update_tag_tx(&tx, &id, update)? {
+                    return Ok(Err(error));
+                }
+                tx.commit()?;
+                Ok(Ok(()))
+            })
+            .await??;
+        Ok(())
+    }
+
+    /// The writes of [`Self::update_tag`], in the caller's transaction.
+    fn update_tag_tx(
+        tx: &rusqlite::Transaction,
+        id: &str,
+        update: TagForUpdate,
+    ) -> rusqlite::Result<std::result::Result<(), Error>> {
+        {
             let existing_tag = tx.query_row(
                 "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE id = ?",
                 [&id], Self::row_to_tag,
             ).optional()?;
             let Some(existing_tag) = existing_tag else {
-                return Ok(Err(Error::TagNotFound(id)));
+                return Ok(Err(Error::TagNotFound(id.to_string())));
             };
             // Validate against identities before changing any parent links.
             if let Some(parent_id) = update.parent.as_deref().filter(|id| !id.is_empty()) {
@@ -271,11 +427,13 @@ impl SqliteLibraryStore {
                         UNION
                         SELECT tags.id FROM tags JOIN subtree ON tags.parent = subtree.id
                     ) SELECT EXISTS(SELECT 1 FROM subtree WHERE id = ?2)",
-                    params![id, parent_id], |row| row.get(0),
+                    params![id, parent_id],
+                    |row| row.get(0),
                 )?;
                 if cyclic {
                     return Ok(Err(Error::InvalidIdForAction(
-                        "move tag beneath itself or its descendants".into(), parent_id.into(),
+                        "move tag beneath itself or its descendants".into(),
+                        parent_id.into(),
                     )));
                 }
             }
@@ -290,7 +448,12 @@ impl SqliteLibraryStore {
             }
             where_query.add_update(&update.kind, "type");
 
-            let alts = replace_add_remove_from_array(existing_tag.alt.clone(), update.alt, update.add_alts, update.remove_alts);
+            let alts = replace_add_remove_from_array(
+                existing_tag.alt.clone(),
+                update.alt,
+                update.add_alts,
+                update.remove_alts,
+            );
             // Empty segments dropped; no alternative name left: NULL, not "".
             let v = alts.clone().and_then(alts_column);
             if alts.is_some() && v.is_none() {
@@ -314,26 +477,67 @@ impl SqliteLibraryStore {
             // Left out: kept as it is.
             where_query.add_update(&update.generated, "generated");
 
-
-
-            where_query.add_where(QueryWhereType::Equal("id", &id));
-
+            let id_value = id.to_string();
+            where_query.add_where(QueryWhereType::Equal("id", &id_value));
 
             // Nothing to set (a merge's `migrate_to` alone): no UPDATE.
             if !where_query.format_update().is_empty() {
-                let update_sql = format!("UPDATE Tags SET {} {}", where_query.format_update(), where_query.format());
+                let update_sql = format!(
+                    "UPDATE Tags SET {} {}",
+                    where_query.format_update(),
+                    where_query.format()
+                );
                 tx.execute(&update_sql, where_query.values())?;
             }
 
             if let Some(migrate_to) = &update.migrate_to {
-                tx.execute("UPDATE or IGNORE media_tag_mapping SET tag_ref = ? where tag_ref = ?", params![&migrate_to, id])?;
-                println!("MIGRATE: UPDATE media_tag_mapping SET tag_ref = {} where tag_ref = {}", id, migrate_to);
-                tx.execute("DELETE FROM media_tag_mapping  WHERE tag_ref = ?", [&id])?;
-                tx.execute("UPDATE OR IGNORE channel_tag_mapping SET tag_ref = ? WHERE tag_ref = ?", params![&migrate_to, id])?;
+                // Each media's row moves with the precedence of any write (`ADD_MEDIA_TAG`):
+                // a person's choice wins over a model's score, between scores the higher.
+                // Rows replaced and deleted, never updated, so the triggers bump `modified`.
+                {
+                    let mut rows = tx.prepare(
+                        "SELECT media_ref, confidence, model FROM media_tag_mapping
+                         WHERE tag_ref = ? AND media_ref IS NOT NULL",
+                    )?;
+                    let moved = rows
+                        .query_map([&id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let mut add = tx.prepare(super::medias::ADD_MEDIA_TAG)?;
+                    for (media, confidence, model) in moved {
+                        add.execute(params![media, migrate_to, confidence, model])?;
+                    }
+                }
+                tx.execute("DELETE FROM media_tag_mapping WHERE tag_ref = ?", [&id])?;
+                // Books: a person's choice (no confidence) wins, between scores the higher.
+                tx.execute(
+                    "INSERT OR REPLACE INTO book_tag_mapping (book_ref, tag_ref, confidence)
+                     SELECT o.book_ref, ?1, o.confidence FROM book_tag_mapping o
+                     WHERE o.tag_ref = ?2 AND NOT EXISTS (
+                         SELECT 1 FROM book_tag_mapping t WHERE t.book_ref = o.book_ref AND t.tag_ref = ?1
+                         AND (t.confidence IS NULL OR (o.confidence IS NOT NULL AND t.confidence >= o.confidence)))",
+                    params![&migrate_to, id],
+                )?;
+                tx.execute("DELETE FROM book_tag_mapping WHERE tag_ref = ?", [&id])?;
+                tx.execute(
+                    "UPDATE OR IGNORE channel_tag_mapping SET tag_ref = ? WHERE tag_ref = ?",
+                    params![&migrate_to, id],
+                )?;
                 tx.execute("DELETE FROM channel_tag_mapping WHERE tag_ref = ?", [&id])?;
-                tx.execute("UPDATE OR IGNORE movie_tag_mapping SET tag_ref = ? WHERE tag_ref = ?", params![&migrate_to, id])?;
+                tx.execute(
+                    "UPDATE OR IGNORE movie_tag_mapping SET tag_ref = ? WHERE tag_ref = ?",
+                    params![&migrate_to, id],
+                )?;
                 tx.execute("DELETE FROM movie_tag_mapping WHERE tag_ref = ?", [&id])?;
-                tx.execute("UPDATE OR IGNORE serie_tag_mapping SET tag_ref = ? WHERE tag_ref = ?", params![&migrate_to, id])?;
+                tx.execute(
+                    "UPDATE OR IGNORE serie_tag_mapping SET tag_ref = ? WHERE tag_ref = ?",
+                    params![&migrate_to, id],
+                )?;
                 tx.execute("DELETE FROM serie_tag_mapping WHERE tag_ref = ?", [&id])?;
             }
 
@@ -353,7 +557,10 @@ impl SqliteLibraryStore {
                 let old_prefix = existing_tag.childs_path();
                 let new_prefix = format!("{}{}/", new_path, new_name);
                 let prefix_length = old_prefix.chars().count() as i64;
-                tx.execute("UPDATE tags SET path = ? WHERE id = ?", params![new_path, &existing_tag.id])?;
+                tx.execute(
+                    "UPDATE tags SET path = ? WHERE id = ?",
+                    params![new_path, &existing_tag.id],
+                )?;
                 // Parent IDs identify the subtree even when sibling names match.
                 // Replace only the leading ancestor path (SQLite counts characters).
                 tx.execute(
@@ -367,11 +574,8 @@ impl SqliteLibraryStore {
                 )?;
             }
 
-            tx.commit()?;
             Ok(Ok(()))
-        }).await??;
-
-        Ok(())
+        }
     }
 
     pub async fn add_tag(&self, tag: TagForInsert) -> Result<()> {
@@ -482,7 +686,18 @@ impl SqliteLibraryStore {
         self.connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                Self::remove_tag_tx(&tx, &tag_id)?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
 
+    /// The writes of [`Self::remove_tag`], in the caller's transaction.
+    fn remove_tag_tx(tx: &rusqlite::Transaction, tag_id: &str) -> rusqlite::Result<()> {
+        {
+            {
                 // Its descendants by `parent`, never by path: a path names no tag alone (no
                 // UNIQUE(parent, name), `/` may be in a name). Their relations go first, then
                 // their rows, deepest first: each has no child left when its cascade trigger
@@ -531,11 +746,8 @@ impl SqliteLibraryStore {
                     "DELETE FROM channel_tag_mapping WHERE tag_ref = ?",
                     [&tag_id],
                 )?;
-
-                tx.commit()?;
-                Ok(())
-            })
-            .await?;
+            }
+        }
         Ok(())
     }
 }
@@ -939,6 +1151,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_models_prefix_is_all_before_the_last_colon() {
+        assert!(is_ai_id_of("my:model:12", &["my:model"]));
+        assert!(!is_ai_id_of("my:model:12", &["my"]));
+        assert!(!is_ai_id_of("my:12", &["my:model"]));
+        assert!(!is_ai_id_of("my:model:", &["my:model"]));
+    }
+
     #[tokio::test]
     async fn the_migration_moves_known_ai_ids_to_otherids() {
         let store =
@@ -1192,5 +1412,120 @@ mod tests {
             [("t".to_string(), None, None)],
             "alt NULL"
         );
+    }
+
+    #[tokio::test]
+    async fn a_merge_keeps_a_persons_choice_and_moves_the_books_too() {
+        let store = tag_root_store().await;
+        store
+            .connection
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO medias(id,name,modified) VALUES ('m1','m1',1), ('m2','m2',1), ('m3','m3',1);
+                     -- m1: a person's choice on the old tag, a model's score on the target.
+                     INSERT INTO media_tag_mapping(media_ref,tag_ref,confidence,model) VALUES
+                        ('m1','t',NULL,NULL), ('m1','other',60,'wd-v3'),
+                     -- m2: a model's score on the old tag, a person's on the target.
+                        ('m2','t',90,'wd-v3'), ('m2','other',NULL,NULL),
+                     -- m3: only on the old tag.
+                        ('m3','t',40,'ram-plus'), (NULL,'t',50,'wd-v3');
+                     UPDATE medias SET modified = 1;
+                     INSERT INTO books(id,name) VALUES ('b1','B1'), ('b2','B2');
+                     INSERT INTO book_tag_mapping(book_ref,tag_ref,confidence) VALUES
+                        ('b1','t',NULL), ('b1','other',50), ('b2','t',70);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut merged = store.merge_tag("t", "other").await.unwrap();
+        // An old database's row without a media is skipped, never read.
+        merged.medias.sort();
+        assert_eq!(merged.medias, ["m1", "m2", "m3"]);
+        merged.books.sort();
+        assert_eq!(merged.books, ["b1", "b2"]);
+        assert_eq!(
+            merged
+                .deleted
+                .iter()
+                .map(|tag| tag.id.as_str())
+                .collect::<Vec<_>>(),
+            ["t"]
+        );
+        // Its children move under the target, its grandchildren with them.
+        let moved: Vec<(&str, Option<&str>, &str)> = merged
+            .moved
+            .iter()
+            .map(|tag| (tag.id.as_str(), tag.parent.as_deref(), tag.path.as_str()))
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                ("c", Some("other"), "/Parent/TagXXé/"),
+                ("grandchild", Some("c"), "/Parent/TagXXé/Child/")
+            ]
+        );
+        let stored = store.get_tag("grandchild").await.unwrap().unwrap();
+        assert_eq!(stored.path, "/Parent/TagXXé/Child/");
+        let (medias, books, modified) = store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT media_ref, tag_ref, confidence, model FROM media_tag_mapping
+                     ORDER BY media_ref, tag_ref",
+                )?;
+                let medias = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut query = conn.prepare(
+                    "SELECT book_ref, tag_ref, confidence FROM book_tag_mapping
+                     ORDER BY book_ref, tag_ref",
+                )?;
+                let books = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let modified: i64 =
+                    conn.query_row("SELECT MIN(modified) FROM medias", [], |row| row.get(0))?;
+                Ok((medias, books, modified))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            medias,
+            [
+                ("m1", None, None),
+                ("m2", None, None),
+                ("m3", Some(40), Some("ram-plus")),
+            ]
+            .map(|(media, confidence, model)| (
+                media.to_string(),
+                "other".to_string(),
+                confidence,
+                model.map(str::to_string)
+            ))
+        );
+        assert_eq!(
+            books,
+            [("b1", None), ("b2", Some(70))].map(|(book, confidence)| (
+                book.to_string(),
+                "other".to_string(),
+                confidence
+            ))
+        );
+        // Every media changed is marked modified.
+        assert!(modified > 1, "{modified}");
     }
 }

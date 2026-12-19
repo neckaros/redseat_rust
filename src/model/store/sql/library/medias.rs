@@ -49,6 +49,19 @@ use crate::{
     },
 };
 
+/// A media's tags column: `tag|confidence|model` joined by the unit separator
+/// (char 31), which no tag id, score or model id holds. Nothing is trimmed: a
+/// model id is kept exactly as written.
+fn media_tags_column(text: Option<String>) -> Option<Vec<MediaItemReference>> {
+    let text = text?;
+    Some(
+        text.split('\u{1f}')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<MediaItemReference>().ok())
+            .collect(),
+    )
+}
+
 /// Page size of the listing when the query gives none.
 pub const MEDIA_QUERY_DEFAULT_LIMIT: usize = 200;
 
@@ -81,7 +94,7 @@ const MEDIA_QUERY: &str = "SELECT
             m.acodecs, m.achan, m.vcodecs, m.fps, m.bitrate, m.long, m.lat, m.model, m.pages, m.progress,
             m.thumb, m.thumbv, m.thumbsize, m.iv, m.origin, m.movie, m.book, m.lang, m.uploader, m.uploadkey, m.modified,
             m.added, m.created
-			,(select GROUP_CONCAT(tag_ref || '|' || IFNULL(confidence, 100)) from media_tag_mapping where media_ref = m.id and (confidence != -1 or confidence IS NULL)) as tags
+			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, ''), char(31)) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
 			,(select GROUP_CONCAT(people_ref ) from media_people_mapping where media_ref = m.id) as people
 			,(select GROUP_CONCAT(serie_ref || '|' || printf('%04d', season) || '|' || printf('%04d', episode)) from media_serie_mapping where media_ref = m.id) as series,
             m.fnumber, m.icc, m.mp,
@@ -114,7 +127,7 @@ fn media_query(user_id: &Option<String>) -> String {
             m.acodecs, m.achan, m.vcodecs, m.fps, m.bitrate, m.long, m.lat, m.model, m.pages, m.progress,
             m.thumb, m.thumbv, m.thumbsize, m.iv, m.origin, m.movie, m.book, m.lang, m.uploader, m.uploadkey, m.modified,
             m.added, m.created
-			,(select GROUP_CONCAT(tag_ref || '|' || IFNULL(confidence, 100)) from media_tag_mapping where media_ref = m.id and (confidence != -1 or confidence IS NULL)) as tags
+			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, ''), char(31)) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
 			,(select GROUP_CONCAT(people_ref ) from media_people_mapping where media_ref = m.id) as people
 			,(select GROUP_CONCAT(serie_ref || '|' || printf('%04d', season) || '|' || printf('%04d', episode)) from media_serie_mapping where media_ref = m.id) as series,
             m.fnumber, m.icc, m.mp,
@@ -173,17 +186,29 @@ fn media_filter_fields(query: &MediaQuery) -> String {
     filter_fields.concat()
 }
 
-/// Adds a tag to a media (`?1` media, `?2` tag, `?3` confidence). A tag already scored
-/// keeps the higher score, so a second model, or a second frame of a video, never
-/// lowers it. A confidence of none or 1 (a person's choice) is written as given, and no
-/// score replaces it. The rule is in the query itself, so it holds for a tag given twice
-/// in one update and for updates that run at the same time.
-const ADD_MEDIA_TAG: &str =
-    "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence)
-    SELECT ?1, ?2, ?3
-    WHERE ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
-        SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
-        AND (confidence IS NULL OR confidence = 1 OR confidence >= ?3))";
+/// Adds a tag to a media (`?1` media, `?2` tag, `?3` confidence, `?4` the id prefix of
+/// the model whose score it is, NULL for a person's choice or an import's). One row per
+/// media and tag:
+/// - a model's score never replaces a row without a model (a person's, an import's),
+///   and between two models the higher score stays, with its model, so a second model,
+///   or a second frame of a video, never lowers it;
+/// - a write without a model replaces a model's row (a person validating a model's
+///   tag); against a row without a model, a confidence of none or 1 (a person's choice)
+///   is written as given, and no other score replaces it, the higher score staying.
+///
+/// The rule is in the query itself, so it holds for a tag given twice in one update and
+/// for updates that run at the same time.
+pub(super) const ADD_MEDIA_TAG: &str =
+    "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence, model)
+    SELECT ?1, ?2, ?3, ?4
+    WHERE EXISTS (SELECT 1 FROM medias WHERE id = ?1)
+    AND EXISTS (SELECT 1 FROM tags WHERE id = ?2)
+    AND CASE WHEN ?4 IS NULL THEN ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
+            SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
+            AND model IS NULL AND (confidence IS NULL OR confidence = 1 OR confidence >= ?3))
+        ELSE NOT EXISTS (
+            SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
+            AND (model IS NULL OR confidence >= ?3)) END";
 
 fn media_backup_query(query: &MediaQuery) -> String {
     format!(
@@ -214,7 +239,7 @@ impl SqliteLibraryStore {
         let movie: Option<String> = row.get(35)?;
         let book: Option<String> = row.get(36)?;
 
-        let tags = from_comma_separated_optional::<MediaItemReference>(tags);
+        let tags = media_tags_column(tags);
         let people = from_comma_separated_optional::<MediaItemReference>(people);
         let series = from_comma_separated_optional::<FileEpisode>(series);
         let movies = movie.map(|m| vec![m]);
@@ -1076,6 +1101,7 @@ impl SqliteLibraryStore {
                     found_tags.push(MediaItemReference {
                         id: tag.id.clone(),
                         conf: Some(100),
+                        model: None,
                     });
                 } else {
                     let tag = self
@@ -1090,6 +1116,7 @@ impl SqliteLibraryStore {
                     found_tags.push(MediaItemReference {
                         id: tag.id.clone(),
                         conf: Some(100),
+                        model: None,
                     });
                 }
             }
@@ -1107,6 +1134,7 @@ impl SqliteLibraryStore {
                 .map(|id| MediaItemReference {
                     id,
                     conf: Some(100),
+                    model: None,
                 })
                 .collect();
             if !people.is_empty() {
@@ -1123,6 +1151,7 @@ impl SqliteLibraryStore {
                     found_people.push(MediaItemReference {
                         id: person.id.clone(),
                         conf: Some(100),
+                        model: None,
                     });
                 }
             }
@@ -1177,6 +1206,7 @@ impl SqliteLibraryStore {
                         resolved.push(MediaItemReference {
                             id: found.id,
                             conf: person.conf,
+                            model: None,
                         });
                     }
                 }
@@ -1195,6 +1225,7 @@ impl SqliteLibraryStore {
                         resolved.push(MediaItemReference {
                             id: found.id,
                             conf: tag.conf,
+                            model: None,
                         });
                     }
                 }
@@ -1306,7 +1337,8 @@ impl SqliteLibraryStore {
             if let Some(add_tags) = update.add_tags {
                 for tag in add_tags {
                     if !all_tags.contains(&tag.id) {
-                        let r = conn.execute(ADD_MEDIA_TAG, params![id, tag.id, tag.conf]);
+                        // A client's or an import's add: never a model's score.
+                        let r = conn.execute(ADD_MEDIA_TAG, params![id, tag.id, tag.conf, Option::<String>::None]);
                         if let Err(error) = r {
                             log_info(LogServiceType::Source, format!("unable to add tag {:?}: {:?}", tag, error));
                         }
@@ -1453,12 +1485,73 @@ impl SqliteLibraryStore {
         Ok(())
     }
 
+    /// Writes a model's scores on a media (`ADD_MEDIA_TAG` with the model's id prefix),
+    /// in one transaction, next to the scores it gave before.
+    pub async fn add_media_model_tags(
+        &self,
+        media_id: String,
+        model: String,
+        tags: Vec<(String, u16)>,
+    ) -> Result<usize> {
+        let (_, written) = self
+            .write_media_model_tags(media_id, model, tags, false)
+            .await?;
+        Ok(written)
+    }
+
+    /// A model tagging a media: the scores it gave it before are taken off and its new
+    /// scores written (`ADD_MEDIA_TAG` with the model's id prefix), in one transaction, so
+    /// a media tagged again keeps only what the model gives now. A media or tag deleted
+    /// meanwhile gets nothing. Returns the mappings removed and written.
+    pub async fn replace_media_model_tags(
+        &self,
+        media_id: String,
+        model: String,
+        tags: Vec<(String, u16)>,
+    ) -> Result<(usize, usize)> {
+        self.write_media_model_tags(media_id, model, tags, true)
+            .await
+    }
+
+    async fn write_media_model_tags(
+        &self,
+        media_id: String,
+        model: String,
+        tags: Vec<(String, u16)>,
+        replace: bool,
+    ) -> Result<(usize, usize)> {
+        let written = self
+            .connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let removed = if replace {
+                    tx.execute(
+                        "DELETE FROM media_tag_mapping WHERE media_ref = ?1 AND model = ?2",
+                        params![media_id, model],
+                    )?
+                } else {
+                    0
+                };
+                let mut written = 0;
+                {
+                    let mut add = tx.prepare(ADD_MEDIA_TAG)?;
+                    for (tag, confidence) in &tags {
+                        written += add.execute(params![media_id, tag, confidence, model])?;
+                    }
+                }
+                tx.commit()?;
+                Ok((removed, written))
+            })
+            .await?;
+        Ok(written)
+    }
+
     pub async fn copy_media_relations(&self, source_id: String, target_id: String) -> Result<()> {
         self.connection
             .call(move |conn| {
                 conn.execute(
-                    "INSERT OR IGNORE INTO media_tag_mapping (media_ref, tag_ref, confidence)
-                 SELECT ?, tag_ref, confidence FROM media_tag_mapping WHERE media_ref = ?",
+                    "INSERT OR IGNORE INTO media_tag_mapping (media_ref, tag_ref, confidence, model)
+                 SELECT ?, tag_ref, confidence, model FROM media_tag_mapping WHERE media_ref = ?",
                     params![target_id, source_id],
                 )?;
                 conn.execute(
@@ -1781,6 +1874,7 @@ mod tests {
         let reference = |id: &str| MediaItemReference {
             id: id.into(),
             conf: Some(100),
+            model: None,
         };
         let update = MediaForUpdate {
             // A name given as a person id: no person of the library.
@@ -2013,6 +2107,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_score_names_its_model_and_a_persons_choice_wins() {
+        use crate::domain::media::{MediaForUpdate, MediaItemReference};
+        use crate::model::tags::TagForInsert;
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        let id = "tagged".to_string();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "cat.jpg".to_string(),
+                    ..Default::default()
+                }
+                .into_insert_with_id(id.clone()),
+            )
+            .await
+            .unwrap();
+        store
+            .add_tag(TagForInsert {
+                id: "cat".to_string(),
+                name: "cat".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let by_model = |model: &str, conf: u16| {
+            store.add_media_model_tags(id.clone(), model.to_string(), vec![("cat".into(), conf)])
+        };
+        let by_person = |conf: Option<u16>, model: Option<&str>| {
+            store.update_media(
+                &id,
+                MediaForUpdate {
+                    add_tags: Some(vec![MediaItemReference {
+                        id: "cat".to_string(),
+                        conf,
+                        // A client's write never names a model.
+                        model: model.map(str::to_string),
+                    }]),
+                    ..Default::default()
+                },
+                None,
+            )
+        };
+        async fn row(store: &SqliteLibraryStore) -> Option<(Option<u16>, Option<String>)> {
+            use rusqlite::OptionalExtension;
+            store
+                .connection
+                .call(|conn| {
+                    Ok(conn
+                        .query_row(
+                            "SELECT confidence, model FROM media_tag_mapping
+                             WHERE media_ref = 'tagged' AND tag_ref = 'cat'",
+                            [],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )
+                        .optional()?)
+                })
+                .await
+                .unwrap()
+        }
+        async fn read(store: &SqliteLibraryStore) -> MediaItemReference {
+            let media = store.get_media("tagged", None).await.unwrap().unwrap();
+            media.relations.unwrap().tags.unwrap().remove(0)
+        }
+
+        by_model("wd-v3", 60).await.unwrap();
+        assert_eq!(row(&store).await, Some((Some(60), Some("wd-v3".into()))));
+        // Between two models, the higher score stays, with its model.
+        by_model("ram-plus", 40).await.unwrap();
+        assert_eq!(row(&store).await, Some((Some(60), Some("wd-v3".into()))));
+        by_model("ram-plus", 100).await.unwrap();
+        assert_eq!(
+            row(&store).await,
+            Some((Some(100), Some("ram-plus".into())))
+        );
+        // Read back with its model, 100 included.
+        let tag = read(&store).await;
+        assert_eq!(
+            (tag.conf, tag.model.as_deref()),
+            (Some(100), Some("ram-plus"))
+        );
+        // A person's add replaces a model's score, whatever model the client sent.
+        by_person(None, Some("ram-plus")).await.unwrap();
+        assert_eq!(row(&store).await, Some((None, None)));
+        let tag = read(&store).await;
+        assert_eq!((tag.conf, tag.model), (None, None));
+        // And no model's score replaces a person's choice or an import's.
+        by_model("wd-v3", 99).await.unwrap();
+        assert_eq!(row(&store).await, Some((None, None)));
+        store
+            .connection
+            .call(|conn| Ok(conn.execute("DELETE FROM media_tag_mapping", [])?))
+            .await
+            .unwrap();
+        by_person(Some(100), None).await.unwrap();
+        by_model("wd-v3", 100).await.unwrap();
+        assert_eq!(row(&store).await, Some((Some(100), None)));
+        assert_eq!(read(&store).await.conf, None);
+    }
+
+    #[tokio::test]
     async fn a_scored_tag_keeps_its_higher_confidence() {
         use crate::domain::media::{MediaForUpdate, MediaItemReference};
         use crate::model::tags::TagForInsert;
@@ -2045,6 +2240,7 @@ mod tests {
                     add_tags: Some(vec![MediaItemReference {
                         id: "cat".to_string(),
                         conf,
+                        model: None,
                     }]),
                     ..Default::default()
                 },
@@ -2100,10 +2296,12 @@ mod tests {
                             MediaItemReference {
                                 id: "cat".to_string(),
                                 conf: manual,
+                                model: None,
                             },
                             MediaItemReference {
                                 id: "cat".to_string(),
                                 conf: Some(80),
+                                model: None,
                             },
                         ]),
                         ..Default::default()
@@ -2114,5 +2312,61 @@ mod tests {
                 .unwrap();
             assert_eq!(confidence(&store).await, manual);
         }
+    }
+
+    #[tokio::test]
+    async fn a_model_id_holding_commas_and_spaces_reads_back_as_written() {
+        use crate::model::tags::TagForInsert;
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "cat.jpg".to_string(),
+                    ..Default::default()
+                }
+                .into_insert_with_id("m".to_string()),
+            )
+            .await
+            .unwrap();
+        for id in ["cat", "dog"] {
+            store
+                .add_tag(TagForInsert {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        // A model installed by hand is named after its file: anything goes.
+        let model = " my, model|v2 ";
+        store
+            .add_media_model_tags(
+                "m".into(),
+                model.into(),
+                vec![("cat".into(), 60), ("dog".into(), 70)],
+            )
+            .await
+            .unwrap();
+        let media = store.get_media("m", None).await.unwrap().unwrap();
+        let mut tags: Vec<(String, Option<u16>, Option<String>)> = media
+            .relations
+            .unwrap()
+            .tags
+            .unwrap()
+            .into_iter()
+            .map(|tag| (tag.id, tag.conf, tag.model))
+            .collect();
+        tags.sort();
+        assert_eq!(
+            tags,
+            [("cat", 60), ("dog", 70)].map(|(id, conf)| (
+                id.to_string(),
+                Some(conf),
+                Some(model.to_string())
+            ))
+        );
     }
 }

@@ -15,7 +15,10 @@ use crate::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
             MediaItemReference, MediaWithAction, MediasMessage, VideoMergeRequest,
         },
-        tagging::{MediaTaggingProcessResult, MediaTaggingProcessStatus},
+        tagging::{
+            MediaTaggingProcessResult, MediaTaggingProcessStatus, ModelTagMove,
+            ModelTagsCopyRequest, ModelTagsQuery,
+        },
     },
     error::RsError,
     model::{
@@ -34,7 +37,7 @@ use axum::{
     debug_handler,
     extract::{Multipart, Path, State},
     response::{IntoResponse, Response},
-    routing::{delete, get, patch, post},
+    routing::{delete, get, patch, post, put},
 };
 use axum_extra::extract::Query;
 use futures::TryStreamExt;
@@ -78,7 +81,15 @@ pub fn routes(mc: ModelController) -> Router {
         )
         .route(
             "/tagging/models/:plugin_id/tags",
-            delete(handler_tagging_remove_tags),
+            delete(handler_tagging_remove_tags).get(handler_model_tags),
+        )
+        .route(
+            "/tagging/models/:plugin_id/tags/copy",
+            post(handler_model_tags_copy),
+        )
+        .route(
+            "/tagging/models/:plugin_id/tags/:model_tag_id",
+            put(handler_model_tag_move),
         )
         .route("/transfert/:destination", post(handler_transfert))
         .route("/:id/split", get(handler_split))
@@ -493,6 +504,42 @@ async fn handler_tagging_remove_tags(
         .remove_tagging_model_tags(&library_id, &plugin_id, &user)
         .await?;
     Ok(Json(json!(status)))
+}
+
+async fn handler_model_tags(
+    Path((library_id, plugin_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(query): Query<ModelTagsQuery>,
+) -> Result<Json<Value>> {
+    let page = mc
+        .get_model_tags(&library_id, &plugin_id, query, &user)
+        .await?;
+    Ok(Json(json!(page)))
+}
+
+async fn handler_model_tag_move(
+    Path((library_id, plugin_id, model_tag_id)): Path<(String, String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(body): Json<ModelTagMove>,
+) -> Result<Json<Value>> {
+    let row = mc
+        .move_model_tag(&library_id, &plugin_id, &model_tag_id, &body.tag, &user)
+        .await?;
+    Ok(Json(json!(row)))
+}
+
+async fn handler_model_tags_copy(
+    Path((library_id, plugin_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(body): Json<ModelTagsCopyRequest>,
+) -> Result<Json<Value>> {
+    let result = mc
+        .copy_model_tags(&library_id, &plugin_id, body, &user)
+        .await?;
+    Ok(Json(json!(result)))
 }
 
 async fn handler_embeddings_pause(

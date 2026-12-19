@@ -314,7 +314,7 @@ The background tagging pass (see `docs/TAGGING.md` "The tagging pass") has its o
 - Nothing is sent for a model with no pending media, nor for a built-in model whose
   files are still downloading (its medias wait for a later pass).
 - Each media tagged also sends one `medias` event (`Updated`) with its new tags (the
-  tags the model gave it before taken off).
+  tags the model gave it before taken off), each score with its `model`.
 
 Removing a model's tags from a library
 (`DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags`, see
@@ -328,7 +328,22 @@ delete thousands of tags at once, so it sends few events rather than one per ite
   the background once the route has answered, the medias of each read just before it
   is sent (one event's medias in memory at a time). Their `modified` moved forward, so a
   client that missed them gets them by syncing on modified dates.
+- `tags` events (`Updated`) with the tags kept that lost the model's ids (a person's
+  tags, tags another model shares), up to 100 tags each.
 - No event when nothing changed.
+
+The management of a model's tags (`docs/TAGGING.md` "Managing a model's tags") sends the
+usual tag events: moving a model's id or copying another model's choices sends `tags`
+(`Updated`) with the tags whose ids changed, and a merge of a model's own tag into a
+person's sends `tags` (`Deleted`) with the merged tag and (`Updated`) with the tag that
+received it, as a merge through the tags route does.
+
+Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Updated`)
+with the medias that had the merged tag, now on the tag that received it, and `books`
+events (`Updated`) with the books that had it, up to 100 each, in the background once
+the merge is done, as for a removal of a model's tags. Their `modified` moved forward
+too. The merged tag's descendants are not deleted: they move under the tag that
+received it and come in the `tags` (`Updated`) events with it, up to 100 tags each.
 
 ### People followed on a lookup plugin
 
@@ -622,6 +637,14 @@ interface Relations {
   moviesDetails?: Movie[];
   books?: string[];
   booksDetails?: Book[];
+}
+
+interface MediaItemReference {
+  id: string;
+  conf?: number;   // a score (2-100); left out for a person's choice
+  model?: string;  // of a tag: the id prefix of the model whose score `conf` is
+                   // (`wd-v3`, `ram-plus`, a model installed by hand's file name);
+                   // left out for a person's choice or an import's
 }
 
 type RsProgressType =

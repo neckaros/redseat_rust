@@ -23,6 +23,7 @@ pub mod image_files;
 pub mod media_progresses;
 pub mod media_ratings;
 pub mod medias;
+pub mod model_tags;
 pub mod movies;
 pub mod people;
 pub mod person_follows;

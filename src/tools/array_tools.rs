@@ -115,6 +115,7 @@ mod tests {
         let add = vec![MediaItemReference {
             id: "test".to_owned(),
             conf: None,
+            model: None,
         }];
         let mut media_update = MediaForUpdate {
             add_tags: None,
@@ -133,11 +134,13 @@ mod tests {
         let add = vec![MediaItemReference {
             id: "test".to_owned(),
             conf: None,
+            model: None,
         }];
         let mut media_update = MediaForUpdate {
             add_tags: Some(vec![MediaItemReference {
                 id: "exist".to_owned(),
                 conf: None,
+                model: None,
             }]),
             ..Default::default()
         };
@@ -159,11 +162,13 @@ mod tests {
         let add = vec![MediaItemReference {
             id: "exist".to_owned(),
             conf: None,
+            model: None,
         }];
         let mut media_update = MediaForUpdate {
             add_tags: Some(vec![MediaItemReference {
                 id: "exist".to_owned(),
                 conf: None,
+                model: None,
             }]),
             ..Default::default()
         };

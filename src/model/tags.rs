@@ -12,6 +12,7 @@ use x509_parser::nom::branch::alt;
 use crate::{
     domain::{
         ElementAction,
+        book::{BookWithAction, BooksMessage},
         deleted::RsDeleted,
         library::LibraryRole,
         tag::{self, Tag, TagMessage, TagWithAction},
@@ -19,13 +20,14 @@ use crate::{
     error::RsResult,
     plugins::sources::error::SourcesError,
     tools::{
-        log::{LogServiceType, log_info},
+        log::{LogServiceType, log_error, log_info},
         tagging::PredictionTag,
     },
 };
 
 use super::{
     ModelController,
+    embeddings::check_library_wide_access,
     error::{Error, Result},
     users::ConnectedUser,
 };
@@ -102,6 +104,8 @@ impl ModelController {
         folder: Option<&str>,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Option<Tag>> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let lock = self.ai_tag_lock(library_id).await;
         let _guard = lock.lock().await;
@@ -161,7 +165,7 @@ impl ModelController {
     }
 
     /// The lock of `get_ai_tag` for a library.
-    async fn ai_tag_lock(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) async fn ai_tag_lock(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.ai_tag_locks.write().await;
         locks.entry(library_id.to_string()).or_default().clone()
     }
@@ -213,6 +217,8 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
         tag.generated = true;
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let tag = self
             .get_or_create_path(
@@ -271,6 +277,7 @@ impl ModelController {
             return Ok(Some(MediaItemReference {
                 id: tag.id,
                 conf: None,
+                model: None,
             }));
         }
 
@@ -281,6 +288,7 @@ impl ModelController {
                     return Ok(Some(MediaItemReference {
                         id: tag.id,
                         conf: None,
+                        model: None,
                     }));
                 }
             }
@@ -297,6 +305,7 @@ impl ModelController {
                 return Ok(Some(MediaItemReference {
                     id: tag.id,
                     conf: Some(80),
+                    model: None,
                 }));
             }
         }
@@ -327,7 +336,10 @@ impl ModelController {
         template: TagForAdd,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
-        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
+        // It may create tags: a writer's.
+        requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let path_string = path.join("/");
         let tag_by_path = self
             .get_tags(
@@ -463,6 +475,8 @@ impl ModelController {
         update: TagForUpdate,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
         store.update_tag(&tag_id, update.clone()).await?;
@@ -493,6 +507,10 @@ impl ModelController {
         Ok(tag)
     }
 
+    /// Merges the tag `old_id` into `into` (a person's request, the tags route). Holds
+    /// the library's tagging write gate (write), then its `get_ai_tag` lock, always in
+    /// that order: no model writes its tags, makes a tag, nor has its tags removed,
+    /// moved or copied meanwhile.
     pub async fn merge_tag(
         &self,
         library_id: &str,
@@ -500,88 +518,106 @@ impl ModelController {
         into: String,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
-        let old_tag = self
-            .get_tag(library_id, old_id.to_owned(), requesting_user)
-            .await?
-            .ok_or(Error::TagNotFound(old_id.to_owned()))?;
-        let new_tag = self
-            .get_tag(library_id, into.to_owned(), requesting_user)
-            .await?
-            .ok_or(Error::TagNotFound(into.to_owned()))?;
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.write().await;
+        let lock = self.ai_tag_lock(library_id).await;
+        let _guard = lock.lock().await;
+        self.merge_tag_locked(library_id, old_id, into, requesting_user)
+            .await
+    }
+
+    /// [`Self::merge_tag`] for a caller already holding the gate and the lock (moving a
+    /// model's id, copying another model's choices). The store writes the whole merge
+    /// in one transaction (`SqliteLibraryStore::merge_tag`). Merges are a person's
+    /// requests: the tag receiving one is theirs, no longer generated, as after an edit.
+    /// Removing a model's tags keeps it.
+    pub(super) async fn merge_tag_locked(
+        &self,
+        library_id: &str,
+        old_id: String,
+        into: String,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
+        requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
-        // Merges are a person's requests (the tags route): the tag receiving one is theirs,
-        // no longer generated, as after an edit. Removing a model's tags keeps it.
-        store
-            .update_tag(
-                &into,
-                TagForUpdate {
-                    generated: Some(false),
-                    ..Default::default()
-                },
-            )
+        let merged = store.merge_tag(&old_id, &into).await?;
+        self.add_deleted(library_id, RsDeleted::tag(old_id.clone()), requesting_user)
             .await?;
-        if old_tag.name.to_lowercase() != new_tag.name.to_lowercase() {
-            store
-                .update_tag(
-                    &into,
-                    TagForUpdate {
-                        add_alts: Some(vec![old_tag.name.to_owned()]),
-                        ..Default::default()
-                    },
-                )
-                .await?
-        }
-        if let Some(alts) = old_tag.alt {
-            store
-                .update_tag(
-                    &into,
-                    TagForUpdate {
-                        add_alts: Some(alts),
-                        ..Default::default()
-                    },
-                )
-                .await?
-        }
-        // Its ids too, each appended when missing: the target can hold several ids of one
-        // model (AI tags) or of one plugin, and is found by any of them.
-        if let Some(otherids) = old_tag.otherids.filter(|ids| !ids.as_slice().is_empty()) {
-            store
-                .update_tag(
-                    &into,
-                    TagForUpdate {
-                        add_otherids: Some(otherids.into_vec()),
-                        ..Default::default()
-                    },
-                )
-                .await?
-        }
-        store
-            .update_tag(
-                &old_id,
-                TagForUpdate {
-                    migrate_to: Some(into.to_owned()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        self.remove_tag(library_id, &old_id, requesting_user)
-            .await?;
-
-        let new_tag = self
-            .get_tag(library_id, into, requesting_user)
-            .await?
-            .ok_or(Error::TagNotFound(old_id.to_owned()))?;
-
         self.send_tags(TagMessage {
             library: library_id.to_string(),
-            tags: vec![TagWithAction {
-                tag: new_tag.clone(),
-                action: ElementAction::Updated,
-            }],
+            tags: merged
+                .deleted
+                .iter()
+                .map(|tag| TagWithAction {
+                    action: ElementAction::Deleted,
+                    tag: tag.clone(),
+                })
+                .collect(),
         });
-
+        let new_tag = self
+            .get_tag(library_id, into.clone(), requesting_user)
+            .await?
+            .ok_or(Error::TagNotFound(into))?;
+        // The target, then the merged tag's descendants now under it.
+        let updated: Vec<TagWithAction> = std::iter::once(new_tag.clone())
+            .chain(merged.moved.iter().cloned())
+            .map(|tag| TagWithAction {
+                tag,
+                action: ElementAction::Updated,
+            })
+            .collect();
+        for tags in updated.chunks(super::tagging::ITEMS_AN_EVENT) {
+            self.send_tags(TagMessage {
+                library: library_id.to_string(),
+                tags: tags.to_vec(),
+            });
+        }
+        // The medias and books that had the merged tag, on the target now.
+        if !merged.medias.is_empty() || !merged.books.is_empty() {
+            let (mc, library) = (self.clone(), library_id.to_string());
+            tokio::spawn(async move {
+                mc.send_media_update_events(&library, &merged.medias, &ConnectedUser::ServerAdmin)
+                    .await;
+                mc.send_book_update_events(&library, &merged.books).await;
+            });
+        }
         Ok(new_tag)
+    }
+
+    /// `books` events (`Updated`) with `book_ids`, up to 100 books each, each read just
+    /// before its event.
+    async fn send_book_update_events(&self, library_id: &str, book_ids: &[String]) {
+        let Ok(store) = self.store.get_library_store(library_id) else {
+            return;
+        };
+        for ids in book_ids.chunks(super::tagging::ITEMS_AN_EVENT) {
+            let mut books = Vec::new();
+            for id in ids {
+                match store.get_book(id).await {
+                    Ok(Some(book)) => books.push(BookWithAction {
+                        action: ElementAction::Updated,
+                        book,
+                    }),
+                    Ok(None) => {}
+                    Err(error) => log_error(
+                        LogServiceType::Other,
+                        format!("Unable to read book {id} for its event: {error:#}"),
+                    ),
+                }
+            }
+            if !books.is_empty() {
+                self.send_book(BooksMessage {
+                    library: library_id.to_string(),
+                    books,
+                })
+                .await;
+            }
+        }
     }
 
     pub fn send_tags(&self, message: TagMessage) {
@@ -594,6 +630,8 @@ impl ModelController {
         new_tag: TagForAdd,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             if !key.tags {
                 return Err(crate::Error::Forbiden.into());
@@ -638,6 +676,8 @@ impl ModelController {
         tag_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
         let existing = store
@@ -1201,5 +1241,320 @@ mod ai_tag_tests {
         assert_eq!(found.id, tag.id);
         assert_eq!(found.alt, None, "NULL, not an empty string");
         assert_eq!(ids(&found), ["custom-model:7"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_into_itself_or_its_descendants_is_refused() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let animals = my_tag(&mc, "Animals").await;
+        let dog = mc
+            .add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: "Dog".into(),
+                    parent: Some(animals.id.clone()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        let puppy = mc
+            .add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: "Puppy".into(),
+                    parent: Some(dog.id.clone()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        for into in [&animals.id, &dog.id, &puppy.id] {
+            let refused = mc
+                .merge_tag(LIBRARY, animals.id.clone(), into.clone(), &ADMIN)
+                .await;
+            assert!(
+                matches!(
+                    refused,
+                    Err(crate::error::RsError::Model(
+                        crate::model::error::Error::InvalidIdForAction(..)
+                    ))
+                ),
+                "{into}: {refused:?}"
+            );
+        }
+        // Nothing written.
+        assert_eq!(all_tags(&mc).await.len(), 3);
+        assert_eq!(stored(&mc, &animals.id).await, animals);
+        // A tag that does not exist is named.
+        let missing = mc
+            .merge_tag(LIBRARY, dog.id.clone(), "nope".into(), &ADMIN)
+            .await;
+        assert!(matches!(
+            missing,
+            Err(crate::error::RsError::Model(
+                crate::model::error::Error::TagNotFound(id)
+            )) if id == "nope"
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_merge_waits_for_the_writes_of_the_models() {
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let dog = ai_tag(&mc, "wd-v3:1", "dog", None).await;
+        let mine = my_tag(&mc, "Mine").await;
+        let gate = mc.tagging_write_gate(LIBRARY).await;
+        let writing = gate.read().await;
+        let merging = {
+            let (mc, dog, mine) = (mc.clone(), dog.id.clone(), mine.id.clone());
+            tokio::spawn(async move { mc.merge_tag(LIBRARY, dog, mine, &ADMIN).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!merging.is_finished());
+        assert!(all_tags(&mc).await.iter().any(|tag| tag.id == dog.id));
+        drop(writing);
+        merging.await.unwrap().unwrap();
+        assert_eq!(ids(&stored(&mc, &mine.id).await), ["wd-v3:1"]);
+    }
+
+    #[tokio::test]
+    async fn a_merge_tells_the_books_that_had_the_tag() {
+        use crate::{domain::book::Book, routes::sse::SseEvent};
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let old = my_tag(&mc, "Old").await;
+        let mine = my_tag(&mc, "Mine").await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .add_book(Book {
+                id: "book".into(),
+                name: "Book".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        store.add_book_tag("book", &old.id, None).await.unwrap();
+        let mut events = mc.sse_tx.subscribe();
+        mc.merge_tag(LIBRARY, old.id.clone(), mine.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("the book event")
+                .unwrap();
+            if let SseEvent::Books(message) = event {
+                let book = &message.books[0];
+                assert_eq!(book.book.item.id, "book");
+                let tags = book
+                    .book
+                    .relations
+                    .as_ref()
+                    .and_then(|relations| relations.tags.clone())
+                    .unwrap_or_default();
+                assert!(tags.iter().any(|tag| tag.id == mine.id), "{tags:?}");
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merged_tags_children_move_under_the_target_with_their_relations() {
+        use crate::{
+            domain::media::{FileType, MediaForAdd, MediaForAddExt, MediaForUpdate},
+            routes::sse::SseEvent,
+        };
+        use rs_plugin_common_interfaces::domain::media::MediaItemReference;
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let child = async |name: &str, parent: &Tag| {
+            mc.add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: name.into(),
+                    parent: Some(parent.id.clone()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap()
+        };
+        let old = my_tag(&mc, "Old").await;
+        let kid = child("Kid", &old).await;
+        let grandkid = child("Grandkid", &kid).await;
+        let mine = my_tag(&mc, "Mine").await;
+        // The target already has a child of that name: both are kept.
+        let own_kid = child("Kid", &mine).await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "m.jpg".into(),
+                    kind: FileType::Photo,
+                    ..Default::default()
+                }
+                .into_insert_with_id("m".into()),
+            )
+            .await
+            .unwrap();
+        store
+            .update_media(
+                "m",
+                MediaForUpdate {
+                    add_tags: Some(vec![MediaItemReference {
+                        id: grandkid.id.clone(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut events = mc.sse_tx.subscribe();
+        mc.merge_tag(LIBRARY, old.id.clone(), mine.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+
+        let kid = stored(&mc, &kid.id).await;
+        assert_eq!(
+            (kid.parent.as_deref(), kid.path.as_str()),
+            (Some(mine.id.as_str()), "/Mine/")
+        );
+        let grandkid = stored(&mc, &grandkid.id).await;
+        assert_eq!(grandkid.path, "/Mine/Kid/");
+        assert_eq!(stored(&mc, &own_kid.id).await.path, "/Mine/");
+        // Its relations stay.
+        let media = store.get_media("m", None).await.unwrap().unwrap();
+        let tags = media.relations.unwrap().tags.unwrap();
+        assert!(tags.iter().any(|tag| tag.id == grandkid.id));
+
+        // Deleted: the merged tag alone; updated: the target and the tags moved.
+        let (mut deleted, mut updated) = (Vec::new(), Vec::new());
+        while let Ok(event) = events.try_recv() {
+            if let SseEvent::Tags(message) = event {
+                for tag in message.tags {
+                    match tag.action {
+                        crate::domain::ElementAction::Deleted => deleted.push(tag.tag.id),
+                        crate::domain::ElementAction::Updated => updated.push(tag.tag.id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(deleted, [old.id.clone()]);
+        updated.sort();
+        let mut expected = vec![mine.id.clone(), kid.id.clone(), grandkid.id.clone()];
+        expected.sort();
+        assert_eq!(updated, expected);
+    }
+
+    #[tokio::test]
+    async fn a_share_link_to_one_file_never_changes_the_librarys_tags() {
+        use crate::{
+            error::RsError,
+            model::error::Error as ModelError,
+            tools::auth::{ClaimsLocal, ClaimsLocalType},
+        };
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let dog = my_tag(&mc, "Dog").await;
+        let mine = my_tag(&mc, "Mine").await;
+        let share = ConnectedUser::Share(ClaimsLocal {
+            cr: "c".into(),
+            kind: ClaimsLocalType::File(LIBRARY.into(), "media".into()),
+            exp: u64::MAX,
+        });
+        fn refused<T>(result: Result<T, RsError>) -> bool {
+            matches!(
+                result,
+                Err(RsError::Model(ModelError::ShareTokenInsufficient))
+            )
+        }
+        assert!(refused(
+            mc.add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: "New".into(),
+                    ..Default::default()
+                },
+                &share
+            )
+            .await
+        ));
+        assert!(refused(
+            mc.update_tag(
+                LIBRARY,
+                dog.id.clone(),
+                TagForUpdate {
+                    name: Some("Cat".into()),
+                    ..Default::default()
+                },
+                &share
+            )
+            .await
+        ));
+        assert!(refused(
+            mc.merge_tag(LIBRARY, dog.id.clone(), mine.id.clone(), &share)
+                .await
+        ));
+        assert!(refused(mc.remove_tag(LIBRARY, &dog.id, &share).await));
+        assert!(refused(
+            mc.get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &share)
+                .await
+        ));
+        assert!(refused(
+            mc.get_ai_tag(LIBRARY, prediction("wd-v3:1", "dog"), None, &share)
+                .await
+        ));
+        // Nothing changed.
+        assert_eq!(all_tags(&mc).await.len(), 2);
+        assert_eq!(stored(&mc, &dog.id).await, dog);
+    }
+
+    #[tokio::test]
+    async fn only_a_writer_finds_or_makes_a_tag_by_its_path() {
+        use crate::{
+            domain::library::{LibraryLimits, LibraryRole, LibraryType},
+            error::RsError,
+            model::{
+                error::Error as ModelError,
+                users::{ServerUser, ServerUserLibrariesRights, UserRole},
+            },
+        };
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let user = |role: LibraryRole| {
+            ConnectedUser::Server(ServerUser {
+                id: "u".into(),
+                name: "u".into(),
+                role: UserRole::Read,
+                preferences: Default::default(),
+                libraries: vec![ServerUserLibrariesRights {
+                    id: LIBRARY.into(),
+                    name: "photos".into(),
+                    kind: LibraryType::Photos,
+                    roles: vec![role],
+                    limits: LibraryLimits::default(),
+                }],
+            })
+        };
+        let reader = user(LibraryRole::Read);
+        assert!(matches!(
+            mc.get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &reader)
+                .await,
+            Err(RsError::Model(ModelError::InsufficientLibraryRole { .. }))
+        ));
+        assert!(all_tags(&mc).await.is_empty());
+        let writer = user(LibraryRole::Write);
+        let made = mc
+            .get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &writer)
+            .await
+            .unwrap();
+        assert_eq!((made.name.as_str(), made.path.as_str()), ("b", "/a/"));
     }
 }

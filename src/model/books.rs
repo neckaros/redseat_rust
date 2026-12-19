@@ -123,10 +123,12 @@ mod metadata_refresh_tests {
             people: Some(vec![MediaItemReference {
                 id: "person-1".to_string(),
                 conf: None,
+                model: None,
             }]),
             tags: Some(vec![MediaItemReference {
                 id: "tag-1".to_string(),
                 conf: None,
+                model: None,
             }]),
             ..Default::default()
         });

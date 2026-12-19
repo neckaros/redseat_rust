@@ -14,6 +14,7 @@ installed by hand in the plugins folder with its tag list beside it.
 | The model description | `src/tools/tagging/description.rs` |
 | Image to input tensor | `src/tools/tagging/preprocess.rs` |
 | Tag list and thresholds files | `src/tools/tagging/labels.rs` |
+| A tag list read alone, without the model (names by id, ids by name), cached per file | `src/tools/tagging/tag_list.rs` |
 | Built-in models: descriptions, pinned files, download | `src/tools/tagging/builtin.rs` |
 | Pinned, checked model file downloads (shared with the embeddings) | `src/tools/model_files.rs` |
 | Built-in models as plugins (`tagger:<id>`) | `src/plugins/taggers.rs` |
@@ -24,8 +25,10 @@ installed by hand in the plugins folder with its tag list beside it.
 | Tables and queries of the pass, of re-tagging and of the removal | `src/model/store/sql/library/tagging.rs`, migrations `072 - MEDIA TAGGING.sql` and `073 - TAG DELETE.sql` |
 | The one-time legacy step (needs both databases) | `apply_tagging_legacy` in `src/model/store.rs` |
 | The background pass | `src/tools/scheduler/tagging.rs` |
+| Managing a model's tags: listing its ids, moving one to a tag, copying another model's choices | `src/model/model_tags.rs` |
+| Who gave a score (`media_tag_mapping.model`), migration `074 - MAPPING MODEL.sql` and its backfill | `ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`, `backfill_mapping_models` in `src/model/store/sql/library/tagging.rs` |
 | Routes | `src/routes/medias.rs` (`/tagging/...`) |
-| API types (`MediaTaggingStatus`, `TaggingProgressMessage`...) | `domain::tagging` of the shared crate `rs-plugin-common-interfaces` |
+| API types (`MediaTaggingStatus`, `TaggingProgressMessage`, `ModelTagsPage`...) | `domain::tagging` of the shared crate `rs-plugin-common-interfaces` |
 
 `src/tools/tagging/` is self-contained on purpose, like `src/tools/embedding/`: it imports
 nothing from `crate::model`, the routes or the store, and has its own error type
@@ -40,7 +43,8 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    settled before the media is read: when none can (every one still downloads), the
    photo is not read nor the video frames taken, and the media gets no tags.
 2. Each tag kept is added to the media with its probability as confidence, rounded and
-   held between 2 and 100 (1 marks a person's choice).
+   held between 2 and 100 (1 marks a person's choice), and the model's id prefix as the
+   mapping's `model` (see "Who gave a score").
 3. Before a model writes its tags on a media, the tags it gave the media before are
    taken off (see "Tagged again"), so a media tagged again keeps only what the model
    gives now. The model runs on every image first: one that fails on an image writes
@@ -53,30 +57,76 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    model and charges no media a failed attempt. A share link to one file of the
    library is not enough either, nor for the routes of the tagging pass (status,
    process, clearing a start date).
-5. When a tag already has a score on the media (another model, another frame), the
-   higher score stays (`ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`). A
-   confidence of none or 1 is a person's choice: it is written as given, and no score
-   replaces it. The rule is in the query itself, so it also holds for a tag given twice
-   in one update and for updates that run at the same time.
+5. A media has one mapping per tag (`ADD_MEDIA_TAG` in
+   `src/model/store/sql/library/medias.rs`). When a model's tag already has a score on
+   the media from a model (another model, another frame), the higher score stays, with
+   its model. A mapping without a model (a person's choice, an import's) is never
+   replaced by a model's score. The rule is in the query itself, so it also holds for a
+   tag given twice in one update and for updates that run at the same time.
+
+### Who gave a score
+
+Each mapping of a media to a tag says which model gave its score: `model`, the model's
+id prefix (`wd-v3`, `ram-plus`, `wd-v1-4-tags`), the start of its tag ids. **A score
+with a model is the model's; everything else is a person's** (or a tag found during an
+import, written with 100). `confidence` stays the score shown.
+
+- A model's write sets `model`. A write without one (any client's add, an import's)
+  never names a model, whatever the client sent: a tag a client adds is a person's.
+- A person's add replaces a model's mapping: that is how a person validates a model's
+  tag (added again without a score). Against a person's mapping, a confidence of none
+  or 1 is written as given, and no other score replaces it, the higher score staying.
+- Two models scoring one tag on one media keep one mapping: the higher score's, with its
+  model.
+- A media's tags are read with it (`MediaItemReference::model`, JSON `model`), so a
+  client shows the validate check on any model's score, 100 included, and names the
+  model. A confidence of 100 without a model is a person's: read without `conf`.
+
+Library database version 74 (`074 - MAPPING MODEL.sql`, the work done in Rust by
+`backfill_mapping_models` in one transaction with the version) adds the column, with a
+partial index on it (`WHERE model IS NOT NULL`), and gives the scores there are their
+model, one plain rule per mapping with a confidence of 2 to 99 (100, 1 and none were
+always a person's or an import's, and stay without a model):
+
+1. the model whose ids the tag holds, when it holds ids of exactly one model;
+2. else the model that tagged that media (its `media_tagging` rows, the plugin path
+   turned into its id prefix), when exactly one did;
+3. when several did, the one among them whose id the tag holds, else the one with a
+   `legacy` row;
+4. else none: unknown is kept as a person's, never removed.
+
+The models are the known prefixes (`wd-v1-4-tags`, `wd-v3`, `ram-plus`) and those of the
+models that tagged medias of the library, whose ids still among alternative names move
+to `otherids` first; another entry of `otherids` (a plugin's id, `tmdb:...`) names no
+model. An id is a model's by one rule, everywhere: `<prefix>:<tag id>`, the tag id not
+empty and without `:` (`model_tag_id_of`); `foo` never owns `foo:bar:7`, an id of a model
+`foo:bar`.
+
+The backfill only fills rows without a model. A library older than version 72 learns
+which models tagged its medias only once the plugins are known (`apply_tagging_legacy`,
+after the migrations): while its legacy marker (`tagging_legacy_pending`) is there, the
+migration skips the backfill, and `apply_tagging_legacy` runs it in the transaction that
+writes those `legacy` rows, every model known (run before, a tag holding `wd-v3:1` and
+`custom:5` would look like `wd-v3`'s alone, its scores given `wd-v3` for good). A
+mapping or tag without an id (an old database's) is skipped. The medias whose scores it
+gives a model are marked modified, in the same transaction and one statement (an UPDATE
+of a mapping fires no trigger), so clients syncing by `modified` read their tags again,
+with `model`.
 
 ### Tagged again
 
 A media can be tagged again by a model: re-tagged (see "Re-tagging"), processed again,
-or tagged by hand (`/predict` writing its tags). Before writing, the model's earlier
-tags are taken off the media: every mapping with a model's score (2 to 100, never a
-person's choice, a confidence of none or 1, nor 0 or -1) to a tag holding an id of this model
-(`<model id>:...`, an exact element of `otherids`; `wd-v3` never matches `wd-v3x:1`).
-A tag that also holds an id of another model assigned to the library keeps its
-mapping: that model may have given it (two AI tags of two models merged into one). A
-tag without any id of the model (made before ids were written and never found again)
-is not recognized as its own and keeps its mapping. Nothing is taken off a media with
-no image to look at.
+or tagged by hand (`/predict` writing its tags). The model's earlier scores are taken
+off the media and its new ones written in one transaction (`replace_media_model_tags`):
+every mapping whose `model` is this model's id prefix (see "Who gave a score"), never a
+person's choice nor another model's score. A media or tag deleted meanwhile gets no row
+(`ADD_MEDIA_TAG` checks both exist). Nothing is taken off a media with no image to look
+at.
 
 Before that, the ids of the models assigned to the library still among alternative
 names (a custom model's, written before ids were kept apart, under a prefix migration
-070 did not know) move to `otherids`, as before a re-tag: the model's earlier tags are
-found by id and replaced, and a tag another model shares is known as shared. This is
-done once per library and set of assigned models for the server run
+070 did not know) move to `otherids`, as before a re-tag, so the model finds its tags by
+id. This is done once per library and set of assigned models for the server run
 (`TaggingService::moved_ai_ids`), not for every media.
 
 The model runs first. Its earlier tags are taken off, the new ones written and the
@@ -87,8 +137,8 @@ media writes nothing back, and records nothing (`ModelTagging::NoLongerAssigned`
 failure to read a media's images is recorded under the gate too, only while the model
 is still assigned: no failure row comes back after a removal.
 
-With events on (`/predict`), the tags added each send their media event; a media that
-only lost tags (the model now sees none of them) gets one event of its own.
+With events on (`/predict`), a media whose tags changed (added, or only taken off) gets
+one media event.
 
 ## AI tags
 
@@ -140,7 +190,24 @@ name out leaves `alt` `NULL`, never an empty string.
 
 **Merging into one's own tag.** Merging an AI tag into another tag (`merge_tag`) copies
 its name and alternative names onto the target, and appends each of its `otherids`
-entries the target lacks (plugin ids alike). The model's next prediction of that tag finds
+entries the target lacks (plugin ids alike). Its medias move with the rule of any write
+(`ADD_MEDIA_TAG`): a person's choice on either tag wins over a model's score, between
+scores the higher stays, with its model; its books likewise (a book's tag without a
+confidence is a person's); channels, movies and shows keep the target's row. Rows are
+replaced and deleted, never updated, so the medias and books are marked modified, and
+each media and book that had the merged tag gets an `Updated` event. Its child tags
+move under the target with their relations, as a tag move does (their paths and their
+descendants' follow); a child named as one the target already has is kept beside it
+(names are not unique among siblings). The whole merge (the target's names, ids and
+`generated`, the relations, the children moved, the deletion of the merged tag) is one
+transaction (`SqliteLibraryStore::merge_tag`). A share link to one file never changes
+the library's tags (a merge, an edit, a deletion, a tag made, an AI tag made or found
+for a prediction: `check_library_wide_access`), nor lists or reads them through the tags
+routes: it gets that file's tags with the file. A merge into
+the tag itself or one of its descendants is refused (400) before anything is written.
+Every merge, the tags route's included, holds the library's tagging write gate (write),
+then its `get_ai_tag` lock, always in that order: no model writes its tags or makes a
+tag meanwhile, and no removal, move nor copy runs. The model's next prediction of that tag finds
 the target by id (step 1) and adds it to the media: no new `ai/` tag comes back.
 
 **Ids moved out of the alternative names.** Library database version 70
@@ -340,6 +407,16 @@ PATCH /plugins/{pluginId}
 { "addLibraries": ["<library id>"], "onlyNewMedias": true }
 ```
 
+One model per id prefix in a library: an assignment is refused (409 Conflict, naming the
+model already there) when the library already has a model of the same path or the same
+id prefix (`wd-v3.onnx` and the built-in `tagger:wd-v3`): the two would replace each
+other's scores, and removing one's tags would take the other's
+(`check_tagging_prefix_free_in`, for image classification plugins only). Checked before
+anything is written, on `POST /plugins` (a model added already assigned to libraries,
+against every model but none of its own) and on `PATCH /plugins/{id}` (the libraries it
+newly gets; every library of the row when the update changes its path or makes it an
+image classification model; the row itself never counts).
+
 The choice is the model's **start date** in the library (`tagging_models.start`): now
 with `onlyNewMedias`, none without. It is written before the assignment itself, so a
 pass that sees the model on the library always sees its start date too: there is no
@@ -449,6 +526,10 @@ Answers the status above.
 `DELETE /tagging/models/{pluginId}/tags` (library admin): see "Removing a model's
 tags". Answers the status above, of the models left.
 
+`GET /tagging/models/{pluginId}/tags`, `PUT /tagging/models/{pluginId}/tags/{modelTagId}`
+and `POST /tagging/models/{pluginId}/tags/copy` (library admin): see "Managing a model's
+tags".
+
 These routes, like `process` and clearing a start date, need access to the whole
 library: a share link to one of its files is never enough.
 
@@ -471,7 +552,7 @@ POST /libraries/{libraryId}/medias/tagging/models/{pluginId}/retag?all=false
   is queued at once.
 - The model's ids still among alternative names (a custom model's, written before ids
   were kept apart, under a prefix migration 070 did not know) move to `otherids`
-  first, so its earlier tags are found and replaced.
+  first, so the model finds its tags by id.
 - Each media tagged again loses the tags the model gave it before (see "Tagged
   again"), so it is left with what the new version gives, plus a person's choices.
 
@@ -484,14 +565,15 @@ them is a separate, explicit step, once the model is no longer assigned:
 DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
 ```
 
-- Library admin only. Refused with 409 Conflict while the model, or another row of
-  the same plugin path, is still assigned to the library.
+- Library admin only. Refused with 409 Conflict while the model, another row of the
+  same plugin path, or another model of the same id prefix (`wd-v3.onnx` and the
+  built-in `tagger:wd-v3`) is still assigned to the library: the removal works by
+  prefix, and would take that model's scores and ids.
 - In one transaction (`remove_model_tags` in the store), once the model's ids still
   among alternative names moved to `otherids` (as for a re-tag):
-  1. Every mapping with a model's score (never a person's choice) to a tag holding an
-     id of the model is deleted, on every media of the library, unless the tag also
-     holds an id of a model still assigned to the library (that model may have given
-     it).
+  1. Every score of the model (`model` is its id prefix, see "Who gave a score") is
+     deleted, on every media of the library. A person's choice and another model's
+     score stay.
   2. Then the tags left without any media (nor book, channel, movie or show) are
      deleted when they are the model's AI tags: `generated` (a tag a person edited, or
      one an AI tag was merged into, is theirs and stays, only its scores go), without
@@ -504,7 +586,11 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
      id (a person's own `ai` folder stays). A model
      installed by hand has no folder of its own: under `ai/` only the tags with its id
      go.
-  3. The model's rows of what it did in the library (`media_tagging`) and its start
+  3. The model's ids (`<prefix>:...`) are taken out of the `otherids` of every tag it
+     keeps (a person's tags, a tag another model shares, an AI tag a person chose on a
+     media), the other entries kept in their order, `NULL` once none is left: assigned
+     again, the model starts as one never assigned, with no dead id leading it to a tag.
+  4. The model's rows of what it did in the library (`media_tagging`) and its start
      date go: assigned again, it starts clean, as a model never assigned.
 - The tags deleted are found unused in the same transaction, then deleted as any tag
   (their delete triggers run). Since migration 073 a tag's cascade trigger runs only
@@ -521,8 +607,122 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
   `removing_a_models_tags_from_a_large_library_is_quick`).
 - Each tag deleted gets a deletion record, written in the same transaction. The
   library's tagging write gate is let go once the store is done, before the events
-  and the status are read. The events are few: `tags` (`Deleted`) and
-  `medias` (`Updated`), 100 items each at most (see `SSE.md`).
+  and the status are read. The events are few: `tags` (`Deleted`, then `Updated` for
+  the tags that lost the model's ids) and `medias` (`Updated`), 100 items each at most
+  (see `SSE.md`).
+
+## Managing a model's tags
+
+A library admin sees which tags of the library hold a model's ids, moves an id to a tag
+of their choice, and gives a new model the choices made on an old model's tags. Under
+`/libraries/{libraryId}/medias/tagging/models/{pluginId}`, for any image classification
+plugin of the server, assigned to the library or not (a model taken off keeps its
+tags); a share link to one file is never enough. Code: `src/model/model_tags.rs`.
+
+### The model's tag list
+
+The names come from the model's tag list, read without loading the model
+(`TaggingBackend::tag_list`, `src/tools/tagging/tag_list.rs`): a hand-installed model's
+`.csv` beside its `.onnx`; a built-in model's tag list file, fetched alone when the model
+is not downloaded yet (`BuiltinTagger::ensure_tag_list`: small, pinned and checked like
+its other files; the model itself stays not downloaded, its state unchanged). A fetch
+and the download of the whole model never write the same file at once. A parsed list
+is kept per file and read again once the file changes (its size or modification
+time). A name is the one an AI tag made from the list gets (`_` as a space, the first
+of the names separated by `|`).
+
+### Listing a model's ids
+
+```
+GET /tagging/models/{pluginId}/tags?q=&state=&all=false&offset=0&limit=100
+```
+
+One row (`ModelTag`) per tag of the library and id of the model it holds (an exact text
+element of its `otherids` starting with `<prefix>:`; `wd-v3` never matches `wd-v3x:1`):
+
+| Field | Meaning |
+| --- | --- |
+| `id` | The model's id, `wd-v3:444`. |
+| `name` | Its name in the model's tag list; left out when the list can't be read or lacks the id. |
+| `state` | `generated`: the tag is generated (the model's, untouched). `validated`: not generated, still directly in the model's folder (`ai/<model id>/` for a built-in model, `ai/` for a model installed by hand). `merged`: anywhere else (merged or moved into a person's tag). `absent`: only with `all=true`, an id of the model's list no tag holds. |
+| `tag` | The tag holding it: `id`, `name`, `path`; left out when absent. |
+| `medias` | The medias having the holding tag, a refusal (confidence -1) left out, as the media queries do; 0 when absent. |
+| `merges` | Moving this id to another tag merges the holding tag into it (the rule of a move, below: the model's own tag, holding only that id, without child tags), its medias following; false: only the id moves. False when absent. |
+
+`q` keeps the rows whose name, holding tag's name or path contains it, ignoring the
+case; `state` keeps one state; `all=true` adds the absent ids. Most medias first, then
+by name. `limit` is 100 by default, 500 at most (more is refused). The answer
+(`ModelTagsPage`) has `tags`, `total` (the rows matching, over every page), `counts`
+(the rows of each state for the whole model with `q` applied, not `state`) and
+`listAvailable`. When the list can't be read, the rows from the tags still come, without
+names, and there are no absent ones.
+
+### Moving a model's id to a tag
+
+```
+PUT /tagging/models/{pluginId}/tags/{modelTagId}
+{ "tag": "<target tag id>" }
+```
+
+The id must be the model's (`<prefix>:<tag id>`, see "Who gave a score"); held by no
+tag, it must be in the model's list (which must be readable, and is read before any
+lock is taken). The target must exist and be neither the model's folder
+(`ai/<model id>`) nor `ai`. It runs under the library's tagging write gate (write), then
+its `get_ai_tag` lock, always in that order: no model writes its tags nor makes a tag
+for that id meanwhile. The model's ids still among alternative names move to `otherids`
+first (the listing and the copy do so too). One plain rule, for each tag holding the id:
+
+- the model's own AI tag (state `generated` or `validated`) holding only that id and
+  without child tags is merged into the target (`merge_tag`: its name and alternative
+  names, ids and medias follow, then it is deleted);
+- any other holder (a person's tag, a tag holding other ids) only loses the id, and the
+  target gets it: the holder keeps its medias (they can't be split per id), the model's
+  next predictions of that tag go to the target.
+
+The target becomes a person's (not generated), as after a merge. Moved to the tag
+already holding it, nothing changes. Answers the id's row (`ModelTag`), held by the
+target. Events: `tags` `Updated` for the tags whose ids changed, and those of a merge.
+
+### Copying another model's choices
+
+```
+POST /tagging/models/{pluginId}/tags/copy
+{ "from": "<source plugin id>", "dryRun": true }
+```
+
+Gives the model of `pluginId` (the target) the choices people made on the tags of
+another model (the source: another image classification plugin of the server, of
+another path and prefix, assigned or not):
+
+- The candidates are the library's tags that are not generated and hold an id of the
+  source model.
+- Matching is by name only, never by id (ids mean the same only inside one model): the
+  source id's names in the source's list (its name, then its alternative names); when
+  that list can't be read and the tag holds exactly one source id, the tag's name and
+  alternative names. Names are compared trimmed, lowercase, `_` as a space, against the
+  target's list (each tag's name first, then the alternative names no tag has as its
+  own). The target's list is required: when it can't be read, the copy is refused
+  (409, the reason in the message).
+- For each match: the target id already on this tag, nothing; on a generated tag (the
+  target model's own), the rule of a move: that tag, holding only that id and without
+  child tags, is merged into the person's tag (`merge_tag`, listed in `merged`); any
+  other generated tag only loses the id, which the person's tag gets (listed in
+  `copied`). On another tag that is not generated, a conflict (skipped, listed with the
+  tag holding it). Two person's tags matching one target id: the one with more medias
+  gets it, the other is a conflict. Otherwise the target id is added to the person's tag
+  (the source id stays).
+- `dryRun` takes no lock and writes nothing: the holders are read as applying finds
+  them, the ids still among alternative names moved in a transaction rolled back
+  (`preview_model_id_holders`). Applied, it runs under the library's tagging write gate,
+  then its `get_ai_tag` lock (as a move); the ids added and taken out are written in one
+  transaction, then the merges. Events as usual.
+
+The answer (`ModelTagsCopyResult`): `copied`, `merged`, `conflicts` and `unmatched`
+(each item with the tag, `sourceId`, `targetId` when any, the `name` matched or tried,
+and for a conflict `conflictWith`), `sourceAssigned` and `applied`. `sourceAssigned`
+says the source, or another model of its id prefix, is still assigned to the library: neither model then replaces the
+other's scores on the tags they share (each replaces only its own, see "Who gave a
+score"), so clients warn that the copy belongs after taking the old model off.
 
 ## Testing with a real model
 

@@ -24,12 +24,14 @@ pub mod builtin;
 pub mod description;
 pub mod labels;
 pub mod preprocess;
+pub mod tag_list;
 
 pub use builtin::{BuiltinTagger, Readiness};
 pub use description::{
     ColorOrder, ModelDescription, Normalization, OutputActivation, SquareMode, TagListFormat,
     TensorLayout, Thresholds,
 };
+pub use tag_list::{TagList, normalize_tag_name, read_tag_list_async};
 
 pub type TaggingResult<T> = Result<T, TaggingError>;
 

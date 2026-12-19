@@ -206,6 +206,7 @@ pub fn bind_downloads_to_person(downloads: &mut [RsGroupDownload], person_id: &s
             group_people.push(MediaItemReference {
                 id: person_id.to_owned(),
                 conf: Some(100),
+                model: None,
             });
         }
     }
