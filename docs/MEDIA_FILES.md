@@ -113,15 +113,18 @@ touched for a day (`TEMP_FILES_MAX_AGE`, `src/tools/temp_files.rs`) in the tempo
 folders: a file by its last change, a folder by the newest change of anything in it, so
 a conversion, download or HLS session still writing keeps its files.
 
-- The server's `.cache`: conversions, downloads, the server's own downloads of its tools,
-  HLS sessions. Its `lookup_pictures` stays: those pictures expire on their own
-  (`docs/PLUGINS.md` "Medias of a person, kept").
+- The server's `.cache`: conversions, downloads, the server's own downloads of its tools.
+  Its `lookup_pictures` stays: those pictures expire on their own (`docs/PLUGINS.md`
+  "Medias of a person, kept"). So do the `hls_*` folders: an HLS session's go with it
+  (or at the next start), as a video can be watched long after its segments were made.
 - `gallery-dl/runs`: run configurations and the folders of runs keeping their cookies
   (`docs/GALLERY_DL.md`).
-- Each library's `.cache` in its data folder (`.redseat/.cache` of a folder library, else
-  `libraries/<id>/.cache` or its `data_path`): uploads to a plugin's storage staged there.
+- The `.cache` of each data folder of a library or backup (`libraries/<id>/`, a folder
+  library's `.redseat`, a `data_path`): uploads to a plugin's storage staged there.
 
-What can't be removed (a file still open on Windows) is left to the next pass. The
+What can't be removed (a file still open on Windows) is left to the next pass. A
+duplicate's file is removed at once (`UnsavedFile::discard`, with the same tries); one
+still failing is left to the removal of the drop. The
 startup cleanup still removes the HLS and yt-dlp folders at once, none of them being in
 use after a restart.
 

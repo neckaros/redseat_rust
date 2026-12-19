@@ -113,10 +113,13 @@ where
 {
     async_stream::stream! {
         tokio::pin!(stream);
+        let mut failed = false;
         while let Some(chunk) = stream.next().await {
+            failed |= chunk.is_err();
             yield chunk;
         }
-        if !finished.load(Ordering::SeqCst) {
+        // A stream that failed already said why.
+        if !failed && !finished.load(Ordering::SeqCst) {
             yield Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "the upload stopped before the end of the file",

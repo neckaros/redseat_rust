@@ -54,23 +54,39 @@ impl RsSchedulerTask for TempFilesTask {
     }
 }
 
-/// The temporary folders, each with the names in it that are no temporary file.
+/// The temporary folders, each with the name prefixes in it of what is no temporary file.
 async fn temp_folders(mc: &ModelController) -> RsResult<Vec<(PathBuf, &'static [&'static str])>> {
     let server = get_server_local_path().await?;
     let mut folders: Vec<(PathBuf, &'static [&'static str])> = vec![
-        // Conversions, downloads, HLS sessions; the pictures of people's medias found
-        // online expire on their own.
+        // Conversions and downloads. HLS sessions go with their session (or at the next
+        // start): a video watched long after its segments were made still reads them.
+        // The pictures of people's medias found online expire on their own.
         (
             server.join(".cache"),
-            &[crate::model::person_lookups::PICTURES_FOLDER],
+            &[
+                crate::model::person_lookups::PICTURES_FOLDER,
+                crate::tools::hls_session::HLS_FOLDER_PREFIX,
+            ],
         ),
         // gallery-dl's run configurations and cookie folders.
         (server.join("gallery-dl").join("runs"), &[]),
     ];
-    // Each library's own: uploads to a plugin's storage staged there.
+    // The data folders of libraries and backups kept by the server: uploads to a plugin's
+    // storage staged in their `.cache`.
+    if let Ok(entries) = std::fs::read_dir(server.join("libraries")) {
+        for entry in entries.flatten() {
+            folders.push((entry.path().join(".cache"), &[]));
+        }
+    }
+    // Those of libraries kept elsewhere (a folder library's `.redseat`, a `data_path`).
     for library in mc.store.get_libraries().await? {
         match local_provider_for_library(&library).await {
-            Ok(local) => folders.push((local.get_full_path(".cache"), &[])),
+            Ok(local) => {
+                let cache = local.get_full_path(".cache");
+                if !folders.iter().any(|(folder, _)| *folder == cache) {
+                    folders.push((cache, &[]));
+                }
+            }
             Err(error) => log_error(
                 LogServiceType::Scheduler,
                 format!(

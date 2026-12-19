@@ -1324,6 +1324,8 @@ impl ModelController {
             .await
             .map_err(|_| Error::ServiceError("Unable to close zip file".to_string(), None))?;
         file.flush().await?;
+        file.shutdown().await?;
+        drop(file);
 
         m.fill_infos(&source, &mut infos).await?;
 
@@ -2086,7 +2088,7 @@ impl ModelController {
         } else {
             filename.to_string()
         };
-        let (source, mut file) = m
+        let (source, file) = m
             .writer(
                 &disk_filename,
                 infos.size.map(|s| {
@@ -2099,8 +2101,10 @@ impl ModelController {
                 infos.mimetype.clone(),
             )
             .await?;
-        // Until it is a media, a write that fails or stops leaves no file behind.
+        // Until it is a media, a write that fails or stops leaves no file behind. The
+        // file, bound after, is closed first.
         let mut m = UnsavedFile::pending(m, source);
+        let mut file = file;
         if let Some(ref key) = encryption_key {
             let mut enc_file = CtrEncryptWriter::new(file, key)?;
             copy(&mut progress_reader, &mut enc_file).await?;
@@ -2110,6 +2114,7 @@ impl ModelController {
             copy(&mut progress_reader, &mut file).await?;
             file.flush().await?;
             file.shutdown().await?;
+            drop(file);
         }
         let source = m.source().await?;
         drop(progress_reader);
@@ -3286,9 +3291,11 @@ impl ModelController {
         } else {
             filename.clone()
         };
-        let (source, mut file) = m.writerseek(&disk_filename).await?;
-        // Until it is a media, a write that fails or stops leaves no file behind.
+        let (source, file) = m.writerseek(&disk_filename).await?;
+        // Until it is a media, a write that fails or stops leaves no file behind. The
+        // file, bound after, is closed first.
         let m = UnsavedFile::written(m, source.clone());
+        let mut file = file;
         let write_result: RsResult<()> = if let Some(ref key) = encryption_key {
             match CtrEncryptWriter::new(file, key) {
                 Ok(mut enc_file) => {

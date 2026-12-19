@@ -333,7 +333,7 @@ pub async fn create_session(
     hls_sessions: Arc<RwLock<HashMap<String, HlsSession>>>,
     mc: crate::model::ModelController,
 ) -> crate::error::RsResult<(PathBuf, PathBuf)> {
-    let dir_name = format!("hls_{}", nanoid::nanoid!());
+    let dir_name = format!("{HLS_FOLDER_PREFIX}{}", nanoid::nanoid!());
     let output_dir = get_server_folder_path_array(vec![".cache", &dir_name]).await?;
     let playlist_path = output_dir.join("playlist.m3u8");
 
@@ -425,6 +425,10 @@ pub async fn cleanup_stale_sessions(
     released
 }
 
+/// The prefix of the folders of HLS sessions (channels and medias) in the server's temp
+/// folder: removed with their session, or at the next start.
+pub const HLS_FOLDER_PREFIX: &str = "hls_";
+
 /// Clean up orphaned HLS directories from previous crashes, and yt-dlp download folders
 /// (`ytdl::DOWNLOAD_FOLDER_PREFIX`) left by a crash or kept busy by Windows.
 pub async fn cleanup_orphaned_dirs() {
@@ -432,7 +436,7 @@ pub async fn cleanup_orphaned_dirs() {
         if let Ok(mut entries) = tokio::fs::read_dir(&cache_dir).await {
             while let Ok(Some(entry)) = entries.next_entry().await {
                 let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with("hls_")
+                if name.starts_with(HLS_FOLDER_PREFIX)
                     || name.starts_with(crate::tools::video_tools::ytdl::DOWNLOAD_FOLDER_PREFIX)
                 {
                     if let Ok(file_type) = entry.file_type().await {

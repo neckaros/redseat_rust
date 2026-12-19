@@ -1145,15 +1145,24 @@ impl UnsavedFile {
 
     /// Removes the file now (a duplicate of a media), waiting for the removal. A write
     /// that failed left nothing to remove.
+    /// Kept armed until removed: a caller dropped meanwhile, or a removal still failing
+    /// after its tries, leaves the file to the removal of the drop.
     pub async fn discard(mut self) -> RsResult<()> {
         let Ok(source) = self.source().await else {
             return Ok(());
         };
-        self.file = Unsaved::Nothing;
-        match self.remove(&source).await {
-            Err(error) if !is_missing_file_error(&error) => Err(error),
-            _ => Ok(()),
+        let mut tries = 1;
+        loop {
+            match self.remove(&source).await {
+                Err(error) if is_missing_file_error(&error) => break,
+                Err(error) if tries >= UNSAVED_REMOVE_ATTEMPTS => return Err(error),
+                Err(_) => sleep(UNSAVED_REMOVE_DELAY).await,
+                Ok(()) => break,
+            }
+            tries += 1;
         }
+        self.file = Unsaved::Nothing;
+        Ok(())
     }
 
     /// Saves the file as a media by `insert` (its database row), and keeps it once that

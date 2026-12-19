@@ -19,7 +19,7 @@ pub struct Removed {
     pub bytes: u64,
 }
 
-/// Removes each entry of `folder`, but those named in `kept`, that nothing touched since
+/// Removes each entry of `folder`, but those whose name starts with one of `kept`, that nothing touched since
 /// `max_age` before `now`: a file by its last change, a folder by the newest change of
 /// anything in it. An entry that can't be removed (still open on Windows) is left to the
 /// next pass. A missing `folder` has nothing to remove.
@@ -36,7 +36,7 @@ pub fn remove_untouched(
     for entry in entries.flatten() {
         if kept
             .iter()
-            .any(|name| entry.file_name().to_string_lossy() == *name)
+            .any(|prefix| entry.file_name().to_string_lossy().starts_with(prefix))
         {
             continue;
         }
@@ -119,7 +119,7 @@ mod tests {
         set_changed(&live_folder.join("old"), old);
         fs::write(live_folder.join("inner").join("segment"), b"1").unwrap();
 
-        // A kept folder stays, however old.
+        // A kept folder stays, however old: kept names are prefixes.
         let kept = root.path().join("kept");
         fs::create_dir(&kept).unwrap();
         fs::write(kept.join("picture"), b"1").unwrap();
@@ -128,7 +128,7 @@ mod tests {
         // Setting a folder's own time isn't portable: the folders are judged again from
         // a day ahead, when everything in them is past the age.
         let later = now + day + Duration::from_secs(60);
-        let removed = remove_untouched(root.path(), &["kept"], now, day);
+        let removed = remove_untouched(root.path(), &["kep"], now, day);
         assert_eq!(
             removed,
             Removed {

@@ -237,7 +237,11 @@ async fn build_and_spawn_media_hls(
     input_uri: &str,
     convert_request: Option<rs_plugin_common_interfaces::video::VideoConvertRequest>,
 ) -> crate::error::RsResult<(tokio::process::Child, PathBuf, PathBuf)> {
-    let dir_name = format!("hls_{}", nanoid::nanoid!());
+    let dir_name = format!(
+        "{}{}",
+        crate::tools::hls_session::HLS_FOLDER_PREFIX,
+        nanoid::nanoid!()
+    );
     let output_dir = get_server_folder_path_array(vec![".cache", &dir_name]).await?;
     let playlist_path = output_dir.join("playlist.m3u8");
 
