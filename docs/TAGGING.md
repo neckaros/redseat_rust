@@ -628,6 +628,7 @@ element of its `otherids` starting with `<prefix>:`; `wd-v3` never matches `wd-v
 | `state` | `generated`: the tag is generated (the model's, untouched). `validated`: not generated, still directly in the model's folder (`ai/<model id>/` for a built-in model, `ai/` for a model installed by hand). `merged`: anywhere else (merged or moved into a person's tag). `absent`: only with `all=true`, an id of the model's list no tag holds. |
 | `tag` | The tag holding it: `id`, `name`, `path`; left out when absent. |
 | `medias` | The medias having the holding tag, a refusal (confidence -1) left out, as the media queries do; 0 when absent. |
+| `merges` | Moving this id to another tag merges the holding tag into it (the rule of a move, below: the model's own tag, holding only that id, without child tags), its medias following; false: only the id moves. False when absent. |
 
 `q` keeps the rows whose name, holding tag's name or path contains it, ignoring the
 case; `state` keeps one state; `all=true` adds the absent ids. Most medias first, then

@@ -66,6 +66,16 @@ fn holder_state(holder: &ModelIdHolder, own_folder: Option<&str>) -> ModelTagSta
     }
 }
 
+/// The rule of a move, one for the move and the rows that tell it: moving a model's id
+/// merges its holder into the target when the holder is the model's own tag (generated
+/// or validated), holding only that id, without child tags. Any other holder only loses
+/// the id.
+fn merges_on_move(holder: &ModelIdHolder, own_folder: Option<&str>) -> bool {
+    holder_state(holder, own_folder) != ModelTagState::Merged
+        && holder.only_this_id
+        && !holder.has_children
+}
+
 /// The rows of a model in a library: one per tag and id of the model it holds, and with
 /// `all` one per id of the model's list held by no tag.
 fn model_tag_rows(
@@ -86,6 +96,7 @@ fn model_tag_rows(
             state: holder_state(holder, own_folder),
             tag: Some(holder_of(holder)),
             medias: holder.medias,
+            merges: merges_on_move(holder, own_folder),
         })
         .collect();
     if all && let Some(list) = list {
@@ -100,6 +111,7 @@ fn model_tag_rows(
                     state: ModelTagState::Absent,
                     tag: None,
                     medias: 0,
+                    merges: false,
                 }),
         );
     }
@@ -565,8 +577,7 @@ impl ModelController {
         let mut changes = Vec::new();
         let mut merges = Vec::new();
         for holder in holders.iter().filter(|holder| holder.id != target.id) {
-            let models_own = holder_state(holder, own_folder.as_deref()) != ModelTagState::Merged;
-            if models_own && holder.only_this_id && !holder.has_children {
+            if merges_on_move(holder, own_folder.as_deref()) {
                 merges.push(holder.id.clone());
             } else {
                 changes.push(OtherIdsChange {
@@ -1045,6 +1056,12 @@ mod tests {
             ]
         );
         assert_eq!(listed.tags[1].tag.as_ref().unwrap().path, "/Pets/");
+        // Moving the id merges the model's own tags holding only it, not a person's tag
+        // holding another id.
+        assert_eq!(
+            listed.tags.iter().map(|row| row.merges).collect::<Vec<_>>(),
+            [true, false, true]
+        );
         assert_eq!(listed.total, 3);
         assert_eq!(
             listed.counts,
@@ -1072,6 +1089,7 @@ mod tests {
             rows(&all)[3],
             row("wd-v3:4", Some("bird"), ModelTagState::Absent, None, 0)
         );
+        assert!(!all.tags[3].merges);
 
         // A state filter keeps the counts of every state.
         let merged = page(
@@ -1151,6 +1169,32 @@ mod tests {
             )
             .await
             .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_row_tells_whether_moving_its_id_merges_its_tag() {
+        let (mc, _) = controller().await;
+        // The model's own tag holding only its id merges; with a child tag, or holding
+        // two ids, only the id moves.
+        tag_at(&mc, &["ai", "wd-v3", "dog"], true, &["wd-v3:1"]).await;
+        tag_at(&mc, &["ai", "wd-v3", "bird"], true, &["wd-v3:4"]).await;
+        tag_at(&mc, &["ai", "wd-v3", "bird", "parrot"], true, &[]).await;
+        tag_at(&mc, &["ai", "wd-v3", "pair"], true, &["wd-v3:5", "wd-v3:6"]).await;
+        let merges: HashMap<String, bool> = page(&mc, WD, Default::default())
+            .await
+            .tags
+            .into_iter()
+            .map(|row| (row.id, row.merges))
+            .collect();
+        assert_eq!(
+            (
+                merges["wd-v3:1"],
+                merges["wd-v3:4"],
+                merges["wd-v3:5"],
+                merges["wd-v3:6"]
+            ),
+            (true, false, false, false)
         );
     }
 
