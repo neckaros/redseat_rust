@@ -13,7 +13,8 @@ use crate::{
         library::LibraryType,
         media::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
-            MediaItemReference, MediaWithAction, MediasMessage, VideoMergeRequest,
+            MediaGeoCell, MediaGeoQuery, MediaItemReference, MediaWithAction, MediasMessage,
+            VideoMergeRequest,
         },
         tagging::{
             MediaTaggingProcessResult, MediaTaggingProcessStatus, ModelTagMove,
@@ -56,7 +57,7 @@ pub fn routes(mc: ModelController) -> Router {
     Router::new()
         .route("/", get(handler_list))
         .route("/count", get(handler_count))
-        .route("/loc", get(handler_locs))
+        .route("/geo", get(handler_geo))
         .route("/", delete(handler_multi_delete))
         .route("/", post(handler_post))
         .route("/", patch(handler_multi_patch))
@@ -182,20 +183,20 @@ async fn handler_exist(
     Ok(body)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct LocQuery {
-    pub precision: Option<u32>,
-}
-
-async fn handler_locs(
+/// The medias of a library with a position, grouped into the cells of a map grid
+/// (`MediaGeoQuery::cell`, in degrees). The query also takes the filters of the media
+/// list, `gpsSquare` for the area shown.
+async fn handler_geo(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
-    Query(query): Query<LocQuery>,
-) -> Result<Json<Value>> {
-    let libraries = mc.get_locs(&library_id, query.precision, &user).await?;
-    let body = Json(json!(libraries));
-    Ok(body)
+    Query(query): Query<MediaQuery>,
+    Query(geo): Query<MediaGeoQuery>,
+) -> Result<Json<Vec<MediaGeoCell>>> {
+    let cells = mc
+        .get_medias_geo(&library_id, query, geo.cell, &user)
+        .await?;
+    Ok(Json(cells))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]

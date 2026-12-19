@@ -21,8 +21,8 @@ use crate::{
     domain::{
         library::LibraryLimits,
         media::{
-            self, FileEpisode, FileType, Media, MediaForInsert, MediaForUpdate, MediaItemReference,
-            RsGpsPosition,
+            self, FileEpisode, FileType, Media, MediaForInsert, MediaForUpdate, MediaGeoCell,
+            MediaItemReference,
         },
         tag::TagForUpdate,
     },
@@ -64,6 +64,8 @@ fn media_tags_column(text: Option<String>) -> Option<Vec<MediaItemReference>> {
 
 /// Page size of the listing when the query gives none.
 pub const MEDIA_QUERY_DEFAULT_LIMIT: usize = 200;
+/// Most cells `get_medias_geo` returns, the most crowded first.
+pub const MEDIA_GEO_MAX_CELLS: usize = 10_000;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct MediaBackup {
@@ -466,22 +468,25 @@ impl SqliteLibraryStore {
             ));
         }
 
-        if query.gps_square.len() == 4 {
-            let longb = query.gps_square.first().unwrap().to_owned();
-            let latb = query.gps_square.get(1).unwrap().to_owned();
-            let longt = query.gps_square.get(2).unwrap().to_owned();
-            let latt = query.gps_square.get(3).unwrap().to_owned();
+        if let [west, south, east, north] = query.gps_square[..] {
             where_query.add_where(SqlWhereType::Between(
                 "lat".to_owned(),
-                Box::new(latb),
-                Box::new(latt),
+                Box::new(south),
+                Box::new(north),
             ));
-            where_query.add_where(SqlWhereType::Between(
-                "long".to_owned(),
-                Box::new(longb),
-                Box::new(longt),
-            ));
-            println!("{} {} {} {}", latb, latt, longb, longt);
+            if west <= east {
+                where_query.add_where(SqlWhereType::Between(
+                    "long".to_owned(),
+                    Box::new(west),
+                    Box::new(east),
+                ));
+            } else {
+                // The area crosses the 180th meridian.
+                where_query.add_where(SqlWhereType::Or(vec![
+                    SqlWhereType::GreaterOrEqual("long".to_owned(), Box::new(west)),
+                    SqlWhereType::SmallerOrEqual("long".to_owned(), Box::new(east)),
+                ]));
+            }
         }
 
         if !query.types.is_empty() {
@@ -955,19 +960,50 @@ impl SqliteLibraryStore {
             .await?)
     }
 
-    pub async fn get_medias_locs(&self, precision: u32) -> Result<Vec<RsGpsPosition>> {
-        let rows = self.connection.call( move |conn| {
-
-            let mut query = conn.prepare("SELECT distinct(round(lat,?) || ',' || round(long,?)) as coord from medias where long IS NOT NULL")?;
-            let rows = query.query_map(
-            params![precision, precision],|row| {
-                let s: RsGpsPosition =  row.get(0)?;
-                Ok(s)
-            })?;
-            let rows:Vec<RsGpsPosition> = rows.collect::<std::result::Result<Vec<RsGpsPosition>, rusqlite::Error>>()?;
-            Ok(rows)
-        }).await?;
-        Ok(rows)
+    /// The medias with a position that the listing returns for `query` and `limits`,
+    /// grouped into the cells of a world grid of `cell` degrees, from latitude -90 and
+    /// longitude -180. Each cell gives the average position of its medias, their number
+    /// and its most recent media; the most crowded cells come first, at most
+    /// `MEDIA_GEO_MAX_CELLS`.
+    pub async fn get_medias_geo(
+        &self,
+        query: MediaQuery,
+        cell: f64,
+        limits: LibraryLimits,
+    ) -> Result<Vec<MediaGeoCell>> {
+        let fields = media_filter_fields(&query);
+        let cells = self
+            .connection
+            .call(move |conn| {
+                let mut where_query = Self::build_media_query(query, limits);
+                where_query.add_where(SqlWhereType::Static(
+                    "m.lat IS NOT NULL AND m.long IS NOT NULL".to_owned(),
+                ));
+                // `cell` is a checked float, never text from the request.
+                let mut query = conn.prepare(&format!(
+                    "{recursive}
+                    SELECT AVG(lat), AVG(long), COUNT(*), id, MAX(COALESCE(created, added, 0))
+                    FROM (SELECT m.id, m.lat, m.long, m.created, m.added{fields}
+                        FROM medias AS m {wheres})
+                    GROUP BY CAST((lat + 90.0) / {cell:?} AS INTEGER),
+                        CAST((long + 180.0) / {cell:?} AS INTEGER)
+                    ORDER BY COUNT(*) DESC
+                    LIMIT {MEDIA_GEO_MAX_CELLS}",
+                    recursive = where_query.format_recursive(),
+                    wheres = where_query.format(),
+                ))?;
+                let rows = query.query_map(where_query.values(), |row| {
+                    Ok(MediaGeoCell {
+                        lat: row.get(0)?,
+                        long: row.get(1)?,
+                        count: row.get(2)?,
+                        media: row.get(3)?,
+                    })
+                })?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, rusqlite::Error>>()?)
+            })
+            .await?;
+        Ok(cells)
     }
 
     pub async fn get_all_medias_to_backup(&self, query: MediaQuery) -> Result<Vec<MediaBackup>> {
@@ -2368,5 +2404,129 @@ mod tests {
                 Some(model.to_string())
             ))
         );
+    }
+
+    async fn store_with_positions() -> SqliteLibraryStore {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        for (id, kind, position, created) in [
+            ("paris-1", FileType::Photo, Some((48.85, 2.35)), 1_000),
+            ("paris-2", FileType::Photo, Some((48.86, 2.34)), 2_000),
+            ("new-york", FileType::Video, Some((40.7, -74.0)), 3_000),
+            ("fiji", FileType::Photo, Some((-17.7, 178.0)), 4_000),
+            ("samoa", FileType::Photo, Some((-14.3, -170.7)), 5_000),
+            ("nowhere", FileType::Photo, None, 6_000),
+        ] {
+            store
+                .add_media(
+                    MediaForAdd {
+                        name: format!("{id}.jpg"),
+                        kind,
+                        lat: position.map(|(lat, _)| lat),
+                        long: position.map(|(_, long)| long),
+                        ..Default::default()
+                    }
+                    .into_insert_with_id(id.to_string()),
+                )
+                .await
+                .unwrap();
+            store
+                .connection
+                .call(move |conn| {
+                    conn.execute(
+                        "UPDATE medias SET created = ? WHERE id = ?",
+                        rusqlite::params![created, id],
+                    )?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn map_cells_group_the_medias_with_a_position() {
+        let store = store_with_positions().await;
+        let cells = store
+            .get_medias_geo(MediaQuery::default(), 1.0, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(cells.len(), 4, "{cells:?}");
+        // The most crowded cell first, its cover the most recent media.
+        assert_eq!(cells[0].count, 2);
+        assert_eq!(cells[0].media, "paris-2");
+        assert!((cells[0].lat - 48.855).abs() < 1e-9);
+        assert!((cells[0].long - 2.345).abs() < 1e-9);
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
+
+        // A cell as large as the world holds every media with a position.
+        let cells = store
+            .get_medias_geo(MediaQuery::default(), 180.0, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
+    }
+
+    #[tokio::test]
+    async fn map_cells_follow_the_filters_of_the_listing() {
+        let store = store_with_positions().await;
+        let cells = store
+            .get_medias_geo(
+                MediaQuery {
+                    types: vec![FileType::Video],
+                    ..Default::default()
+                },
+                1.0,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].media, "new-york");
+    }
+
+    #[tokio::test]
+    async fn an_area_may_cross_the_180th_meridian() {
+        let store = store_with_positions().await;
+        let ids = |gps_square: Vec<f64>| {
+            let store = &store;
+            async move {
+                let mut ids = store
+                    .get_media_ids(
+                        MediaQuery {
+                            gps_square,
+                            ..Default::default()
+                        },
+                        Default::default(),
+                    )
+                    .await
+                    .unwrap();
+                ids.sort();
+                ids
+            }
+        };
+        // West 170, east -160: across the Pacific.
+        assert_eq!(
+            ids(vec![170.0, -30.0, -160.0, 0.0]).await,
+            ["fiji", "samoa"]
+        );
+        // The same longitudes the other way round: everything else in those latitudes.
+        assert_eq!(
+            ids(vec![-160.0, 30.0, 170.0, 60.0]).await,
+            ["new-york", "paris-1", "paris-2"]
+        );
+        let cells = store
+            .get_medias_geo(
+                MediaQuery {
+                    gps_square: vec![170.0, -30.0, -160.0, 0.0],
+                    ..Default::default()
+                },
+                10.0,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 2);
     }
 }
