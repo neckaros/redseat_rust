@@ -343,6 +343,8 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<Plugin> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // One model per id prefix in a library.
+        self.check_tagging_prefix_free(plugin_id, &update).await?;
         // An image classification model newly assigned to libraries gets its start
         // date there first, so no tagging pass sees it on a library without it.
         let newly_assigned = self

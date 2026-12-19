@@ -192,9 +192,12 @@ entries the target lacks (plugin ids alike). Its medias move with the rule of an
 scores the higher stays, with its model; its books likewise (a book's tag without a
 confidence is a person's); channels, movies and shows keep the target's row. Rows are
 replaced and deleted, never updated, so the medias and books are marked modified, and
-each media and book that had the merged tag gets an `Updated` event. The whole merge
-(the target's names, ids and `generated`, the relations, the deletion of the merged tag
-and its descendants) is one transaction (`SqliteLibraryStore::merge_tag`). A merge into
+each media and book that had the merged tag gets an `Updated` event. Its child tags
+move under the target with their relations, as a tag move does (their paths and their
+descendants' follow); a child named as one the target already has is kept beside it
+(names are not unique among siblings). The whole merge (the target's names, ids and
+`generated`, the relations, the children moved, the deletion of the merged tag) is one
+transaction (`SqliteLibraryStore::merge_tag`). A merge into
 the tag itself or one of its descendants is refused (400) before anything is written.
 Every merge, the tags route's included, holds the library's tagging write gate (write),
 then its `get_ai_tag` lock, always in that order: no model writes its tags or makes a
@@ -397,6 +400,13 @@ now on are:
 PATCH /plugins/{pluginId}
 { "addLibraries": ["<library id>"], "onlyNewMedias": true }
 ```
+
+One model per id prefix in a library: an assignment is refused (409 Conflict, naming the
+model already there) when the library already has a model of the same path or the same
+id prefix (`wd-v3.onnx` and the built-in `tagger:wd-v3`): the two would replace each
+other's scores, and removing one's tags would take the other's
+(`check_tagging_prefix_free`, for image classification plugins only; an update changing
+a model's path is checked on every library it has).
 
 The choice is the model's **start date** in the library (`tagging_models.start`): now
 with `onlyNewMedias`, none without. It is written before the assignment itself, so a

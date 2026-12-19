@@ -128,8 +128,10 @@ pub struct MergedTag {
     pub medias: Vec<String>,
     /// The books that had it.
     pub books: Vec<String>,
-    /// The tags deleted: the merged tag's descendants, then the tag itself.
+    /// The merged tag, deleted.
     pub deleted: Vec<Tag>,
+    /// Its descendants, now under the target (their paths changed).
+    pub moved: Vec<Tag>,
 }
 
 impl SqliteLibraryStore {
@@ -277,9 +279,12 @@ impl SqliteLibraryStore {
 
     /// Merges the tag `old_id` into `into`, in one transaction: `into` becomes a person's
     /// (not generated) and gets the old tag's name (when it differs), alternative names
-    /// and ids; the relations move (`update_tag`'s `migrate_to`); the old tag is deleted,
-    /// with its descendants. Refused for `into` being the tag itself or one of its
-    /// descendants. Answers what moved and what was deleted, for the events.
+    /// and ids; the relations move (`update_tag`'s `migrate_to`); its child tags move
+    /// under `into` with their relations (as a tag move: their paths and their
+    /// descendants' follow; a name `into` already has among its children is kept beside
+    /// it, names are not unique among siblings); the old tag is deleted. Refused for
+    /// `into` being the tag itself or one of its descendants. Answers what moved and
+    /// what was deleted, for the events.
     pub async fn merge_tag(&self, old_id: &str, into: &str) -> Result<MergedTag> {
         let (old_id, into) = (old_id.to_string(), into.to_string());
         let merged = self
@@ -300,7 +305,7 @@ impl SqliteLibraryStore {
                 let Some(target) = read(&into)? else {
                     return Ok(Err(Error::TagNotFound(into)));
                 };
-                let mut deleted: Vec<Tag> = {
+                let descendants: Vec<Tag> = {
                     let mut query = tx.prepare(
                         "WITH RECURSIVE descendants(id) AS (
                             SELECT id FROM tags WHERE parent = ?1
@@ -312,7 +317,7 @@ impl SqliteLibraryStore {
                     let rows = query.query_map([&old_id], Self::row_to_tag)?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                if into == old_id || deleted.iter().any(|tag| tag.id == into) {
+                if into == old_id || descendants.iter().any(|tag| tag.id == into) {
                     return Ok(Err(Error::InvalidIdForAction(
                         "merge a tag into itself or one of its descendants".into(),
                         into,
@@ -356,13 +361,29 @@ impl SqliteLibraryStore {
                 if let Err(error) = Self::update_tag_tx(&tx, &old_id, relations)? {
                     return Ok(Err(error));
                 }
+                // Its children move under the target, their subtrees with them.
+                for child in descendants.iter().filter(|tag| tag.parent.as_deref() == Some(old_id.as_str())) {
+                    let moved = TagForUpdate {
+                        parent: Some(into.clone()),
+                        ..Default::default()
+                    };
+                    if let Err(error) = Self::update_tag_tx(&tx, &child.id, moved)? {
+                        return Ok(Err(error));
+                    }
+                }
+                let mut moved = Vec::with_capacity(descendants.len());
+                for tag in &descendants {
+                    if let Some(tag) = read(&tag.id)? {
+                        moved.push(tag);
+                    }
+                }
                 Self::remove_tag_tx(&tx, &old_id)?;
                 tx.commit()?;
-                deleted.push(old);
                 Ok(Ok(MergedTag {
                     medias,
                     books,
-                    deleted,
+                    deleted: vec![old],
+                    moved,
                 }))
             })
             .await??;
@@ -1429,8 +1450,23 @@ mod tests {
                 .iter()
                 .map(|tag| tag.id.as_str())
                 .collect::<Vec<_>>(),
-            ["c", "grandchild", "t"]
+            ["t"]
         );
+        // Its children move under the target, its grandchildren with them.
+        let moved: Vec<(&str, Option<&str>, &str)> = merged
+            .moved
+            .iter()
+            .map(|tag| (tag.id.as_str(), tag.parent.as_deref(), tag.path.as_str()))
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                ("c", Some("other"), "/Parent/TagXXé/"),
+                ("grandchild", Some("c"), "/Parent/TagXXé/Child/")
+            ]
+        );
+        let stored = store.get_tag("grandchild").await.unwrap().unwrap();
+        assert_eq!(stored.path, "/Parent/TagXXé/Child/");
         let (medias, books, modified) = store
             .connection
             .call(|conn| {

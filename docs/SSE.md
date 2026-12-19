@@ -342,8 +342,8 @@ Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Upda
 with the medias that had the merged tag, now on the tag that received it, and `books`
 events (`Updated`) with the books that had it, up to 100 each, in the background once
 the merge is done, as for a removal of a model's tags. Their `modified` moved forward
-too. The tags deleted with the merged tag (its descendants) come in the same `tags`
-(`Deleted`) event.
+too. The merged tag's descendants are not deleted: they move under the tag that
+received it and come in the `tags` (`Updated`) events with it, up to 100 tags each.
 
 ### People followed on a lookup plugin
 

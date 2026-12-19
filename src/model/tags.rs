@@ -549,13 +549,20 @@ impl ModelController {
             .get_tag(library_id, into.clone(), requesting_user)
             .await?
             .ok_or(Error::TagNotFound(into))?;
-        self.send_tags(TagMessage {
-            library: library_id.to_string(),
-            tags: vec![TagWithAction {
-                tag: new_tag.clone(),
+        // The target, then the merged tag's descendants now under it.
+        let updated: Vec<TagWithAction> = std::iter::once(new_tag.clone())
+            .chain(merged.moved.iter().cloned())
+            .map(|tag| TagWithAction {
+                tag,
                 action: ElementAction::Updated,
-            }],
-        });
+            })
+            .collect();
+        for tags in updated.chunks(super::tagging::ITEMS_AN_EVENT) {
+            self.send_tags(TagMessage {
+                library: library_id.to_string(),
+                tags: tags.to_vec(),
+            });
+        }
         // The medias and books that had the merged tag, on the target now.
         if !merged.medias.is_empty() || !merged.books.is_empty() {
             let (mc, library) = (self.clone(), library_id.to_string());
@@ -1334,5 +1341,97 @@ mod ai_tag_tests {
                 break;
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_merged_tags_children_move_under_the_target_with_their_relations() {
+        use crate::{
+            domain::media::{FileType, MediaForAdd, MediaForAddExt, MediaForUpdate},
+            routes::sse::SseEvent,
+        };
+        use rs_plugin_common_interfaces::domain::media::MediaItemReference;
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let child = async |name: &str, parent: &Tag| {
+            mc.add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: name.into(),
+                    parent: Some(parent.id.clone()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap()
+        };
+        let old = my_tag(&mc, "Old").await;
+        let kid = child("Kid", &old).await;
+        let grandkid = child("Grandkid", &kid).await;
+        let mine = my_tag(&mc, "Mine").await;
+        // The target already has a child of that name: both are kept.
+        let own_kid = child("Kid", &mine).await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "m.jpg".into(),
+                    kind: FileType::Photo,
+                    ..Default::default()
+                }
+                .into_insert_with_id("m".into()),
+            )
+            .await
+            .unwrap();
+        store
+            .update_media(
+                "m",
+                MediaForUpdate {
+                    add_tags: Some(vec![MediaItemReference {
+                        id: grandkid.id.clone(),
+                        ..Default::default()
+                    }]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mut events = mc.sse_tx.subscribe();
+        mc.merge_tag(LIBRARY, old.id.clone(), mine.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+
+        let kid = stored(&mc, &kid.id).await;
+        assert_eq!(
+            (kid.parent.as_deref(), kid.path.as_str()),
+            (Some(mine.id.as_str()), "/Mine/")
+        );
+        let grandkid = stored(&mc, &grandkid.id).await;
+        assert_eq!(grandkid.path, "/Mine/Kid/");
+        assert_eq!(stored(&mc, &own_kid.id).await.path, "/Mine/");
+        // Its relations stay.
+        let media = store.get_media("m", None).await.unwrap().unwrap();
+        let tags = media.relations.unwrap().tags.unwrap();
+        assert!(tags.iter().any(|tag| tag.id == grandkid.id));
+
+        // Deleted: the merged tag alone; updated: the target and the tags moved.
+        let (mut deleted, mut updated) = (Vec::new(), Vec::new());
+        while let Ok(event) = events.try_recv() {
+            if let SseEvent::Tags(message) = event {
+                for tag in message.tags {
+                    match tag.action {
+                        crate::domain::ElementAction::Deleted => deleted.push(tag.tag.id),
+                        crate::domain::ElementAction::Updated => updated.push(tag.tag.id),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(deleted, [old.id.clone()]);
+        updated.sort();
+        let mut expected = vec![mine.id.clone(), kid.id.clone(), grandkid.id.clone()];
+        expected.sort();
+        assert_eq!(updated, expected);
     }
 }

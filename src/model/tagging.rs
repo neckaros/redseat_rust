@@ -511,6 +511,70 @@ impl ModelController {
         Ok(Some((path, newly_assigned)))
     }
 
+    /// Refuses a plugin update that would assign an image classification model to a
+    /// library that already has a model of the same id prefix (the same path, or another
+    /// path of the same prefix: `wd-v3.onnx` and `tagger:wd-v3`). Two such models would
+    /// replace each other's scores, and removing one's tags would take the other's.
+    /// Checked on the libraries the update assigns it to, and on all of them when it
+    /// changes the path.
+    pub(super) async fn check_tagging_prefix_free(
+        &self,
+        plugin_id: &str,
+        update: &PluginForUpdate,
+    ) -> super::error::Result<()> {
+        let Some(existing) = self.store.get_plugin(plugin_id).await? else {
+            return Ok(());
+        };
+        if !update
+            .capabilities
+            .as_ref()
+            .unwrap_or(&existing.capabilities)
+            .contains(&PluginType::ImageClassification)
+        {
+            return Ok(());
+        }
+        let libraries = replace_add_remove_from_array(
+            Some(existing.libraries.clone()),
+            update.libraries.clone(),
+            update.add_libraries.clone(),
+            update.remove_libraries.clone(),
+        )
+        .unwrap_or_default();
+        let path = update.path.clone().unwrap_or(existing.path.clone());
+        let checked: Vec<&String> = if path != existing.path {
+            libraries.iter().collect()
+        } else {
+            libraries
+                .iter()
+                .filter(|library| !existing.libraries.contains(library))
+                .collect()
+        };
+        if checked.is_empty() {
+            return Ok(());
+        }
+        let prefix = tagging_model_id_prefix(&path);
+        let others = self
+            .store
+            .get_plugins(PluginQuery {
+                kind: Some(PluginType::ImageClassification),
+                ..Default::default()
+            })
+            .await?;
+        if let Some(other) = others.iter().find(|other| {
+            other.id != plugin_id
+                && (other.path == path || tagging_model_id_prefix(&other.path) == prefix)
+                && other
+                    .libraries
+                    .iter()
+                    .any(|library| checked.contains(&library))
+        }) {
+            return Err(super::error::Error::TaggingModelPrefixAssigned(
+                other.name.clone(),
+            ));
+        }
+        Ok(())
+    }
+
     /// After a plugin update assigned a model to libraries: their pass starts at once.
     pub(super) async fn queue_tagging_passes(&self, libraries: &[String]) {
         for library_id in libraries {
@@ -2117,5 +2181,92 @@ mod tests {
             )) if name == "Fake"
         ));
         assert_eq!(sorted_tags(&mc, "a").await, ["dog"]);
+    }
+
+    #[tokio::test]
+    async fn a_model_of_a_prefix_already_assigned_is_refused() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        assign(&mc, false).await;
+        for (id, path) in [("copy", "elsewhere/fake.onnx"), ("twin", PATH)] {
+            mc.store
+                .add_plugin(PluginForInsert {
+                    id: id.into(),
+                    plugin: PluginForAdd {
+                        name: id.into(),
+                        path: path.into(),
+                        capabilities: vec![PluginType::ImageClassification],
+                        repo: None,
+                        repov: None,
+                        version: 1,
+                        description: String::new(),
+                        credential_type: None,
+                        settings: Default::default(),
+                        libraries: vec![],
+                        credential: None,
+                        params: vec![],
+                    },
+                })
+                .await
+                .unwrap();
+            let assigning = |libraries: Vec<String>| PluginForUpdate {
+                add_libraries: Some(libraries),
+                ..Default::default()
+            };
+            // The same prefix, or the same path: refused, naming the model there.
+            assert!(
+                matches!(
+                    mc.update_plugin(id, assigning(vec![LIBRARY.into()]), &ADMIN).await,
+                    Err(crate::model::error::Error::TaggingModelPrefixAssigned(name)) if name == "Fake"
+                ),
+                "{id}"
+            );
+            assert!(
+                mc.store
+                    .get_plugin(id)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .libraries
+                    .is_empty()
+            );
+            // Another library has no such model.
+            mc.update_plugin(id, assigning(vec!["elsewhere".into()]), &ADMIN)
+                .await
+                .unwrap();
+            mc.update_plugin(
+                id,
+                PluginForUpdate {
+                    remove_libraries: Some(vec!["elsewhere".into()]),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        }
+        // Moving an assigned model to a path of that prefix is refused too.
+        mc.update_plugin(
+            "copy",
+            PluginForUpdate {
+                path: Some("unique.onnx".into()),
+                add_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            mc.update_plugin(
+                "copy",
+                PluginForUpdate {
+                    path: Some("again/fake.onnx".into()),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await,
+            Err(crate::model::error::Error::TaggingModelPrefixAssigned(_))
+        ));
     }
 }
