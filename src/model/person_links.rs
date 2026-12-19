@@ -26,7 +26,7 @@ use crate::{
     error::RsResult,
     model::plugins::PluginQuery,
     tools::{
-        gallery_dl::sites,
+        gallery_dl::{self, GalleryDlError, matcher, sites},
         get_time,
         log::{LogServiceType, log_error, log_info},
     },
@@ -45,6 +45,9 @@ const PEOPLE_AN_EVENT: usize = 100;
 struct Readers {
     seen: Option<u64>,
     read: Option<u64>,
+    /// Links were left unread (gallery-dl couldn't be asked): read again at `retry_at`
+    /// though the readers are the same.
+    incomplete: bool,
     retry_at: u64,
 }
 
@@ -57,7 +60,7 @@ impl Readers {
             self.retry_at = 0;
             return false;
         }
-        self.read != Some(readers) && now >= self.retry_at
+        (self.read != Some(readers) || self.incomplete) && now >= self.retry_at
     }
 }
 
@@ -71,6 +74,16 @@ fn with_readers<T>(library_id: &str, f: impl FnOnce(&mut Readers) -> T) -> T {
 
 fn is_plain(link: &RsLink) -> bool {
     link.platform == "link"
+}
+
+/// A link kept as it is: no account of a site.
+fn plain_link(url: &str) -> RsLink {
+    RsLink {
+        platform: "link".to_owned(),
+        kind: Some(RsLinkType::Other),
+        id: url.to_owned(),
+        ..Default::default()
+    }
 }
 
 /// The links with accounts in place of the plain ones: `accounts` is what each plain
@@ -103,13 +116,31 @@ impl ModelController {
     }
 
     /// A link of a person, as the url plugins read it, else as the account it is on a
-    /// site gallery-dl knows, else as it is. The caller checks the user's role.
+    /// site gallery-dl knows (one of its domains, or read as the site by gallery-dl),
+    /// else as it is. The caller checks the user's role. When gallery-dl couldn't be
+    /// asked, the link is kept as it is and the library's plain links are read again at
+    /// the next look (see [`ModelController::read_plain_links`]).
     pub async fn read_person_link(&self, library_id: &str, url: &str) -> RsResult<RsLink> {
         let parsers = self.link_parsers(library_id).await?;
-        Ok(self.read_link(url, &parsers).await)
+        Ok(match self.read_link(url, &parsers).await {
+            Ok(link) => link,
+            Err(_) => {
+                with_readers(library_id, |known| {
+                    known.incomplete = true;
+                    known.retry_at = 0;
+                });
+                plain_link(url)
+            }
+        })
     }
 
-    async fn read_link(&self, url: &str, parsers: &[PluginWithCredential]) -> RsLink {
+    /// An error when gallery-dl couldn't be asked: the link may be an account all the
+    /// same.
+    async fn read_link(
+        &self,
+        url: &str,
+        parsers: &[PluginWithCredential],
+    ) -> Result<RsLink, GalleryDlError> {
         let parsers = || parsers.iter().cloned();
         let parsed = self.plugin_manager.parse(url.to_owned(), parsers()).await;
         if let Some(link) = parsed {
@@ -121,19 +152,17 @@ impl ModelController {
                     && (sites::account_url(&link).is_some()
                         || (self.plugin_manager.expand(link.clone(), parsers()).await).is_some()))
             {
-                return link;
+                return Ok(link);
             }
         }
-        sites::account_link(url).unwrap_or_else(|| RsLink {
-            platform: "link".to_owned(),
-            kind: Some(RsLinkType::Other),
-            id: url.to_owned(),
-            ..Default::default()
-        })
+        Ok(matcher::account_link(url)
+            .await?
+            .unwrap_or_else(|| plain_link(url)))
     }
 
-    /// What reads links: these url plugins when they are loaded, with their version, and
-    /// the sites gallery-dl knows.
+    /// What reads links: these url plugins when they are loaded, with their version, the
+    /// sites gallery-dl knows, and its executable (a new one may read a site's links on
+    /// more domains, see `matcher`).
     async fn link_readers(&self, parsers: &[PluginWithCredential]) -> u64 {
         let mut paths: Vec<&str> = (parsers.iter())
             .map(|parser| parser.plugin.path.as_str())
@@ -147,13 +176,15 @@ impl ModelController {
             }
         }
         sites::hash_profile_pages(&mut readers);
+        gallery_dl::binary::generation().hash(&mut readers);
         readers.finish()
     }
 
     /// Reads the plain links of people again, in each library whose url plugins or the
     /// sites gallery-dl knows changed since they were last read: those that are now an
     /// account take its form. A library encrypted by its clients is left alone; one that
-    /// failed is read again an hour later.
+    /// failed, or whose links gallery-dl couldn't be asked about, is read again an hour
+    /// later.
     pub async fn read_plain_links(&self) -> RsResult<()> {
         for library in self.store.get_libraries().await? {
             if library.crypt == Some(true) {
@@ -165,7 +196,13 @@ impl ModelController {
             if with_readers(&library.id, |known| known.is_due(readers, now)) {
                 let read = self.read_plain_links_of(&library.id, &parsers).await;
                 with_readers(&library.id, |known| match &read {
-                    Ok(()) => known.read = Some(readers),
+                    Ok(complete) => {
+                        known.read = Some(readers);
+                        known.incomplete = !complete;
+                        if !complete {
+                            known.retry_at = now + RETRY_AFTER;
+                        }
+                    }
                     Err(_) => known.retry_at = now + RETRY_AFTER,
                 });
                 if let Err(error) = read {
@@ -190,14 +227,17 @@ impl ModelController {
         Ok(())
     }
 
+    /// Whether every link was read: `false` when gallery-dl couldn't be asked for some
+    /// (they are read again later, the others are changed all the same).
     async fn read_plain_links_of(
         &self,
         library_id: &str,
         parsers: &[PluginWithCredential],
-    ) -> RsResult<()> {
+    ) -> RsResult<bool> {
         let store = self.store.get_library_store(library_id)?;
         let mut changed = vec![];
         let mut failure = None;
+        let mut complete = true;
         for person in store.get_people(PeopleQuery::default()).await? {
             let mut accounts = HashMap::new();
             for link in person
@@ -206,7 +246,11 @@ impl ModelController {
                 .flatten()
                 .filter(|link| is_plain(link))
             {
-                let read = self.read_link(&link.id, parsers).await;
+                // gallery-dl not asked: left as it is, read again later.
+                let Ok(read) = self.read_link(&link.id, parsers).await else {
+                    complete = false;
+                    continue;
+                };
                 // A profile only: a post or a file says less than its link.
                 if !is_plain(&read) && read.kind == Some(RsLinkType::Profile) {
                     accounts.insert(link.id.clone(), read);
@@ -250,7 +294,7 @@ impl ModelController {
         if !changed.is_empty() {
             self.link_account_medias(library_id, changed);
         }
-        failure.map_or(Ok(()), |error| Err(error.into()))
+        failure.map_or(Ok(complete), |error| Err(error.into()))
     }
 }
 
@@ -354,5 +398,19 @@ mod tests {
         assert!(readers.is_due(3, 300 + RETRY_AFTER));
         assert!(!readers.is_due(4, 420));
         assert!(readers.is_due(4, 480));
+    }
+
+    #[test]
+    fn links_left_unread_are_read_again_with_the_same_readers() {
+        let mut readers = Readers::default();
+        assert!(!readers.is_due(1, 0));
+        assert!(readers.is_due(1, 60));
+        readers.read = Some(1);
+        assert!(!readers.is_due(1, 120));
+        // gallery-dl couldn't be asked: read again after the delay.
+        readers.incomplete = true;
+        readers.retry_at = 120 + RETRY_AFTER;
+        assert!(!readers.is_due(1, 180));
+        assert!(readers.is_due(1, 120 + RETRY_AFTER));
     }
 }

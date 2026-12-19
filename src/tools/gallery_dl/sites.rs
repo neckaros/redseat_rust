@@ -141,6 +141,13 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     site_has_url(site, &url).then_some(url)
 }
 
+/// The example of the site's profiles, as [`profile_id`] reads them: its "User
+/// Profiles" page, else "Creators", with a single placeholder.
+pub fn profile_example(site: &GalleryDlSite) -> Option<String> {
+    let (before, placeholder, after) = profile_page(site, &PROFILE_PAGES[..2])?;
+    Some(format!("{before}{placeholder}{after}"))
+}
+
 /// What comes before the id in the link of a profile, its placeholder, and what comes
 /// after: the example of the first of these pages the site has with a single placeholder.
 fn profile_page<'a>(
@@ -219,7 +226,9 @@ const SHARING_PARAMETERS: [&str; 20] = [
 /// "Creators"). It takes the place of the link, so in doubt it is none: an id of other
 /// characters than letters, digits, `.`, `_`, `-` and `~`, or not a number where the
 /// example has one, another page of the site, a parameter that isn't for sharing.
-fn profile_id(site: &GalleryDlSite, url: &str) -> Option<String> {
+/// `any_host`: the link's host is not compared with the example's (gallery-dl reads it
+/// as the site).
+fn profile_id(site: &GalleryDlSite, url: &str, any_host: bool) -> Option<String> {
     let (before, placeholder, after) = profile_page(site, &PROFILE_PAGES[..2])?;
     let before = reqwest::Url::parse(before).ok()?;
     let url = reqwest::Url::parse(url).ok()?;
@@ -227,7 +236,7 @@ fn profile_id(site: &GalleryDlSite, url: &str) -> Option<String> {
         name.starts_with("utm_") || SHARING_PARAMETERS.contains(&name.as_ref())
     };
     if before.query().is_some()
-        || profile_host(&web_host(&url)?) != profile_host(&web_host(&before)?)
+        || (!any_host && profile_host(&web_host(&url)?) != profile_host(&web_host(&before)?))
         || !url.query_pairs().all(is_shared)
     {
         return None;
@@ -284,10 +293,20 @@ pub fn account_link(url: &str) -> Option<RsLink> {
 
 fn account_link_in(sites: &[GalleryDlSite], url: &str) -> Option<RsLink> {
     let site = site_in(sites, url)?;
+    profile_link(site, url, false)
+}
+
+/// The account a link is the profile of on the site, whatever its domain: gallery-dl
+/// reads it as the site (`matcher::account_link`).
+pub fn account_link_on(site: &GalleryDlSite, url: &str) -> Option<RsLink> {
+    profile_link(site, url, true)
+}
+
+fn profile_link(site: &GalleryDlSite, url: &str, any_host: bool) -> Option<RsLink> {
     Some(RsLink {
         platform: site.category.clone(),
         kind: Some(RsLinkType::Profile),
-        id: profile_id(site, url)?,
+        id: profile_id(site, url, any_host)?,
         ..Default::default()
     })
 }
@@ -882,7 +901,7 @@ mod tests {
                 .collect(),
             ..parsed("twitter")
         };
-        let id = |site: &GalleryDlSite, url: &str| profile_id(site, url);
+        let id = |site: &GalleryDlSite, url: &str| profile_id(site, url, false);
         let logs = site(
             &["https://www.site.example/", "https://www.other.example/"],
             &[("User Profiles", "https://log.site.example/USER")],
@@ -891,6 +910,12 @@ mod tests {
         assert_eq!(id(&logs, "https://log.site.example/one"), one);
         assert_eq!(id(&logs, "https://www.site.example/one"), None);
         assert_eq!(id(&logs, "https://www.other.example/one"), None);
+        // Read as the site by gallery-dl: any host, the example's path.
+        assert_eq!(profile_id(&logs, "https://mirror.example/one", true), one);
+        assert_eq!(
+            profile_id(&logs, "https://mirror.example/a/one", true),
+            None
+        );
         let root = "https://site.example/";
         let numbers = site(&[root], &[("User Profiles", "https://site.example/12345/")]);
         assert_eq!(id(&numbers, "https://site.example/7/"), Some("7".into()));

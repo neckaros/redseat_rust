@@ -4,7 +4,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -15,7 +18,7 @@ use tokio::{
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
 
-use super::{GalleryDlError, GalleryDlResult, sites};
+use super::{GalleryDlError, GalleryDlResult, matcher, sites};
 use crate::{
     server::get_server_file_path_array,
     tools::log::{LogServiceType, log_error, log_info},
@@ -46,6 +49,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Held by every run (read) and by a replacement of the executable (write).
 static EXECUTION_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+/// Raised each time the executable is replaced: what gallery-dl answered before is
+/// forgotten ([`matcher`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static UPDATE_STATE: LazyLock<Mutex<UpdateState>> =
     LazyLock::new(|| Mutex::new(UpdateState::default()));
 
@@ -158,6 +164,33 @@ async fn update() -> GalleryDlResult<()> {
     )))
 }
 
+/// Whether gallery-dl has an executable for this platform.
+pub fn supported() -> bool {
+    BINARY_URL.is_some()
+}
+
+/// The executable when it is there with the list of sites (a week-old one refreshed in
+/// the background), else their download started in the background and an error at once
+/// (503): for what can't wait minutes.
+pub async fn ready_now() -> GalleryDlResult<PathBuf> {
+    let binary = binary_path().await?;
+    if sites::sites().is_none() {
+        load_saved_sites().await;
+    }
+    if fs::metadata(&binary).await.is_ok() && sites::sites().is_some() {
+        return ensure_ready().await;
+    }
+    tokio::spawn(async {
+        let _ = update().await;
+    });
+    Err(GalleryDlError::new(503, "gallery-dl is not downloaded yet"))
+}
+
+/// How many times the executable was replaced since the server started.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
 /// Held while gallery-dl runs, so the executable isn't replaced meanwhile.
 pub async fn execution_guard() -> RwLockReadGuard<'static, ()> {
     EXECUTION_LOCK.read().await
@@ -210,7 +243,14 @@ async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlRe
     }
     let result = if executable {
         let _execution = EXECUTION_LOCK.write().await;
-        replace(&temporary, target).await
+        // gallery-dl kept running to tell the site of links runs the old one: stopped
+        // first, the old file can be deleted.
+        matcher::stop();
+        let replaced = replace(&temporary, target).await;
+        if replaced.is_ok() {
+            GENERATION.fetch_add(1, Ordering::SeqCst);
+        }
+        replaced
     } else {
         replace(&temporary, target).await
     };

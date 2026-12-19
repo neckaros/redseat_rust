@@ -5,7 +5,9 @@
 //! - [`binary`]: the gallery-dl executable and its list of sites, downloaded into the
 //!   server's `tools` folder and refreshed weekly.
 //! - [`sites`]: that list, parsed, and what the server builds from a site (a profile's
-//!   link, the site of a link).
+//!   link, the site of a link on one of its domains).
+//! - [`matcher`]: the site of any link, as gallery-dl reads it (kept running while
+//!   links come).
 //! - [`run`]: one run of gallery-dl on a link, read into posts and their files.
 //! - [`credentials`]: a plugin credential as gallery-dl options (cookies file, login,
 //!   API key).
@@ -16,6 +18,7 @@ use std::fmt;
 
 pub mod binary;
 pub mod credentials;
+pub mod matcher;
 pub mod run;
 pub mod sites;
 

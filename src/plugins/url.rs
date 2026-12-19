@@ -221,7 +221,8 @@ fn plain_file(url: &str, content_type: Option<&str>) -> bool {
 }
 
 /// The fallback, for a request no plugin takes: a page of a site gallery-dl reads (one
-/// of a gallery-dl site's domains) is read by gallery-dl without credential, when
+/// of a gallery-dl site's domains, or read as the site by gallery-dl) is read by
+/// gallery-dl without credential, when
 /// [`GalleryDlFallback`] allows its site (an anti-bot check it meets opens its blocker
 /// in `blockers`); otherwise, or when gallery-dl can't read it, [`unclaimed`].
 async fn fallback(
@@ -230,7 +231,8 @@ async fn fallback(
     gallery_dl: &GalleryDlFallback,
     blockers: &Blockers,
 ) -> RsRequest {
-    if !plain_file(&request.url, content_type)
+    if !gallery_dl.targeted
+        && !plain_file(&request.url, content_type)
         && let Some(read) = super::gallery_dl::process_unclaimed(
             &request,
             |site| gallery_dl.allows(&site.category),
