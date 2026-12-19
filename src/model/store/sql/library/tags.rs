@@ -488,7 +488,12 @@ impl SqliteLibraryStore {
             tx.execute("DELETE FROM book_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
             tx.execute("DELETE FROM media_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
             tx.execute("DELETE FROM channel_tag_mapping WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM tags WHERE path like ?", &[&format!("{}%", existing.childs_path())])?;
+            // Its children: their path starts with its own, compared as a prefix (never a
+            // LIKE pattern, where `_` and `%` in a name match other tags), the case ignored.
+            tx.execute(
+                "DELETE FROM tags WHERE substr(path, 1, length(?1)) = ?1 COLLATE NOCASE",
+                [existing.childs_path()],
+            )?;
 
             tx.commit()?;
             Ok(())

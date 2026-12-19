@@ -599,7 +599,7 @@ impl SqliteLibraryStore {
 
                 if version < 73 {
                     conn.execute_batch(&String::from_utf8_lossy(include_bytes!(
-                        "073 - MEDIA TAG MAPPING INDEX.sql"
+                        "073 - TAG DELETE.sql"
                     )))?;
                     version = 73;
                     conn.pragma_update(None, "user_version", version)?;

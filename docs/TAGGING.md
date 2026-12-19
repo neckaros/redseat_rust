@@ -21,7 +21,7 @@ installed by hand in the plugins folder with its tag list beside it.
 | Tagging a media, writing its tags | `prediction_with_video_images` in `src/model/medias.rs` |
 | AI tags: ids, folders, merging | `get_ai_tag` in `src/model/tags.rs` (see "AI tags") |
 | What each model did, versions, start dates, status, re-tagging, removing a model's tags, the backend (`TaggingBackend`) | `src/model/tagging.rs` |
-| Tables and queries of the pass, of re-tagging and of the removal | `src/model/store/sql/library/tagging.rs`, migrations `072 - MEDIA TAGGING.sql` and `073 - MEDIA TAG MAPPING INDEX.sql` |
+| Tables and queries of the pass, of re-tagging and of the removal | `src/model/store/sql/library/tagging.rs`, migrations `072 - MEDIA TAGGING.sql` and `073 - TAG DELETE.sql` |
 | The one-time legacy step (needs both databases) | `apply_tagging_legacy` in `src/model/store.rs` |
 | The background pass | `src/tools/scheduler/tagging.rs` |
 | Routes | `src/routes/medias.rs` (`/tagging/...`) |
@@ -490,7 +490,10 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
   3. The model's rows of what it did in the library (`media_tagging`) and its start
      date go: assigned again, it starts clean, as a model never assigned.
 - The tags deleted are found unused in the same transaction, then deleted as any tag
-  (their delete triggers run). The index of migration 073 on the medias' mappings
+  (their delete triggers run; since migration 073 the cascade finds a tag's children by
+  the exact prefix of their path, never a `LIKE` pattern, so a name with `_` or `%`
+  such as `long_hair` takes no other tag with it). The index of migration 073 on the
+  medias' mappings
   (`tag_ref`) keeps it quick enough: on a library of 30,000 medias with 240,000 scores
   over 5,000 tags, the removal takes about 9 seconds in a debug build (the ignored test
   `removing_a_models_tags_from_a_large_library_is_quick`).

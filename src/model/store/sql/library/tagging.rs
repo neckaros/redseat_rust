@@ -1460,6 +1460,32 @@ mod tests {
         assert_eq!(tag_ids(&store).await, ["ai", "cat"]);
     }
 
+    #[tokio::test]
+    async fn a_tag_deleted_takes_only_its_own_children_whatever_its_name() {
+        let store = library_store().await;
+        tag(&store, "long_hair", None, true, &[]).await;
+        tag(&store, "longXhair", None, true, &[]).await;
+        tag(&store, "braid", Some("longXhair"), true, &[]).await;
+        tag(&store, "100%", None, true, &[]).await;
+        tag(&store, "100 percent", None, true, &[]).await;
+        tag(&store, "red", Some("100 percent"), true, &[]).await;
+        tag(&store, "Ai", None, true, &[]).await;
+        tag(&store, "dog", Some("Ai"), true, &[]).await;
+        // `_` and `%` are no wildcards: the other tags' children stay.
+        store.remove_tag("long_hair".into()).await.unwrap();
+        store.remove_tag("100%".into()).await.unwrap();
+        assert_eq!(
+            tag_ids(&store).await,
+            ["100 percent", "Ai", "braid", "dog", "longXhair", "red"]
+        );
+        // A tag's own children go with it.
+        store.remove_tag("Ai".into()).await.unwrap();
+        assert_eq!(
+            tag_ids(&store).await,
+            ["100 percent", "braid", "longXhair", "red"]
+        );
+    }
+
     /// A library of tens of thousands of medias: the removal stays quick. Slow to set
     /// up, run by hand.
     #[tokio::test]
