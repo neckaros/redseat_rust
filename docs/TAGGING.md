@@ -459,7 +459,7 @@ them is a separate, explicit step, once the model is no longer assigned:
 DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
 ```
 
-- Library admin only. Refused (`InvalidParams`) while the model, or another row of
+- Library admin only. Refused with 409 Conflict while the model, or another row of
   the same plugin path, is still assigned to the library.
 - In one transaction (`remove_model_tags` in the store):
   1. Every mapping with a model's score (never a person's choice) to a tag holding an

@@ -50,6 +50,9 @@ pub enum Error {
     MediaNotFound(String),
     PersonNotFound(String),
     LibraryDeletionInProgress(String),
+    /// Removing a model's tags from a library while the model is still assigned to it:
+    /// the model's name.
+    TaggingModelStillAssigned(String),
     LibraryEncryptionInProgress(String),
     LibraryEncryptionUnavailable(String),
     InvalidLibraryEncryptionRequest(String),
@@ -186,6 +189,14 @@ impl Error {
                 StatusCode::CONFLICT,
                 ClientError::Custom {
                     message: "Library deletion already in progress".to_string(),
+                },
+            ),
+            Error::TaggingModelStillAssigned(name) => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: format!(
+                        "{name} is still assigned to this library: take it off the library first, then remove its tags"
+                    ),
                 },
             ),
             Error::LibraryEncryptionInProgress(_) => (

@@ -723,10 +723,7 @@ impl ModelController {
             })?;
         let assigned = self.library_tagging_models(library_id).await?;
         if assigned.iter().any(|model| model.path == plugin.path) {
-            return Err(RsError::InvalidParams(format!(
-                "{} is still assigned to this library: take it off the library first, then remove its tags",
-                plugin.name
-            )));
+            return Err(super::error::Error::TaggingModelStillAssigned(plugin.name).into());
         }
         let others = assigned
             .iter()
@@ -1528,7 +1525,9 @@ mod tests {
         // Refused while the model is assigned.
         assert!(matches!(
             mc.remove_tagging_model_tags(LIBRARY, PLUGIN, &ADMIN).await,
-            Err(RsError::InvalidParams(_))
+            Err(RsError::Model(
+                super::super::error::Error::TaggingModelStillAssigned(_)
+            ))
         ));
         assert_eq!(
             sorted_tags(&mc, "a").await,
