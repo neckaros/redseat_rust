@@ -49,6 +49,19 @@ use crate::{
     },
 };
 
+/// A media's tags column: `tag|confidence|model` joined by the unit separator
+/// (char 31), which no tag id, score or model id holds. Nothing is trimmed: a
+/// model id is kept exactly as written.
+fn media_tags_column(text: Option<String>) -> Option<Vec<MediaItemReference>> {
+    let text = text?;
+    Some(
+        text.split('\u{1f}')
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse::<MediaItemReference>().ok())
+            .collect(),
+    )
+}
+
 /// Page size of the listing when the query gives none.
 pub const MEDIA_QUERY_DEFAULT_LIMIT: usize = 200;
 
@@ -81,7 +94,7 @@ const MEDIA_QUERY: &str = "SELECT
             m.acodecs, m.achan, m.vcodecs, m.fps, m.bitrate, m.long, m.lat, m.model, m.pages, m.progress,
             m.thumb, m.thumbv, m.thumbsize, m.iv, m.origin, m.movie, m.book, m.lang, m.uploader, m.uploadkey, m.modified,
             m.added, m.created
-			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, '')) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
+			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, ''), char(31)) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
 			,(select GROUP_CONCAT(people_ref ) from media_people_mapping where media_ref = m.id) as people
 			,(select GROUP_CONCAT(serie_ref || '|' || printf('%04d', season) || '|' || printf('%04d', episode)) from media_serie_mapping where media_ref = m.id) as series,
             m.fnumber, m.icc, m.mp,
@@ -114,7 +127,7 @@ fn media_query(user_id: &Option<String>) -> String {
             m.acodecs, m.achan, m.vcodecs, m.fps, m.bitrate, m.long, m.lat, m.model, m.pages, m.progress,
             m.thumb, m.thumbv, m.thumbsize, m.iv, m.origin, m.movie, m.book, m.lang, m.uploader, m.uploadkey, m.modified,
             m.added, m.created
-			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, '')) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
+			,(select GROUP_CONCAT(mtm.tag_ref || '|' || IFNULL(mtm.confidence, 100) || '|' || IFNULL(mtm.model, ''), char(31)) from media_tag_mapping mtm where mtm.media_ref = m.id and (mtm.confidence != -1 or mtm.confidence IS NULL)) as tags
 			,(select GROUP_CONCAT(people_ref ) from media_people_mapping where media_ref = m.id) as people
 			,(select GROUP_CONCAT(serie_ref || '|' || printf('%04d', season) || '|' || printf('%04d', episode)) from media_serie_mapping where media_ref = m.id) as series,
             m.fnumber, m.icc, m.mp,
@@ -185,10 +198,12 @@ fn media_filter_fields(query: &MediaQuery) -> String {
 ///
 /// The rule is in the query itself, so it holds for a tag given twice in one update and
 /// for updates that run at the same time.
-const ADD_MEDIA_TAG: &str =
+pub(super) const ADD_MEDIA_TAG: &str =
     "INSERT OR REPLACE INTO media_tag_mapping (media_ref, tag_ref, confidence, model)
     SELECT ?1, ?2, ?3, ?4
-    WHERE CASE WHEN ?4 IS NULL THEN ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
+    WHERE EXISTS (SELECT 1 FROM medias WHERE id = ?1)
+    AND EXISTS (SELECT 1 FROM tags WHERE id = ?2)
+    AND CASE WHEN ?4 IS NULL THEN ?3 IS NULL OR ?3 = 1 OR NOT EXISTS (
             SELECT 1 FROM media_tag_mapping WHERE media_ref = ?1 AND tag_ref = ?2
             AND model IS NULL AND (confidence IS NULL OR confidence = 1 OR confidence >= ?3))
         ELSE NOT EXISTS (
@@ -224,7 +239,7 @@ impl SqliteLibraryStore {
         let movie: Option<String> = row.get(35)?;
         let book: Option<String> = row.get(36)?;
 
-        let tags = from_comma_separated_optional::<MediaItemReference>(tags);
+        let tags = media_tags_column(tags);
         let people = from_comma_separated_optional::<MediaItemReference>(people);
         let series = from_comma_separated_optional::<FileEpisode>(series);
         let movies = movie.map(|m| vec![m]);
@@ -1471,17 +1486,52 @@ impl SqliteLibraryStore {
     }
 
     /// Writes a model's scores on a media (`ADD_MEDIA_TAG` with the model's id prefix),
-    /// in one transaction. Returns the rows written.
+    /// in one transaction, next to the scores it gave before.
     pub async fn add_media_model_tags(
         &self,
         media_id: String,
         model: String,
         tags: Vec<(String, u16)>,
     ) -> Result<usize> {
+        let (_, written) = self
+            .write_media_model_tags(media_id, model, tags, false)
+            .await?;
+        Ok(written)
+    }
+
+    /// A model tagging a media: the scores it gave it before are taken off and its new
+    /// scores written (`ADD_MEDIA_TAG` with the model's id prefix), in one transaction, so
+    /// a media tagged again keeps only what the model gives now. A media or tag deleted
+    /// meanwhile gets nothing. Returns the mappings removed and written.
+    pub async fn replace_media_model_tags(
+        &self,
+        media_id: String,
+        model: String,
+        tags: Vec<(String, u16)>,
+    ) -> Result<(usize, usize)> {
+        self.write_media_model_tags(media_id, model, tags, true)
+            .await
+    }
+
+    async fn write_media_model_tags(
+        &self,
+        media_id: String,
+        model: String,
+        tags: Vec<(String, u16)>,
+        replace: bool,
+    ) -> Result<(usize, usize)> {
         let written = self
             .connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                let removed = if replace {
+                    tx.execute(
+                        "DELETE FROM media_tag_mapping WHERE media_ref = ?1 AND model = ?2",
+                        params![media_id, model],
+                    )?
+                } else {
+                    0
+                };
                 let mut written = 0;
                 {
                     let mut add = tx.prepare(ADD_MEDIA_TAG)?;
@@ -1490,7 +1540,7 @@ impl SqliteLibraryStore {
                     }
                 }
                 tx.commit()?;
-                Ok(written)
+                Ok((removed, written))
             })
             .await?;
         Ok(written)
@@ -2262,5 +2312,61 @@ mod tests {
                 .unwrap();
             assert_eq!(confidence(&store).await, manual);
         }
+    }
+
+    #[tokio::test]
+    async fn a_model_id_holding_commas_and_spaces_reads_back_as_written() {
+        use crate::model::tags::TagForInsert;
+
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        store
+            .add_media(
+                MediaForAdd {
+                    name: "cat.jpg".to_string(),
+                    ..Default::default()
+                }
+                .into_insert_with_id("m".to_string()),
+            )
+            .await
+            .unwrap();
+        for id in ["cat", "dog"] {
+            store
+                .add_tag(TagForInsert {
+                    id: id.to_string(),
+                    name: id.to_string(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        // A model installed by hand is named after its file: anything goes.
+        let model = " my, model|v2 ";
+        store
+            .add_media_model_tags(
+                "m".into(),
+                model.into(),
+                vec![("cat".into(), 60), ("dog".into(), 70)],
+            )
+            .await
+            .unwrap();
+        let media = store.get_media("m", None).await.unwrap().unwrap();
+        let mut tags: Vec<(String, Option<u16>, Option<String>)> = media
+            .relations
+            .unwrap()
+            .tags
+            .unwrap()
+            .into_iter()
+            .map(|tag| (tag.id, tag.conf, tag.model))
+            .collect();
+        tags.sort();
+        assert_eq!(
+            tags,
+            [("cat", 60), ("dog", 70)].map(|(id, conf)| (
+                id.to_string(),
+                Some(conf),
+                Some(model.to_string())
+            ))
+        );
     }
 }

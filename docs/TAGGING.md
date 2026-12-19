@@ -96,16 +96,26 @@ always a person's or an import's, and stay without a model):
 4. else none: unknown is kept as a person's, never removed.
 
 The models are the known prefixes (`wd-v1-4-tags`, `wd-v3`, `ram-plus`) and those of the
-models that tagged medias of the library; another entry of `otherids` (a plugin's id,
-`tmdb:...`) names no model.
+models that tagged medias of the library, whose ids still among alternative names move
+to `otherids` first; another entry of `otherids` (a plugin's id, `tmdb:...`) names no
+model. An id is a model's by one rule, everywhere: `<prefix>:<tag id>`, the tag id not
+empty and without `:` (`model_tag_id_of`); `foo` never owns `foo:bar:7`, an id of a model
+`foo:bar`.
+
+The backfill only fills rows without a model, so it can run again: a library older than
+version 72 learns which models tagged its medias only once the plugins are known
+(`apply_tagging_legacy`, after the migrations), and the backfill runs again there, in
+the transaction that writes those `legacy` rows.
 
 ### Tagged again
 
 A media can be tagged again by a model: re-tagged (see "Re-tagging"), processed again,
-or tagged by hand (`/predict` writing its tags). Before writing, the model's earlier
-scores are taken off the media: every mapping whose `model` is this model's id prefix
-(see "Who gave a score"), never a person's choice nor another model's score. Nothing is
-taken off a media with no image to look at.
+or tagged by hand (`/predict` writing its tags). The model's earlier scores are taken
+off the media and its new ones written in one transaction (`replace_media_model_tags`):
+every mapping whose `model` is this model's id prefix (see "Who gave a score"), never a
+person's choice nor another model's score. A media or tag deleted meanwhile gets no row
+(`ADD_MEDIA_TAG` checks both exist). Nothing is taken off a media with no image to look
+at.
 
 Before that, the ids of the models assigned to the library still among alternative
 names (a custom model's, written before ids were kept apart, under a prefix migration
@@ -174,7 +184,12 @@ name out leaves `alt` `NULL`, never an empty string.
 
 **Merging into one's own tag.** Merging an AI tag into another tag (`merge_tag`) copies
 its name and alternative names onto the target, and appends each of its `otherids`
-entries the target lacks (plugin ids alike). The model's next prediction of that tag finds
+entries the target lacks (plugin ids alike). Its medias move with the rule of any write
+(`ADD_MEDIA_TAG`): a person's choice on either tag wins over a model's score, between
+scores the higher stays, with its model; its books likewise (a book's tag without a
+confidence is a person's); channels, movies and shows keep the target's row. Rows are
+replaced and deleted, never updated, so the medias and books are marked modified, and
+each media that had the merged tag gets a media `Updated` event. The model's next prediction of that tag finds
 the target by id (step 1) and adds it to the media: no new `ai/` tag comes back.
 
 **Ids moved out of the alternative names.** Library database version 70
@@ -618,10 +633,13 @@ PUT /tagging/models/{pluginId}/tags/{modelTagId}
 { "tag": "<target tag id>" }
 ```
 
-The id must start with the model's prefix; held by no tag, it must be in the model's
-list (which must be readable). The target must exist and be neither the model's folder
-(`ai/<model id>`) nor `ai`. It runs under the library's `get_ai_tag` lock, so no model
-makes a tag for that id meanwhile. One plain rule, for each tag holding the id:
+The id must be the model's (`<prefix>:<tag id>`, see "Who gave a score"); held by no
+tag, it must be in the model's list (which must be readable, and is read before any
+lock is taken). The target must exist and be neither the model's folder
+(`ai/<model id>`) nor `ai`. It runs under the library's tagging write gate (write), then
+its `get_ai_tag` lock, always in that order: no model writes its tags nor makes a tag
+for that id meanwhile. The model's ids still among alternative names move to `otherids`
+first (the listing and the copy do so too). One plain rule, for each tag holding the id:
 
 - the model's own AI tag (state `generated` or `validated`) holding only that id and
   without child tags is merged into the target (`merge_tag`: its name and alternative
@@ -655,12 +673,16 @@ another path and prefix, assigned or not):
   own). The target's list is required: when it can't be read, the copy is refused
   (409, the reason in the message).
 - For each match: the target id already on this tag, nothing; on a generated tag (the
-  target model's own), that tag is merged into the person's tag (`merge_tag`); on another
-  tag that is not generated, a conflict (skipped, listed with the tag holding it). Two
-  person's tags matching one target id: the one with more medias gets it, the other is a
-  conflict. Otherwise the target id is added to the person's tag (the source id stays).
-- `dryRun` writes nothing. Applied, it runs under the library's `get_ai_tag` lock; the
-  ids added are written in one transaction, then the merges. Events as usual.
+  target model's own), the rule of a move: that tag, holding only that id and without
+  child tags, is merged into the person's tag (`merge_tag`, listed in `merged`); any
+  other generated tag only loses the id, which the person's tag gets (listed in
+  `copied`). On another tag that is not generated, a conflict (skipped, listed with the
+  tag holding it). Two person's tags matching one target id: the one with more medias
+  gets it, the other is a conflict. Otherwise the target id is added to the person's tag
+  (the source id stays).
+- `dryRun` writes nothing. Applied, it runs under the library's tagging write gate, then
+  its `get_ai_tag` lock (as a move); the ids added and taken out are written in one
+  transaction, then the merges. Events as usual.
 
 The answer (`ModelTagsCopyResult`): `copied`, `merged`, `conflicts` and `unmatched`
 (each item with the tag, `sourceId`, `targetId` when any, the `name` matched or tried,

@@ -17,7 +17,7 @@ use super::{
     embeddings::check_library_wide_access,
     error::Error as ModelError,
     store::sql::library::tagging::{ModelIdHolder, OtherIdsChange},
-    tagging::{ITEMS_AN_EVENT, tag_folder, tagging_model_id_prefix},
+    tagging::{ITEMS_AN_EVENT, model_tag_id_of, tag_folder, tagging_model_id_prefix},
     users::ConnectedUser,
 };
 use crate::{
@@ -188,6 +188,9 @@ struct CopyPlan {
     unmatched: Vec<ModelTagCopyItem>,
     /// The target ids to add, each to a person's tag.
     adds: Vec<(String, String)>,
+    /// The target ids to take out of a generated tag that keeps other ids or has
+    /// children: only the id moves.
+    removes: Vec<(String, String)>,
     /// The target model's own tags to merge, each into a person's tag, in order.
     merges: Vec<(String, String)>,
 }
@@ -197,6 +200,8 @@ struct CopyPlan {
 struct PlannedHolder {
     tag: ModelTagHolder,
     generated: bool,
+    /// The id is the only one the tag holds, and it has no children: merged whole.
+    mergeable: bool,
 }
 
 /// Plans the copy of the choices people made on the source model's tags to the target
@@ -260,6 +265,7 @@ fn plan_copy(
             .push(PlannedHolder {
                 tag: holder_of(holder),
                 generated: holder.generated,
+                mergeable: holder.only_this_id && !holder.has_children,
             });
         held_by_tag
             .entry(holder.id.clone())
@@ -336,10 +342,37 @@ fn plan_copy(
                 .push(PlannedHolder {
                     tag: holder_of(winner),
                     generated: false,
+                    mergeable: false,
                 });
             continue;
         }
-        for merged in generated {
+        // The rule of a move: a generated tag holding only that id and without children
+        // is merged into the person's tag, from any other only the id moves.
+        let (merged_whole, id_only): (Vec<PlannedHolder>, Vec<PlannedHolder>) =
+            generated.into_iter().partition(|h| h.mergeable);
+        if !id_only.is_empty() {
+            if merged_whole.is_empty() {
+                plan.copied.push(item(winner, &winner_name, None));
+            }
+            plan.adds.push((winner.id.clone(), target_id.clone()));
+            let list = holders.entry(target_id.clone()).or_default();
+            for holder in &id_only {
+                plan.removes
+                    .push((holder.tag.id.clone(), target_id.clone()));
+                list.retain(|h| h.tag.id != holder.tag.id);
+                if let Some(ids) = held_by_tag.get_mut(&holder.tag.id) {
+                    ids.retain(|id| *id != target_id);
+                }
+            }
+            if !list.iter().any(|h| h.tag.id == winner.id) {
+                list.push(PlannedHolder {
+                    tag: holder_of(winner),
+                    generated: false,
+                    mergeable: false,
+                });
+            }
+        }
+        for merged in merged_whole {
             plan.merged.push(item(winner, &winner_name, None));
             plan.merges.push((merged.tag.id.clone(), winner.id.clone()));
             // Every id the merged tag held is now the person's tag's.
@@ -350,6 +383,7 @@ fn plan_copy(
                     list.push(PlannedHolder {
                         tag: holder_of(winner),
                         generated: false,
+                        mergeable: false,
                     });
                 }
             }
@@ -438,9 +472,10 @@ impl ModelController {
             .await?;
         let list = self.model_tag_list_if_any(&plugin).await;
         let store = self.store.get_library_store(library_id)?;
-        let holders = store
-            .get_model_id_holders(tagging_model_id_prefix(&plugin.path))
-            .await?;
+        let prefix = tagging_model_id_prefix(&plugin.path);
+        // Ids still among alternative names first: they are read from `otherids` only.
+        store.move_model_ai_ids(vec![prefix.clone()]).await?;
+        let holders = store.get_model_id_holders(prefix).await?;
         let own_folder = self.model_own_folder(library_id, &plugin).await?;
         let rows = model_tag_rows(&holders, list.as_deref(), own_folder.as_deref(), query.all);
         model_tags_page(rows, &query, list.is_some())
@@ -463,20 +498,23 @@ impl ModelController {
             .tagging_model_plugin(plugin_id, "move_model_tag")
             .await?;
         let prefix = tagging_model_id_prefix(&plugin.path);
-        let Some(number) = model_tag_id.strip_prefix(&format!("{prefix}:")) else {
+        if model_tag_id_of(model_tag_id, &prefix).is_none() {
             return Err(ModelError::InvalidModelTag(format!(
-                "{model_tag_id} is no id of {} (they start with {prefix}:)",
+                "{model_tag_id} is no id of {} (they are {prefix}:<tag id>)",
                 plugin.name
             ))
             .into());
-        };
-        if number.is_empty() {
-            return Err(ModelError::InvalidModelTag(format!("{model_tag_id} names no tag")).into());
         }
-        // No model makes a tag for the id meanwhile (`get_ai_tag`).
+        // The list is read (a download, maybe) before any lock is taken.
+        let list = self.model_tag_list(&plugin).await;
+        // No model writes its tags (the write gate) nor makes a tag for the id
+        // (`get_ai_tag`) meanwhile. Always the gate first, then the lock.
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.write().await;
         let lock = self.ai_tag_lock(library_id).await;
         let _guard = lock.lock().await;
         let store = self.store.get_library_store(library_id)?;
+        store.move_model_ai_ids(vec![prefix.clone()]).await?;
         let target = store
             .get_tag(target_id)
             .await?
@@ -503,7 +541,9 @@ impl ModelController {
             .filter(|holder| holder.model_id == model_tag_id)
             .collect();
         let list = if holders.is_empty() {
-            let list = self.required_model_tag_list(&plugin).await?;
+            let list = list.map_err(|reason| {
+                ModelError::TaggingModelTagListUnavailable(plugin.name.clone(), reason)
+            })?;
             if list.get(model_tag_id).is_none() {
                 return Err(ModelError::InvalidModelTag(format!(
                     "{model_tag_id} is not in the tag list of {}",
@@ -513,7 +553,13 @@ impl ModelController {
             }
             Some(list)
         } else {
-            self.model_tag_list_if_any(&plugin).await
+            list.inspect_err(|error| {
+                log_error(
+                    LogServiceType::Plugin,
+                    format!("Unable to read the tag list of {}: {error}", plugin.path),
+                )
+            })
+            .ok()
         };
 
         let mut changes = Vec::new();
@@ -640,9 +686,15 @@ impl ModelController {
         let target_list = self.required_model_tag_list(&target).await?;
         let source_list = self.model_tag_list_if_any(&source).await;
 
+        // Always the gate first, then the lock (see `move_model_tag`).
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.write().await;
         let lock = self.ai_tag_lock(library_id).await;
         let _guard = lock.lock().await;
         let store = self.store.get_library_store(library_id)?;
+        store
+            .move_model_ai_ids(vec![target_prefix.clone(), source_prefix.clone()])
+            .await?;
         let candidates: Vec<ModelIdHolder> = store
             .get_model_id_holders(source_prefix)
             .await?
@@ -657,16 +709,30 @@ impl ModelController {
             &target_holders,
         );
         if !request.dry_run {
+            // The ids added and taken out in one transaction, then the merges.
             let mut changes: Vec<OtherIdsChange> = Vec::new();
-            for (tag, id) in &plan.adds {
-                match changes.iter_mut().find(|change| &change.tag == tag) {
-                    Some(change) => change.add.push(id.clone()),
-                    None => changes.push(OtherIdsChange {
-                        tag: tag.clone(),
-                        add: vec![id.clone()],
-                        ..Default::default()
-                    }),
-                }
+            for (tag, id, add) in plan
+                .adds
+                .iter()
+                .map(|(tag, id)| (tag, id, true))
+                .chain(plan.removes.iter().map(|(tag, id)| (tag, id, false)))
+            {
+                let index = match changes.iter().position(|change| &change.tag == tag) {
+                    Some(index) => index,
+                    None => {
+                        changes.push(OtherIdsChange {
+                            tag: tag.clone(),
+                            ..Default::default()
+                        });
+                        changes.len() - 1
+                    }
+                };
+                let ids = if add {
+                    &mut changes[index].add
+                } else {
+                    &mut changes[index].remove
+                };
+                ids.push(id.clone());
             }
             self.write_otherids_changes(library_id, changes).await?;
             for (merged, into) in &plan.merges {
@@ -1231,7 +1297,7 @@ mod tests {
                 .unwrap_err()
         };
         // Not the model's id, nor one of its list when no tag holds it.
-        for id in ["ram-plus:1", "wd-v3x:1", "wd-v3:", "wd-v3:99"] {
+        for id in ["ram-plus:1", "wd-v3x:1", "wd-v3:", "wd-v3:99", "wd-v3:1:2"] {
             assert!(
                 matches!(
                     refused(id, &target.id).await,
@@ -1515,49 +1581,224 @@ mod tests {
     }
 
     #[test]
-    fn a_generated_tag_holding_two_matched_ids_is_merged_once() {
-        // `ai/wd-v3/x` holds two target ids, each matched by another person's tag: merged
-        // into the first, the second is then a conflict with it.
-        let holder =
-            |model_id: &str, id: &str, name: &str, generated: bool, medias: u64| ModelIdHolder {
-                model_id: model_id.into(),
-                id: id.into(),
-                name: name.into(),
-                alt: vec![],
-                path: "/".into(),
-                parent: None,
-                generated,
-                only_this_id: false,
-                has_children: false,
-                medias,
-            };
+    fn a_copy_merges_only_a_generated_tag_holding_that_id_alone() {
+        let holder = |model_id: &str,
+                      id: &str,
+                      name: &str,
+                      generated: bool,
+                      only_this_id: bool,
+                      has_children: bool| ModelIdHolder {
+            model_id: model_id.into(),
+            id: id.into(),
+            name: name.into(),
+            alt: vec![],
+            path: "/".into(),
+            parent: None,
+            generated,
+            only_this_id,
+            has_children,
+            medias: 1,
+        };
         let source = TagList::new(parse_tag_list(
-            "1,dog,0\n2,cat,0\n",
+            "1,dog,0\n2,cat,0\n3,bird,0\n4,fish,0\n",
             TagListFormat::WdCsv,
             "s",
         ));
         let target = TagList::new(parse_tag_list(
-            "7,dog,0\n8,cat,0\n",
+            "7,dog,0\n8,cat,0\n9,bird,0\n10,fish,0\n",
             TagListFormat::WdCsv,
             "t",
         ));
         let plan = plan_copy(
             &[
-                holder("s:1", "a", "A", false, 1),
-                holder("s:2", "b", "B", false, 1),
+                holder("s:1", "a", "A", false, true, false),
+                holder("s:2", "b", "B", false, true, false),
+                holder("s:3", "c", "C", false, true, false),
+                holder("s:4", "d", "D", false, true, false),
             ],
             Some(&source),
             &target,
             &[
-                holder("t:7", "x", "X", true, 3),
-                holder("t:8", "x", "X", true, 3),
+                // `X` holds two target ids: each id moves alone, `X` stays.
+                holder("t:7", "x", "X", true, false, false),
+                holder("t:8", "x", "X", true, false, false),
+                // `Y` holds only `t:9` but has children: only the id moves.
+                holder("t:9", "y", "Y", true, true, true),
+                // `Z` holds only `t:10`, no children: merged.
+                holder("t:10", "z", "Z", true, true, false),
             ],
         );
-        assert_eq!(plan.merges, [("x".to_string(), "a".to_string())]);
+        assert_eq!(plan.merges, [("z".to_string(), "d".to_string())]);
+        let mut adds = plan.adds.clone();
+        adds.sort();
         assert_eq!(
-            items(&plan.conflicts),
-            [item("B", "s:2", Some("t:8"), Some("A"))]
+            adds,
+            [("a", "t:7"), ("b", "t:8"), ("c", "t:9")]
+                .map(|(tag, id)| (tag.to_string(), id.to_string()))
         );
-        assert!(plan.adds.is_empty());
+        let mut removes = plan.removes.clone();
+        removes.sort();
+        assert_eq!(
+            removes,
+            [("x", "t:7"), ("x", "t:8"), ("y", "t:9")]
+                .map(|(tag, id)| (tag.to_string(), id.to_string()))
+        );
+        assert_eq!(
+            items(&plan.copied),
+            [
+                item("A", "s:1", Some("t:7"), None),
+                item("B", "s:2", Some("t:8"), None),
+                item("C", "s:3", Some("t:9"), None),
+            ]
+        );
+        assert_eq!(items(&plan.merged), [item("D", "s:4", Some("t:10"), None)]);
+        assert!(plan.conflicts.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_move_waits_for_the_writes_of_the_models() {
+        let (mc, _) = controller().await;
+        wd_library(&mc).await;
+        let target = tag_at(&mc, &["Mine"], false, &[]).await;
+        // A model writing its tags holds the gate: the move waits for it.
+        let gate = mc.tagging_write_gate(LIBRARY).await;
+        let writing = gate.read().await;
+        let moving = {
+            let (mc, target) = (mc.clone(), target.id.clone());
+            tokio::spawn(async move {
+                mc.move_model_tag(LIBRARY, WD, "wd-v3:4", &target, &ADMIN)
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!moving.is_finished());
+        assert_eq!(
+            ids(&stored(&mc, &target.id).await.unwrap()),
+            Vec::<String>::new()
+        );
+        drop(writing);
+        let moved = moving.await.unwrap().unwrap();
+        assert_eq!(moved.tag.unwrap().id, target.id);
+    }
+
+    #[tokio::test]
+    async fn ids_left_among_alternative_names_are_listed_moved_and_copied() {
+        let (mc, _) = controller().await;
+        // A custom model's ids written among alternative names, before ids were kept
+        // apart: `old:1` on a person's tag, `old:2` on the model's tag.
+        let doggo = tag_at(&mc, &["Doggo"], false, &[]).await;
+        let kitty = tag_at(&mc, &["ai", "Kitty"], true, &[]).await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        // Alternative names set as they were, the ids out of `otherids`.
+        let set_alt = async |tag: &str, alt: &[&str]| {
+            store
+                .update_tag(
+                    tag,
+                    crate::domain::tag::TagForUpdate {
+                        alt: Some(alt.iter().map(|alt| alt.to_string()).collect()),
+                        otherids: Some(OtherIds(vec![])),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        };
+        set_alt(&doggo.id, &["Pup", "old:1"]).await;
+        set_alt(&kitty.id, &["old:2"]).await;
+        let listed = page(&mc, OLD, ModelTagsQuery::default()).await;
+        let mut held: Vec<(String, Option<String>)> = listed
+            .tags
+            .iter()
+            .map(|row| (row.id.clone(), row.tag.as_ref().map(|tag| tag.name.clone())))
+            .collect();
+        held.sort();
+        assert_eq!(
+            held,
+            [("old:1", "Doggo"), ("old:2", "Kitty")]
+                .map(|(id, tag)| (id.to_string(), Some(tag.to_string())))
+        );
+        assert_eq!(ids(&stored(&mc, &doggo.id).await.unwrap()), ["old:1"]);
+        assert_eq!(
+            stored(&mc, &doggo.id).await.unwrap().alt,
+            Some(vec!["Pup".to_string()])
+        );
+
+        // Moved from a tag that still had it among its alternative names.
+        set_alt(&kitty.id, &["old:3"]).await;
+        let felines = tag_at(&mc, &["Felines"], false, &[]).await;
+        let moved = mc
+            .move_model_tag(LIBRARY, OLD, "old:3", &felines.id, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(moved.tag.unwrap().id, felines.id);
+        // Kitty held only that id: merged.
+        assert!(stored(&mc, &kitty.id).await.is_none());
+
+        // The source's ids among alternative names are copied too.
+        set_alt(&felines.id, &["old:2"]).await;
+        let copied = copy(&mc, OLD, false).await;
+        assert_eq!(
+            items(&copied.copied),
+            [
+                item("Doggo", "old:1", Some("wd-v3:1"), None),
+                item("Felines", "old:2", Some("wd-v3:2"), None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_copy_moves_only_the_id_out_of_a_generated_tag_with_children() {
+        let (mc, _) = controller().await;
+        let doggo = tag_at(&mc, &["Doggo"], false, &["old:1"]).await;
+        let dog = tag_at(&mc, &["ai", "wd-v3", "dog"], true, &["wd-v3:1"]).await;
+        let puppy = tag_at(&mc, &["ai", "wd-v3", "dog", "puppy"], true, &[]).await;
+        on_medias(&mc, &dog, 2).await;
+        let copied = copy(&mc, OLD, false).await;
+        assert_eq!(
+            items(&copied.copied),
+            [item("Doggo", "old:1", Some("wd-v3:1"), None)]
+        );
+        assert!(copied.merged.is_empty());
+        // The generated tag stays with its child and medias, without the id.
+        let dog = stored(&mc, &dog.id).await.unwrap();
+        assert!(ids(&dog).is_empty());
+        assert!(stored(&mc, &puppy.id).await.is_some());
+        assert_eq!(
+            ids(&stored(&mc, &doggo.id).await.unwrap()),
+            ["old:1", "wd-v3:1"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_merge_tells_the_medias_of_the_tag_merged() {
+        let (mc, _) = controller().await;
+        let (dog, _, _) = wd_library(&mc).await;
+        let animals = tag_at(&mc, &["Animals"], false, &[]).await;
+        let mut events = mc.sse_tx.subscribe();
+        mc.move_model_tag(LIBRARY, WD, "wd-v3:1", &animals.id, &ADMIN)
+            .await
+            .unwrap();
+        assert!(stored(&mc, &dog.id).await.is_none());
+        // The three medias of `dog`, now on `Animals`, each in an update event.
+        let mut told = HashSet::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while told.len() < 3 {
+            let event = tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .expect("the media events")
+                .unwrap();
+            if let crate::routes::sse::SseEvent::Medias(message) = event {
+                for media in message.medias {
+                    assert_eq!(media.action, ElementAction::Updated);
+                    let tags = media
+                        .media
+                        .relations
+                        .and_then(|r| r.tags)
+                        .unwrap_or_default();
+                    assert!(tags.iter().any(|tag| tag.id == animals.id));
+                    told.insert(media.media.item.id);
+                }
+            }
+        }
     }
 }

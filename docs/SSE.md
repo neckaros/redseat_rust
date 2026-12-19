@@ -338,6 +338,11 @@ usual tag events: moving a model's id or copying another model's choices sends `
 person's sends `tags` (`Deleted`) with the merged tag and (`Updated`) with the tag that
 received it, as a merge through the tags route does.
 
+Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Updated`)
+with the medias that had the merged tag, now on the tag that received it, up to 100
+medias each, in the background once the merge is done, as for a removal of a model's
+tags. Their `modified` moved forward too.
+
 ### People followed on a lookup plugin
 
 A person can be followed on a plugin of the person's searches: in a library of

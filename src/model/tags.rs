@@ -559,6 +559,8 @@ impl ModelController {
                 )
                 .await?
         }
+        // The medias the old tag was on change: their events follow the merge.
+        let medias = store.tag_media_ids(&old_id).await?;
         store
             .update_tag(
                 &old_id,
@@ -570,6 +572,13 @@ impl ModelController {
             .await?;
         self.remove_tag(library_id, &old_id, requesting_user)
             .await?;
+        if !medias.is_empty() {
+            let (mc, library) = (self.clone(), library_id.to_string());
+            tokio::spawn(async move {
+                mc.send_media_update_events(&library, &medias, &ConnectedUser::ServerAdmin)
+                    .await;
+            });
+        }
 
         let new_tag = self
             .get_tag(library_id, into, requesting_user)

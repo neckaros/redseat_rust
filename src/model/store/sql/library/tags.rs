@@ -23,8 +23,9 @@ use crate::{
 pub(super) const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
 
 /// `<prefix>:<digits>`, one of `prefixes`: an AI tag id kept among alternative names.
+/// The prefix is all before the last `:` (a model's file stem may hold one).
 fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {
-    let Some((prefix, number)) = entry.split_once(':') else {
+    let Some((prefix, number)) = entry.rsplit_once(':') else {
         return false;
     };
     prefixes.contains(&prefix) && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
@@ -33,6 +34,16 @@ fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {
 /// `<known prefix>:<digits>`: an AI tag id kept among alternative names.
 fn is_known_ai_id(entry: &str) -> bool {
     is_ai_id_of(entry, &KNOWN_AI_ID_PREFIXES)
+}
+
+/// The `otherids` column of a tag: NULL, empty or blank hold none; anything else is
+/// read as a JSON array of text.
+pub(super) fn otherids_column(row: &Row, index: usize) -> rusqlite::Result<Option<OtherIds>> {
+    let text: Option<String> = row.get(index)?;
+    match text.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(_) => row.get(index),
+    }
 }
 
 /// The `alt` column of a list of alternative names: empty segments dropped, `NULL` when
@@ -123,7 +134,7 @@ impl SqliteLibraryStore {
             added: row.get(8)?,
             generated: row.get(9)?,
             path: row.get(10)?,
-            otherids: row.get(11)?,
+            otherids: otherids_column(row, 11)?,
         })
     }
 
@@ -180,6 +191,23 @@ impl SqliteLibraryStore {
         }).await?;
         Ok(row)
     }
+    /// The medias a tag is on (a refusal included), for their events after a merge.
+    pub async fn tag_media_ids(&self, tag_id: &str) -> Result<Vec<String>> {
+        let tag_id = tag_id.to_string();
+        let ids = self
+            .connection
+            .call(move |conn| {
+                let mut query =
+                    conn.prepare("SELECT media_ref FROM media_tag_mapping WHERE tag_ref = ?")?;
+                let ids = query
+                    .query_map([&tag_id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ids)
+            })
+            .await?;
+        Ok(ids)
+    }
+
     pub async fn get_tag(&self, credential_id: &str) -> Result<Option<Tag>> {
         let credential_id = credential_id.to_string();
         let row = self.connection.call( move |conn| {
@@ -326,9 +354,38 @@ impl SqliteLibraryStore {
             }
 
             if let Some(migrate_to) = &update.migrate_to {
-                tx.execute("UPDATE or IGNORE media_tag_mapping SET tag_ref = ? where tag_ref = ?", params![&migrate_to, id])?;
-                println!("MIGRATE: UPDATE media_tag_mapping SET tag_ref = {} where tag_ref = {}", id, migrate_to);
-                tx.execute("DELETE FROM media_tag_mapping  WHERE tag_ref = ?", [&id])?;
+                // Each media's row moves with the precedence of any write (`ADD_MEDIA_TAG`):
+                // a person's choice wins over a model's score, between scores the higher.
+                // Rows replaced and deleted, never updated, so the triggers bump `modified`.
+                {
+                    let mut rows = tx.prepare(
+                        "SELECT media_ref, confidence, model FROM media_tag_mapping WHERE tag_ref = ?",
+                    )?;
+                    let moved = rows
+                        .query_map([&id], |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Option<i64>>(1)?,
+                                row.get::<_, Option<String>>(2)?,
+                            ))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let mut add = tx.prepare(super::medias::ADD_MEDIA_TAG)?;
+                    for (media, confidence, model) in moved {
+                        add.execute(params![media, migrate_to, confidence, model])?;
+                    }
+                }
+                tx.execute("DELETE FROM media_tag_mapping WHERE tag_ref = ?", [&id])?;
+                // Books: a person's choice (no confidence) wins, between scores the higher.
+                tx.execute(
+                    "INSERT OR REPLACE INTO book_tag_mapping (book_ref, tag_ref, confidence)
+                     SELECT o.book_ref, ?1, o.confidence FROM book_tag_mapping o
+                     WHERE o.tag_ref = ?2 AND NOT EXISTS (
+                         SELECT 1 FROM book_tag_mapping t WHERE t.book_ref = o.book_ref AND t.tag_ref = ?1
+                         AND (t.confidence IS NULL OR (o.confidence IS NOT NULL AND t.confidence >= o.confidence)))",
+                    params![&migrate_to, id],
+                )?;
+                tx.execute("DELETE FROM book_tag_mapping WHERE tag_ref = ?", [&id])?;
                 tx.execute("UPDATE OR IGNORE channel_tag_mapping SET tag_ref = ? WHERE tag_ref = ?", params![&migrate_to, id])?;
                 tx.execute("DELETE FROM channel_tag_mapping WHERE tag_ref = ?", [&id])?;
                 tx.execute("UPDATE OR IGNORE movie_tag_mapping SET tag_ref = ? WHERE tag_ref = ?", params![&migrate_to, id])?;
@@ -939,6 +996,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_models_prefix_is_all_before_the_last_colon() {
+        assert!(is_ai_id_of("my:model:12", &["my:model"]));
+        assert!(!is_ai_id_of("my:model:12", &["my"]));
+        assert!(!is_ai_id_of("my:12", &["my:model"]));
+        assert!(!is_ai_id_of("my:model:", &["my:model"]));
+    }
+
     #[tokio::test]
     async fn the_migration_moves_known_ai_ids_to_otherids() {
         let store =
@@ -1192,5 +1257,102 @@ mod tests {
             [("t".to_string(), None, None)],
             "alt NULL"
         );
+    }
+
+    #[tokio::test]
+    async fn a_merge_keeps_a_persons_choice_and_moves_the_books_too() {
+        let store = tag_root_store().await;
+        store
+            .connection
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO medias(id,name,modified) VALUES ('m1','m1',1), ('m2','m2',1), ('m3','m3',1);
+                     -- m1: a person's choice on the old tag, a model's score on the target.
+                     INSERT INTO media_tag_mapping(media_ref,tag_ref,confidence,model) VALUES
+                        ('m1','t',NULL,NULL), ('m1','other',60,'wd-v3'),
+                     -- m2: a model's score on the old tag, a person's on the target.
+                        ('m2','t',90,'wd-v3'), ('m2','other',NULL,NULL),
+                     -- m3: only on the old tag.
+                        ('m3','t',40,'ram-plus');
+                     UPDATE medias SET modified = 1;
+                     INSERT INTO books(id,name) VALUES ('b1','B1'), ('b2','B2');
+                     INSERT INTO book_tag_mapping(book_ref,tag_ref,confidence) VALUES
+                        ('b1','t',NULL), ('b1','other',50), ('b2','t',70);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(store.tag_media_ids("t").await.unwrap().len(), 3);
+        store
+            .update_tag(
+                "t",
+                TagForUpdate {
+                    migrate_to: Some("other".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (medias, books, modified) = store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT media_ref, tag_ref, confidence, model FROM media_tag_mapping
+                     ORDER BY media_ref, tag_ref",
+                )?;
+                let medias = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, Option<String>>(3)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let mut query = conn.prepare(
+                    "SELECT book_ref, tag_ref, confidence FROM book_tag_mapping
+                     ORDER BY book_ref, tag_ref",
+                )?;
+                let books = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let modified: i64 =
+                    conn.query_row("SELECT MIN(modified) FROM medias", [], |row| row.get(0))?;
+                Ok((medias, books, modified))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            medias,
+            [
+                ("m1", None, None),
+                ("m2", None, None),
+                ("m3", Some(40), Some("ram-plus")),
+            ]
+            .map(|(media, confidence, model)| (
+                media.to_string(),
+                "other".to_string(),
+                confidence,
+                model.map(str::to_string)
+            ))
+        );
+        assert_eq!(
+            books,
+            [("b1", None), ("b2", Some(70))].map(|(book, confidence)| (
+                book.to_string(),
+                "other".to_string(),
+                confidence
+            ))
+        );
+        // Every media changed is marked modified.
+        assert!(modified > 1, "{modified}");
     }
 }

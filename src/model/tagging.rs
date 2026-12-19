@@ -121,6 +121,15 @@ pub fn tagging_model_id_prefix(path: &str) -> String {
     }
 }
 
+/// The tag id of a model's id `<prefix>:<tag id>`, one plain rule everywhere a model's
+/// ids are recognized: the tag id is not empty and holds no `:`. A model whose file
+/// stem holds a `:` (`foo:bar`) thus never shares ids with the model `foo`.
+pub fn model_tag_id_of<'a>(id: &'a str, prefix: &str) -> Option<&'a str> {
+    id.strip_prefix(prefix)?
+        .strip_prefix(':')
+        .filter(|tag| !tag.is_empty() && !tag.contains(':'))
+}
+
 /// A loaded model.
 #[async_trait]
 pub trait MediaTagger: Send + Sync {
@@ -696,9 +705,10 @@ impl ModelController {
         gates.entry(library_id.to_string()).or_default().clone()
     }
 
-    /// Writes what a model saw on a media. The tags the model gave the media before go
-    /// first (see [`ModelController::remove_media_model_tags`]): a media tagged again, by
-    /// a newer version or by hand, keeps only what the model gives now.
+    /// Writes what a model saw on a media. The scores the model gave the media before
+    /// are replaced in the same transaction as the new ones are written
+    /// (`replace_media_model_tags`): a media tagged again, by a newer version or by hand,
+    /// keeps only what the model gives now.
     async fn write_model_tags(
         &self,
         library_id: &str,
@@ -711,9 +721,6 @@ impl ModelController {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
         let prefix = tagging_model_id_prefix(&plugin.path);
-        let removed = store
-            .remove_media_model_tags(media_id.to_string(), prefix.clone())
-            .await?;
         let folder = tag_folder(&plugin.path);
         let mut scores: Vec<(String, u16)> = Vec::new();
         for tag in predictions {
@@ -730,12 +737,10 @@ impl ModelController {
                 None => scores.push((db_tag.id, score)),
             }
         }
-        let added = scores.len();
-        if added > 0 {
-            store
-                .add_media_model_tags(media_id.to_string(), prefix, scores)
-                .await?;
-        }
+        // The old scores off and the new ones on in one transaction.
+        let (removed, added) = store
+            .replace_media_model_tags(media_id.to_string(), prefix, scores)
+            .await?;
         if notif && (removed > 0 || added > 0) {
             // One event of the media, whatever changed.
             self.send_media_tagged(library_id, media_id).await;
@@ -2054,6 +2059,21 @@ mod tests {
                 tagging_model_version(&tagger.plugin_path()),
                 tagger.version()
             );
+        }
+    }
+
+    #[test]
+    fn a_model_id_is_its_prefix_a_colon_and_a_tag_id() {
+        assert_eq!(model_tag_id_of("wd-v3:12", "wd-v3"), Some("12"));
+        assert_eq!(model_tag_id_of("foo:bar:7", "foo:bar"), Some("7"));
+        for (id, prefix) in [
+            ("foo:bar:7", "foo"),
+            ("foo:", "foo"),
+            ("foox:7", "foo"),
+            ("foo", "foo"),
+            ("wd-v3:1:2", "wd-v3"),
+        ] {
+            assert_eq!(model_tag_id_of(id, prefix), None, "{id} of {prefix}");
         }
     }
 }
