@@ -39,7 +39,7 @@ use crate::model::{
 use crate::tools::{
     file_tools::{filename_from_path, get_mime_from_filename},
     gallery_dl::{
-        GalleryDlError,
+        GalleryDlError, matcher,
         run::{self, GalleryDlFile, GalleryDlOutput, GalleryDlPost, GalleryDlRun, RUN_TIMEOUT},
         sites,
     },
@@ -637,7 +637,8 @@ fn post_title(post: &GalleryDlPost) -> Option<String> {
 // region: process
 
 /// The file of a link of the site, or the choice of its files (unless `selected_file`
-/// names one). A link of another site answers 404 at once.
+/// names one). A link the site doesn't read (none of its domains, nor read as the site
+/// by gallery-dl, see `matcher`) answers 404 at once.
 async fn process(
     site: &GalleryDlSite,
     request: RsRequest,
@@ -646,7 +647,7 @@ async fn process(
     blockers: Option<&BlockerGate>,
     plugin: &str,
 ) -> (Result<RsRequest, CallError>, Instant) {
-    if !sites::site_has_url(site, &request.url) {
+    if !matcher::site_reads(site, &request.url).await {
         return (
             Err(not_found(format!("Not a {} link", site.name))),
             Instant::now(),
@@ -663,7 +664,8 @@ async fn process(
     (result, started)
 }
 
-/// A page link of a gallery-dl site no plugin took, processed without credential;
+/// A page link of a gallery-dl site no plugin took (one of its domains, else read as
+/// the site by gallery-dl, see `matcher`), processed without credential;
 /// `None` when it isn't one, `allowed` refuses its site (see
 /// `PluginManager::request`) or gallery-dl can't read it (the usual fallback then).
 /// An anti-bot check it meets opens its blocker in `blockers` before the site's turn is
@@ -673,7 +675,9 @@ pub async fn process_unclaimed(
     allowed: impl Fn(&GalleryDlSite) -> bool,
     blockers: &Blockers,
 ) -> Option<RsRequest> {
-    let site = sites::site_for_url(&request.url).filter(|site| allowed(site))?;
+    let site = matcher::site_of(&request.url)
+        .await
+        .filter(|site| allowed(site))?;
     let name = format!("{} (gallery-dl)", site.name);
     let gate = BlockerGate::checks(blockers);
     match process(&site, request.clone(), None, None, Some(&gate), &name)

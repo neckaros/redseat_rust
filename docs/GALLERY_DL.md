@@ -38,6 +38,41 @@ A site of the list (`GalleryDlSite`, shared crate `domain::gallery_dl`) has its
 `capabilities` (kinds of pages with an example URL), `login` and `credential_help`
 (a short text for the sites we know, else gallery-dl's documentation link).
 
+## The site of a link
+
+The list names one domain per site, while gallery-dl's own patterns take every domain of
+a site: one moving from domain to domain, mirrors, old names. So a link is a site's when
+it is on one of the site's domains (its host is the domain's or a subdomain, `www.`
+aside, and when the domain has a path, `https://www.pixiv.net/novel`, the link's path
+starts with it), else when gallery-dl reads it as that site (`tools::gallery_dl::matcher`):
+the category of its extractor, counted only for a site of the list (never `directlink`,
+gallery-dl's reader of any link to a file). This is the site of a link everywhere: the
+fallback, the links an added site's plugin takes (`process`), people's links.
+
+gallery-dl is asked in its server mode, `-S -E` (`-E`: the extractor of a link, matched
+offline, no request to any site): started on the first link asked, it listens on a free
+local port (`server.port`, a random `server.key` for each start), and stops by itself
+after 10 minutes without a link (`server.timeout`). A link is sent with a marker after
+it (`redseat-match-end-<n>`, which no extractor reads); gallery-dl answers on its output
+(stdout and stderr in one pipe), in order: the link's progress line
+(`[server][info] [1/2] <link>`), then `Category / Subcategory` and the values for a link
+it reads, an error line for one it doesn't; the marker's progress line ends the answer.
+About 1 s to start, then 30 ms a link (200 ms the first link of a site: its code loads);
+about 40 MB while it runs.
+
+- One link at a time; each answer is kept (2000 at most, all forgotten past that) until
+  the executable changes.
+- Only http and https links, without control characters: a link is one line.
+- No answer in 5 s (gallery-dl stopped, its listener broken), or a process 30 s from its
+  idle stop: it is killed (its whole tree) and started again, once. Still nothing, or it
+  doesn't start (not downloaded, no executable for the platform, not listening in 30 s):
+  the link is no site's, logged, and for a minute links are no site's without asking
+  (each would wait for it otherwise).
+- The swap of the executable stops it (or the next link does, when one is being asked);
+  it starts with the execution lock held, as runs do.
+- Credentials don't follow: a site's cookies are written for the site's own domains
+  ("Credentials"), so gallery-dl sends them nowhere else.
+
 ## Adding a site
 
 Admins only:
@@ -170,14 +205,16 @@ file, and costs a few calls however long the account posted no file.
 ### Links of people
 
 A link pasted on a person (`add_social_url`, and the library's `plugins/url/parse`) is
-read by the library's URL plugins, else as an account of a site of the list, whether it is
-added as a plugin or not (`platform` its category, `type` profile), else kept as it is
+read by the library's URL plugins, else as an account of a site of the list ("The site of
+a link"), whether it is added as a plugin or not (`platform` its category, `type`
+profile), else kept as it is
 (`platform` `link`), and no lookup reads it. A profile a plugin reads counts only when its
 id is one and it opens (the plugin, or the list of sites, gives its address).
 
 An account takes the place of the link, so in doubt a link stays as it is. One of a site
 of the list must be on the host and have the path of the site's "User Profiles" example
-(else "Creators"; `twitter.com` is `x.com`), with:
+(else "Creators"; `twitter.com` is `x.com`), any host when gallery-dl reads the link as
+the site, with:
 
 - an id of letters, digits, `.`, `_`, `-` and `~`, a number where the example has `12345`;
 - no page of the site at its place: one its other examples name (`/photos`,
@@ -237,9 +274,8 @@ plugin too.
 
 ## Process
 
-Only a link (http or https) on one of the site's domains: its host is the domain's or a
-subdomain (`www.` aside), and when the domain has a path (`https://www.pixiv.net/novel`)
-the link's path starts with it. Anything else answers 404 at once, no run. Its files (every post's):
+Only a link of the site ("The site of a link": one of its domains, or read as the site
+by gallery-dl). Anything else answers 404 at once, no run. Its files (every post's):
 
 - one file: the file;
 - several: `needFileSelection` with `files` (named `{filename}.{extension}`), unless
@@ -298,8 +334,9 @@ Limits:
 ## Fallback
 
 A request no plugin takes (`PluginManager::request`, see `docs/PLUGINS.md`
-"Requests"), when it is not a plain file and it is on a gallery-dl site's domains (the
-most specific site when several match): processed by gallery-dl, without credential.
+"Requests"), when it is not a plain file and it is a link of a site of the list ("The
+site of a link": the most specific of the sites whose domains it is on, else the site
+gallery-dl reads it as): processed by gallery-dl, without credential.
 Not when the request was aimed at a plugin, nor when a plugin of that site
 (`gallery-dl:<category>`) is among the plugins the request could use: its answer (a
 refused credential, a rate limit, a failure) stands, the fallback never goes around
@@ -307,5 +344,5 @@ it. A challenge page (428) makes the request wait for the check (`requireUser` +
 `verify` on the link), its blocker opened before the site's turn is let go of, as a
 plugin's run does: a fallback run waiting for the turn doesn't ask the site (a 401
 opens nothing: the fallback has no sign-in). When gallery-dl can't read it, the usual fallback (yt-dlp for a
-page). The link is
-looked up in the list of sites: other links never wait for gallery-dl.
+page). A link on no site's domain waits for gallery-dl's answer: about 30 ms, 1 s when
+gallery-dl has to start.

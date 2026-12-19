@@ -4,7 +4,10 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime},
 };
 
@@ -15,7 +18,7 @@ use tokio::{
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
 
-use super::{GalleryDlError, GalleryDlResult, sites};
+use super::{GalleryDlError, GalleryDlResult, matcher, sites};
 use crate::{
     server::get_server_file_path_array,
     tools::log::{LogServiceType, log_error, log_info},
@@ -46,6 +49,9 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// Held by every run (read) and by a replacement of the executable (write).
 static EXECUTION_LOCK: LazyLock<RwLock<()>> = LazyLock::new(|| RwLock::new(()));
+/// Raised each time the executable is replaced: what gallery-dl answered before is
+/// forgotten ([`matcher`]).
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static UPDATE_STATE: LazyLock<Mutex<UpdateState>> =
     LazyLock::new(|| Mutex::new(UpdateState::default()));
 
@@ -158,6 +164,11 @@ async fn update() -> GalleryDlResult<()> {
     )))
 }
 
+/// How many times the executable was replaced since the server started.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::SeqCst)
+}
+
 /// Held while gallery-dl runs, so the executable isn't replaced meanwhile.
 pub async fn execution_guard() -> RwLockReadGuard<'static, ()> {
     EXECUTION_LOCK.read().await
@@ -210,7 +221,13 @@ async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlRe
     }
     let result = if executable {
         let _execution = EXECUTION_LOCK.write().await;
-        replace(&temporary, target).await
+        let replaced = replace(&temporary, target).await;
+        if replaced.is_ok() {
+            GENERATION.fetch_add(1, Ordering::SeqCst);
+            // gallery-dl kept running to tell the site of links runs the old one.
+            matcher::stop();
+        }
+        replaced
     } else {
         replace(&temporary, target).await
     };

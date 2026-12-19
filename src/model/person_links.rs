@@ -26,7 +26,7 @@ use crate::{
     error::RsResult,
     model::plugins::PluginQuery,
     tools::{
-        gallery_dl::sites,
+        gallery_dl::{matcher, sites},
         get_time,
         log::{LogServiceType, log_error, log_info},
     },
@@ -103,7 +103,8 @@ impl ModelController {
     }
 
     /// A link of a person, as the url plugins read it, else as the account it is on a
-    /// site gallery-dl knows, else as it is. The caller checks the user's role.
+    /// site gallery-dl knows (one of its domains, or read as the site by gallery-dl),
+    /// else as it is. The caller checks the user's role.
     pub async fn read_person_link(&self, library_id: &str, url: &str) -> RsResult<RsLink> {
         let parsers = self.link_parsers(library_id).await?;
         Ok(self.read_link(url, &parsers).await)
@@ -124,7 +125,7 @@ impl ModelController {
                 return link;
             }
         }
-        sites::account_link(url).unwrap_or_else(|| RsLink {
+        matcher::account_link(url).await.unwrap_or_else(|| RsLink {
             platform: "link".to_owned(),
             kind: Some(RsLinkType::Other),
             id: url.to_owned(),
