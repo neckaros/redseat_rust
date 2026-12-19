@@ -442,6 +442,9 @@ impl ModelController {
             vec![]
         };
         if !tagging_libraries.is_empty() {
+            // One model per id prefix in a library, checked before anything is written.
+            self.check_tagging_prefix_free_in(None, &plugin.path, &tagging_libraries)
+                .await?;
             self.set_tagging_starts_for_assignment(&plugin.path, &tagging_libraries, false)
                 .await?;
         }

@@ -512,11 +512,10 @@ impl ModelController {
     }
 
     /// Refuses a plugin update that would assign an image classification model to a
-    /// library that already has a model of the same id prefix (the same path, or another
-    /// path of the same prefix: `wd-v3.onnx` and `tagger:wd-v3`). Two such models would
-    /// replace each other's scores, and removing one's tags would take the other's.
-    /// Checked on the libraries the update assigns it to, and on all of them when it
-    /// changes the path.
+    /// library that already has a model of the same id prefix (see
+    /// [`Self::check_tagging_prefix_free_in`]). Checked on the libraries the update
+    /// assigns it to, and on all of them when it changes the path or makes the plugin an
+    /// image classification model.
     pub(super) async fn check_tagging_prefix_free(
         &self,
         plugin_id: &str,
@@ -541,18 +540,37 @@ impl ModelController {
         )
         .unwrap_or_default();
         let path = update.path.clone().unwrap_or(existing.path.clone());
-        let checked: Vec<&String> = if path != existing.path {
-            libraries.iter().collect()
+        let was_a_model = existing
+            .capabilities
+            .contains(&PluginType::ImageClassification);
+        let checked: Vec<String> = if path != existing.path || !was_a_model {
+            libraries
         } else {
             libraries
-                .iter()
+                .into_iter()
                 .filter(|library| !existing.libraries.contains(library))
                 .collect()
         };
-        if checked.is_empty() {
+        self.check_tagging_prefix_free_in(Some(plugin_id), &path, &checked)
+            .await
+    }
+
+    /// Refuses an image classification model of `path` assigned to `libraries` when one
+    /// of them already has a model of the same id prefix (the same path, or another path
+    /// of the same prefix: `wd-v3.onnx` and `tagger:wd-v3`), other than the plugin row
+    /// `own_id` itself. Two such models would replace each other's scores, and removing
+    /// one's tags would take the other's. For a plugin added and a plugin updated, before
+    /// anything is written.
+    pub(super) async fn check_tagging_prefix_free_in(
+        &self,
+        own_id: Option<&str>,
+        path: &str,
+        libraries: &[String],
+    ) -> super::error::Result<()> {
+        if libraries.is_empty() {
             return Ok(());
         }
-        let prefix = tagging_model_id_prefix(&path);
+        let prefix = tagging_model_id_prefix(path);
         let others = self
             .store
             .get_plugins(PluginQuery {
@@ -561,12 +579,12 @@ impl ModelController {
             })
             .await?;
         if let Some(other) = others.iter().find(|other| {
-            other.id != plugin_id
+            Some(other.id.as_str()) != own_id
                 && (other.path == path || tagging_model_id_prefix(&other.path) == prefix)
                 && other
                     .libraries
                     .iter()
-                    .any(|library| checked.contains(&library))
+                    .any(|library| libraries.contains(library))
         }) {
             return Err(super::error::Error::TaggingModelPrefixAssigned(
                 other.name.clone(),
@@ -2268,5 +2286,81 @@ mod tests {
             .await,
             Err(crate::model::error::Error::TaggingModelPrefixAssigned(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_model_added_or_made_a_model_where_its_prefix_is_assigned_is_refused() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        // Assigned only for new medias: its start date must stay.
+        assign(&mc, true).await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        let start = store.get_tagging_start(PATH.into()).await.unwrap();
+        assert!(start.is_some());
+        let model = |path: &str, kind: PluginType, libraries: Vec<String>| PluginForAdd {
+            name: "Added".into(),
+            path: path.into(),
+            capabilities: vec![kind],
+            repo: None,
+            repov: None,
+            version: 1,
+            description: String::new(),
+            credential_type: None,
+            settings: Default::default(),
+            libraries,
+            credential: None,
+            params: vec![],
+        };
+        // Added already assigned, with the same path or the same prefix: refused before
+        // anything is written.
+        for path in [PATH, "elsewhere/fake.onnx"] {
+            assert!(
+                matches!(
+                    mc.add_plugin(
+                        model(path, PluginType::ImageClassification, vec![LIBRARY.into()]),
+                        &ADMIN
+                    )
+                    .await,
+                    Err(RsError::Model(
+                        super::super::error::Error::TaggingModelPrefixAssigned(name)
+                    )) if name == "Fake"
+                ),
+                "{path}"
+            );
+        }
+        assert_eq!(store.get_tagging_start(PATH.into()).await.unwrap(), start);
+        let plugins = mc.store.get_plugins(Default::default()).await.unwrap();
+        assert!(!plugins.iter().any(|plugin| plugin.name == "Added"));
+
+        // A row already listing the library, made an image classification model: refused.
+        let lookup = mc
+            .add_plugin(
+                model("other/fake.onnx", PluginType::Lookup, vec![LIBRARY.into()]),
+                &ADMIN,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            mc.update_plugin(
+                &lookup.id,
+                PluginForUpdate {
+                    capabilities: Some(vec![PluginType::ImageClassification]),
+                    ..Default::default()
+                },
+                &ADMIN,
+            )
+            .await,
+            Err(super::super::error::Error::TaggingModelPrefixAssigned(_))
+        ));
+        // Elsewhere, a model of another prefix is added.
+        mc.add_plugin(
+            model(
+                "unique.onnx",
+                PluginType::ImageClassification,
+                vec![LIBRARY.into()],
+            ),
+            &ADMIN,
+        )
+        .await
+        .unwrap();
     }
 }

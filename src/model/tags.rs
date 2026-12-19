@@ -27,6 +27,7 @@ use crate::{
 
 use super::{
     ModelController,
+    embeddings::check_library_wide_access,
     error::{Error, Result},
     users::ConnectedUser,
 };
@@ -103,6 +104,8 @@ impl ModelController {
         folder: Option<&str>,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Option<Tag>> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let lock = self.ai_tag_lock(library_id).await;
         let _guard = lock.lock().await;
@@ -214,6 +217,8 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
         tag.generated = true;
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let tag = self
             .get_or_create_path(
@@ -331,6 +336,8 @@ impl ModelController {
         template: TagForAdd,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Read)?;
         let path_string = path.join("/");
         let tag_by_path = self
@@ -467,6 +474,8 @@ impl ModelController {
         update: TagForUpdate,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
         store.update_tag(&tag_id, update.clone()).await?;
@@ -508,6 +517,8 @@ impl ModelController {
         into: String,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let gate = self.tagging_write_gate(library_id).await;
         let _writing = gate.write().await;
@@ -529,6 +540,8 @@ impl ModelController {
         into: String,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
         let merged = store.merge_tag(&old_id, &into).await?;
@@ -616,6 +629,8 @@ impl ModelController {
         new_tag: TagForAdd,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             if !key.tags {
                 return Err(crate::Error::Forbiden.into());
@@ -660,6 +675,8 @@ impl ModelController {
         tag_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Tag> {
+        // A share link to one file never changes the library's tags.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
         let existing = store
@@ -1433,5 +1450,68 @@ mod ai_tag_tests {
         let mut expected = vec![mine.id.clone(), kid.id.clone(), grandkid.id.clone()];
         expected.sort();
         assert_eq!(updated, expected);
+    }
+
+    #[tokio::test]
+    async fn a_share_link_to_one_file_never_changes_the_librarys_tags() {
+        use crate::{
+            error::RsError,
+            model::error::Error as ModelError,
+            tools::auth::{ClaimsLocal, ClaimsLocalType},
+        };
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let dog = my_tag(&mc, "Dog").await;
+        let mine = my_tag(&mc, "Mine").await;
+        let share = ConnectedUser::Share(ClaimsLocal {
+            cr: "c".into(),
+            kind: ClaimsLocalType::File(LIBRARY.into(), "media".into()),
+            exp: u64::MAX,
+        });
+        fn refused<T>(result: Result<T, RsError>) -> bool {
+            matches!(
+                result,
+                Err(RsError::Model(ModelError::ShareTokenInsufficient))
+            )
+        }
+        assert!(refused(
+            mc.add_tag(
+                LIBRARY,
+                TagForAdd {
+                    name: "New".into(),
+                    ..Default::default()
+                },
+                &share
+            )
+            .await
+        ));
+        assert!(refused(
+            mc.update_tag(
+                LIBRARY,
+                dog.id.clone(),
+                TagForUpdate {
+                    name: Some("Cat".into()),
+                    ..Default::default()
+                },
+                &share
+            )
+            .await
+        ));
+        assert!(refused(
+            mc.merge_tag(LIBRARY, dog.id.clone(), mine.id.clone(), &share)
+                .await
+        ));
+        assert!(refused(mc.remove_tag(LIBRARY, &dog.id, &share).await));
+        assert!(refused(
+            mc.get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &share)
+                .await
+        ));
+        assert!(refused(
+            mc.get_ai_tag(LIBRARY, prediction("wd-v3:1", "dog"), None, &share)
+                .await
+        ));
+        // Nothing changed.
+        assert_eq!(all_tags(&mc).await.len(), 2);
+        assert_eq!(stored(&mc, &dog.id).await, dog);
     }
 }

@@ -197,7 +197,10 @@ move under the target with their relations, as a tag move does (their paths and 
 descendants' follow); a child named as one the target already has is kept beside it
 (names are not unique among siblings). The whole merge (the target's names, ids and
 `generated`, the relations, the children moved, the deletion of the merged tag) is one
-transaction (`SqliteLibraryStore::merge_tag`). A merge into
+transaction (`SqliteLibraryStore::merge_tag`). A share link to one file never changes
+the library's tags (a merge, an edit, a deletion, a tag made, an AI tag made or found
+for a prediction: `check_library_wide_access`), nor lists or reads them through the tags
+routes: it gets that file's tags with the file. A merge into
 the tag itself or one of its descendants is refused (400) before anything is written.
 Every merge, the tags route's included, holds the library's tagging write gate (write),
 then its `get_ai_tag` lock, always in that order: no model writes its tags or makes a
@@ -405,8 +408,11 @@ One model per id prefix in a library: an assignment is refused (409 Conflict, na
 model already there) when the library already has a model of the same path or the same
 id prefix (`wd-v3.onnx` and the built-in `tagger:wd-v3`): the two would replace each
 other's scores, and removing one's tags would take the other's
-(`check_tagging_prefix_free`, for image classification plugins only; an update changing
-a model's path is checked on every library it has).
+(`check_tagging_prefix_free_in`, for image classification plugins only). Checked before
+anything is written, on `POST /plugins` (a model added already assigned to libraries,
+against every model but none of its own) and on `PATCH /plugins/{id}` (the libraries it
+newly gets; every library of the row when the update changes its path or makes it an
+image classification model; the row itself never counts).
 
 The choice is the model's **start date** in the library (`tagging_models.start`): now
 with `onlyNewMedias`, none without. It is written before the assignment itself, so a
