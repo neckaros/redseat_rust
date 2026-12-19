@@ -1621,7 +1621,7 @@ impl ModelController {
     }
 
     /// Helper function to send media update events for affected media
-    async fn send_media_update_events(
+    pub(crate) async fn send_media_update_events(
         &self,
         library_id: &str,
         media_ids: &[String],

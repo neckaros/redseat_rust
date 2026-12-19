@@ -72,6 +72,14 @@ pub fn routes(mc: ModelController) -> Router {
             "/tagging/models/:plugin_id/start",
             delete(handler_tagging_clear_start),
         )
+        .route(
+            "/tagging/models/:plugin_id/retag",
+            post(handler_tagging_retag),
+        )
+        .route(
+            "/tagging/models/:plugin_id/tags",
+            delete(handler_tagging_remove_tags),
+        )
         .route("/transfert/:destination", post(handler_transfert))
         .route("/:id/split", get(handler_split))
         .route("/:id/metadata", get(handler_get))
@@ -452,6 +460,37 @@ async fn handler_tagging_clear_start(
 ) -> Result<Json<Value>> {
     let status = mc
         .clear_tagging_start(&library_id, &plugin_id, &user)
+        .await?;
+    Ok(Json(json!(status)))
+}
+
+#[derive(Debug, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TaggingRetagQuery {
+    /// Every media the model tagged, not only those of an older version.
+    #[serde(default)]
+    pub all: bool,
+}
+
+async fn handler_tagging_retag(
+    Path((library_id, plugin_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Query(query): Query<TaggingRetagQuery>,
+) -> Result<Json<Value>> {
+    let status = mc
+        .retag_media_tagging(&library_id, &plugin_id, query.all, &user)
+        .await?;
+    Ok(Json(json!(status)))
+}
+
+async fn handler_tagging_remove_tags(
+    Path((library_id, plugin_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let status = mc
+        .remove_tagging_model_tags(&library_id, &plugin_id, &user)
         .await?;
     Ok(Json(json!(status)))
 }
