@@ -338,7 +338,8 @@ impl ModelController {
     ) -> RsResult<Tag> {
         // A share link to one file never changes the library's tags.
         check_library_wide_access(requesting_user)?;
-        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        // It may create tags: a writer's.
+        requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let path_string = path.join("/");
         let tag_by_path = self
             .get_tags(
@@ -1513,5 +1514,47 @@ mod ai_tag_tests {
         // Nothing changed.
         assert_eq!(all_tags(&mc).await.len(), 2);
         assert_eq!(stored(&mc, &dog.id).await, dog);
+    }
+
+    #[tokio::test]
+    async fn only_a_writer_finds_or_makes_a_tag_by_its_path() {
+        use crate::{
+            domain::library::{LibraryLimits, LibraryRole, LibraryType},
+            error::RsError,
+            model::{
+                error::Error as ModelError,
+                users::{ServerUser, ServerUserLibrariesRights, UserRole},
+            },
+        };
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let user = |role: LibraryRole| {
+            ConnectedUser::Server(ServerUser {
+                id: "u".into(),
+                name: "u".into(),
+                role: UserRole::Read,
+                preferences: Default::default(),
+                libraries: vec![ServerUserLibrariesRights {
+                    id: LIBRARY.into(),
+                    name: "photos".into(),
+                    kind: LibraryType::Photos,
+                    roles: vec![role],
+                    limits: LibraryLimits::default(),
+                }],
+            })
+        };
+        let reader = user(LibraryRole::Read);
+        assert!(matches!(
+            mc.get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &reader)
+                .await,
+            Err(RsError::Model(ModelError::InsufficientLibraryRole { .. }))
+        ));
+        assert!(all_tags(&mc).await.is_empty());
+        let writer = user(LibraryRole::Write);
+        let made = mc
+            .get_or_create_path(LIBRARY, vec!["a", "b"], TagForAdd::default(), &writer)
+            .await
+            .unwrap();
+        assert_eq!((made.name.as_str(), made.path.as_str()), ("b", "/a/"));
     }
 }
