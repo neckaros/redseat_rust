@@ -240,12 +240,34 @@ fn name_link_pictures(groups: &mut [RsGroupDownload]) -> Vec<String> {
 
 /// The title of a file read from a link: its own, else its name without extension.
 fn link_title(read: &RsRequest) -> Option<String> {
+    // A check, a sign-in or a choice of files: the name is the page's, not a file's.
+    if !is_final(read) {
+        return None;
+    }
     let name = || {
         let name = read.filename.as_deref()?;
         let stem = Path::new(name).file_stem()?.to_str()?;
         Some(stem.to_string())
     };
-    (read.title.clone().or_else(name)).filter(|title| !title.trim().is_empty())
+    (read.title.clone().filter(|title| !is_blank(title)))
+        .or_else(name)
+        .filter(|title| !is_blank(title))
+}
+
+fn is_final(request: &RsRequest) -> bool {
+    matches!(
+        request.status,
+        RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
+    )
+}
+
+fn is_blank(title: &str) -> bool {
+    title.trim().is_empty()
+}
+
+/// Whether a request has no title to show.
+fn untitled(request: &RsRequest) -> bool {
+    request.title.as_deref().is_none_or(is_blank)
 }
 
 /// The picture of a file read from a link: its thumbnail, else itself when it is a
@@ -256,11 +278,7 @@ fn link_picture(read: RsRequest) -> Option<RsRequest> {
     }
     let is_photo = read.kind == Some(RsFileType::Photo)
         || (read.mime.as_deref()).is_some_and(|mime| mime.starts_with("image/"));
-    let is_final = matches!(
-        read.status,
-        RsRequestStatus::FinalPrivate | RsRequestStatus::FinalPublic
-    );
-    (is_photo && is_final).then_some(read)
+    (is_photo && is_final(&read)).then_some(read)
 }
 
 /// The file telling a link was read and gave no picture; swept as any file no results
@@ -285,7 +303,7 @@ fn named_results(results: &str, id: &str, title: &str) -> Option<String> {
             picture.and_then(|picture| picture.saved_picture.as_deref()) == Some(id)
         })
         .filter_map(|group| group.requests.first_mut())
-        .filter(|request| request.title.is_none())
+        .filter(|request| untitled(request))
         .map(|request| request.title = Some(title.to_string()))
         .count();
     (named > 0)
@@ -435,7 +453,8 @@ async fn sweep_pictures(folder: &Path, used: &HashSet<String>, min_age: Duration
 }
 
 /// Gives the results showing the picture of a link, and no title, the title found for
-/// it before ([`title_file`]).
+/// it before ([`title_file`]). What was found for them is used again: as recent as new,
+/// as [`keep_again`] does for the other pictures.
 async fn name_after_found_titles(folder: &Path, groups: &mut [RsGroupDownload]) {
     for group in groups {
         let picture = group
@@ -445,11 +464,18 @@ async fn name_after_found_titles(folder: &Path, groups: &mut [RsGroupDownload]) 
         let Some(id) = picture.and_then(|picture| picture.saved_picture.clone()) else {
             continue;
         };
-        let Some(first) = group.requests.first_mut().filter(|r| r.title.is_none()) else {
+        keep_again(&folder.join(picture_file(&id))).await.ok();
+        if !keep_again(&folder.join(title_file(&id)))
+            .await
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(first) = group.requests.first_mut().filter(|r| untitled(r)) else {
             continue;
         };
         if let Ok(title) = fs::read_to_string(folder.join(title_file(&id))).await {
-            first.title = Some(title).filter(|title| !title.trim().is_empty());
+            first.title = Some(title).filter(|title| !is_blank(title));
         }
     }
 }
@@ -773,7 +799,11 @@ impl ModelController {
         // administrator's role is not checked against the libraries there are.
         self.store.get_library_store_optional(library_id)?;
         let folder = pictures_folder(library_id).await.ok()?;
-        if is_link_picture(thumbnail) {
+        // Nothing is kept for a library its clients encrypt.
+        if is_link_picture(thumbnail)
+            && thumbnail.url.starts_with("http")
+            && matches!(self.store.get_library(library_id).await, Ok(Some(library)) if library.crypt != Some(true))
+        {
             self.find_link_picture(library_id, &folder, id, &thumbnail.url)
                 .await;
         }
@@ -825,6 +855,13 @@ impl ModelController {
     /// included), and keeps it; the file's name becomes the title of the results kept
     /// that show the picture and have none.
     async fn read_link_picture(&self, library_id: &str, id: &str, url: &str) -> RsResult<()> {
+        // Found by a run that ended since it was looked for.
+        let folder = pictures_folder(library_id).await?;
+        for file in [picture_file(id), no_picture_file(id)] {
+            if fs::try_exists(folder.join(file)).await? {
+                return Ok(());
+            }
+        }
         let read = {
             let permits = picture_permits(LINK_PICTURES);
             let _permit = permits.acquire().await;
@@ -1057,14 +1094,20 @@ mod tests {
             post_linking("https://host.example/f/2"),
         ];
         groups[1].requests[0].title = Some("Named".into());
+        groups[2].requests[0].title = Some(" ".into());
         name_link_pictures(&mut groups);
         let id = link_picture_id("https://host.example/f/1");
+        let blank = link_picture_id("https://host.example/f/2");
+        std::fs::write(folder.path().join(title_file(&blank)), "clip two").unwrap();
         std::fs::write(folder.path().join(title_file(&id)), "clip one").unwrap();
         name_after_found_titles(folder.path(), &mut groups).await;
         let titles: Vec<Option<&str>> = (groups.iter())
             .map(|group| group.requests[0].title.as_deref())
             .collect();
-        assert_eq!(titles, vec![Some("clip one"), Some("Named"), None]);
+        assert_eq!(
+            titles,
+            vec![Some("clip one"), Some("Named"), Some("clip two")]
+        );
     }
 
     #[test]
@@ -1081,6 +1124,24 @@ mod tests {
             ..video.clone()
         };
         assert_eq!(link_title(&titled).as_deref(), Some("A clip"));
+        // A blank title is none: the file's name is taken.
+        let blank = RsRequest {
+            title: Some("  ".into()),
+            ..video.clone()
+        };
+        assert_eq!(link_title(&blank).as_deref(), Some("clip one"));
+        // A check, a sign-in or a choice of files names no file.
+        for status in [
+            RsRequestStatus::RequireUser,
+            RsRequestStatus::NeedFileSelection,
+            RsRequestStatus::RequireAdd,
+        ] {
+            let page = RsRequest {
+                status,
+                ..video.clone()
+            };
+            assert!(link_title(&page).is_none());
+        }
         assert_eq!(
             link_picture(video.clone())
                 .map(|picture| picture.url)
