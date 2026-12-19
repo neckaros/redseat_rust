@@ -479,25 +479,63 @@ impl SqliteLibraryStore {
     }
 
     pub async fn remove_tag(&self, tag_id: String) -> Result<()> {
-        self.connection.call( move |conn| {
-            let tx = conn.transaction()?;
+        self.connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
 
-            let existing = tx.query_row("SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE id = ?", &[&tag_id],Self::row_to_tag)?;
+                // Its descendants by `parent`, never by path: a path names no tag alone (no
+                // UNIQUE(parent, name), `/` may be in a name). Their relations go first, then
+                // their rows, deepest first: each has no child left when its cascade trigger
+                // runs, nor has the tag itself.
+                let descendants: Vec<String> = {
+                    let mut query = tx.prepare(
+                        "WITH RECURSIVE descendants(id, depth) AS (
+                        SELECT id, 1 FROM tags WHERE parent = ?1
+                        UNION
+                        SELECT tags.id, descendants.depth + 1 FROM tags
+                            JOIN descendants ON tags.parent = descendants.id
+                    ) SELECT id FROM descendants GROUP BY id ORDER BY max(depth) DESC",
+                    )?;
+                    let rows = query.query_map([&tag_id], |row| row.get(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
+                {
+                    let mut deletes = [
+                        "media_tag_mapping",
+                        "book_tag_mapping",
+                        "channel_tag_mapping",
+                        "movie_tag_mapping",
+                        "serie_tag_mapping",
+                        "tags",
+                    ]
+                    .iter()
+                    .map(|table| {
+                        let column = if *table == "tags" { "id" } else { "tag_ref" };
+                        tx.prepare(&format!("DELETE FROM {table} WHERE {column} = ?1"))
+                    })
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                    for descendant in &descendants {
+                        for delete in deletes.iter_mut() {
+                            delete.execute([descendant])?;
+                        }
+                    }
+                }
 
-            tx.execute("DELETE FROM tags WHERE id = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM book_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM media_tag_mapping  WHERE tag_ref = ?", &[&tag_id])?;
-            tx.execute("DELETE FROM channel_tag_mapping WHERE tag_ref = ?", &[&tag_id])?;
-            // Its children: their path starts with its own, compared as a prefix (never a
-            // LIKE pattern, where `_` and `%` in a name match other tags), the case ignored.
-            tx.execute(
-                "DELETE FROM tags WHERE substr(path, 1, length(?1)) = ?1 COLLATE NOCASE",
-                [existing.childs_path()],
-            )?;
+                tx.execute("DELETE FROM tags WHERE id = ?", [&tag_id])?;
+                tx.execute("DELETE FROM book_tag_mapping  WHERE tag_ref = ?", [&tag_id])?;
+                tx.execute(
+                    "DELETE FROM media_tag_mapping  WHERE tag_ref = ?",
+                    [&tag_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM channel_tag_mapping WHERE tag_ref = ?",
+                    [&tag_id],
+                )?;
 
-            tx.commit()?;
-            Ok(())
-        }).await?;
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 }
