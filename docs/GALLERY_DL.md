@@ -176,34 +176,41 @@ link tried; nothing read: the last failure.
 
 Some hosts answer a file only with the cookies its page gave (a guest account's token;
 a video whose CDN wants the site's cookies and its referer). gallery-dl's `-j` mode
-never exports its cookies, so a run of `process` (one link, its files: requests, adds,
-previews, link pictures) runs as a download that fetches nothing instead:
-`--no-download -d <run folder>/files --cookies-export <run folder>/cookies.txt
--o output.mode=null -o init=true -o children=false -o sleep=0
--o postprocessors=[...]`, the other flags as above. The run folder is
-`<config>/gallery-dl/runs/<random>/` (0700 on unix: the exported cookies hold the
-credential's), deleted after the run. Lookups keep `-j`.
+never writes its cookies anywhere, so a run of `process` without a credential (one
+link, its files: requests, adds, previews, link pictures) runs as a download that
+fetches nothing instead: `--no-download -d <run folder>/files -C <run folder>/cookies.txt
+-o output.mode=false -o init=true -o children=false -o sleep=0
+-o postprocessors=[...]`, the other flags as above, with `PYTHONUNBUFFERED=1` (the post
+processors don't flush their lines: a run stopped keeps the posts printed). The run
+folder is `<config>/gallery-dl/runs/<random>/` (0700 on unix), deleted after the run.
+Lookups keep `-j`.
 
 - Its post processors (`metadata`, to stdout) print a line per post, file and link to
   read instead: `redseat:post`, `redseat:file` or `redseat:child`, a tab, then the
   fields as JSON (private ones too: a file's link is its `_url`), read as the `-j`
-  messages they stand for. Any other line (gallery-dl prints each file's path anyway)
-  is skipped.
+  messages they stand for. Any other line is skipped.
 - `init=true` sets the post processors up before the first message (a profile answers
   links to read instead before any post); `children=false` prints those links instead
   of reading them: they are followed as above, each its own run.
 - A download logs its failure instead of printing it and exits with a status other
-  than 0: the failure is its last `[<site>][error]` line (`Class: message`, the message
-  only for an `AbortExtraction`), with the codes below; gallery-dl's own lines
-  (`[gallery-dl][error]`) aside, and exit 64 is still a link it doesn't read.
-- Its cookies: those of the exported file no cookie given to the run has (the
-  credential's cookies file, which holds a site session's too), by domain and name: a
-  cookie of the credential refreshed during the run is still the credential's. The
-  cookies given are read before the run starts (a site session removed meanwhile
-  removes their file); when that file can't be read, the run keeps no cookie.
-- Not with a `Password`, `Token` or OAuth credential: a login's cookies are the
-  credential. A link off the site's listed domains is read without the credential
-  ("The site of a link"), so it keeps them.
+  than 0: the failure is its last `[<site>][error]` line (`Class: message` for one of
+  gallery-dl's failure classes, else the message of an `AbortExtraction`), with the
+  codes below. Lines that aren't the site's are skipped: gallery-dl's own
+  (`[gallery-dl]`), its downloaders' and post processors', and its cookies file's
+  (`cookies: ...`, written after the failure). Exit 64 is still a link it doesn't read.
+- Its cookies file (`-C`) is a copy of the cookies given to the run (the site session's
+  of the link's host, when it has one: `cookies` in the site's options, left out of
+  the run's config), where gallery-dl writes its cookies back at the end
+  (`cookies-update`, on by default). `--cookies-export` is not used: with `init=true` it
+  breaks the run of a profile (gallery-dl's profile extractors have no cookies to
+  write).
+- Its cookies: those of that file whose name no cookie given to the run has, of any
+  domain (a site may give one again on its host or its parent domain). The cookies
+  given are read before the run starts (a site session removed meanwhile removes their
+  file); when that file can't be read, the run has none and keeps none.
+- Not with a credential: a signed-in run's cookies are the account's. A link off the
+  site's listed domains is read without the credential ("The site of a link"), so it
+  keeps them.
 
 ### Errors
 
@@ -334,8 +341,10 @@ by gallery-dl, then without the credential). Anything else answers 404 at once, 
 The file: its link, its headers (`_http_headers`), `filename`, `mime`, `kind`, not
 permanent; the page's referer and cookies dropped; the cookies the site set during the
 run ("A run keeping its cookies") for the file's host (their domain is the host or one
-of its parents), but a name the file already has, and when some were added, the page's
-site (`https://<page host>/`) as referer unless its headers name one; `finalPublic`
+of its parents; a secure one only over https), but a name the file already has, and
+when some were added, the page's site (`https://<page host>/`) as referer unless its
+headers name one (the file's picture, when it is the file itself or its cover, gets
+them the same way); `finalPublic`
 when it needs no headers, else `finalPrivate`. A video gallery-dl
 leaves to yt-dlp (`ytdl:<link>`) is that link, `finalPrivate`: the readers hand a page
 or a playlist to yt-dlp.
@@ -381,7 +390,7 @@ the run's config file; a key without the site would apply to every site):
 Limits:
 
 - gallery-dl doesn't write cookies back: in `-j` mode it never does, and a run keeping
-  its cookies exports them to its own folder, never to the credential's file. A site
+  its cookies writes them to its own copy, never to the credential's file. A site
   rotating its cookies ends the session once the browser's copy moved on; sign in
   again (change the credential).
 - OAuth sign-in is not offered yet.

@@ -664,16 +664,10 @@ async fn process(
         false => (None, None),
     };
     // The cookies the site sets go with the file (some hosts answer it only with those
-    // of its page), unless the run signs in: a login's cookies are the credential.
-    let keep_cookies = !credential.is_some_and(|credential| {
-        matches!(
-            credential.kind,
-            CredentialType::Password | CredentialType::Oauth { .. } | CredentialType::Token
-        )
-    });
+    // of its page), unless the run is signed in: its cookies are then the account's.
     let call = GalleryDlRun {
         url: request.url.clone(),
-        keep_cookies,
+        keep_cookies: credential.is_none(),
         ..Default::default()
     };
     let (output, started) = run_in_turn(site, call, credential, gate, blockers, plugin).await;
@@ -789,28 +783,39 @@ pub fn resolve(
         request.origin_url = post.key().filter(|key| key.starts_with("http"));
     }
     if request.thumbnail.is_none() {
-        request.thumbnail = file_picture(file).map(Box::new);
+        request.thumbnail = file_picture(file).map(|mut picture| {
+            add_run_cookies(&mut picture, cookies, &page);
+            Box::new(picture)
+        });
     }
     Some(request)
 }
 
 /// The cookies the site set during the run (`cookies`, see `GalleryDlRun::keep_cookies`)
-/// of the file's host (or one of its parents) added to its request, but a name it has,
+/// of the file's host (or one of its parents; a secure one only over https) added to its
+/// request, but a name it has,
 /// and when some were, its page's site (`page`) as referer unless its headers name one:
 /// some hosts answer a file only with the cookies and the referer of its page.
 fn add_run_cookies(request: &mut RsRequest, cookies: &[RsCookie], page: &str) {
-    let Some(host) = reqwest::Url::parse(&request.url)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
-    else {
+    let Some(url) = reqwest::Url::parse(&request.url).ok() else {
         return;
     };
+    let Some(host) = url.host_str() else {
+        return;
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let https = url.scheme() == "https";
     let mut own = request.cookies.take().unwrap_or_default();
     let before = own.len();
     for cookie in cookies {
-        let domain = cookie.domain.trim_start_matches('.').to_ascii_lowercase();
+        let domain = (cookie.domain.trim())
+            .trim_matches('.')
+            .to_ascii_lowercase();
         let of_host = host == domain || host.ends_with(&format!(".{domain}"));
-        if of_host && !own.iter().any(|existing| existing.name == cookie.name) {
+        if of_host
+            && (https || !cookie.secure)
+            && !own.iter().any(|existing| existing.name == cookie.name)
+        {
             own.push(cookie.clone());
         }
     }
@@ -1272,9 +1277,27 @@ mod tests {
         clip.fields["_http_headers"] = serde_json::json!({"Referer": "https://r.example/"});
         let read = resolve(page.clone(), &[post(vec![clip])], &cookies).unwrap();
         assert_eq!(read.referer, None);
-        let read = resolve(page, &[post(vec![file("a", "jpg")])], &cookies).unwrap();
+        let read = resolve(page.clone(), &[post(vec![file("a", "jpg")])], &cookies).unwrap();
         assert_eq!((read.cookies, read.referer), (None, None));
         assert_eq!(read.status, RsRequestStatus::FinalPublic);
+
+        // A photo's picture, itself, gets them too; a secure one only over https.
+        let secure = RsCookie {
+            secure: true,
+            ..cookie(".files.example", "secure")
+        };
+        let cookies = [cookie(".files.example", "accountToken"), secure];
+        let mut photo = file("photo", "jpg");
+        photo.url = "http://store1.files.example/photo.jpg".into();
+        let read = resolve(page, &[post(vec![photo])], &cookies).unwrap();
+        let thumbnail = read.thumbnail.unwrap();
+        for request in [&read.cookies, &thumbnail.cookies] {
+            let names: Vec<_> = (request.iter().flatten())
+                .map(|cookie| cookie.name.as_str())
+                .collect();
+            assert_eq!(names, ["accountToken"]);
+        }
+        assert_eq!(thumbnail.referer.as_deref(), Some("https://files.example/"));
     }
 
     #[test]
