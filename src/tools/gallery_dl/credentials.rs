@@ -11,7 +11,8 @@
 //! - a password: `username` and `password`;
 //! - a token: `api-key`.
 //!
-//! gallery-dl doesn't write cookies back in `-j` mode: the file stays what the
+//! gallery-dl never writes cookies back to this file (`-j` mode doesn't export them, a
+//! run keeping its cookies exports them to its own folder): the file stays what the
 //! credential holds. Every run writes its file again (or removes it when it has no
 //! cookies); a session removed removes at once the files holding cookies of its
 //! domain ([`remove_domain_cookies`]).
