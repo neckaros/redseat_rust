@@ -49,6 +49,103 @@ lazy_static! {
     static ref FFPROBE_LOCK: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
 }
 
+/// Client of the FFmpeg downloads: GitHub's API refuses a request without user agent.
+fn ffmpeg_download_client() -> RsResult<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .user_agent(concat!("redseat-rust/", env!("CARGO_PKG_VERSION")))
+        .build()?)
+}
+
+/// The `latest` release of FFmpeg-Builds (formerly BtbN/FFmpeg-Builds), which builds
+/// every day the FFmpeg releases it still supports. The release ships no fixed version:
+/// an old one is dropped once FFmpeg publishes newer ones, so the asset is picked from its list.
+#[cfg(not(target_os = "macos"))]
+const FFMPEG_BUILDS_RELEASE: &str =
+    "https://api.github.com/repos/FFmpeg-Builds/FFmpeg-Builds/releases/tags/latest";
+
+/// Link of the newest FFmpeg release built for `platform` (`win64`, `winarm64`, `linux64`,
+/// `linuxarm64`), never the `master` build.
+#[cfg(not(target_os = "macos"))]
+async fn latest_ffmpeg_builds_url(platform: &str, extension: &str) -> RsResult<String> {
+    #[derive(Deserialize)]
+    struct Release {
+        assets: Vec<Asset>,
+    }
+    #[derive(Deserialize)]
+    struct Asset {
+        name: String,
+        browser_download_url: String,
+    }
+    let body = ffmpeg_download_client()?
+        .get(FFMPEG_BUILDS_RELEASE)
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let release: Release = serde_json::from_slice(&body)?;
+    let names: Vec<&str> = release.assets.iter().map(|a| a.name.as_str()).collect();
+    let name = newest_ffmpeg_builds_asset(&names, platform, extension).ok_or_else(|| {
+        RsError::Error(format!(
+            "No FFmpeg release built for {platform} in {FFMPEG_BUILDS_RELEASE}"
+        ))
+    })?;
+    release
+        .assets
+        .into_iter()
+        .find(|a| a.name == name)
+        .map(|a| a.browser_download_url)
+        .ok_or_else(|| RsError::Error("FFmpeg asset vanished".to_string()))
+}
+
+/// Among FFmpeg-Builds asset names, the static GPL build of the highest release for
+/// `platform`: `ffmpeg-n<version>-latest-<platform>-gpl-<version>.<extension>`.
+#[cfg(any(not(target_os = "macos"), test))]
+fn newest_ffmpeg_builds_asset(names: &[&str], platform: &str, extension: &str) -> Option<String> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let (version, rest) = name.strip_prefix("ffmpeg-n")?.split_once("-latest-")?;
+            if rest != format!("{platform}-gpl-{version}.{extension}") {
+                return None;
+            }
+            let parsed: Vec<u32> = version
+                .split('.')
+                .map(|part| part.parse().ok())
+                .collect::<Option<_>>()?;
+            Some((parsed, name.to_string()))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, name)| name)
+}
+
+/// Link of the newest release of `binary` (`ffmpeg` or `ffprobe`) built by evermeet.cx.
+#[cfg(target_os = "macos")]
+async fn latest_evermeet_url(client: &reqwest::Client, binary: &str) -> RsResult<String> {
+    #[derive(Deserialize)]
+    struct Info {
+        download: Downloads,
+    }
+    #[derive(Deserialize)]
+    struct Downloads {
+        #[serde(rename = "7z")]
+        seven_z: Download,
+    }
+    #[derive(Deserialize)]
+    struct Download {
+        url: String,
+    }
+    let body = client
+        .get(format!("https://evermeet.cx/ffmpeg/info/{binary}/release"))
+        .send()
+        .await?
+        .error_for_status()?
+        .bytes()
+        .await?;
+    let info: Info = serde_json::from_slice(&body)?;
+    Ok(info.download.seven_z.url)
+}
+
 #[serde_as]
 #[derive(Debug, Serialize, strum_macros::AsRefStr)]
 pub enum VideoError {
@@ -254,14 +351,19 @@ impl VideoCommandBuilder {
         tokio::fs::remove_file(Path::new("ffprobe.exe")).await;
 
         #[cfg(target_arch = "x86_64")]
-        const WINDOWS_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-win64-gpl-8.0.zip";
+        const PLATFORM: &str = "win64";
         #[cfg(target_arch = "aarch64")]
-        const WINDOWS_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-winarm64-gpl-8.0.zip";
+        const PLATFORM: &str = "winarm64";
+        let url = latest_ffmpeg_builds_url(PLATFORM, "zip").await?;
 
         let path = get_server_temp_file_path().await?;
         let mut file = tokio::fs::File::create(&path).await?;
         let mut file_buff = tokio::io::BufWriter::new(file);
-        let mut response = reqwest::get(WINDOWS_URL).await?.error_for_status()?;
+        let mut response = ffmpeg_download_client()?
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?;
 
         while let Some(chunk) = response.chunk().await? {
             file_buff.write_all(&chunk).await?;
@@ -338,12 +440,13 @@ impl VideoCommandBuilder {
         let _lock = FFMPEG_LOCK.write().await;
         tokio::fs::remove_file(Path::new("ffmpeg")).await;
         tokio::fs::remove_file(Path::new("ffprobe")).await;
-        const UNIX_FFMPEG_URL: &str = "https://evermeet.cx/ffmpeg/ffmpeg-7.1.7z";
-        const UNIX_FFPROBE_URL: &str = "https://evermeet.cx/ffmpeg/ffprobe-7.1.7z";
+        let client = ffmpeg_download_client()?;
+        let ffmpeg_url = latest_evermeet_url(&client, "ffmpeg").await?;
+        let ffprobe_url = latest_evermeet_url(&client, "ffprobe").await?;
 
         let path = get_server_temp_file_path().await?;
         let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = reqwest::get(UNIX_FFMPEG_URL).await?.error_for_status()?;
+        let mut response = client.get(&ffmpeg_url).send().await?.error_for_status()?;
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
         }
@@ -354,7 +457,7 @@ impl VideoCommandBuilder {
 
         tokio::fs::remove_file(&path).await?;
         let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = reqwest::get(UNIX_FFPROBE_URL).await?.error_for_status()?;
+        let mut response = client.get(&ffprobe_url).send().await?.error_for_status()?;
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
         }
@@ -400,13 +503,18 @@ impl VideoCommandBuilder {
         tokio::fs::remove_file(Path::new("ffprobe")).await;
 
         #[cfg(target_arch = "x86_64")]
-        const WINDOWS_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linux64-gpl-8.0.tar.xz";
+        const PLATFORM: &str = "linux64";
         #[cfg(target_arch = "aarch64")]
-        const WINDOWS_URL: &str = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n8.0-latest-linuxarm64-gpl-8.0.tar.xz";
+        const PLATFORM: &str = "linuxarm64";
+        let url = latest_ffmpeg_builds_url(PLATFORM, "tar.xz").await?;
 
         let path = get_server_temp_file_path().await?;
         let mut file = tokio::fs::File::create(&path).await?;
-        let mut response = reqwest::get(WINDOWS_URL).await?.error_for_status()?;
+        let mut response = ffmpeg_download_client()?
+            .get(&url)
+            .send()
+            .await?
+            .error_for_status()?;
 
         while let Some(chunk) = response.chunk().await? {
             file.write_all(&chunk).await?;
@@ -1481,6 +1589,54 @@ pub async fn concat_videos(segments: &[String], output: &str) -> RsResult<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_newest_ffmpeg_release_is_picked() {
+        let names = [
+            "checksums.sha256",
+            "ffmpeg-master-latest-win64-gpl.zip",
+            "ffmpeg-n8.1-latest-win64-gpl-8.1.zip",
+            "ffmpeg-n9.1-latest-win64-gpl-shared-9.1.zip",
+            "ffmpeg-n9.1-latest-win64-lgpl-9.1.zip",
+            "ffmpeg-n9.1-latest-winarm64-gpl-9.1.zip",
+            "ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+            "ffmpeg-n10.0-latest-linux64-gpl-10.0.tar.xz",
+        ];
+        assert_eq!(
+            super::newest_ffmpeg_builds_asset(&names, "win64", "zip").as_deref(),
+            Some("ffmpeg-n9.1-latest-win64-gpl-9.1.zip")
+        );
+        assert_eq!(
+            super::newest_ffmpeg_builds_asset(&names, "linux64", "tar.xz").as_deref(),
+            Some("ffmpeg-n10.0-latest-linux64-gpl-10.0.tar.xz")
+        );
+        assert_eq!(
+            super::newest_ffmpeg_builds_asset(&names, "linuxarm64", "tar.xz"),
+            None
+        );
+    }
+
+    /// Run with `cargo test --bin redseat-rust the_latest_ffmpeg_release_is_found -- --ignored`.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    #[ignore = "needs the network"]
+    async fn the_latest_ffmpeg_release_is_found() {
+        for (platform, extension) in [
+            ("win64", "zip"),
+            ("winarm64", "zip"),
+            ("linux64", "tar.xz"),
+            ("linuxarm64", "tar.xz"),
+        ] {
+            let url = super::latest_ffmpeg_builds_url(platform, extension)
+                .await
+                .unwrap();
+            println!("{url}");
+            assert!(url.starts_with("https://"));
+            assert!(url.contains("/ffmpeg-n"));
+            assert!(url.contains(&format!("-latest-{platform}-gpl-")));
+            assert!(url.ends_with(extension));
+        }
+    }
+
     use super::*;
 
     #[tokio::test]

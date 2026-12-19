@@ -88,7 +88,7 @@ RsScheduler {
 
 | Binary | Auto-download | Sources |
 |--------|---------------|---------|
-| FFmpeg | Yes | BtbN (Win/Linux), evermeet.cx (macOS) |
+| FFmpeg | Yes, when missing at startup | Newest release, never a fixed version: FFmpeg-Builds `latest` release, formerly BtbN (Win/Linux, asset picked from the GitHub API), evermeet.cx info JSON (macOS) |
 | FFprobe | Yes | Same as FFmpeg |
 | YT-DLP | Yes | GitHub releases |
 | gallery-dl | Yes (weekly) | gdl-org/builds releases; site list from Codeberg |
