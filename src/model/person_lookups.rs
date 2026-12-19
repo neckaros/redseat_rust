@@ -269,6 +269,12 @@ fn no_picture_file(id: &str) -> String {
     format!("{id}.none")
 }
 
+/// The title found for the picture of a link `id` ([`link_title`]), kept as long as the
+/// picture: results read again, or another page showing the link, take it.
+fn title_file(id: &str) -> String {
+    format!("{id}.title")
+}
+
 /// Results kept (their JSON) where those showing the picture `id` and no title are
 /// given `title`; `None` when none is.
 fn named_results(results: &str, id: &str, title: &str) -> Option<String> {
@@ -406,7 +412,9 @@ async fn keep_again(path: &Path) -> std::io::Result<bool> {
 /// Removes the files of `folder` no id of `used` names, but the recent ones. A file
 /// gone meanwhile (a picture being written gets its name) is no error.
 async fn sweep_pictures(folder: &Path, used: &HashSet<String>, min_age: Duration) -> RsResult<()> {
-    let used: HashSet<String> = used.iter().map(|id| picture_file(id)).collect();
+    let used: HashSet<String> = (used.iter())
+        .flat_map(|id| [picture_file(id), title_file(id)])
+        .collect();
     let Some(mut entries) = existing(fs::read_dir(folder).await)? else {
         return Ok(());
     };
@@ -424,6 +432,26 @@ async fn sweep_pictures(folder: &Path, used: &HashSet<String>, min_age: Duration
         }
     }
     Ok(())
+}
+
+/// Gives the results showing the picture of a link, and no title, the title found for
+/// it before ([`title_file`]).
+async fn name_after_found_titles(folder: &Path, groups: &mut [RsGroupDownload]) {
+    for group in groups {
+        let picture = group
+            .group_thumbnail
+            .as_ref()
+            .filter(|t| is_link_picture(t));
+        let Some(id) = picture.and_then(|picture| picture.saved_picture.clone()) else {
+            continue;
+        };
+        let Some(first) = group.requests.first_mut().filter(|r| r.title.is_none()) else {
+            continue;
+        };
+        if let Ok(title) = fs::read_to_string(folder.join(title_file(&id))).await {
+            first.title = Some(title).filter(|title| !title.trim().is_empty());
+        }
+    }
 }
 
 impl ModelController {
@@ -622,10 +650,14 @@ impl ModelController {
             _ => return Ok(found),
         }
         let (pictures, links) = match &mut found {
-            Some(found) => (
-                name_pictures(&lookup.plugin, &mut found.results),
-                name_link_pictures(&mut found.results),
-            ),
+            Some(found) => {
+                let pictures = name_pictures(&lookup.plugin, &mut found.results);
+                let links = name_link_pictures(&mut found.results);
+                if let Ok(folder) = pictures_folder(library_id).await {
+                    name_after_found_titles(&folder, &mut found.results).await;
+                }
+                (pictures, links)
+            }
             None => (vec![], vec![]),
         };
         let permits = picture_permits(&lookup.plugin);
@@ -766,19 +798,21 @@ impl ModelController {
             id.to_string(),
             url.to_string(),
         );
-        let key = (library.clone(), id.clone());
-        let found = FETCHES
-            .run(key, || async move {
-                let read = tokio::spawn(async move {
+        // The task holds the run to its end: a client that stops waiting leaves it
+        // running, and the next one showing the picture waits for it, never reads again.
+        let read = tokio::spawn(async move {
+            let key = (library.clone(), id.clone());
+            FETCHES
+                .run(key, || async move {
                     let found = mc.read_link_picture(&library, &id, &url).await;
                     if found.is_err() {
                         mc.mark_no_picture(&library, &id).await;
                     }
                     found.map_err(|error| format!("{error:#}"))
-                });
-                read.await.unwrap_or_else(|error| Err(error.to_string()))
-            })
-            .await;
+                })
+                .await
+        });
+        let found = read.await.unwrap_or_else(|error| Err(error.to_string()));
         if let Err(error) = found {
             log_error(
                 LogServiceType::Plugin,
@@ -807,7 +841,7 @@ impl ModelController {
             return Ok(());
         };
         if let Some(title) = link_title(&read)
-            && let Err(error) = self.name_link_results(library_id, id, title).await
+            && let Err(error) = self.keep_link_title(library_id, id, title).await
         {
             log_error(
                 LogServiceType::Plugin,
@@ -842,8 +876,15 @@ impl ModelController {
         }
     }
 
-    /// Gives `title` to the results kept showing the picture of a link that have none.
-    async fn name_link_results(&self, library_id: &str, id: &str, title: String) -> RsResult<()> {
+    /// Keeps the title found for the picture of a link ([`title_file`]) and gives it to
+    /// the results kept showing it that have none.
+    async fn keep_link_title(&self, library_id: &str, id: &str, title: String) -> RsResult<()> {
+        let folder = pictures_folder(library_id).await?;
+        fs::create_dir_all(&folder).await?;
+        // Whole or not at all: it is read by its name. What a stop leaves is swept.
+        let part = folder.join(format!("{}.part", nanoid!()));
+        fs::write(&part, &title).await?;
+        fs::rename(&part, folder.join(title_file(id))).await?;
         let store = self.store.get_library_store(library_id)?;
         let picture = id.to_string();
         let update = move |results: &str| named_results(results, &picture, &title);
@@ -1005,6 +1046,25 @@ mod tests {
         let other = link_picture_id("https://host.example/f/3");
         assert!(named_results(&results, &other, "x").is_none());
         assert!(named_results("null", &id, "x").is_none());
+    }
+
+    #[tokio::test]
+    async fn results_read_again_take_the_titles_found_for_their_links() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut groups = vec![
+            post_linking("https://host.example/f/1"),
+            post_linking("https://host.example/f/1"),
+            post_linking("https://host.example/f/2"),
+        ];
+        groups[1].requests[0].title = Some("Named".into());
+        name_link_pictures(&mut groups);
+        let id = link_picture_id("https://host.example/f/1");
+        std::fs::write(folder.path().join(title_file(&id)), "clip one").unwrap();
+        name_after_found_titles(folder.path(), &mut groups).await;
+        let titles: Vec<Option<&str>> = (groups.iter())
+            .map(|group| group.requests[0].title.as_deref())
+            .collect();
+        assert_eq!(titles, vec![Some("clip one"), Some("Named"), None]);
     }
 
     #[test]
@@ -1315,18 +1375,27 @@ mod tests {
             names.sort();
             names
         };
-        for name in ["old.webp", "stopped.part", "used.webp"] {
+        for name in [
+            "old.webp",
+            "stopped.part",
+            "used.webp",
+            "used.title",
+            "used.none",
+            "old.title",
+        ] {
             std::fs::write(folder.path().join(name), "x").unwrap();
         }
         let used = HashSet::from(["used".to_owned()]);
         sweep_pictures(folder.path(), &used, PICTURE_MIN_AGE)
             .await
             .unwrap();
-        assert_eq!(files().len(), 3);
+        assert_eq!(files().len(), 6);
         sweep_pictures(folder.path(), &used, Duration::ZERO)
             .await
             .unwrap();
-        assert_eq!(files(), ["used.webp"]);
+        // The title found for a link goes with its picture; a link without one is
+        // read again.
+        assert_eq!(files(), ["used.title", "used.webp"]);
         // A library with no picture yet.
         sweep_pictures(&folder.path().join("none"), &used, Duration::ZERO)
             .await

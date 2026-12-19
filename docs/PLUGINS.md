@@ -774,7 +774,10 @@ a person again doesn't read the sites again:
   time over the libraries, 60 seconds at most), and the thumbnail of the file they give
   (else the file itself when it is a photo) is kept as the other pictures. The file's
   title, else its name without extension, becomes the title of the results kept that
-  show that picture and have none: the next answer of what is kept shows it. A link
+  show that picture and have none: the next answer of what is kept shows it. It is kept
+  beside the picture, as long as it: results read again, or another page showing the
+  link, take it. One read at a time per link: a client that stops waiting leaves it
+  running, and the next one showing the picture waits for it. A link
   that gives no picture, or fails, answers 404, and is read again an hour later at the
   earliest. A plugin leaves a post's `title` empty when the post gives the link no
   name, so the file's name can take its place.
