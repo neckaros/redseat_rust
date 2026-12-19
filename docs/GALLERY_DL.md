@@ -341,7 +341,8 @@ by gallery-dl, then without the credential). Anything else answers 404 at once, 
 The file: its link, its headers (`_http_headers`), `filename`, `mime`, `kind`, not
 permanent; the page's referer and cookies dropped; the cookies the site set during the
 run ("A run keeping its cookies") for the file's host (their domain is the host or one
-of its parents; a secure one only over https), but a name the file already has, and
+of its parents; a secure one only over https; its path the file's or a parent of it),
+but a name the file already has, and
 when some were added, the page's site (`https://<page host>/`) as referer unless its
 headers name one (the file's picture, when it is the file itself or its cover, gets
 them the same way); `finalPublic`

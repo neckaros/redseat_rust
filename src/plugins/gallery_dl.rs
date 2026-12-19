@@ -792,28 +792,21 @@ pub fn resolve(
 }
 
 /// The cookies the site set during the run (`cookies`, see `GalleryDlRun::keep_cookies`)
-/// of the file's host (or one of its parents; a secure one only over https) added to its
-/// request, but a name it has,
+/// of the file's host (or one of its parents; a secure one only over https) and of its
+/// path (or a parent) added to its request, but a name it has,
 /// and when some were, its page's site (`page`) as referer unless its headers name one:
 /// some hosts answer a file only with the cookies and the referer of its page.
 fn add_run_cookies(request: &mut RsRequest, cookies: &[RsCookie], page: &str) {
     let Some(url) = reqwest::Url::parse(&request.url).ok() else {
         return;
     };
-    let Some(host) = url.host_str() else {
-        return;
-    };
-    let host = host.trim_end_matches('.').to_ascii_lowercase();
-    let https = url.scheme() == "https";
     let mut own = request.cookies.take().unwrap_or_default();
     let before = own.len();
     for cookie in cookies {
-        let domain = (cookie.domain.trim())
-            .trim_matches('.')
-            .to_ascii_lowercase();
-        let of_host = host == domain || host.ends_with(&format!(".{domain}"));
-        if of_host
-            && (https || !cookie.secure)
+        // A cookie of no domain is not one a site set.
+        if !cookie.domain.trim().trim_matches('.').is_empty()
+            && crate::plugins::sources::cookie_goes_to(cookie, Some(&url))
+            && path_matches(&cookie.path, url.path())
             && !own.iter().any(|existing| existing.name == cookie.name)
         {
             own.push(cookie.clone());
@@ -829,6 +822,18 @@ fn add_run_cookies(request: &mut RsRequest, cookies: &[RsCookie], page: &str) {
             .filter(|page| matches!(page.scheme(), "http" | "https"))
             .map(|page| format!("{}/", page.origin().ascii_serialization()));
     }
+}
+
+/// Whether a cookie of `path` goes with a request of `request_path` (RFC 6265, 5.1.4):
+/// the same path, or one under it.
+fn path_matches(path: &str, request_path: &str) -> bool {
+    let path = match path.trim() {
+        "" => "/",
+        path => path,
+    };
+    request_path == path
+        || (request_path.starts_with(path)
+            && (path.ends_with('/') || request_path[path.len()..].starts_with('/')))
 }
 
 /// A file's picture: a photo itself, else its cover (a video's), with the headers the
@@ -1298,6 +1303,29 @@ mod tests {
             assert_eq!(names, ["accountToken"]);
         }
         assert_eq!(thumbnail.referer.as_deref(), Some("https://files.example/"));
+
+        // Only one of its path: another path's cookie of the same name doesn't hide it.
+        let api = RsCookie {
+            path: "/api".into(),
+            ..cookie(".files.example", "token")
+        };
+        let download = RsCookie {
+            value: "download".into(),
+            path: "/download".into(),
+            ..cookie(".files.example", "token")
+        };
+        let mut clip = file("clip", "mp4");
+        clip.url = "https://store1.files.example/download/clip.mp4".into();
+        let page = RsRequest {
+            url: "https://files.example/d/abc".into(),
+            ..Default::default()
+        };
+        let read = resolve(page, &[post(vec![clip])], &[api, download]).unwrap();
+        let cookies = read.cookies.unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].value, "download");
+        assert!(path_matches("/download/", "/download/clip.mp4"));
+        assert!(!path_matches("/down", "/download/clip.mp4"));
     }
 
     #[test]
