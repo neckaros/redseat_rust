@@ -8,6 +8,13 @@
 //! such links runs again on them, in order, until one reads posts (gallery-dl's own
 //! `-J` fails with `output.jsonl`).
 //!
+//! A run that keeps the cookies the site sets ([`GalleryDlRun::keep_cookies`], a file
+//! of a page: some hosts answer the file only with the cookies their page gave) runs as a
+//! download instead (`--no-download`: no file is fetched, but gallery-dl writes its
+//! cookies back to its cookies file, which `-j` never does: a copy of the run's own). Its post processors print each post, file and link
+//! to read instead as a line `redseat:<post|file|child>\t{fields}` (a file's link in
+//! `_url`), read as the messages above; its failure is its last `[site][error]` line.
+//!
 //! One run at a time per site: a run needs the site's [`SiteTurn`], which also guards
 //! the site's cookies file. A run lasts at most [`RUN_TIMEOUT`].
 
@@ -19,7 +26,7 @@ use std::{
 };
 
 use nanoid::nanoid;
-use rs_plugin_common_interfaces::request::{RsManifestKind, RsRequestManifest};
+use rs_plugin_common_interfaces::request::{RsCookie, RsManifestKind, RsRequestManifest};
 use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, BufReader},
@@ -82,6 +89,9 @@ pub struct GalleryDlRun {
     /// Only these posts, counted from 1 (`--post-range`, or the
     /// site's own).
     pub posts: Option<(usize, usize)>,
+    /// Keep the cookies the site sets during the run ([`GalleryDlOutput::cookies`]): a
+    /// file's link may open only with them. Run as a download (see the module's doc).
+    pub keep_cookies: bool,
 }
 
 /// What a run read.
@@ -96,6 +106,9 @@ pub struct GalleryDlOutput {
     /// What cut the list after the posts read, when the site must be left alone
     /// ([`ends_reads`]).
     pub stopped: Option<GalleryDlError>,
+    /// The cookies the site set during the run ([`GalleryDlRun::keep_cookies`]), never
+    /// one given to it (a credential's, a site session's).
+    pub cookies: Vec<RsCookie>,
 }
 
 /// Whether nothing else is asked of the site after a failure of this code: a refused
@@ -356,9 +369,15 @@ impl MessageReader {
         }
     }
 
+    /// A line of a run: a message of `-j`, or a marked line of a run keeping its cookies
+    /// ([`session_message`]); any other line is skipped.
     pub fn push_line(&mut self, line: &str) {
-        let Ok(Value::Array(message)) = serde_json::from_str::<Value>(line.trim()) else {
-            return;
+        let message = match session_message(line) {
+            Some(message) => message,
+            None => match serde_json::from_str::<Value>(line.trim()) {
+                Ok(Value::Array(message)) => message,
+                _ => return,
+            },
         };
         match message.first().and_then(Value::as_i64) {
             Some(2) => {
@@ -430,6 +449,62 @@ impl MessageReader {
     }
 }
 
+/// A line a post processor of a run keeping its cookies prints (`redseat:post`, `file`
+/// or `child`, a tab, the fields as JSON) as the `-j` message it stands for: a post's
+/// Directory, a file (its link in `_url`), a link to read instead.
+fn session_message(line: &str) -> Option<Vec<Value>> {
+    let (kind, fields) = line.strip_prefix("redseat:")?.split_once('\t')?;
+    let fields: Value = serde_json::from_str(fields.trim()).ok()?;
+    let url = || str_field(&fields, "_url").map(|url| Value::String(url.to_string()));
+    Some(match kind {
+        "post" => vec![2.into(), fields],
+        "file" => vec![3.into(), url()?, fields],
+        "child" => vec![6.into(), url()?],
+        _ => return None,
+    })
+}
+
+/// The classes of gallery-dl's failures a download logs as `Class: message`; any other
+/// failure (an `AbortExtraction`) logs its message only.
+const ERROR_CLASSES: [&str; 13] = [
+    "AuthenticationError",
+    "AuthorizationError",
+    "AuthRequired",
+    "ChallengeError",
+    "HttpError",
+    "NotFoundError",
+    "ExtractionError",
+    "FormatError",
+    "FilenameFormatError",
+    "DirectoryFormatError",
+    "FilterError",
+    "InputFileError",
+    "NoExtractorError",
+];
+
+/// The failure a line of gallery-dl's log tells (`[site][error] Class: message`, or only
+/// the message for an `AbortExtraction`), as a `-j` failure is read. Lines that aren't
+/// the site's are skipped: gallery-dl's own (`[gallery-dl]`, an unsupported link), its
+/// downloaders' and post processors', and its cookies file's (written after the failure).
+fn error_line(line: &str) -> Option<GalleryDlError> {
+    let rest = line.strip_prefix('[')?;
+    let (logger, message) = rest.split_once("][error] ")?;
+    let not_the_site = ["gallery-dl", "download", "downloader", "postprocessor"]
+        .iter()
+        .any(|other| logger == *other || logger.starts_with(&format!("{other}.")));
+    if not_the_site || message.trim().is_empty() || message.starts_with("cookies: ") {
+        return None;
+    }
+    let (class, text) = match message.split_once(": ") {
+        Some((class, text)) if ERROR_CLASSES.contains(&class) => (class, text),
+        _ => ("AbortExtraction", message),
+    };
+    Some(GalleryDlError::new(
+        error_code(class, text),
+        format!("{class}: {text}"),
+    ))
+}
+
 /// The code a plugin answers for a gallery-dl failure (its class and message).
 pub fn error_code(class: &str, message: &str) -> i32 {
     let message = message.to_lowercase();
@@ -467,46 +542,97 @@ pub fn is_rate_limit_wait(line: &str) -> bool {
 
 // endregion: messages
 
+/// The post processors of a run keeping its cookies: each post, file and link to read
+/// instead printed as a line `redseat:<kind>\t{fields}` ([`session_message`]), private
+/// fields (`_url`, `_http_headers`...) too. The marks first, the fields after, on the
+/// same line.
+fn session_postprocessors() -> String {
+    // `prepare` is a file's event.
+    let marks = [("post", "post"), ("prepare", "file"), ("child", "child")];
+    let mut postprocessors: Vec<Value> = marks
+        .into_iter()
+        .map(|(event, mark)| {
+            serde_json::json!({
+                "name": "metadata", "event": event, "mode": "custom", "filename": "-",
+                "content-format": format!("redseat:{mark}\t"),
+            })
+        })
+        .collect();
+    postprocessors.push(serde_json::json!({
+        "name": "metadata", "event": "post,prepare,child", "mode": "jsonl",
+        "filename": "-", "private": true,
+    }));
+    Value::Array(postprocessors).to_string()
+}
+
 /// The arguments of a run: fixed flags (no secret) on the command line; the site's
-/// options, when any, in the run's config file (`config_file`).
+/// options, when any, in the run's config file (`config_file`). A run keeping its
+/// cookies (`run_dir`: its folder, where they are exported) runs as a download.
 fn arguments(
     category: &str,
     run: &GalleryDlRun,
     cache_file: &str,
     config_file: Option<&str>,
+    run_dir: Option<&std::path::Path>,
 ) -> Vec<String> {
-    let mut args: Vec<String> = [
-        // Default config files are not read; the run's own is (`--config-json`).
-        "--config-ignore",
-        "--no-input",
-        "-j",
-        "-o",
-        "output.jsonl=true",
-        "-o",
-        "output.private=true",
-        // A rate limit is answered at once (429), not waited out.
-        "-o",
-        "retries=0",
-        "-o",
-        "sleep-429=0",
-        "-o",
-        "extractor.twitter.ratelimit=abort",
-        "-o",
-        "extractor.instagram.pinned=false",
-        // The covers of videos, each given as a file after its video (`is_cover`).
-        "-o",
-        "extractor.twitter.previews=true",
-        "-o",
-        "extractor.tiktok.covers=true",
-        // A profile is its posts: not its picture, nor the music of photos.
-        "-o",
-        "extractor.tiktok.include=posts",
-        "-o",
-        "extractor.tiktok.audio=false",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
+    // Default config files are not read; the run's own is (`--config-json`).
+    let mut args: Vec<String> = vec!["--config-ignore".into(), "--no-input".into()];
+    match run_dir {
+        None => args.extend(
+            ["-j", "-o", "output.jsonl=true", "-o", "output.private=true"].map(String::from),
+        ),
+        Some(dir) => {
+            args.extend([
+                // Nothing fetched, but the hooks run and the cookies are exported.
+                "--no-download".to_string(),
+                "-d".to_string(),
+                dir.join("files").to_string_lossy().to_string(),
+                // A copy of the cookies given, where gallery-dl writes its cookies back
+                // (`cookies-update`; `--cookies-export` breaks a profile's run with
+                // `init`).
+                "-C".to_string(),
+                dir.join(COOKIES_FILE).to_string_lossy().to_string(),
+                // No path printed for each file.
+                "-o".to_string(),
+                "output.mode=false".to_string(),
+                // The hooks from the start (a link to read instead may come first), and
+                // links to read instead printed, not read: `follow_queue` reads them.
+                "-o".to_string(),
+                "init=true".to_string(),
+                "-o".to_string(),
+                "children=false".to_string(),
+                // No wait before each file not fetched.
+                "-o".to_string(),
+                "sleep=0".to_string(),
+                "-o".to_string(),
+                format!("postprocessors={}", session_postprocessors()),
+            ]);
+        }
+    }
+    args.extend(
+        [
+            // A rate limit is answered at once (429), not waited out.
+            "-o",
+            "retries=0",
+            "-o",
+            "sleep-429=0",
+            "-o",
+            "extractor.twitter.ratelimit=abort",
+            "-o",
+            "extractor.instagram.pinned=false",
+            // The covers of videos, each given as a file after its video (`is_cover`).
+            "-o",
+            "extractor.twitter.previews=true",
+            "-o",
+            "extractor.tiktok.covers=true",
+            // A profile is its posts: not its picture, nor the music of photos.
+            "-o",
+            "extractor.tiktok.include=posts",
+            "-o",
+            "extractor.tiktok.audio=false",
+        ]
+        .map(String::from),
+    );
     args.extend(["--cache-file".to_string(), cache_file.to_string()]);
     if let Some(config_file) = config_file {
         args.extend(["--config-json".to_string(), config_file.to_string()]);
@@ -559,6 +685,100 @@ impl Drop for RunConfig {
     }
 }
 
+/// The cookies file of a run keeping its cookies, in its folder ([`RunDir`]).
+const COOKIES_FILE: &str = "cookies.txt";
+
+/// The folder of a run keeping its cookies, in the server's gallery-dl folder: the
+/// cookies file of the run, a copy of the cookies given to it (its `cookies` option, a
+/// file: a site session's) where gallery-dl writes its cookies back (readable by the
+/// server's user only on unix). Deleted with what it holds when dropped. `given`: those
+/// cookies, read before the run starts (the file may be removed while it runs, a site
+/// session removed); `None` when that file can't be read (the run then has none).
+struct RunDir {
+    path: std::path::PathBuf,
+    given: Option<String>,
+}
+
+impl RunDir {
+    async fn create(run: &GalleryDlRun) -> GalleryDlResult<Self> {
+        let given = match run.options.iter().find(|(name, _)| name == "cookies") {
+            Some((_, file)) => tokio::fs::read_to_string(file).await.ok(),
+            None => Some(String::new()),
+        };
+        let path = get_server_file_path_array(vec!["gallery-dl", "runs", &nanoid!()]).await?;
+        tokio::fs::create_dir_all(&path).await?;
+        let dir = Self { path, given };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            tokio::fs::set_permissions(&dir.path, std::fs::Permissions::from_mode(0o700)).await?;
+        }
+        let copy = dir.given.as_deref().unwrap_or_default();
+        tokio::fs::write(dir.path.join(COOKIES_FILE), copy).await?;
+        Ok(dir)
+    }
+
+    /// The cookies the site set during the run: those of its cookies file whose name no
+    /// cookie given to it has. None when the cookies given couldn't be read.
+    async fn cookies_set(&self) -> Vec<RsCookie> {
+        let Some(given) = &self.given else {
+            return vec![];
+        };
+        let written = tokio::fs::read_to_string(self.path.join(COOKIES_FILE))
+            .await
+            .unwrap_or_default();
+        cookies_set(&written, given)
+    }
+}
+
+impl Drop for RunDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The cookies of `written` (Netscape text) whose name no cookie of `given` has, of any
+/// domain: a site may give one again on its host or its parent domain.
+fn cookies_set(written: &str, given: &str) -> Vec<RsCookie> {
+    let given: std::collections::HashSet<String> = (netscape_cookies(given).into_iter())
+        .map(|cookie| cookie.name)
+        .collect();
+    netscape_cookies(written)
+        .into_iter()
+        .filter(|cookie| !given.contains(&cookie.name))
+        .collect()
+}
+
+/// The cookies of a Netscape cookies text (`#HttpOnly_` lines too); an expiry of 0 is a
+/// session cookie.
+fn netscape_cookies(text: &str) -> Vec<RsCookie> {
+    text.lines()
+        .filter_map(|line| {
+            // Leading spaces are skipped, as gallery-dl does.
+            let line = line.trim_start_matches(' ');
+            let (line, http_only) = match line.strip_prefix("#HttpOnly_") {
+                Some(line) => (line, true),
+                None if line.starts_with('#') => return None,
+                None => (line, false),
+            };
+            let fields: Vec<&str> = line.trim_end_matches('\r').splitn(7, '\t').collect();
+            let [domain, _, path, secure, expiry, name, value] = fields.as_slice() else {
+                return None;
+            };
+            Some(RsCookie {
+                domain: domain.to_string(),
+                http_only,
+                path: path.to_string(),
+                secure: secure.eq_ignore_ascii_case("TRUE"),
+                expiration: expiry.parse::<f64>().ok().filter(|expiry| *expiry > 0.0),
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+        })
+        .filter(|cookie| !cookie.domain.is_empty() && !cookie.name.is_empty())
+        .collect()
+}
+
 /// Runs gallery-dl on the link, in the site's turn, following the links it answers
 /// instead of posts.
 pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<GalleryDlOutput> {
@@ -570,9 +790,14 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
     ])
     .await?;
     let cache_file = cache_file.to_string_lossy().to_string();
-    let config = match run.options.is_empty() {
+    // A run keeping its cookies reads a copy of its cookies file (`RunDir`), not it.
+    let options: Vec<(String, String)> = (run.options.iter())
+        .filter(|(name, _)| !(run.keep_cookies && name == "cookies"))
+        .cloned()
+        .collect();
+    let config = match options.is_empty() {
         true => None,
-        false => Some(RunConfig::write(turn.category(), &run.options).await?),
+        false => Some(RunConfig::write(turn.category(), &options).await?),
     };
     let config_file = config
         .as_ref()
@@ -668,9 +893,19 @@ async fn run_once(
     config_file: Option<&str>,
     deadline: tokio::time::Instant,
 ) -> GalleryDlResult<GalleryDlOutput> {
+    let run_dir = match run.keep_cookies {
+        true => Some(RunDir::create(run).await?),
+        false => None,
+    };
     let mut command = Command::new(binary);
     command
-        .args(arguments(category, run, cache_file, config_file))
+        .args(arguments(
+            category,
+            run,
+            cache_file,
+            config_file,
+            run_dir.as_ref().map(|dir| dir.path.as_path()),
+        ))
         // gallery-dl's output in UTF-8 whatever the system's code page.
         .env("PYTHONUTF8", "1")
         .env("PYTHONIOENCODING", "utf-8")
@@ -678,6 +913,11 @@ async fn run_once(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if run_dir.is_some() {
+        // Its post processors don't flush their lines: unbuffered, a run stopped keeps
+        // the posts printed.
+        command.env("PYTHONUNBUFFERED", "1");
+    }
     // Declared after the child: dropped first, the tree is killed before the child.
     let (mut child, mut tree) = ProcessTree::spawn(&mut command)?;
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
@@ -691,6 +931,8 @@ async fn run_once(
     let mut stderr_tail: VecDeque<String> = VecDeque::new();
     let (mut stdout_done, mut stderr_done) = (false, false);
     let mut failure = None;
+    // A download's failure, which it only logs (a run keeping its cookies).
+    let mut logged_failure = None;
     let timeout = || {
         GalleryDlError::new(
             504,
@@ -714,6 +956,11 @@ async fn run_once(
                     if is_rate_limit_wait(&line) {
                         failure = Some(GalleryDlError::new(429, format!("rate limited: {line}")));
                         break;
+                    }
+                    if run_dir.is_some()
+                        && let Some(error) = error_line(&line)
+                    {
+                        logged_failure = Some(error);
                     }
                     stderr_tail.push_back(line);
                     if stderr_tail.len() > 5 {
@@ -747,14 +994,21 @@ async fn run_once(
     };
     if !status.success() {
         let stderr = Vec::from(stderr_tail).join("\n");
-        failure = Some(match status.code() {
-            Some(UNSUPPORTED_URL_EXIT) => {
+        failure = Some(match (status.code(), logged_failure) {
+            (Some(UNSUPPORTED_URL_EXIT), _) => {
                 GalleryDlError::new(404, format!("gallery-dl doesn't read this link: {stderr}"))
             }
-            code => GalleryDlError::internal(format!("gallery-dl exited with {code:?}: {stderr}")),
+            (_, Some(error)) => error,
+            (code, None) => {
+                GalleryDlError::internal(format!("gallery-dl exited with {code:?}: {stderr}"))
+            }
         });
     }
-    reader.finish(failure)
+    let mut output = reader.finish(failure)?;
+    if let Some(dir) = &run_dir {
+        output.cookies = dir.cookies_set().await;
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -959,6 +1213,183 @@ mod tests {
         assert!(read("").finish(None).unwrap().posts.is_empty());
     }
 
+    /// A run keeping its cookies, as its post processors print it: a post, its file, a
+    /// file's path gallery-dl prints anyway, a link to read instead.
+    const SESSION: &str = "redseat:post\t{\"category\": \"filehost\", \"id\": \"abc\", \"name\": \"clip.mp4\"}
+redseat:file\t{\"category\": \"filehost\", \"id\": \"abc\", \"filename\": \"clip\", \"extension\": \"mp4\", \"_url\": \"https://store1.files.example/download/abc/clip.mp4\", \"_http_headers\": null}
+C:\\runs\\files\\filehost\\clip.mp4
+redseat:child\t{\"category\": \"filehost\", \"subcategory\": \"user\", \"_url\": \"https://files.example/u/someone/media\"}
+redseat:file\t{\"filename\": \"no-link\"}
+redseat:other\t{\"_url\": \"https://files.example/x\"}
+";
+
+    #[test]
+    fn reads_the_lines_of_a_run_keeping_its_cookies() {
+        let output = read(SESSION).finish(None).unwrap();
+        assert_eq!(output.listed, 1);
+        let files = &output.posts[0].files;
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            files[0].url,
+            "https://store1.files.example/download/abc/clip.mp4"
+        );
+        assert_eq!(files[0].filename().as_deref(), Some("clip.mp4"));
+        assert_eq!(output.queued, ["https://files.example/u/someone/media"]);
+    }
+
+    #[test]
+    fn a_logged_error_is_read_as_a_failure() {
+        let error =
+            error_line("[filehost][error] NotFoundError: Requested content could not be found")
+                .unwrap();
+        assert_eq!(error.code, 404);
+        assert_eq!(
+            error.message,
+            "NotFoundError: Requested content could not be found"
+        );
+        // An AbortExtraction logs its message only.
+        let error = error_line("[site][error] Redirect to login page").unwrap();
+        assert_eq!(error.code, 401);
+        assert_eq!(error.message, "AbortExtraction: Redirect to login page");
+        let error =
+            error_line("[site][error] Unable to download data:  ConnectionError: refused").unwrap();
+        assert_eq!(error.code, 500);
+        // A message of an AbortExtraction that looks like a class is still its message.
+        let error = error_line("[site][error] NotFound: Profile").unwrap();
+        assert_eq!(error.code, 404);
+        assert_eq!(error.message, "AbortExtraction: NotFound: Profile");
+        // Not the site's failure: its cookies file, a post processor, a downloader.
+        assert!(
+            error_line("[site][error] cookies: Failed to write to 'x' (OSError: no)").is_none()
+        );
+        assert!(error_line("[postprocessor.metadata][error] broken").is_none());
+        assert!(error_line("[downloader.http][error] broken").is_none());
+        // gallery-dl's own lines and other levels are not the site's failure.
+        assert!(error_line("[gallery-dl][error] Unsupported URL 'https://a.example'").is_none());
+        assert!(error_line("[site][info] Requesting guest token").is_none());
+        assert!(error_line("[site][warning] API responded with 429").is_none());
+    }
+
+    #[test]
+    fn keeps_only_the_cookies_the_site_set() {
+        let given = "# Netscape HTTP Cookie File
+.site.example\tTRUE\t/\tTRUE\t2145916800\tsession\tmine
+";
+        let exported = "# Netscape HTTP Cookie File
+
+site.example\tFALSE\t/\tTRUE\t2145916800\tSESSION\tother-name
+.SITE.example\tTRUE\t/\tTRUE\t2145916800\tsession\trefreshed
+www.site.example\tFALSE\t/\tTRUE\t2145916800\tsession\ton-its-host
+  .site.example\tTRUE\t/\tTRUE\t2145916800\tsession\tindented
+.files.example\tTRUE\t/\tFALSE\t0\taccountToken\ttoken
+#HttpOnly_.site.example\tTRUE\t/\tTRUE\t2145916800\tchain\tvalue\twith tab
+broken line
+";
+        let cookies = cookies_set(exported, given);
+        let names: Vec<_> = cookies.iter().map(|c| c.name.as_str()).collect();
+        // The given cookie, refreshed, given again on a host, is still the given one.
+        assert_eq!(names, ["SESSION", "accountToken", "chain"]);
+        assert_eq!(cookies[1].domain, ".files.example");
+        assert_eq!(cookies[1].expiration, None);
+        assert!(!cookies[1].secure);
+        assert!(cookies[2].http_only);
+        assert_eq!(cookies[2].value, "value\twith tab");
+        assert_eq!(cookies[2].expiration, Some(2145916800.0));
+        assert!(cookies_set("", given).is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_cookie_is_kept_when_those_given_could_not_be_read() {
+        let path = std::env::temp_dir().join(format!("redseat-run-{}", nanoid!()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join(COOKIES_FILE),
+            ".site.example\tTRUE\t/\tTRUE\t0\tsession\tmine\n",
+        )
+        .unwrap();
+        let unread = RunDir {
+            path: path.clone(),
+            given: None,
+        };
+        assert!(unread.cookies_set().await.is_empty());
+        drop(unread);
+        assert!(!path.exists());
+
+        // A cookies file that is gone before the run: unread too.
+        let run = GalleryDlRun {
+            options: vec![(
+                "cookies".into(),
+                path.join("gone.txt").to_string_lossy().into(),
+            )],
+            ..Default::default()
+        };
+        let dir = RunDir::create(&run).await.unwrap();
+        assert_eq!(dir.given, None);
+        // The run has none then.
+        assert_eq!(
+            std::fs::read_to_string(dir.path.join(COOKIES_FILE)).unwrap(),
+            ""
+        );
+
+        // Its copy of the cookies given, where gallery-dl writes them back.
+        let given = std::env::temp_dir().join(format!("redseat-given-{}.txt", nanoid!()));
+        let text = ".site.example\tTRUE\t/\tTRUE\t0\tsession\tmine\n";
+        std::fs::write(&given, text).unwrap();
+        let run = GalleryDlRun {
+            options: vec![("cookies".into(), given.to_string_lossy().into())],
+            ..Default::default()
+        };
+        let dir = RunDir::create(&run).await.unwrap();
+        std::fs::remove_file(&given).unwrap();
+        let copy = dir.path.join(COOKIES_FILE);
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        std::fs::write(
+            &copy,
+            format!("{text}.files.example\tTRUE\t/\tFALSE\t0\ttoken\tt\n"),
+        )
+        .unwrap();
+        let names: Vec<_> = (dir.cookies_set().await.into_iter())
+            .map(|cookie| cookie.name)
+            .collect();
+        assert_eq!(names, ["token"]);
+    }
+
+    #[test]
+    fn a_run_keeping_its_cookies_runs_as_a_download() {
+        let run = GalleryDlRun {
+            url: "https://files.example/d/abc".into(),
+            keep_cookies: true,
+            ..Default::default()
+        };
+        let dir = std::path::Path::new("runs").join("one");
+        let args = arguments("filehost", &run, "cache.sqlite3", None, Some(&dir));
+        let joined = args.join(" ");
+        assert!(!args.contains(&"-j".to_string()));
+        assert!(joined.contains("--no-download"));
+        assert!(joined.contains("children=false"));
+        assert!(joined.contains("init=true"));
+        assert!(joined.contains("output.mode=false"));
+        assert!(!joined.contains("--cookies-export"));
+        let export = args.iter().position(|arg| arg == "-C").unwrap();
+        assert_eq!(args[export + 1], dir.join(COOKIES_FILE).to_string_lossy());
+        let postprocessors = (args.iter())
+            .find_map(|arg| arg.strip_prefix("postprocessors="))
+            .unwrap();
+        let postprocessors: Value = serde_json::from_str(postprocessors).unwrap();
+        let formats: Vec<_> = (postprocessors.as_array().unwrap().iter())
+            .filter_map(|pp| pp["content-format"].as_str())
+            .collect();
+        assert_eq!(
+            formats,
+            ["redseat:post\t", "redseat:file\t", "redseat:child\t"]
+        );
+        assert_eq!(args.last().unwrap(), "https://files.example/d/abc");
+        // Otherwise, gallery-dl's messages.
+        let args = arguments("filehost", &run, "cache.sqlite3", None, None);
+        assert!(args.contains(&"-j".to_string()));
+        assert!(!args.join(" ").contains("--no-download"));
+    }
+
     #[test]
     fn reads_a_date_with_or_without_a_fraction() {
         let date = date_millis("2026-12-15 17:01:04").unwrap();
@@ -1062,8 +1493,9 @@ mod tests {
             url: "https://bsky.app/profile/bsky.app".into(),
             options: vec![("password".into(), "secret".into())],
             posts: Some((13, 24)),
+            keep_cookies: false,
         };
-        let args = arguments("bluesky", &run, "cache.sqlite3", Some("run.json"));
+        let args = arguments("bluesky", &run, "cache.sqlite3", Some("run.json"), None);
         let joined = args.join(" ");
         assert!(joined.contains("--post-range 13-24"));
         assert!(joined.contains("--config-json run.json"));
@@ -1072,7 +1504,7 @@ mod tests {
         assert!(!joined.contains("secret"));
         assert_eq!(args.last().unwrap(), "https://bsky.app/profile/bsky.app");
 
-        let joined = arguments("tiktok", &run, "cache.sqlite3", None).join(" ");
+        let joined = arguments("tiktok", &run, "cache.sqlite3", None, None).join(" ");
         assert!(joined.contains("-o extractor.tiktok.tiktok-range=13-24"));
         assert!(!joined.contains("--post-range"));
     }

@@ -220,6 +220,7 @@ fn run_key(
         call.url,
         call.posts,
         call.options,
+        call.keep_cookies,
         credential,
         gate.map(|gate| (&gate.credential, gate.fingerprint)),
         session,
@@ -397,6 +398,7 @@ async fn lookup(
             url,
             posts: Some(posts),
             options,
+            ..Default::default()
         };
         run_in_turn(site, call, credential, gate, blockers, plugin)
     };
@@ -661,13 +663,17 @@ async fn process(
         true => (credential, gate),
         false => (None, None),
     };
+    // The cookies the site sets go with the file (some hosts answer it only with those
+    // of its page), unless the run is signed in: its cookies are then the account's.
     let call = GalleryDlRun {
         url: request.url.clone(),
+        keep_cookies: credential.is_none(),
         ..Default::default()
     };
     let (output, started) = run_in_turn(site, call, credential, gate, blockers, plugin).await;
     let result = output.and_then(|output| {
-        resolve(request, &output.posts).ok_or_else(|| not_found("No such file in this link"))
+        resolve(request, &output.posts, &output.cookies)
+            .ok_or_else(|| not_found("No such file in this link"))
     });
     (result, started)
 }
@@ -711,8 +717,13 @@ pub async fn process_unclaimed(
 
 /// The request for one of the posts' files: the only one, else the one `selected_file`
 /// names, else the choice of them all (`NeedFileSelection`). `None`: no file, or no
-/// file of that name.
-pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequest> {
+/// file of that name. `cookies`: those the site set during the run, given to the file
+/// with its page as referer ([`add_run_cookies`]).
+pub fn resolve(
+    mut request: RsRequest,
+    posts: &[GalleryDlPost],
+    cookies: &[RsCookie],
+) -> Option<RsRequest> {
     let files: Vec<(&GalleryDlPost, &GalleryDlFile)> = posts
         .iter()
         .flat_map(|post| post.files.iter().map(move |file| (post, file)))
@@ -741,12 +752,14 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
     };
     let (post, file) = files[index];
     let link = file_link(file);
+    let page = std::mem::take(&mut request.url);
     // The file's own request: the page's referer and cookies don't go with it.
     request.url = link.url;
     request.headers = link.headers;
     request.referer = None;
     request.cookies = link.cookies;
     request.manifest = link.manifest;
+    add_run_cookies(&mut request, cookies, &page);
     request.status = if file.ytdl_url().is_some() || request.needs_headers() {
         RsRequestStatus::FinalPrivate
     } else {
@@ -770,9 +783,57 @@ pub fn resolve(mut request: RsRequest, posts: &[GalleryDlPost]) -> Option<RsRequ
         request.origin_url = post.key().filter(|key| key.starts_with("http"));
     }
     if request.thumbnail.is_none() {
-        request.thumbnail = file_picture(file).map(Box::new);
+        request.thumbnail = file_picture(file).map(|mut picture| {
+            add_run_cookies(&mut picture, cookies, &page);
+            Box::new(picture)
+        });
     }
     Some(request)
+}
+
+/// The cookies the site set during the run (`cookies`, see `GalleryDlRun::keep_cookies`)
+/// of the file's host (or one of its parents; a secure one only over https) and of its
+/// path (or a parent) added to its request, but a name it has,
+/// and when some were, its page's site (`page`) as referer unless its headers name one:
+/// some hosts answer a file only with the cookies and the referer of its page.
+fn add_run_cookies(request: &mut RsRequest, cookies: &[RsCookie], page: &str) {
+    let Some(url) = reqwest::Url::parse(&request.url).ok() else {
+        return;
+    };
+    let mut own = request.cookies.take().unwrap_or_default();
+    let before = own.len();
+    for cookie in cookies {
+        // A cookie of no domain is not one a site set.
+        if !cookie.domain.trim().trim_matches('.').is_empty()
+            && crate::plugins::sources::cookie_goes_to(cookie, Some(&url))
+            && path_matches(&cookie.path, url.path())
+            && !own.iter().any(|existing| existing.name == cookie.name)
+        {
+            own.push(cookie.clone());
+        }
+    }
+    let added = own.len() > before;
+    request.cookies = (!own.is_empty()).then_some(own);
+    let has_referer =
+        (request.headers.iter().flatten()).any(|(name, _)| name.eq_ignore_ascii_case("referer"));
+    if added && !has_referer {
+        request.referer = reqwest::Url::parse(page)
+            .ok()
+            .filter(|page| matches!(page.scheme(), "http" | "https"))
+            .map(|page| format!("{}/", page.origin().ascii_serialization()));
+    }
+}
+
+/// Whether a cookie of `path` goes with a request of `request_path` (RFC 6265, 5.1.4):
+/// the same path, or one under it.
+fn path_matches(path: &str, request_path: &str) -> bool {
+    let path = match path.trim() {
+        "" => "/",
+        path => path,
+    };
+    request_path == path
+        || (request_path.starts_with(path)
+            && (path.ends_with('/') || request_path[path.len()..].starts_with('/')))
 }
 
 /// A file's picture: a photo itself, else its cover (a video's), with the headers the
@@ -955,7 +1016,7 @@ mod tests {
         );
         // The video resolved: its cover too.
         let posts = vec![post(vec![video])];
-        let resolved = resolve(RsRequest::default(), &posts).unwrap();
+        let resolved = resolve(RsRequest::default(), &posts, &[]).unwrap();
         assert_eq!(
             resolved.thumbnail.unwrap().url,
             "https://cdn.site.example/cover.jpg"
@@ -970,7 +1031,7 @@ mod tests {
             permanent: true,
             ..Default::default()
         };
-        let choice = resolve(request.clone(), &posts).unwrap();
+        let choice = resolve(request.clone(), &posts, &[]).unwrap();
         assert_eq!(choice.status, RsRequestStatus::NeedFileSelection);
         let names: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.name).collect();
         assert_eq!(names, ["a.jpg", "b.mp4"]);
@@ -981,6 +1042,7 @@ mod tests {
                 ..request.clone()
             },
             &posts,
+            &[],
         )
         .unwrap();
         assert_eq!(chosen.url, "https://cdn.example/b.mp4?sig=1");
@@ -997,7 +1059,8 @@ mod tests {
                     selected_file: Some("c.jpg".into()),
                     ..request
                 },
-                &posts
+                &posts,
+                &[]
             )
             .is_none()
         );
@@ -1014,7 +1077,7 @@ mod tests {
             size: Some(1234),
             ..Default::default()
         };
-        let choice = resolve(request.clone(), &posts).unwrap();
+        let choice = resolve(request.clone(), &posts, &[]).unwrap();
         let names: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.name).collect();
         assert_eq!(names, ["3_a.jpg", "a.jpg", "4_a.jpg"]);
 
@@ -1024,6 +1087,7 @@ mod tests {
                 ..request
             },
             &posts,
+            &[],
         )
         .unwrap();
         assert_eq!(chosen.filename.as_deref(), Some("4_a.jpg"));
@@ -1039,7 +1103,7 @@ mod tests {
             headers: Some(vec![("Cookie".into(), "a=b".into())]),
             ..Default::default()
         };
-        let read = resolve(page, &[post(vec![file("a", "jpg")])]).unwrap();
+        let read = resolve(page, &[post(vec![file("a", "jpg")])], &[]).unwrap();
         assert_eq!(read.url, "https://cdn.example/a.jpg?sig=1");
         assert_eq!(read.referer, None);
         assert_eq!(read.cookies, None);
@@ -1187,10 +1251,88 @@ mod tests {
     }
 
     #[test]
+    fn a_file_gets_the_cookies_the_site_set_for_its_host() {
+        let cookie = |domain: &str, name: &str| RsCookie {
+            domain: domain.into(),
+            path: "/".into(),
+            name: name.into(),
+            value: "v".into(),
+            ..Default::default()
+        };
+        let cookies = [
+            cookie(".files.example", "accountToken"),
+            cookie("other.example", "elsewhere"),
+            cookie("store1.files.example", "store"),
+        ];
+        let page = RsRequest {
+            url: "https://files.example/d/abc".into(),
+            ..Default::default()
+        };
+        let mut clip = file("clip", "mp4");
+        clip.url = "https://store1.files.example/download/clip.mp4".into();
+        let read = resolve(page.clone(), &[post(vec![clip.clone()])], &cookies).unwrap();
+        let names: Vec<_> = (read.cookies.iter().flatten())
+            .map(|cookie| cookie.name.as_str())
+            .collect();
+        assert_eq!(names, ["accountToken", "store"]);
+        assert_eq!(read.referer.as_deref(), Some("https://files.example/"));
+        assert_eq!(read.status, RsRequestStatus::FinalPrivate);
+
+        // A referer of its own stays; no cookie of its host, nothing added.
+        clip.fields["_http_headers"] = serde_json::json!({"Referer": "https://r.example/"});
+        let read = resolve(page.clone(), &[post(vec![clip])], &cookies).unwrap();
+        assert_eq!(read.referer, None);
+        let read = resolve(page.clone(), &[post(vec![file("a", "jpg")])], &cookies).unwrap();
+        assert_eq!((read.cookies, read.referer), (None, None));
+        assert_eq!(read.status, RsRequestStatus::FinalPublic);
+
+        // A photo's picture, itself, gets them too; a secure one only over https.
+        let secure = RsCookie {
+            secure: true,
+            ..cookie(".files.example", "secure")
+        };
+        let cookies = [cookie(".files.example", "accountToken"), secure];
+        let mut photo = file("photo", "jpg");
+        photo.url = "http://store1.files.example/photo.jpg".into();
+        let read = resolve(page, &[post(vec![photo])], &cookies).unwrap();
+        let thumbnail = read.thumbnail.unwrap();
+        for request in [&read.cookies, &thumbnail.cookies] {
+            let names: Vec<_> = (request.iter().flatten())
+                .map(|cookie| cookie.name.as_str())
+                .collect();
+            assert_eq!(names, ["accountToken"]);
+        }
+        assert_eq!(thumbnail.referer.as_deref(), Some("https://files.example/"));
+
+        // Only one of its path: another path's cookie of the same name doesn't hide it.
+        let api = RsCookie {
+            path: "/api".into(),
+            ..cookie(".files.example", "token")
+        };
+        let download = RsCookie {
+            value: "download".into(),
+            path: "/download".into(),
+            ..cookie(".files.example", "token")
+        };
+        let mut clip = file("clip", "mp4");
+        clip.url = "https://store1.files.example/download/clip.mp4".into();
+        let page = RsRequest {
+            url: "https://files.example/d/abc".into(),
+            ..Default::default()
+        };
+        let read = resolve(page, &[post(vec![clip])], &[api, download]).unwrap();
+        let cookies = read.cookies.unwrap();
+        assert_eq!(cookies.len(), 1);
+        assert_eq!(cookies[0].value, "download");
+        assert!(path_matches("/download/", "/download/clip.mp4"));
+        assert!(!path_matches("/down", "/download/clip.mp4"));
+    }
+
+    #[test]
     fn a_file_needing_headers_or_yt_dlp_is_read_by_the_server() {
         let mut with_headers = file("a", "jpg");
         with_headers.fields["_http_headers"] = json!({"Referer": "https://site.example/"});
-        let read = resolve(RsRequest::default(), &[post(vec![with_headers])]).unwrap();
+        let read = resolve(RsRequest::default(), &[post(vec![with_headers])], &[]).unwrap();
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
         assert_eq!(
             read.headers.unwrap(),
@@ -1201,7 +1343,7 @@ mod tests {
             url: "ytdl:https://video.example/watch/1".into(),
             fields: json!({"filename": "1", "extension": "mp4"}),
         };
-        let read = resolve(RsRequest::default(), &[post(vec![video])]).unwrap();
+        let read = resolve(RsRequest::default(), &[post(vec![video])], &[]).unwrap();
         assert_eq!(read.url, "https://video.example/watch/1");
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
         assert_eq!(read.manifest, None);
@@ -1235,7 +1377,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let read = resolve(page.clone(), &[post(vec![video])]).unwrap();
+        let read = resolve(page.clone(), &[post(vec![video])], &[]).unwrap();
         assert_eq!(read.url, "https://www.site.example/p/abc/1.mp4");
         assert_eq!(read.status, RsRequestStatus::FinalPrivate);
         assert_eq!(read.filename.as_deref(), Some("abc.mp4"));
@@ -1270,7 +1412,7 @@ mod tests {
                 "_ytdl_manifest_cookies": {"Signature": "s"}
             }),
         };
-        let read = resolve(page, &[post(vec![video])]).unwrap();
+        let read = resolve(page, &[post(vec![video])], &[]).unwrap();
         assert_eq!(read.url, "https://cdn.site.example/v/master.m3u8");
         let manifest = read.manifest.unwrap();
         assert_eq!(manifest.kind, RsManifestKind::Hls);
@@ -1657,6 +1799,53 @@ mod tests {
     }
 
     /// Live runs on a public TikTok profile, two pages of its posts, with their links.
+    /// A file that opens only with the cookies and referer of its page, its run keeping
+    /// them: a TikTok video, else `GALLERY_DL_COOKIES_LINK` of the site
+    /// `GALLERY_DL_COOKIES_SITE` (a category).
+    #[tokio::test]
+    #[ignore]
+    async fn live_file_with_the_cookies_of_its_run() {
+        let url = std::env::var("GALLERY_DL_COOKIES_LINK")
+            .unwrap_or("https://www.tiktok.com/@tiktok/video/7106594312292453675".into());
+        let category = std::env::var("GALLERY_DL_COOKIES_SITE").unwrap_or("tiktok".into());
+        let turn = run::site_turn(&category, RUN_TIMEOUT).await.unwrap();
+        let call = GalleryDlRun {
+            url: url.clone(),
+            keep_cookies: true,
+            ..Default::default()
+        };
+        let output = run::run(&turn, &call).await.unwrap();
+        assert!(!output.cookies.is_empty(), "the run kept no cookie");
+        let request = RsRequest {
+            url,
+            ..Default::default()
+        };
+        let read = resolve(request, &output.posts, &output.cookies).unwrap();
+        let cookies = read.cookies.clone().expect("cookies for the file");
+        let header = (cookies.iter())
+            .map(|cookie| format!("{}={}", cookie.name, cookie.value))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut file = reqwest::Client::new()
+            .get(&read.url)
+            .header("Cookie", header)
+            .header("Range", "bytes=0-1023");
+        if let Some(referer) = &read.referer {
+            file = file.header("Referer", referer);
+        }
+        for (name, value) in read.headers.iter().flatten() {
+            file = file.header(name, value);
+        }
+        let answer = file.send().await.unwrap().error_for_status().unwrap();
+        let mime = answer
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(!mime.starts_with("text/html"), "{mime}");
+    }
+
     #[tokio::test]
     #[ignore]
     async fn live_tiktok_profile() {
@@ -1709,6 +1898,7 @@ mod tests {
                 posts: Some((1, 3)),
                 // An option: the run's config file, deleted after it.
                 options: vec![("videos".into(), "true".into())],
+                ..Default::default()
             },
         )
         .await
