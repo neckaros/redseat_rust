@@ -74,6 +74,19 @@ fn tag_folder(path: &str) -> Option<&'static str> {
 /// The start of the ids of the tags a model gives (`<prefix>:<tag id>`): its id for a
 /// built-in model, its file name for a model installed by hand (as
 /// `TaggingModel::of_plugin` names them).
+/// Runs a model on every image of a media, highest probability first per image. A
+/// model that fails on one of them gives nothing: the media is left as it was.
+async fn run_model(
+    tagger: &dyn MediaTagger,
+    images: &[&[u8]],
+) -> RsResult<Vec<PredictionTagResult>> {
+    let mut predictions = Vec::new();
+    for buffer in images {
+        predictions.append(&mut tagger.tag(buffer.to_vec()).await?);
+    }
+    Ok(predictions)
+}
+
 pub fn tagging_model_id_prefix(path: &str) -> String {
     match BuiltinTagger::from_path(path) {
         Some(tagger) => tagger.id().to_string(),
@@ -498,6 +511,10 @@ impl ModelController {
     /// Tags a media with one model, from its images, and records that the model did
     /// (only when its tags are written and it had images to look at). A failure is
     /// recorded against the media, unless the library is briefly unreadable.
+    ///
+    /// The model runs first. What it saw is written, and recorded, under the library's
+    /// tagging write gate, once checked that the model is still assigned to the library:
+    /// a model taken off the library, its tags removed while it ran, writes nothing back.
     #[allow(clippy::too_many_arguments)]
     pub async fn tag_media_with_model(
         &self,
@@ -510,21 +527,35 @@ impl ModelController {
         notif: bool,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Vec<PredictionTagResult>> {
-        let result = self
-            .write_model_tags(
-                library_id,
-                media_id,
-                plugin,
-                tagger,
-                images,
-                insert_tags,
-                notif,
-                requesting_user,
-            )
-            .await;
+        let predictions = run_model(tagger, images).await;
         if !insert_tags {
-            return result;
+            return predictions;
         }
+        let gate = self.tagging_write_gate(library_id).await;
+        let _writing = gate.read().await;
+        if !self
+            .library_tagging_models(library_id)
+            .await?
+            .iter()
+            .any(|model| model.path == plugin.path)
+        {
+            return predictions;
+        }
+        let result = match predictions {
+            Ok(predictions) if images.is_empty() => Ok(predictions),
+            Ok(predictions) => self
+                .write_model_tags(
+                    library_id,
+                    media_id,
+                    plugin,
+                    &predictions,
+                    notif,
+                    requesting_user,
+                )
+                .await
+                .map(|()| predictions),
+            Err(error) => Err(error),
+        };
         let store = self.store.get_library_store(library_id)?;
         let version = tagging_model_version(&plugin.path);
         match &result {
@@ -549,37 +580,29 @@ impl ModelController {
         result
     }
 
-    /// Runs the model on every image, then, when `insert_tags`, writes what it saw. The
-    /// tags the model gave the media before go first (see
-    /// [`ModelController::remove_media_model_tags`]): a media tagged again, by a newer
-    /// version or by hand, keeps only what the model gives now. A model that fails on
-    /// one of the images writes nothing and leaves the media as it was.
-    #[allow(clippy::too_many_arguments)]
+    /// The tagging write gate of a library (see `tagging_write_gates`).
+    async fn tagging_write_gate(&self, library_id: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let mut gates = self.tagging_write_gates.write().await;
+        gates.entry(library_id.to_string()).or_default().clone()
+    }
+
+    /// Writes what a model saw on a media. The tags the model gave the media before go
+    /// first (see [`ModelController::remove_media_model_tags`]): a media tagged again, by
+    /// a newer version or by hand, keeps only what the model gives now.
     async fn write_model_tags(
         &self,
         library_id: &str,
         media_id: &str,
         plugin: &Plugin,
-        tagger: &dyn MediaTagger,
-        images: &[&[u8]],
-        insert_tags: bool,
+        predictions: &[PredictionTagResult],
         notif: bool,
         requesting_user: &ConnectedUser,
-    ) -> RsResult<Vec<PredictionTagResult>> {
-        let mut all_predictions = Vec::new();
-        for buffer in images {
-            // Highest probability first.
-            let mut prediction = tagger.tag(buffer.to_vec()).await?;
-            all_predictions.append(&mut prediction);
-        }
-        if !insert_tags || images.is_empty() {
-            return Ok(all_predictions);
-        }
+    ) -> RsResult<()> {
         let removed = self
             .remove_media_model_tags(library_id, media_id, &plugin.path)
             .await?;
         let folder = tag_folder(&plugin.path);
-        for tag in &all_predictions {
+        for tag in predictions {
             let Some(db_tag) = self
                 .get_ai_tag(library_id, tag.tag.clone(), folder, requesting_user)
                 .await?
@@ -606,7 +629,7 @@ impl ModelController {
             // The tags taken off are in no event of the ones added.
             self.send_media_tagged(library_id, media_id).await;
         }
-        Ok(all_predictions)
+        Ok(())
     }
 
     /// The id prefixes of the models assigned to the library other than the one of
@@ -677,6 +700,7 @@ impl ModelController {
         let reset = store
             .reset_media_tagging(
                 plugin.path.clone(),
+                tagging_model_id_prefix(&plugin.path),
                 tagging_model_version(&plugin.path),
                 all,
             )
@@ -721,6 +745,11 @@ impl ModelController {
                     "remove_tagging_model_tags".to_string(),
                 )
             })?;
+        // No write of the model goes on meanwhile: one that started before it was taken
+        // off the library has written and recorded what it saw, a later one sees it is
+        // no longer assigned (`tag_media_with_model`).
+        let gate = self.tagging_write_gate(library_id).await;
+        let _removing = gate.write().await;
         let assigned = self.library_tagging_models(library_id).await?;
         if assigned.iter().any(|model| model.path == plugin.path) {
             return Err(super::error::Error::TaggingModelStillAssigned(plugin.name).into());
@@ -1613,6 +1642,46 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn a_model_taken_off_the_library_while_it_ran_writes_nothing_back() {
+        let mc = controller(Arc::new(FakeBackend::default())).await;
+        add_media(&mc, "a", FileType::Photo).await;
+        assign(&mc, false).await;
+        let plugin = mc.store.get_plugin(PLUGIN).await.unwrap().unwrap();
+        // Taken off (and its tags possibly removed) while it ran on the media.
+        mc.update_plugin(
+            PLUGIN,
+            PluginForUpdate {
+                remove_libraries: Some(vec![LIBRARY.into()]),
+                ..Default::default()
+            },
+            &ADMIN,
+        )
+        .await
+        .unwrap();
+        let images: [&[u8]; 1] = [&[1, 2, 3]];
+        let tagger = FakeTagger(vec![("fake:1".into(), "dog".into())]);
+        let predicted = mc
+            .tag_media_with_model(LIBRARY, "a", &plugin, &tagger, &images, true, false, &ADMIN)
+            .await
+            .unwrap();
+        // What it saw is answered, nothing written nor recorded.
+        assert_eq!(predicted.len(), 1);
+        assert!(media_tags(&mc, "a").await.is_empty());
+        let counts = mc
+            .store
+            .get_library_store(LIBRARY)
+            .unwrap()
+            .count_media_tagging(
+                PATH.into(),
+                tagging_model_version(PATH),
+                TAGGING_MAX_ATTEMPTS,
+            )
+            .await
+            .unwrap();
+        assert_eq!((counts.done, counts.failed), (0, 0));
     }
 
     #[tokio::test]

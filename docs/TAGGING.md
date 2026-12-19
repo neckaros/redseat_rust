@@ -72,6 +72,12 @@ tag without any id of the model (made before ids were written and never found ag
 is not recognized as its own and keeps its mapping. Nothing is taken off a media with
 no image to look at.
 
+The model runs first. Its earlier tags are taken off, the new ones written and the
+media recorded as done under the library's tagging write gate (`tagging_write_gates`),
+once checked that the model is still assigned to the library. A removal of the model's
+tags (below) holds the same gate: a model taken off the library while it ran on a
+media writes nothing back, and records nothing.
+
 ## AI tags
 
 Each tag a model gives has an id, `<model>:<tag id>`: `wd-v3:212816`, `ram-plus:17`, or
@@ -447,6 +453,9 @@ POST /libraries/{libraryId}/medias/tagging/models/{pluginId}/retag?all=false
   pass would not take it. Clear the start date first to have those tagged again too.
 - The model's failures are forgotten too (as `process?retryFailed=true`), and a pass
   is queued at once.
+- The model's ids still among alternative names (a custom model's, written before ids
+  were kept apart, under a prefix migration 070 did not know) move to `otherids`
+  first, so its earlier tags are found and replaced.
 - Each media tagged again loses the tags the model gave it before (see "Tagged
   again"), so it is left with what the new version gives, plus a person's choices.
 
@@ -461,7 +470,8 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
 
 - Library admin only. Refused with 409 Conflict while the model, or another row of
   the same plugin path, is still assigned to the library.
-- In one transaction (`remove_model_tags` in the store):
+- In one transaction (`remove_model_tags` in the store), once the model's ids still
+  among alternative names moved to `otherids` (as for a re-tag):
   1. Every mapping with a model's score (never a person's choice) to a tag holding an
      id of the model is deleted, on every media of the library, unless the tag also
      holds an id of a model still assigned to the library (that model may have given
@@ -472,7 +482,9 @@ DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
      child tags, holding no id other than the model's (another model's id, or a
      plugin's, keeps it), and carrying an id of the model or sitting directly in its
      built-in folder (`ai/<model id>`, for the tags made before ids were written).
-     Then the model's folder is deleted if left empty, and `ai` if left empty. A model
+     Then the model's folder is deleted if left empty, and `ai` if left empty, each
+     only while still the folder the models made: `generated` and holding no other
+     id (a person's own `ai` folder stays). A model
      installed by hand has no folder of its own: under `ai/` only the tags with its id
      go.
   3. The model's rows of what it did in the library (`media_tagging`) and its start

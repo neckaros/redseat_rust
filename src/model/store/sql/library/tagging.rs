@@ -388,9 +388,14 @@ impl SqliteLibraryStore {
     /// every one. A media added before the model's start date is left as it is: the pass
     /// would not take it. The failures of the model are forgotten too, as with
     /// [`Self::clear_media_tagging_errors`]. Returns the medias made pending.
+    ///
+    /// The model's ids still among alternative names (`prefix`, see
+    /// `move_model_ai_ids_to_otherids`) move first, so the tags it gave before are found
+    /// and replaced when it tags the medias again.
     pub async fn reset_media_tagging(
         &self,
         model: String,
+        prefix: String,
         version: String,
         all: bool,
     ) -> Result<usize> {
@@ -404,6 +409,7 @@ impl SqliteLibraryStore {
                     OUTDATED.to_string()
                 };
                 let tx = conn.transaction()?;
+                super::tags::move_model_ai_ids_to_otherids(&tx, &[prefix.as_str()])?;
                 let reset = tx.execute(
                     &format!(
                         "DELETE FROM media_tagging AS t WHERE t.model = ?1 AND {which}
@@ -457,7 +463,8 @@ impl SqliteLibraryStore {
     /// 2. the tags left without any media nor other relation that are its AI tags:
     ///    generated (no person edited them), without child tags, holding no id but the
     ///    model's, and carrying one of its ids or sitting in its `folder` (`ai/<folder>`,
-    ///    a built-in model); then that folder and `ai` when left empty;
+    ///    a built-in model); then that folder and `ai` when left empty, generated and
+    ///    holding no other id;
     /// 3. what the model did in the library and its start date.
     pub async fn remove_model_tags(
         &self,
@@ -471,6 +478,9 @@ impl SqliteLibraryStore {
             .connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                // Its ids still among alternative names (a custom model's, from before ids
+                // were kept apart) are found by id below once moved.
+                super::tags::move_model_ai_ids_to_otherids(&tx, &[prefix.as_str()])?;
                 // 1. The model's mappings.
                 let medias = {
                     let model_tags =
@@ -523,14 +533,17 @@ impl SqliteLibraryStore {
                         .collect::<rusqlite::Result<Vec<_>>>()?
                 };
                 delete_unused_tags(&tx, &tags)?;
-                // The folder, then `ai`, when nothing is left in them.
+                // The folder, then `ai`, when nothing is left in them and they are still
+                // the folders the models made: generated (no person edited them) and
+                // holding no id but the model's (`ai` may be a person's own folder).
                 for folder in [folder_id, ai].into_iter().flatten() {
                     let left: Option<Tag> = tx
                         .query_row(
                             &format!(
-                                "SELECT {TAG_COLUMNS} FROM tags t WHERE t.id = ?1 AND {UNUSED}"
+                                "SELECT {TAG_COLUMNS} FROM tags t WHERE t.id = ?2
+                                 AND t.generated = 1 AND {ONLY_MODEL_IDS} AND {UNUSED}"
                             ),
-                            params![folder],
+                            params![prefix, folder],
                             SqliteLibraryStore::row_to_tag,
                         )
                         .optional()?;
@@ -975,7 +988,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             store
-                .reset_media_tagging(model.into(), "v2".into(), false)
+                .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), false)
                 .await
                 .unwrap(),
             1
@@ -995,7 +1008,7 @@ mod tests {
         store.set_tagging_start(model.into(), None).await.unwrap();
         assert_eq!(
             store
-                .reset_media_tagging(model.into(), "v2".into(), true)
+                .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), true)
                 .await
                 .unwrap(),
             3
@@ -1014,7 +1027,7 @@ mod tests {
             .await
             .unwrap();
         store
-            .reset_media_tagging(model.into(), "v2".into(), true)
+            .reset_media_tagging(model.into(), "wd-v3".into(), "v2".into(), true)
             .await
             .unwrap();
         assert!(pending(&store, "other.onnx", "custom").await.len() == 3);
@@ -1316,6 +1329,95 @@ mod tests {
         );
         assert_eq!(tag_ids(&store).await, ["ai", "cat"]);
         assert!(mappings(&store).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn removing_a_models_tags_keeps_the_folders_people_made_theirs() {
+        let model = "tagger:wd-v3";
+        // `ai` a person's own folder (edited, so not generated): it stays, the model's
+        // folder in it goes.
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "ai", None, false, &[]).await;
+        tag(&store, "wd-v3", Some("ai"), true, &[]).await;
+        tag(&store, "dog", Some("wd-v3"), true, &["wd-v3:1"]).await;
+        map(&store, "a", "dog", Some(50)).await;
+        store
+            .remove_model_tags(model.into(), "wd-v3".into(), vec![], Some("wd-v3".into()))
+            .await
+            .unwrap();
+        assert_eq!(tag_ids(&store).await, ["ai"]);
+
+        // The model's folder holding another plugin's id stays, and `ai` with it.
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "ai", None, true, &[]).await;
+        tag(&store, "wd-v3", Some("ai"), true, &["other:5"]).await;
+        tag(&store, "dog", Some("wd-v3"), true, &["wd-v3:1"]).await;
+        map(&store, "a", "dog", Some(50)).await;
+        store
+            .remove_model_tags(model.into(), "wd-v3".into(), vec![], Some("wd-v3".into()))
+            .await
+            .unwrap();
+        assert_eq!(tag_ids(&store).await, ["ai", "wd-v3"]);
+    }
+
+    #[tokio::test]
+    async fn a_custom_models_ids_left_among_alternative_names_are_found() {
+        let store = library_store().await;
+        add_media(&store, "a", FileType::Photo, 1).await;
+        tag(&store, "ai", None, true, &[]).await;
+        tag(&store, "dog", Some("ai"), true, &[]).await;
+        // Written before ids were kept apart, under a prefix the migration did not know.
+        store
+            .connection
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE tags SET alt = 'Doggy|my-model:5' WHERE id = 'dog'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        map(&store, "a", "dog", Some(50)).await;
+
+        // A re-tag moves them, so the model's scores are found and replaced.
+        store
+            .reset_media_tagging(
+                "my-model.onnx".into(),
+                "my-model".into(),
+                "custom".into(),
+                true,
+            )
+            .await
+            .unwrap();
+        let dog = store.get_tag("dog").await.unwrap().unwrap();
+        assert_eq!(dog.alt, Some(vec!["Doggy".to_string()]));
+        assert_eq!(
+            dog.otherids.map(|ids| ids.into_vec()),
+            Some(vec!["my-model:5".to_string()])
+        );
+
+        // So does a removal: its score goes, then the tag and `ai` left empty.
+        store
+            .connection
+            .call(|conn| {
+                conn.execute(
+                    "UPDATE tags SET alt = 'Doggy|my-model:5', otherids = NULL WHERE id = 'dog'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let removed = store
+            .remove_model_tags("my-model.onnx".into(), "my-model".into(), vec![], None)
+            .await
+            .unwrap();
+        assert_eq!(removed.medias, ["a"]);
+        assert!(mappings(&store).await.is_empty());
+        assert!(tag_ids(&store).await.is_empty());
     }
 
     /// A library of tens of thousands of medias: the removal stays quick. Slow to set
