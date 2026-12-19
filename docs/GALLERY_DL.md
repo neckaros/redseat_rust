@@ -222,7 +222,8 @@ the site, with:
 - no parameter but those added by sharing (`igsh`, `_t`, `utm_...`), left out.
 
 `src/model/person_links.rs` reads the plain links again when what reads them changes: the
-list of sites, or the library's URL plugins (added, removed, another version). It looks
+list of sites, gallery-dl's executable (replaced: it may read a site on more domains), or
+the library's URL plugins (added, removed, another version). It looks
 every minute, and reads them once the change is the same at two looks (plugins load one
 after the other); also once after the server starts; an hour later after a failure. A link
 that is now a profile is replaced, at its place, by its account, on the person's links as

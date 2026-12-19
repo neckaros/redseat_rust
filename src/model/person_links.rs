@@ -26,7 +26,7 @@ use crate::{
     error::RsResult,
     model::plugins::PluginQuery,
     tools::{
-        gallery_dl::{matcher, sites},
+        gallery_dl::{self, matcher, sites},
         get_time,
         log::{LogServiceType, log_error, log_info},
     },
@@ -133,8 +133,9 @@ impl ModelController {
         })
     }
 
-    /// What reads links: these url plugins when they are loaded, with their version, and
-    /// the sites gallery-dl knows.
+    /// What reads links: these url plugins when they are loaded, with their version, the
+    /// sites gallery-dl knows, and its executable (a new one may read a site's links on
+    /// more domains, see `matcher`).
     async fn link_readers(&self, parsers: &[PluginWithCredential]) -> u64 {
         let mut paths: Vec<&str> = (parsers.iter())
             .map(|parser| parser.plugin.path.as_str())
@@ -148,6 +149,7 @@ impl ModelController {
             }
         }
         sites::hash_profile_pages(&mut readers);
+        gallery_dl::binary::generation().hash(&mut readers);
         readers.finish()
     }
 
