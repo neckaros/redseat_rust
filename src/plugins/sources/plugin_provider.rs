@@ -4,7 +4,10 @@ use std::{
     path::PathBuf,
     pin::Pin,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -21,7 +24,7 @@ use rs_plugin_common_interfaces::{
 };
 use tokio::{
     fs::{File, create_dir_all},
-    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, BufWriter, DuplexStream, ReadBuf},
     sync::watch,
 };
 use tokio_stream::StreamExt;
@@ -71,6 +74,53 @@ where
                     break;
                 }
             }
+        }
+    }
+}
+
+/// The writer of a plugin upload. Only a writer shut down marks the file complete: a
+/// write stopped early (an error, a client gone) ends the reader too, and what came so
+/// far must never be uploaded as the whole file.
+struct UploadWriter {
+    inner: DuplexStream,
+    finished: Arc<AtomicBool>,
+}
+
+impl AsyncWrite for UploadWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        this.finished.store(true, Ordering::SeqCst);
+        Pin::new(&mut this.inner).poll_shutdown(cx)
+    }
+}
+
+/// `stream`, failing at its end unless its [`UploadWriter`] was shut down.
+fn until_finished<S>(stream: S, finished: Arc<AtomicBool>) -> impl Stream<Item = io::Result<Bytes>>
+where
+    S: Stream<Item = io::Result<Bytes>> + Send + 'static,
+{
+    async_stream::stream! {
+        tokio::pin!(stream);
+        while let Some(chunk) = stream.next().await {
+            yield chunk;
+        }
+        if !finished.load(Ordering::SeqCst) {
+            yield Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the upload stopped before the end of the file",
+            ));
         }
     }
 }
@@ -347,6 +397,11 @@ impl Source for PluginProvider {
     ) -> RsResult<(BoxedStringFuture, Pin<Box<dyn AsyncWrite + Send>>)> {
         let (asyncwriter, asyncreader) = tokio::io::duplex(256 * 1024);
         let streamreader = tokio_util::io::ReaderStream::new(asyncreader);
+        let finished = Arc::new(AtomicBool::new(false));
+        let asyncwriter = UploadWriter {
+            inner: asyncwriter,
+            finished: finished.clone(),
+        };
 
         let request = self
             .plugin_manager
@@ -374,7 +429,7 @@ impl Source for PluginProvider {
         let plugin_manager = self.plugin_manager.clone();
         let source = tokio::spawn(async move {
             if let Some(length) = length {
-                let body = stream_with_idle_timeout(streamreader);
+                let body = until_finished(stream_with_idle_timeout(streamreader), finished);
                 return upload_to_provider(&plugin_manager, &plugin, &request, body, length, &mime)
                     .await;
             }
@@ -385,7 +440,7 @@ impl Source for PluginProvider {
             PathProvider::ensure_filepath(&dest).await?;
 
             let mut writer = BufWriter::new(File::create(&dest).await?);
-            let streamreader = stream_with_idle_timeout(streamreader);
+            let streamreader = until_finished(stream_with_idle_timeout(streamreader), finished);
             tokio::pin!(streamreader);
             while let Some(chunk) = streamreader.next().await {
                 writer.write_all(&chunk?).await?;
@@ -457,10 +512,46 @@ impl<'a, R: AsyncRead + Unpin> Stream for RsReaderStream<'a, R> {
 
 #[cfg(test)]
 mod tests {
-    use super::{StagedUploadCleanup, wait_for_upload_with_idle_timeout};
+    use super::{
+        StagedUploadCleanup, UploadWriter, until_finished, wait_for_upload_with_idle_timeout,
+    };
     use crate::Error;
+    use std::sync::{Arc, atomic::AtomicBool};
     use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
     use tokio::sync::watch;
+    use tokio_stream::StreamExt;
+
+    /// What the upload's stream gives when the writer is shut down or only dropped.
+    async fn upload_stream(shut_down: bool) -> Vec<std::io::Result<bytes::Bytes>> {
+        let (writer, reader) = tokio::io::duplex(64);
+        let finished = Arc::new(AtomicBool::new(false));
+        let mut writer = UploadWriter {
+            inner: writer,
+            finished: finished.clone(),
+        };
+        let stream = until_finished(tokio_util::io::ReaderStream::new(reader), finished);
+        writer.write_all(b"part").await.unwrap();
+        if shut_down {
+            writer.shutdown().await.unwrap();
+        }
+        drop(writer);
+        stream.collect().await
+    }
+
+    #[tokio::test]
+    async fn only_a_writer_shut_down_finishes_an_upload() {
+        let finished = upload_stream(true).await;
+        assert!(finished.iter().all(|chunk| chunk.is_ok()));
+
+        // A write stopped early ends the stream too: the upload fails instead.
+        let stopped = upload_stream(false).await;
+        assert!(stopped.first().is_some_and(|chunk| chunk.is_ok()));
+        assert_eq!(
+            stopped.last().unwrap().as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+    }
 
     #[test]
     fn staged_upload_cleanup_removes_partial_file() {

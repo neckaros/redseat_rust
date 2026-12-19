@@ -128,7 +128,8 @@ go: a call waiting for the turn behind one that met a check never reaches the si
 are never on the command line: they are written to the run's config file,
 `<config>/gallery-dl/runs/<random>.json` (0600 on unix), as
 `{"extractor": {"<category>": {...}}}` with every value a string as it is (`-o` would
-read a password `123456` or `true` as JSON), and deleted after the run.
+read a password `123456` or `true` as JSON), and deleted after the run (one a crash
+left goes a day later, `docs/MEDIA_FILES.md` "Temporary files").
 `--config-ignore` skips only gallery-dl's default config files. `PYTHONUTF8=1` and
 `PYTHONIOENCODING=utf-8` keep its output UTF-8; a line that still isn't is read with
 its bad bytes replaced, and both pipes are read to their end. A Directory message starts a post (one with `count: 0` is
