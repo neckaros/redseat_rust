@@ -7,7 +7,7 @@ use crate::{
         plugin::{PluginForAdd, PluginForInstall, PluginForUpdate},
         plugin_convert_queue::PluginConvertQueueStatus,
     },
-    model::{plugins::PluginQuery, users::ConnectedUser},
+    model::{person_lookups::is_link_picture, plugins::PluginQuery, users::ConnectedUser},
     tools::image_tools::image_mime,
 };
 use axum::{
@@ -231,6 +231,12 @@ async fn handler_request_thumbnail(
     if let Some(picture) = mc.saved_picture(&library_id, &request, &user).await {
         return Ok(saved_picture_response(picture));
     }
+    // A link's picture not found: its link is a page, not a picture.
+    if is_link_picture(&request) {
+        return Err(crate::Error::NotFound(
+            "This link has no picture".to_string(),
+        ));
+    }
     let request = RsRequest {
         status: RsRequestStatus::FinalPrivate,
         ..request
@@ -271,6 +277,12 @@ async fn handler_request_process_stream(
 ) -> Result<Response> {
     if let Some(picture) = mc.saved_picture(&library_id, &request, &user).await {
         return Ok(saved_picture_response(picture));
+    }
+    // A link's picture not found: its link is a page, not a picture.
+    if is_link_picture(&request) {
+        return Err(crate::Error::NotFound(
+            "This link has no picture".to_string(),
+        ));
     }
     let wasm = mc
         .exec_request(request, Some(library_id.clone()), false, None, &user, None)

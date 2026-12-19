@@ -765,6 +765,22 @@ a person again doesn't read the sites again:
   (else its `url`) and the path of the picture's link (not its host or query, which
   change from read to read): the next read of the same posts fetches only the new ones.
   Its id is the thumbnail's `savedPicture`.
+- A post showing no picture whose request is a link read when added (`unprocessed`: a
+  file host's page a forum post links to) gets the picture of its link: a thumbnail
+  that is the link itself (`finalPrivate`, so it is never read for a whole file) with a
+  `savedPicture` named after the link alone. Nothing is read until a client shows it
+  (`/requests/thumbnail` or `/requests/process/stream`, as any `savedPicture`): then the
+  link goes through the request plugins, gallery-dl's sites included (4 links at a
+  time over the libraries, 60 seconds at most), and the thumbnail of the file they give
+  (else the file itself when it is a photo) is kept as the other pictures. The file's
+  title, else its name without extension, becomes the title of the results kept that
+  show that picture and have none: the next answer of what is kept shows it. It is kept
+  beside the picture, as long as it: results read again, or another page showing the
+  link, take it. One read at a time per link: a client that stops waiting leaves it
+  running, and the next one showing the picture waits for it. A link
+  that gives no picture, or fails, answers 404, and is read again an hour later at the
+  earliest. A plugin leaves a post's `title` empty when the post gives the link no
+  name, so the file's name can take its place.
 - An hourly task drops what is past 26 hours, then the pictures that neither the results
   kept nor the import queue use.
 - Each answer marks the posts the library already has, tagged with the person

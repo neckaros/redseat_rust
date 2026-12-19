@@ -218,7 +218,7 @@ One request per post, newest first:
 - `kind` Album when it has several files, else Photo or Video (with `filename` and
   `mime`); `file_count`: how many adding it gives (one without a page link);
 - `thumbnail`: its first photo, else a video's cover (`display_url`: Instagram,
-  Twitter, TikTok), with the file's headers (a file read alone too); `created` from `date`;
+  Twitter, TikTok; else the file's `thumbnail`, as file hosts give it), with the file's headers (a file read alone too); `created` from `date`;
   `title`: the post's title, else the first line of its text; `description`: its text
   (`content`, `text`, `description`, `caption` or `desc`).
 
