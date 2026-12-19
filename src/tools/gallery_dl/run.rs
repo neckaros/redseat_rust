@@ -669,11 +669,20 @@ const COOKIES_FILE: &str = "cookies.txt";
 
 /// The folder of a run keeping its cookies, in the server's gallery-dl folder: its
 /// exported cookies (the credential's among them: readable by the server's user only on
-/// unix). Deleted with what it holds when dropped.
-struct RunDir(std::path::PathBuf);
+/// unix). Deleted with what it holds when dropped. `given`: the cookies given to the run
+/// (its `cookies` option, a file), read before it starts (the file may be removed while
+/// it runs, a site session removed); `None` when that file can't be read.
+struct RunDir {
+    path: std::path::PathBuf,
+    given: Option<String>,
+}
 
 impl RunDir {
-    async fn create() -> GalleryDlResult<Self> {
+    async fn create(run: &GalleryDlRun) -> GalleryDlResult<Self> {
+        let given = match run.options.iter().find(|(name, _)| name == "cookies") {
+            Some((_, file)) => tokio::fs::read_to_string(file).await.ok(),
+            None => Some(String::new()),
+        };
         let path = get_server_file_path_array(vec!["gallery-dl", "runs", &nanoid!()]).await?;
         tokio::fs::create_dir_all(&path).await?;
         #[cfg(unix)]
@@ -681,26 +690,26 @@ impl RunDir {
             use std::os::unix::fs::PermissionsExt;
             tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).await?;
         }
-        Ok(Self(path))
+        Ok(Self { path, given })
     }
 
     /// The cookies the site set during the run: those exported that no cookie given to
-    /// the run (its `cookies` option, a file) has, by domain and name.
-    async fn cookies_set(&self, run: &GalleryDlRun) -> Vec<RsCookie> {
-        let exported = tokio::fs::read_to_string(self.0.join(COOKIES_FILE))
+    /// the run has, by domain and name. None when the cookies given couldn't be read:
+    /// any exported one may be one of them.
+    async fn cookies_set(&self) -> Vec<RsCookie> {
+        let Some(given) = &self.given else {
+            return vec![];
+        };
+        let exported = tokio::fs::read_to_string(self.path.join(COOKIES_FILE))
             .await
             .unwrap_or_default();
-        let given = match run.options.iter().find(|(name, _)| name == "cookies") {
-            Some((_, path)) => tokio::fs::read_to_string(path).await.unwrap_or_default(),
-            None => String::new(),
-        };
-        cookies_set(&exported, &given)
+        cookies_set(&exported, given)
     }
 }
 
 impl Drop for RunDir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&self.path);
     }
 }
 
@@ -858,7 +867,7 @@ async fn run_once(
     deadline: tokio::time::Instant,
 ) -> GalleryDlResult<GalleryDlOutput> {
     let run_dir = match run.keep_cookies {
-        true => Some(RunDir::create().await?),
+        true => Some(RunDir::create(run).await?),
         false => None,
     };
     let mut command = Command::new(binary);
@@ -868,7 +877,7 @@ async fn run_once(
             run,
             cache_file,
             config_file,
-            run_dir.as_ref().map(|dir| dir.0.as_path()),
+            run_dir.as_ref().map(|dir| dir.path.as_path()),
         ))
         // gallery-dl's output in UTF-8 whatever the system's code page.
         .env("PYTHONUTF8", "1")
@@ -965,7 +974,7 @@ async fn run_once(
     }
     let mut output = reader.finish(failure)?;
     if let Some(dir) = &run_dir {
-        output.cookies = dir.cookies_set(run).await;
+        output.cookies = dir.cookies_set().await;
     }
     Ok(output)
 }
@@ -1243,6 +1252,35 @@ broken line
         assert_eq!(cookies[2].value, "value\twith tab");
         assert_eq!(cookies[2].expiration, Some(2145916800.0));
         assert!(cookies_set("", given).is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_cookie_is_kept_when_those_given_could_not_be_read() {
+        let path = std::env::temp_dir().join(format!("redseat-run-{}", nanoid!()));
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(
+            path.join(COOKIES_FILE),
+            ".site.example\tTRUE\t/\tTRUE\t0\tsession\tmine\n",
+        )
+        .unwrap();
+        let unread = RunDir {
+            path: path.clone(),
+            given: None,
+        };
+        assert!(unread.cookies_set().await.is_empty());
+        drop(unread);
+        assert!(!path.exists());
+
+        // A cookies file that is gone before the run: unread too.
+        let run = GalleryDlRun {
+            options: vec![(
+                "cookies".into(),
+                path.join("gone.txt").to_string_lossy().into(),
+            )],
+            ..Default::default()
+        };
+        let dir = RunDir::create(&run).await.unwrap();
+        assert_eq!(dir.given, None);
     }
 
     #[test]

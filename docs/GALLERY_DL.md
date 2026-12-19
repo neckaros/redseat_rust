@@ -198,7 +198,9 @@ credential's), deleted after the run. Lookups keep `-j`.
   (`[gallery-dl][error]`) aside, and exit 64 is still a link it doesn't read.
 - Its cookies: those of the exported file no cookie given to the run has (the
   credential's cookies file, which holds a site session's too), by domain and name: a
-  cookie of the credential refreshed during the run is still the credential's.
+  cookie of the credential refreshed during the run is still the credential's. The
+  cookies given are read before the run starts (a site session removed meanwhile
+  removes their file); when that file can't be read, the run keeps no cookie.
 - Not with a `Password`, `Token` or OAuth credential: a login's cookies are the
   credential. A link off the site's listed domains is read without the credential
   ("The site of a link"), so it keeps them.
