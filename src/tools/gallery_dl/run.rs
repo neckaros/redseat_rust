@@ -224,10 +224,13 @@ impl GalleryDlFile {
     }
 
     /// The cover picture a site gives a file (`display_url`: a video's, on Instagram; a
-    /// cover given as a file of its own is put there, see [`Self::is_cover`]), when it is
-    /// a link.
+    /// cover given as a file of its own is put there, see [`Self::is_cover`]; else
+    /// `thumbnail`, as file hosts give one), when it is a link.
     pub fn cover_url(&self) -> Option<&str> {
-        str_field(&self.fields, "display_url").filter(|url| url.starts_with("http"))
+        ["display_url", "thumbnail"]
+            .into_iter()
+            .filter_map(|field| str_field(&self.fields, field))
+            .find(|url| url.starts_with("http"))
     }
 
     /// Whether this file is only the cover of the video before it (a `type` of `preview`
@@ -813,6 +816,9 @@ mod tests {
 [2,{"category":"tiktok","id":"3"}]
 [3,"https://video.example/e/?a=1",{"type":"video","id":"3","filename":"","extension":"mp4"}]
 [3,"https://img.example/e.jpg",{"type":"cover","id":"3","filename":"e","extension":"jpg"}]
+[2,{"category":"filehost","id":"4"}]
+[3,"https://cdn.example/f.mp4",{"filename":"f","extension":"mp4","thumbnail":"https://img.example/f.png"}]
+[3,"https://cdn.example/g.mp4",{"filename":"g","extension":"mp4","thumbnail":"/f.png"}]
 "#,
         )
         .finish(None)
@@ -835,6 +841,10 @@ mod tests {
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].filename().as_deref(), Some("3.mp4"));
         assert_eq!(files[0].cover_url(), Some("https://img.example/e.jpg"));
+        // A file host's thumbnail, when it is a link.
+        let files = &output.posts[3].files;
+        assert_eq!(files[0].cover_url(), Some("https://img.example/f.png"));
+        assert_eq!(files[1].cover_url(), None);
     }
 
     #[test]

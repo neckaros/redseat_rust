@@ -3004,7 +3004,9 @@ impl ModelController {
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
-        // Load thumbnail
+        // Load thumbnail; the picture of a link is a page, not a picture.
+        let thumbnail =
+            thumbnail.filter(|thumbnail| !super::person_lookups::is_link_picture(thumbnail));
         let loaded_thumb = if let Some(thumbnail) = thumbnail {
             self.load_thumbnail(library_id, &id, thumbnail).await
         } else {

@@ -102,6 +102,38 @@ impl SqliteLibraryStore {
         Ok(())
     }
 
+    /// Changes the results kept that show the picture `picture` (an id the server gives,
+    /// see `model::person_lookups`): `update` answers their new JSON, `None` to leave
+    /// them as they are.
+    pub async fn update_person_lookups_showing(
+        &self,
+        picture: &str,
+        update: impl Fn(&str) -> Option<String> + Send + 'static,
+    ) -> Result<()> {
+        // A picture's id is hexadecimal: nothing in it means anything to LIKE.
+        let pattern = format!("%\"{picture}\"%");
+        self.connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let rows: Vec<(String, String)> = tx
+                    .prepare("SELECT id, results FROM person_lookups WHERE pictures LIKE ?")?
+                    .query_map([&pattern], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for (id, results) in rows {
+                    if let Some(results) = update(&results) {
+                        tx.execute(
+                            "UPDATE person_lookups SET results = ? WHERE id = ?",
+                            params![results, id],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Drops the results read before `since` (ms).
     pub async fn remove_person_lookups_before(&self, since: i64) -> Result<()> {
         self.connection
@@ -240,6 +272,28 @@ mod tests {
         store.remove_person_lookup(page1, true).await.unwrap();
         assert!(!kept("page1").await && !kept("page2").await);
         assert!(kept("other").await);
+    }
+
+    #[tokio::test]
+    async fn only_the_results_showing_a_picture_change() {
+        let store = store().await;
+        for id in ["page1", "page2"] {
+            let saved = lookup(id, "a", 100);
+            store.save_person_lookup(saved, false).await.unwrap();
+        }
+        store
+            .update_person_lookups_showing("picture-page1", |results| {
+                Some(results.replace("at", "seen at"))
+            })
+            .await
+            .unwrap();
+        store
+            .update_person_lookups_showing("picture-page2", |_| None)
+            .await
+            .unwrap();
+        let kept = async |id: &str| store.get_person_lookup(id, 0).await.unwrap().unwrap();
+        assert_eq!(kept("page1").await, "\"page1 seen at 100\"");
+        assert_eq!(kept("page2").await, "\"page2 at 100\"");
     }
 
     #[tokio::test]
