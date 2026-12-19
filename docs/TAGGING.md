@@ -20,8 +20,8 @@ installed by hand in the plugins folder with its tag list beside it.
 | The model a plugin row runs (built-in or custom) | `src/model/plugins/taggers.rs` |
 | Tagging a media, writing its tags | `prediction_with_video_images` in `src/model/medias.rs` |
 | AI tags: ids, folders, merging | `get_ai_tag` in `src/model/tags.rs` (see "AI tags") |
-| What each model did, versions, start dates, status, the backend (`TaggingBackend`) | `src/model/tagging.rs` |
-| Tables and queries of the pass | `src/model/store/sql/library/tagging.rs`, migration `072 - MEDIA TAGGING.sql` |
+| What each model did, versions, start dates, status, re-tagging, removing a model's tags, the backend (`TaggingBackend`) | `src/model/tagging.rs` |
+| Tables and queries of the pass, of re-tagging and of the removal | `src/model/store/sql/library/tagging.rs`, migrations `072 - MEDIA TAGGING.sql` and `073 - MEDIA TAG MAPPING INDEX.sql` |
 | The one-time legacy step (needs both databases) | `apply_tagging_legacy` in `src/model/store.rs` |
 | The background pass | `src/tools/scheduler/tagging.rs` |
 | Routes | `src/routes/medias.rs` (`/tagging/...`) |
@@ -41,7 +41,11 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    photo is not read nor the video frames taken, and the media gets no tags.
 2. Each tag kept is added to the media with its probability as confidence, rounded and
    held between 2 and 100 (1 marks a person's choice).
-3. Once a model wrote its tags on a media, the media is recorded as tagged by that
+3. Before a model writes its tags on a media, the tags it gave the media before are
+   taken off (see "Tagged again"), so a media tagged again keeps only what the model
+   gives now. The model runs on every image first: one that fails on an image writes
+   nothing and leaves the media as it was.
+4. Once a model wrote its tags on a media, the media is recorded as tagged by that
    model (see "The tagging pass"), so the pass does not tag it again. Nothing is
    recorded when the tags are only shown, not written (`/predict` without inserting
    them), nor for a media with no image to look at. Tagging a media, `/predict`
@@ -49,11 +53,24 @@ nothing from `crate::model`, the routes or the store, and has its own error type
    model and charges no media a failed attempt. A share link to one file of the
    library is not enough either, nor for the routes of the tagging pass (status,
    process, clearing a start date).
-4. When a tag already has a score on the media (another model, another frame), the
+5. When a tag already has a score on the media (another model, another frame), the
    higher score stays (`ADD_MEDIA_TAG` in `src/model/store/sql/library/medias.rs`). A
    confidence of none or 1 is a person's choice: it is written as given, and no score
    replaces it. The rule is in the query itself, so it also holds for a tag given twice
    in one update and for updates that run at the same time.
+
+### Tagged again
+
+A media can be tagged again by a model: re-tagged (see "Re-tagging"), processed again,
+or tagged by hand (`/predict` writing its tags). Before writing, the model's earlier
+tags are taken off the media: every mapping with a model's score (2 to 100, never a
+person's choice, a confidence of none or 1) to a tag holding an id of this model
+(`<model id>:...`, an exact element of `otherids`; `wd-v3` never matches `wd-v3x:1`).
+A tag that also holds an id of another model assigned to the library keeps its
+mapping: that model may have given it (two AI tags of two models merged into one). A
+tag without any id of the model (made before ids were written and never found again)
+is not recognized as its own and keeps its mapping. Nothing is taken off a media with
+no image to look at.
 
 ## AI tags
 
@@ -218,9 +235,10 @@ ids start with the model's file name (`wd-v1-4-tags:<id>`).
 ## The tagging pass
 
 A model tags the medias imported while it is assigned to their library. The tagging
-pass tags the others: the medias a library held before the model was assigned, those
-imported while a built-in model was downloading, and every media again when a
-built-in model changes.
+pass tags the others: the medias a library held before the model was assigned, and
+those imported while a built-in model was downloading. A built-in model that changes
+does not tag the library again by itself: that only happens when asked (see
+"Re-tagging").
 
 ### What each model did
 
@@ -251,12 +269,15 @@ it. Nothing else writes one. The version is:
 
 | Model | Version |
 | --- | --- |
-| Built-in | `<id>/<12 hex>`: a SHA-256 of the names and checksums of its pinned files and of its description (`BuiltinTagger::version`, now `wd-v3/385e7f992534` and `ram-plus/18597052ff29`). Moving the model to other files, or changing its description, changes it, and the pass tags every media again. The test `versions_are_pinned` holds the values, so it never changes by accident. |
-| Installed by hand | `custom`, always: replacing the `.onnx` does not tag the library again. |
-| Recorded at the upgrade | `legacy`, see below. Done whatever the model's version. |
+| Built-in | `<id>/<12 hex>`: a SHA-256 of the names and checksums of its pinned files and of its description (`BuiltinTagger::version`, now `wd-v3/385e7f992534` and `ram-plus/18597052ff29`). Moving the model to other files, or changing its description, changes it. The medias it tagged before stay done, counted as `outdated` in the status, until someone asks for them to be tagged again (see "Re-tagging"). The test `versions_are_pinned` holds the values, so it never changes by accident. |
+| Installed by hand | `custom`, always: replacing the `.onnx` does not tag the library again, and its medias are never outdated. |
+| Recorded at the upgrade | `legacy`, see below. Never outdated. |
+
+A media is done for a model once it has a row with a version, whatever the version.
 
 A failure is counted on the row (`attempts`, `error`), with the version it was made
-with: a new version starts its attempts again. A success forgets them.
+with: a new version starts its attempts again (a media given up on is tried again by
+the new version). A success forgets them.
 
 ### Libraries that existed before
 
@@ -264,8 +285,8 @@ The medias a library held before version 72 were tagged at import by the models
 assigned to it then. So, once per library, they are recorded as done (`legacy`) for
 each image classification model assigned to the library at that moment, photos and
 videos, and the pass leaves them alone. A model assigned later tags them like any
-other library's. A built-in model that changes later does not tag them again either:
-a `legacy` row is done whatever the version.
+other library's. A `legacy` row is never outdated: a re-tag of the outdated medias
+leaves them as they are, only a re-tag of `all` tags them again.
 
 Which models are assigned is in the server database, which a library migration
 cannot read: migration 072 only leaves a marker (`tagging_legacy_pending`) in a
@@ -280,7 +301,7 @@ removed.
 
 For each library and each model assigned to it, a photo or video is pending when:
 
-1. it has no row saying the model tagged it in its current version (or `legacy`);
+1. it has no row saying the model tagged it, in any version (or `legacy`);
 2. the model has no start date in the library, or the media was added after it;
 3. it has not failed 3 times with this version (`TAGGING_MAX_ATTEMPTS`).
 
@@ -368,6 +389,7 @@ Under `/libraries/{libraryId}/medias`:
       "model": "available",
       "total": 12000,
       "done": 9000,
+      "outdated": 0,
       "pending": 48,
       "failed": 2,
       "skipped": 2950
@@ -382,9 +404,10 @@ Under `/libraries/{libraryId}/medias`:
 | `start` | The model's start date in the library (ms); left out when every media is tagged. |
 | `model` | `available` (its files are there), `downloading` (a built-in model downloading), `missing` (a built-in model not downloaded yet, or the model or tag list file of a model installed by hand gone). |
 | `total` | The photos and videos of the library. |
-| `done` | Tagged by the model in its current version, or recorded at the upgrade. |
+| `done` | Tagged by the model, in any of its versions, or recorded at the upgrade. |
+| `outdated` | Of `done`: tagged by an older version of the model (not recorded at the upgrade). Tagged again only when asked (`/retag`). Always 0 for a model installed by hand. Read as 0 from a server without it. |
 | `skipped` | Not done, added before the start date: left alone. |
-| `failed` | Not done, given up on after 3 attempts with this version. |
+| `failed` | Not done, given up on after 3 attempts with the current version. |
 | `pending` | The rest: what the pass still has to tag. |
 
 The same models are in the library stats (`processing.tagging`, see
@@ -397,6 +420,70 @@ failures of the library's models are forgotten first. Refused when no model is
 assigned to the library.
 
 `DELETE /tagging/models/{pluginId}/start` (library admin): see above.
+
+`POST /tagging/models/{pluginId}/retag?all=false` (library admin): see "Re-tagging".
+Answers the status above.
+
+`DELETE /tagging/models/{pluginId}/tags` (library admin): see "Removing a model's
+tags". Answers the status above, of the models left.
+
+These routes, like `process` and clearing a start date, need access to the whole
+library: a share link to one of its files is never enough.
+
+### Re-tagging
+
+A model tags a media again only when asked:
+
+```
+POST /libraries/{libraryId}/medias/tagging/models/{pluginId}/retag?all=false
+```
+
+- Library admin only, for a model assigned to the library; refused for a library its
+  clients encrypt (the server cannot read it).
+- By default, the model's `outdated` medias become pending again: those a built-in
+  model tagged in an older version. With `all=true`, every media the model tagged,
+  legacy and current version included.
+- A media added before the model's start date is left as it is, done or skipped: the
+  pass would not take it. Clear the start date first to have those tagged again too.
+- The model's failures are forgotten too (as `process?retryFailed=true`), and a pass
+  is queued at once.
+- Each media tagged again loses the tags the model gave it before (see "Tagged
+  again"), so it is left with what the new version gives, plus a person's choices.
+
+### Removing a model's tags
+
+Taking a model off a library (`PATCH /plugins/{id}`) keeps the tags it gave. Removing
+them is a separate, explicit step, once the model is no longer assigned:
+
+```
+DELETE /libraries/{libraryId}/medias/tagging/models/{pluginId}/tags
+```
+
+- Library admin only. Refused (`InvalidParams`) while the model, or another row of
+  the same plugin path, is still assigned to the library.
+- In one transaction (`remove_model_tags` in the store):
+  1. Every mapping with a model's score (never a person's choice) to a tag holding an
+     id of the model is deleted, on every media of the library, unless the tag also
+     holds an id of a model still assigned to the library (that model may have given
+     it).
+  2. Then the tags left without any media (nor book, channel, movie or show) are
+     deleted when they are the model's AI tags: `generated` (a tag a person edited, or
+     one an AI tag was merged into, is theirs and stays, only its scores go), without
+     child tags, holding no id other than the model's (another model's id, or a
+     plugin's, keeps it), and carrying an id of the model or sitting directly in its
+     built-in folder (`ai/<model id>`, for the tags made before ids were written).
+     Then the model's folder is deleted if left empty, and `ai` if left empty. A model
+     installed by hand has no folder of its own: under `ai/` only the tags with its id
+     go.
+  3. The model's rows of what it did in the library (`media_tagging`) and its start
+     date go: assigned again, it starts clean, as a model never assigned.
+- The tags deleted are found unused in the same transaction, so they are deleted
+  without the cascade of a tag deleted (which reads the whole tag table for each tag):
+  triggers are switched off for that one statement. The index of migration 073 on the
+  medias' mappings (`tag_ref`) keeps the rest quick: on a library of 30,000 medias with
+  240,000 scores over 5,000 tags, the removal takes about 3 seconds in a debug build.
+- Each tag deleted gets a deletion record. The events are few: `tags` (`Deleted`) and
+  `medias` (`Updated`), 100 items each at most (see `SSE.md`).
 
 ## Testing with a real model
 

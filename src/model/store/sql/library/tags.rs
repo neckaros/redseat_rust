@@ -93,7 +93,7 @@ pub(super) fn move_ai_ids_to_otherids(conn: &rusqlite::Connection) -> rusqlite::
 }
 
 impl SqliteLibraryStore {
-    fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
+    pub(super) fn row_to_tag(row: &Row) -> rusqlite::Result<Tag> {
         Ok(Tag {
             id: row.get(0)?,
             name: row.get(1)?,
