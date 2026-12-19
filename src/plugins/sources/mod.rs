@@ -1156,6 +1156,24 @@ impl UnsavedFile {
         }
     }
 
+    /// Saves the file as a media by `insert` (its database row), and keeps it once that
+    /// worked. Runs apart from the caller: a caller dropped meanwhile must not remove the
+    /// file of a row the database still writes.
+    pub async fn save<F>(self, insert: F) -> RsResult<()>
+    where
+        F: Future<Output = RsResult<()>> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let inserted = insert.await;
+            if inserted.is_ok() {
+                drop(self.saved());
+            }
+            inserted
+        })
+        .await
+        .map_err(|error| crate::Error::Error(format!("Saving the media stopped: {error}")))?
+    }
+
     /// The file is now a media's: it stays. Gives the storage back.
     pub fn saved(mut self) -> Box<dyn Source> {
         self.file = Unsaved::Nothing;
@@ -1290,6 +1308,29 @@ mod unsaved_file_tests {
             .await
             .unwrap();
         assert!(!root.path().join("duplicate.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_save_outlives_its_caller() {
+        let root = tempfile::tempdir().unwrap();
+        // The caller gone while the row is written: the row lands, the file stays.
+        let file = written(root.path(), "saved.bin").await;
+        let insert = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        };
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), file.save(insert)).await;
+        assert!(cancelled.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(root.path().join("saved.bin").exists());
+
+        // A row that failed: the file goes.
+        let file = written(root.path(), "failed.bin").await;
+        let failed = file
+            .save(async { Err(Error::Error("constraint".into())) })
+            .await;
+        assert!(failed.is_err());
+        assert!(gone(&root.path().join("failed.bin")).await);
     }
 
     #[tokio::test]

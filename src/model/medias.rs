@@ -1369,13 +1369,13 @@ impl ModelController {
             crate::tools::log::LogServiceType::Source,
             format!("update {:?}", infos),
         );
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m.saved());
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         let r = self
@@ -2179,13 +2179,13 @@ impl ModelController {
         new_file.kind = file_type_from_mime_or_filename(&new_file.mimetype, &new_file.name);
 
         let store = self.store.get_library_store(library_id)?;
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m.saved());
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         let library: crate::model::libraries::ServerLibraryForRead = self
@@ -2997,13 +2997,13 @@ impl ModelController {
             ..Default::default()
         };
 
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m.saved());
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
@@ -3372,13 +3372,13 @@ impl ModelController {
             );
         }
 
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m.saved());
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
