@@ -164,6 +164,28 @@ async fn update() -> GalleryDlResult<()> {
     )))
 }
 
+/// Whether gallery-dl has an executable for this platform.
+pub fn supported() -> bool {
+    BINARY_URL.is_some()
+}
+
+/// The executable when it is there with the list of sites (a week-old one refreshed in
+/// the background), else their download started in the background and an error at once
+/// (503): for what can't wait minutes.
+pub async fn ready_now() -> GalleryDlResult<PathBuf> {
+    let binary = binary_path().await?;
+    if sites::sites().is_none() {
+        load_saved_sites().await;
+    }
+    if fs::metadata(&binary).await.is_ok() && sites::sites().is_some() {
+        return ensure_ready().await;
+    }
+    tokio::spawn(async {
+        let _ = update().await;
+    });
+    Err(GalleryDlError::new(503, "gallery-dl is not downloaded yet"))
+}
+
 /// How many times the executable was replaced since the server started.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::SeqCst)
@@ -221,11 +243,12 @@ async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlRe
     }
     let result = if executable {
         let _execution = EXECUTION_LOCK.write().await;
+        // gallery-dl kept running to tell the site of links runs the old one: stopped
+        // first, the old file can be deleted.
+        matcher::stop();
         let replaced = replace(&temporary, target).await;
         if replaced.is_ok() {
             GENERATION.fetch_add(1, Ordering::SeqCst);
-            // gallery-dl kept running to tell the site of links runs the old one.
-            matcher::stop();
         }
         replaced
     } else {

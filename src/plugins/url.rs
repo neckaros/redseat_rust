@@ -231,7 +231,8 @@ async fn fallback(
     gallery_dl: &GalleryDlFallback,
     blockers: &Blockers,
 ) -> RsRequest {
-    if !plain_file(&request.url, content_type)
+    if !gallery_dl.targeted
+        && !plain_file(&request.url, content_type)
         && let Some(read) = super::gallery_dl::process_unclaimed(
             &request,
             |site| gallery_dl.allows(&site.category),

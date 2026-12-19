@@ -67,16 +67,27 @@ about 40 MB while it runs.
   idle stop: it is killed (its whole tree) and started again, once. Still nothing, or it
   doesn't start (not downloaded, no executable for the platform, not listening in 30 s):
   the link is no site's, logged, and for a minute links are no site's without asking
-  (each would wait for it otherwise). People's links tell this from a link of no site:
-  their reading again fails (tried again an hour later), and a link added meanwhile is
-  kept as it is with the library's links read again.
+  (each would wait for it otherwise). Not downloaded yet: its download starts in the
+  background, the link is no site's at once (a link never waits for a download). A
+  platform with no executable never asks it: links are on the list's domains only.
+  People's links tell this from a link of no site: those left unread are read again an
+  hour later (the others are changed all the same), and a link added meanwhile is kept
+  as it is with the library's links read again at the next look.
 - The server stopping (Ctrl-C, the restart for the daemon) stops it: the exit runs no
   destructor, and on unix it is in a process group of its own. Killed otherwise (a
   crash), it stops by itself once idle; on Windows its job object goes with the server.
 - The swap of the executable stops it (or the next link does, when one is being asked);
   it starts with the execution lock held, as runs do.
-- Credentials don't follow: a site's cookies are written for the site's own domains
-  ("Credentials"), so gallery-dl sends them nowhere else.
+- Credentials don't follow: a link off the site's listed domains is read without the
+  plugin's credential (a login or an API key isn't tied to a domain as cookies are, and
+  a refusal there would say nothing of the credential on the site). A site that moves
+  keeps its sign-in once gallery-dl's list names the new domain (refreshed weekly).
+- A link on another domain is an account of the site only when gallery-dl reads it
+  with the extractor of the site's profiles (the subcategory it gives the site's profile
+  example, "User Profiles" else "Creators"): another page, a file or a short link of
+  the site on that domain is no account.
+- A link on the domains of a site of the list is that site's: an added plugin of another
+  site doesn't ask gallery-dl about it, nor does a request aimed at a plugin.
 
 ## Adding a site
 
@@ -281,7 +292,7 @@ plugin too.
 ## Process
 
 Only a link of the site ("The site of a link": one of its domains, or read as the site
-by gallery-dl). Anything else answers 404 at once, no run. Its files (every post's):
+by gallery-dl, then without the credential). Anything else answers 404 at once, no run. Its files (every post's):
 
 - one file: the file;
 - several: `needFileSelection` with `files` (named `{filename}.{extension}`), unless

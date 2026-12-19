@@ -638,7 +638,8 @@ fn post_title(post: &GalleryDlPost) -> Option<String> {
 
 /// The file of a link of the site, or the choice of its files (unless `selected_file`
 /// names one). A link the site doesn't read (none of its domains, nor read as the site
-/// by gallery-dl, see `matcher`) answers 404 at once.
+/// by gallery-dl, see `matcher`) answers 404 at once; one off its listed domains is read
+/// without the credential.
 async fn process(
     site: &GalleryDlSite,
     request: RsRequest,
@@ -653,6 +654,13 @@ async fn process(
             Instant::now(),
         );
     }
+    // Off the site's listed domains (read as the site by gallery-dl), without the
+    // credential: a login or an API key isn't tied to a domain as cookies are, and a
+    // refusal there says nothing of the credential on the site.
+    let (credential, gate) = match sites::site_has_url(site, &request.url) {
+        true => (credential, gate),
+        false => (None, None),
+    };
     let call = GalleryDlRun {
         url: request.url.clone(),
         ..Default::default()

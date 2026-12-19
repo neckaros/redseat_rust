@@ -141,6 +141,13 @@ pub fn profile_url(site: &GalleryDlSite, id: &str) -> Option<String> {
     site_has_url(site, &url).then_some(url)
 }
 
+/// The example of the site's profiles, as [`profile_id`] reads them: its "User
+/// Profiles" page, else "Creators", with a single placeholder.
+pub fn profile_example(site: &GalleryDlSite) -> Option<String> {
+    let (before, placeholder, after) = profile_page(site, &PROFILE_PAGES[..2])?;
+    Some(format!("{before}{placeholder}{after}"))
+}
+
 /// What comes before the id in the link of a profile, its placeholder, and what comes
 /// after: the example of the first of these pages the site has with a single placeholder.
 fn profile_page<'a>(

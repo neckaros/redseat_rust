@@ -70,41 +70,69 @@ pub async fn site_of(url: &str) -> Option<GalleryDlSite> {
     sites::site(&category(url).await?)
 }
 
-/// Whether the site reads the link: one of its domains, else gallery-dl reads it as
-/// this site.
+/// Whether the site reads the link: one of its domains, else (on no domain of another
+/// site of the list) gallery-dl reads it as this site.
 pub async fn site_reads(site: &GalleryDlSite, url: &str) -> bool {
-    sites::site_has_url(site, url) || category(url).await.as_deref() == Some(&site.category)
+    if sites::site_has_url(site, url) {
+        return true;
+    }
+    sites::site_for_url(url).is_none() && category(url).await.as_deref() == Some(&site.category)
 }
 
 /// The account a link is the profile of: on one of a site's domains
-/// ([`sites::account_link`]), else on a domain gallery-dl reads as the site. An error
-/// when gallery-dl couldn't be asked: the link may be an account all the same.
+/// ([`sites::account_link`]), else on a domain gallery-dl reads as the site, with the
+/// extractor of the site's profiles (the subcategory gallery-dl gives the site's
+/// profile example: another page of the site, a file or a short link, is no account).
+/// An error when gallery-dl couldn't be asked: the link may be an account all the same.
 pub async fn account_link(url: &str) -> GalleryDlResult<Option<RsLink>> {
     if sites::site_for_url(url).is_some() {
         return Ok(sites::account_link(url));
     }
-    let Some(category) = try_category(url).await? else {
+    let Some(found) = try_extractor(url).await? else {
         return Ok(None);
     };
-    Ok(sites::site(&category).and_then(|site| sites::account_link_on(&site, url)))
+    let Some(site) = sites::site(&found.category) else {
+        return Ok(None);
+    };
+    let Some(example) = sites::profile_example(&site) else {
+        return Ok(None);
+    };
+    if try_extractor(&example).await? != Some(found) {
+        return Ok(None);
+    }
+    Ok(sites::account_link_on(&site, url))
 }
 
 /// The category of gallery-dl's extractor for the link, `None` for a link it doesn't
-/// read, not http, or when gallery-dl couldn't be asked (see [`try_category`]).
+/// read, not http, or when gallery-dl couldn't be asked (see [`try_extractor`]).
 pub async fn category(url: &str) -> Option<String> {
-    try_category(url).await.ok().flatten()
+    try_extractor(url)
+        .await
+        .ok()
+        .flatten()
+        .map(|found| found.category)
 }
 
-/// The category of gallery-dl's extractor for the link, `None` for a link it doesn't
-/// read or not http. An error when gallery-dl couldn't be asked: logged, then it isn't
-/// asked for [`PAUSE_AFTER_FAILURE`] (an error too, not logged). Answers are kept until
-/// the executable changes.
-pub async fn try_category(url: &str) -> GalleryDlResult<Option<String>> {
-    if !is_web_link(url) {
+/// What gallery-dl reads a link with: its extractor's category (the site) and
+/// subcategory (the kind of page).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Extractor {
+    pub category: String,
+    pub subcategory: String,
+}
+
+/// gallery-dl's extractor for the link, `None` for a link it doesn't read, not http,
+/// or on a platform gallery-dl has no executable for. An error when gallery-dl couldn't
+/// be asked: logged, then it isn't asked for [`PAUSE_AFTER_FAILURE`] (an error too, not
+/// logged); not downloaded yet: its download starts, an error at once. Answers are kept
+/// until the executable changes.
+pub async fn try_extractor(url: &str) -> GalleryDlResult<Option<Extractor>> {
+    let url = url.trim();
+    if !is_web_link(url) || !binary::supported() {
         return Ok(None);
     }
     let mut matcher = MATCHER.lock().await;
-    let answer = matcher.category(url).await;
+    let answer = matcher.extractor(url).await;
     if let Err(error) = &answer
         && error.code != UNAVAILABLE
     {
@@ -135,17 +163,18 @@ pub async fn shutdown() {
     matcher.process = None;
 }
 
-/// An http or https link, as gallery-dl gets it on a line of its own.
+/// An http or https link, as gallery-dl gets it on a line of its own and prints it back:
+/// no control character, no space.
 fn is_web_link(url: &str) -> bool {
-    !url.chars().any(char::is_control)
+    !url.chars().any(|c| c.is_control() || c.is_whitespace())
         && reqwest::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
 
 #[derive(Default)]
 struct Matcher {
     process: Option<MatcherProcess>,
-    /// By link: the category, `None` for a link gallery-dl doesn't read.
-    answers: HashMap<String, Option<String>>,
+    /// By link: its extractor, `None` for a link gallery-dl doesn't read.
+    answers: HashMap<String, Option<Extractor>>,
     /// The executable the answers come from ([`binary::generation`]).
     generation: u64,
     markers: u64,
@@ -156,11 +185,12 @@ struct Matcher {
 }
 
 impl Matcher {
-    async fn category(&mut self, url: &str) -> GalleryDlResult<Option<String>> {
+    async fn extractor(&mut self, url: &str) -> GalleryDlResult<Option<Extractor>> {
         let generation = binary::generation();
         if generation != self.generation {
             self.answers.clear();
             self.process = None;
+            self.paused_until = None;
             self.generation = generation;
         }
         if let Some(answer) = self.answers.get(url) {
@@ -185,7 +215,7 @@ impl Matcher {
         answer
     }
 
-    async fn ask(&mut self, url: &str) -> GalleryDlResult<Option<String>> {
+    async fn ask(&mut self, url: &str) -> GalleryDlResult<Option<Extractor>> {
         // A process that stopped (idle, killed) or is about to is started again, and
         // so is one that didn't answer: once. One that doesn't start isn't tried again.
         let mut last_error = None;
@@ -204,12 +234,12 @@ impl Matcher {
             self.markers += 1;
             let marker = format!("redseat-match-end-{}", self.markers);
             match process.ask(url, &marker).await {
-                Ok(category) => {
+                Ok(found) => {
                     if self.answers.len() >= MAX_ANSWERS {
                         self.answers.clear();
                     }
-                    self.answers.insert(url.to_string(), category.clone());
-                    return Ok(category);
+                    self.answers.insert(url.to_string(), found.clone());
+                    return Ok(found);
                 }
                 Err(error) => {
                     self.process = None;
@@ -224,7 +254,7 @@ impl Matcher {
 /// gallery-dl in server mode, killed (its whole tree) when dropped.
 struct MatcherProcess {
     // Dropped first: the tree is killed before the child.
-    _tree: ProcessTree,
+    tree: ProcessTree,
     child: Child,
     port: u16,
     key: String,
@@ -235,7 +265,8 @@ struct MatcherProcess {
 
 impl MatcherProcess {
     async fn start() -> GalleryDlResult<Self> {
-        let binary = binary::ensure_ready().await?;
+        // Not waiting for a download: a link would wait minutes, and every link after it.
+        let binary = binary::ready_now().await?;
         // The executable isn't replaced while it starts.
         let _execution = binary::execution_guard().await;
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -267,7 +298,9 @@ impl MatcherProcess {
                 match reader.read_until(b'\n', &mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let text = String::from_utf8_lossy(&line).trim_end().to_string();
+                        let text = String::from_utf8_lossy(&line)
+                            .trim_end_matches(['\r', '\n'])
+                            .to_string();
                         if sender.send(text).is_err() {
                             break;
                         }
@@ -276,7 +309,7 @@ impl MatcherProcess {
             }
         });
         let mut process = Self {
-            _tree: tree,
+            tree,
             child,
             port,
             key,
@@ -311,11 +344,18 @@ impl MatcherProcess {
 
     /// Still running, and not about to stop for being idle.
     fn usable(&mut self) -> bool {
-        matches!(self.child.try_wait(), Ok(None))
-            && self.last_used.elapsed() < IDLE_TIMEOUT - IDLE_MARGIN
+        match self.child.try_wait() {
+            Ok(None) => self.last_used.elapsed() < IDLE_TIMEOUT - IDLE_MARGIN,
+            Ok(Some(_)) => {
+                // Reaped: its group id may be reused, nothing is left to kill.
+                self.tree.finished();
+                false
+            }
+            Err(_) => false,
+        }
     }
 
-    async fn ask(&mut self, url: &str, marker: &str) -> GalleryDlResult<Option<String>> {
+    async fn ask(&mut self, url: &str, marker: &str) -> GalleryDlResult<Option<Extractor>> {
         // Lines of an earlier link that wasn't answered in time.
         while self.lines.try_recv().is_ok() {}
         self.last_used = Instant::now();
@@ -339,7 +379,7 @@ impl MatcherProcess {
             }
         }
         self.last_used = Instant::now();
-        Ok(answers.categories.remove(url))
+        Ok(answers.extractors.remove(url))
     }
 }
 
@@ -382,7 +422,7 @@ struct Answers {
     marker: String,
     current: Option<String>,
     after_header: bool,
-    categories: HashMap<String, String>,
+    extractors: HashMap<String, Extractor>,
     done: bool,
 }
 
@@ -392,7 +432,7 @@ impl Answers {
             marker: marker.to_string(),
             current: None,
             after_header: false,
-            categories: HashMap::new(),
+            extractors: HashMap::new(),
             done: false,
         }
     }
@@ -407,13 +447,21 @@ impl Answers {
             self.after_header = true;
         } else if after_header
             && let Some(current) = &self.current
-            && let Some(Ok(category)) = serde_json::Deserializer::from_str(line.trim())
-                .into_iter::<String>()
-                .next()
+            && let Some(found) = extractor_of(line)
         {
-            self.categories.insert(current.clone(), category);
+            self.extractors.insert(current.clone(), found);
         }
     }
+}
+
+/// The category and subcategory of a values line (`  "twitter" / "user"`, a base
+/// category may follow).
+fn extractor_of(line: &str) -> Option<Extractor> {
+    let mut values = (line.trim().split(" / ")).map(|value| serde_json::from_str::<String>(value));
+    Some(Extractor {
+        category: values.next()?.ok()?,
+        subcategory: values.next()?.ok()?,
+    })
 }
 
 #[cfg(test)]
@@ -471,13 +519,22 @@ Directory format (default):
         // Done at the marker's progress line: only its error follows.
         assert!(answers.done);
         assert_eq!(lines.count(), 1);
-        let category = |url: &str| answers.categories.get(url).map(String::as_str);
-        assert_eq!(category("https://site.example/f/abc"), Some("somesite"));
-        assert_eq!(category("https://video.example/watch?v=x"), None);
-        assert_eq!(category("https://example.com/a.mp4"), Some("directlink"));
-        assert_eq!(category("https://x.com/someone"), Some("twitter"));
+        let found = |url: &str| {
+            (answers.extractors.get(url))
+                .map(|found| (found.category.as_str(), found.subcategory.as_str()))
+        };
+        assert_eq!(
+            found("https://site.example/f/abc"),
+            Some(("somesite", "media"))
+        );
+        assert_eq!(found("https://video.example/watch?v=x"), None);
+        assert_eq!(
+            found("https://example.com/a.mp4"),
+            Some(("directlink", "example.com"))
+        );
+        assert_eq!(found("https://x.com/someone"), Some(("twitter", "user")));
         // The list of links received is no answer.
-        assert_eq!(answers.categories.len(), 3);
+        assert_eq!(answers.extractors.len(), 3);
     }
 
     #[test]
@@ -512,6 +569,7 @@ Directory format (default):
         assert!(!is_web_link("ftp://site.example/a"));
         assert!(!is_web_link("https://site.example/a\nhttps://b.example/"));
         assert!(!is_web_link("not a link"));
+        assert!(!is_web_link("https://site.example/a b"));
     }
 
     /// Asks the gallery-dl the server downloaded (run by hand:
@@ -529,6 +587,12 @@ Directory format (default):
             Some("twitter")
         );
         assert!(started.elapsed() < Duration::from_secs(1));
+        // A profile on another domain of a site is its account; a post there is none.
+        let account = account_link("https://fxtwitter.com/someone").await.unwrap();
+        let account = account.map(|link| (link.platform, link.id));
+        assert_eq!(account, Some(("twitter".into(), "someone".into())));
+        let post = account_link("https://fxtwitter.com/someone/status/1").await;
+        assert_eq!(post.unwrap(), None);
         // A link of a site on another domain than its list's, and its site's category
         // (`GALLERY_DL_LINK=<link> GALLERY_DL_SITE=<category>`).
         if let (Ok(link), Ok(expected)) = (

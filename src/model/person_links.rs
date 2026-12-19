@@ -45,6 +45,9 @@ const PEOPLE_AN_EVENT: usize = 100;
 struct Readers {
     seen: Option<u64>,
     read: Option<u64>,
+    /// Links were left unread (gallery-dl couldn't be asked): read again at `retry_at`
+    /// though the readers are the same.
+    incomplete: bool,
     retry_at: u64,
 }
 
@@ -57,7 +60,7 @@ impl Readers {
             self.retry_at = 0;
             return false;
         }
-        self.read != Some(readers) && now >= self.retry_at
+        (self.read != Some(readers) || self.incomplete) && now >= self.retry_at
     }
 }
 
@@ -115,14 +118,17 @@ impl ModelController {
     /// A link of a person, as the url plugins read it, else as the account it is on a
     /// site gallery-dl knows (one of its domains, or read as the site by gallery-dl),
     /// else as it is. The caller checks the user's role. When gallery-dl couldn't be
-    /// asked, the link is kept as it is and the library's plain links are read again
-    /// (in a minute, see [`ModelController::read_plain_links`]).
+    /// asked, the link is kept as it is and the library's plain links are read again at
+    /// the next look (see [`ModelController::read_plain_links`]).
     pub async fn read_person_link(&self, library_id: &str, url: &str) -> RsResult<RsLink> {
         let parsers = self.link_parsers(library_id).await?;
         Ok(match self.read_link(url, &parsers).await {
             Ok(link) => link,
             Err(_) => {
-                with_readers(library_id, |known| known.read = None);
+                with_readers(library_id, |known| {
+                    known.incomplete = true;
+                    known.retry_at = 0;
+                });
                 plain_link(url)
             }
         })
@@ -177,7 +183,8 @@ impl ModelController {
     /// Reads the plain links of people again, in each library whose url plugins or the
     /// sites gallery-dl knows changed since they were last read: those that are now an
     /// account take its form. A library encrypted by its clients is left alone; one that
-    /// failed is read again an hour later.
+    /// failed, or whose links gallery-dl couldn't be asked about, is read again an hour
+    /// later.
     pub async fn read_plain_links(&self) -> RsResult<()> {
         for library in self.store.get_libraries().await? {
             if library.crypt == Some(true) {
@@ -189,7 +196,13 @@ impl ModelController {
             if with_readers(&library.id, |known| known.is_due(readers, now)) {
                 let read = self.read_plain_links_of(&library.id, &parsers).await;
                 with_readers(&library.id, |known| match &read {
-                    Ok(()) => known.read = Some(readers),
+                    Ok(complete) => {
+                        known.read = Some(readers);
+                        known.incomplete = !complete;
+                        if !complete {
+                            known.retry_at = now + RETRY_AFTER;
+                        }
+                    }
                     Err(_) => known.retry_at = now + RETRY_AFTER,
                 });
                 if let Err(error) = read {
@@ -214,14 +227,17 @@ impl ModelController {
         Ok(())
     }
 
+    /// Whether every link was read: `false` when gallery-dl couldn't be asked for some
+    /// (they are read again later, the others are changed all the same).
     async fn read_plain_links_of(
         &self,
         library_id: &str,
         parsers: &[PluginWithCredential],
-    ) -> RsResult<()> {
+    ) -> RsResult<bool> {
         let store = self.store.get_library_store(library_id)?;
         let mut changed = vec![];
-        let mut failure: Option<crate::Error> = None;
+        let mut failure = None;
+        let mut complete = true;
         for person in store.get_people(PeopleQuery::default()).await? {
             let mut accounts = HashMap::new();
             for link in person
@@ -230,14 +246,10 @@ impl ModelController {
                 .flatten()
                 .filter(|link| is_plain(link))
             {
-                // gallery-dl not asked: the others are read all the same, and the library
-                // is read again after the failure's delay.
-                let read = match self.read_link(&link.id, parsers).await {
-                    Ok(read) => read,
-                    Err(error) => {
-                        failure = Some(crate::Error::Error(error.to_string()));
-                        continue;
-                    }
+                // gallery-dl not asked: left as it is, read again later.
+                let Ok(read) = self.read_link(&link.id, parsers).await else {
+                    complete = false;
+                    continue;
                 };
                 // A profile only: a post or a file says less than its link.
                 if !is_plain(&read) && read.kind == Some(RsLinkType::Profile) {
@@ -253,7 +265,7 @@ impl ModelController {
                 Ok(true) => changed.push(person.id),
                 Ok(false) => {}
                 // The others are changed all the same.
-                Err(error) => failure = Some(error.into()),
+                Err(error) => failure = Some(error),
             }
         }
         if !changed.is_empty() {
@@ -282,7 +294,7 @@ impl ModelController {
         if !changed.is_empty() {
             self.link_account_medias(library_id, changed);
         }
-        failure.map_or(Ok(()), Err)
+        failure.map_or(Ok(complete), |error| Err(error.into()))
     }
 }
 
@@ -386,5 +398,19 @@ mod tests {
         assert!(readers.is_due(3, 300 + RETRY_AFTER));
         assert!(!readers.is_due(4, 420));
         assert!(readers.is_due(4, 480));
+    }
+
+    #[test]
+    fn links_left_unread_are_read_again_with_the_same_readers() {
+        let mut readers = Readers::default();
+        assert!(!readers.is_due(1, 0));
+        assert!(readers.is_due(1, 60));
+        readers.read = Some(1);
+        assert!(!readers.is_due(1, 120));
+        // gallery-dl couldn't be asked: read again after the delay.
+        readers.incomplete = true;
+        readers.retry_at = 120 + RETRY_AFTER;
+        assert!(!readers.is_due(1, 180));
+        assert!(readers.is_due(1, 120 + RETRY_AFTER));
     }
 }
