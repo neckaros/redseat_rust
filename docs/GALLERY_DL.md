@@ -67,7 +67,12 @@ about 40 MB while it runs.
   idle stop: it is killed (its whole tree) and started again, once. Still nothing, or it
   doesn't start (not downloaded, no executable for the platform, not listening in 30 s):
   the link is no site's, logged, and for a minute links are no site's without asking
-  (each would wait for it otherwise).
+  (each would wait for it otherwise). People's links tell this from a link of no site:
+  their reading again fails (tried again an hour later), and a link added meanwhile is
+  kept as it is with the library's links read again.
+- The server stopping (Ctrl-C, the restart for the daemon) stops it: the exit runs no
+  destructor, and on unix it is in a process group of its own. Killed otherwise (a
+  crash), it stops by itself once idle; on Windows its job object goes with the server.
 - The swap of the executable stops it (or the next link does, when one is being asked);
   it starts with the execution lock held, as runs do.
 - Credentials don't follow: a site's cookies are written for the site's own domains

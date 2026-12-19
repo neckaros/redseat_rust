@@ -26,7 +26,7 @@ use crate::{
     error::RsResult,
     model::plugins::PluginQuery,
     tools::{
-        gallery_dl::{self, matcher, sites},
+        gallery_dl::{self, GalleryDlError, matcher, sites},
         get_time,
         log::{LogServiceType, log_error, log_info},
     },
@@ -73,6 +73,16 @@ fn is_plain(link: &RsLink) -> bool {
     link.platform == "link"
 }
 
+/// A link kept as it is: no account of a site.
+fn plain_link(url: &str) -> RsLink {
+    RsLink {
+        platform: "link".to_owned(),
+        kind: Some(RsLinkType::Other),
+        id: url.to_owned(),
+        ..Default::default()
+    }
+}
+
 /// The links with accounts in place of the plain ones: `accounts` is what each plain
 /// link reads as. An account they already have is not added again. `None` when nothing
 /// changes.
@@ -104,13 +114,27 @@ impl ModelController {
 
     /// A link of a person, as the url plugins read it, else as the account it is on a
     /// site gallery-dl knows (one of its domains, or read as the site by gallery-dl),
-    /// else as it is. The caller checks the user's role.
+    /// else as it is. The caller checks the user's role. When gallery-dl couldn't be
+    /// asked, the link is kept as it is and the library's plain links are read again
+    /// (in a minute, see [`ModelController::read_plain_links`]).
     pub async fn read_person_link(&self, library_id: &str, url: &str) -> RsResult<RsLink> {
         let parsers = self.link_parsers(library_id).await?;
-        Ok(self.read_link(url, &parsers).await)
+        Ok(match self.read_link(url, &parsers).await {
+            Ok(link) => link,
+            Err(_) => {
+                with_readers(library_id, |known| known.read = None);
+                plain_link(url)
+            }
+        })
     }
 
-    async fn read_link(&self, url: &str, parsers: &[PluginWithCredential]) -> RsLink {
+    /// An error when gallery-dl couldn't be asked: the link may be an account all the
+    /// same.
+    async fn read_link(
+        &self,
+        url: &str,
+        parsers: &[PluginWithCredential],
+    ) -> Result<RsLink, GalleryDlError> {
         let parsers = || parsers.iter().cloned();
         let parsed = self.plugin_manager.parse(url.to_owned(), parsers()).await;
         if let Some(link) = parsed {
@@ -122,15 +146,12 @@ impl ModelController {
                     && (sites::account_url(&link).is_some()
                         || (self.plugin_manager.expand(link.clone(), parsers()).await).is_some()))
             {
-                return link;
+                return Ok(link);
             }
         }
-        matcher::account_link(url).await.unwrap_or_else(|| RsLink {
-            platform: "link".to_owned(),
-            kind: Some(RsLinkType::Other),
-            id: url.to_owned(),
-            ..Default::default()
-        })
+        Ok(matcher::account_link(url)
+            .await?
+            .unwrap_or_else(|| plain_link(url)))
     }
 
     /// What reads links: these url plugins when they are loaded, with their version, the
@@ -200,7 +221,7 @@ impl ModelController {
     ) -> RsResult<()> {
         let store = self.store.get_library_store(library_id)?;
         let mut changed = vec![];
-        let mut failure = None;
+        let mut failure: Option<crate::Error> = None;
         for person in store.get_people(PeopleQuery::default()).await? {
             let mut accounts = HashMap::new();
             for link in person
@@ -209,7 +230,15 @@ impl ModelController {
                 .flatten()
                 .filter(|link| is_plain(link))
             {
-                let read = self.read_link(&link.id, parsers).await;
+                // gallery-dl not asked: the others are read all the same, and the library
+                // is read again after the failure's delay.
+                let read = match self.read_link(&link.id, parsers).await {
+                    Ok(read) => read,
+                    Err(error) => {
+                        failure = Some(crate::Error::Error(error.to_string()));
+                        continue;
+                    }
+                };
                 // A profile only: a post or a file says less than its link.
                 if !is_plain(&read) && read.kind == Some(RsLinkType::Profile) {
                     accounts.insert(link.id.clone(), read);
@@ -224,7 +253,7 @@ impl ModelController {
                 Ok(true) => changed.push(person.id),
                 Ok(false) => {}
                 // The others are changed all the same.
-                Err(error) => failure = Some(error),
+                Err(error) => failure = Some(error.into()),
             }
         }
         if !changed.is_empty() {
@@ -253,7 +282,7 @@ impl ModelController {
         if !changed.is_empty() {
             self.link_account_medias(library_id, changed);
         }
-        failure.map_or(Ok(()), |error| Err(error.into()))
+        failure.map_or(Ok(()), Err)
     }
 }
 

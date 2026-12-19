@@ -260,6 +260,7 @@ async fn main() -> Result<()> {
     if let Some(signaling) = signaling {
         signaling.shutdown().await;
     }
+    tools::gallery_dl::matcher::shutdown().await;
 
     // endregion: --- Start Server
 

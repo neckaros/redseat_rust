@@ -43,11 +43,17 @@ const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a link may take to be answered (about 30 ms once its site's code is
 /// loaded, 200 ms the first time).
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the server's stop waits for a link being asked before giving up on
+/// stopping gallery-dl (it then stops by itself, idle).
+const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 /// Answers kept, all forgotten past this many.
 const MAX_ANSWERS: usize = 2000;
 /// After gallery-dl failed (not downloaded, didn't start or answer twice), how long
 /// links are no site's without asking it: each would wait for it otherwise.
 const PAUSE_AFTER_FAILURE: Duration = Duration::from_secs(60);
+/// The code of a link not asked: gallery-dl paused after a failure, or the server
+/// stopping. Not logged (the failure was).
+const UNAVAILABLE: i32 = 503;
 
 static MATCHER: LazyLock<Mutex<Matcher>> = LazyLock::new(Default::default);
 
@@ -71,33 +77,43 @@ pub async fn site_reads(site: &GalleryDlSite, url: &str) -> bool {
 }
 
 /// The account a link is the profile of: on one of a site's domains
-/// ([`sites::account_link`]), else on a domain gallery-dl reads as the site.
-pub async fn account_link(url: &str) -> Option<RsLink> {
+/// ([`sites::account_link`]), else on a domain gallery-dl reads as the site. An error
+/// when gallery-dl couldn't be asked: the link may be an account all the same.
+pub async fn account_link(url: &str) -> GalleryDlResult<Option<RsLink>> {
     if sites::site_for_url(url).is_some() {
-        return sites::account_link(url);
+        return Ok(sites::account_link(url));
     }
-    let site = sites::site(&category(url).await?)?;
-    sites::account_link_on(&site, url)
+    let Some(category) = try_category(url).await? else {
+        return Ok(None);
+    };
+    Ok(sites::site(&category).and_then(|site| sites::account_link_on(&site, url)))
 }
 
 /// The category of gallery-dl's extractor for the link, `None` for a link it doesn't
-/// read (or not http, or gallery-dl unavailable: logged, then not asked for
-/// [`PAUSE_AFTER_FAILURE`]). Answers are kept until the executable changes.
+/// read, not http, or when gallery-dl couldn't be asked (see [`try_category`]).
 pub async fn category(url: &str) -> Option<String> {
+    try_category(url).await.ok().flatten()
+}
+
+/// The category of gallery-dl's extractor for the link, `None` for a link it doesn't
+/// read or not http. An error when gallery-dl couldn't be asked: logged, then it isn't
+/// asked for [`PAUSE_AFTER_FAILURE`] (an error too, not logged). Answers are kept until
+/// the executable changes.
+pub async fn try_category(url: &str) -> GalleryDlResult<Option<String>> {
     if !is_web_link(url) {
-        return None;
+        return Ok(None);
     }
     let mut matcher = MATCHER.lock().await;
-    match matcher.category(url).await {
-        Ok(category) => category,
-        Err(error) => {
-            log_error(
-                LogServiceType::Plugin,
-                format!("gallery-dl could not tell the site of {url}: {error}"),
-            );
-            None
-        }
+    let answer = matcher.category(url).await;
+    if let Err(error) = &answer
+        && error.code != UNAVAILABLE
+    {
+        log_error(
+            LogServiceType::Plugin,
+            format!("gallery-dl could not tell the site of {url}: {error}"),
+        );
     }
+    answer
 }
 
 /// Stops gallery-dl if no link is being asked (called once the executable is replaced;
@@ -106,6 +122,17 @@ pub fn stop() {
     if let Ok(mut matcher) = MATCHER.try_lock() {
         matcher.process = None;
     }
+}
+
+/// Stops gallery-dl for good, the server stopping: its destructor doesn't run at exit,
+/// and on unix the process is in a group of its own. Waits for a link being asked (a
+/// few seconds at most).
+pub async fn shutdown() {
+    let Ok(mut matcher) = tokio::time::timeout(SHUTDOWN_WAIT, MATCHER.lock()).await else {
+        return;
+    };
+    matcher.closed = true;
+    matcher.process = None;
 }
 
 /// An http or https link, as gallery-dl gets it on a line of its own.
@@ -124,6 +151,8 @@ struct Matcher {
     markers: u64,
     /// Until when gallery-dl isn't asked, after it failed.
     paused_until: Option<Instant>,
+    /// The server is stopping: gallery-dl isn't started again.
+    closed: bool,
 }
 
 impl Matcher {
@@ -137,11 +166,17 @@ impl Matcher {
         if let Some(answer) = self.answers.get(url) {
             return Ok(answer.clone());
         }
+        if self.closed {
+            return Err(GalleryDlError::new(UNAVAILABLE, "the server is stopping"));
+        }
         if self
             .paused_until
             .is_some_and(|until| Instant::now() < until)
         {
-            return Ok(None);
+            return Err(GalleryDlError::new(
+                UNAVAILABLE,
+                "gallery-dl failed a moment ago: not asked for a minute",
+            ));
         }
         let answer = self.ask(url).await;
         if answer.is_err() {

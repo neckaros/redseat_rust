@@ -52,6 +52,13 @@ async fn handler_infos(State(mc): State<ModelController>) -> Result<Json<Value>>
 
 async fn handler_restart(user: ConnectedUser) -> Result<Json<Value>> {
     user.check_role(&UserRole::Admin)?;
+    restart().await
+}
+
+/// Exits for the daemon to start the server again (201), the processes the server keeps
+/// running stopped first (the exit runs no destructor).
+async fn restart() -> ! {
+    crate::tools::gallery_dl::matcher::shutdown().await;
     std::process::exit(201);
 }
 
@@ -119,7 +126,7 @@ async fn handler_configure(Query(query): Query<ConfigureQuery>) -> Result<Redire
 
     tokio::spawn(async move {
         sleep(Duration::from_millis(500)).await;
-        std::process::exit(201);
+        restart().await;
     });
     Ok(Redirect::temporary(&url))
 }
@@ -182,7 +189,7 @@ async fn handler_register(
 
         tokio::spawn(async move {
             sleep(Duration::from_millis(500)).await;
-            std::process::exit(201);
+            restart().await;
         });
 
         Ok(Redirect::temporary(&url))
