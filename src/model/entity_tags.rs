@@ -118,6 +118,7 @@ impl ModelController {
                         MediaItemReference {
                             id: local_id.clone(),
                             conf: tag.conf,
+                            model: None,
                         },
                     );
                 } else if let Some(mut reference) = self
@@ -161,6 +162,7 @@ impl ModelController {
                 return Ok(MediaItemReference {
                     id: existing.id,
                     conf: Some(80),
+                    model: None,
                 });
             }
         }
@@ -184,6 +186,7 @@ impl ModelController {
         Ok(MediaItemReference {
             id: created.id,
             conf: None,
+            model: None,
         })
     }
 }
@@ -226,12 +229,14 @@ mod tests {
         let mut tags = vec![MediaItemReference {
             id: "local".into(),
             conf: None,
+            model: None,
         }];
         push_unique_tag(
             &mut tags,
             MediaItemReference {
                 id: "local".into(),
                 conf: Some(73),
+                model: None,
             },
         );
         assert_eq!(tags[0].conf, Some(73));
@@ -241,6 +246,7 @@ mod tests {
             MediaItemReference {
                 id: "local".into(),
                 conf: None,
+                model: None,
             },
         );
         assert_eq!(tags[0].conf, None);
@@ -251,15 +257,18 @@ mod tests {
         let existing = vec![MediaItemReference {
             id: "local".into(),
             conf: None,
+            model: None,
         }];
         let resolved = Some(vec![
             MediaItemReference {
                 id: "local".into(),
                 conf: Some(100),
+                model: None,
             },
             MediaItemReference {
                 id: "new".into(),
                 conf: Some(80),
+                model: None,
             },
         ]);
 
@@ -268,6 +277,7 @@ mod tests {
             vec![MediaItemReference {
                 id: "new".into(),
                 conf: Some(80),
+                model: None,
             }]
         );
     }
@@ -277,10 +287,12 @@ mod tests {
         let existing = vec![MediaItemReference {
             id: "local".into(),
             conf: Some(80),
+            model: None,
         }];
         let resolved = Some(vec![MediaItemReference {
             id: "local".into(),
             conf: Some(90),
+            model: None,
         }]);
 
         assert_eq!(changed_refresh_tags(resolved, &existing).len(), 1);

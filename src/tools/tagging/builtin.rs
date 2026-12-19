@@ -218,11 +218,44 @@ impl BuiltinTagger {
         model_files::files_present(&self.directory(models_dir), self.files())
     }
 
+    /// Its tag list file: the second of its files.
+    fn tag_list_file(self) -> &'static ModelFile {
+        &self.files()[1]
+    }
+
     /// Downloads its missing files. Blocks until done: prefer [`BuiltinTagger::prepare`].
     pub async fn ensure_files(self, models_dir: &Path) -> TaggingResult<()> {
         let report = |message: String| log_info(LogServiceType::Plugin, message);
-        model_files::ensure_files(&self.directory(models_dir), self.files(), &report).await?;
+        let directory = self.directory(models_dir);
+        tokio::fs::create_dir_all(&directory).await?;
+        for file in self.files() {
+            // The tag list may be fetched alone meanwhile (`ensure_tag_list`): never
+            // both into one `.tmp`.
+            let _fetching = if file.name == self.tag_list_file().name {
+                Some(TAG_LIST_FETCH.lock().await)
+            } else {
+                None
+            };
+            model_files::ensure_file(&directory, file.name, file.url, file.sha256, &report).await?;
+        }
         Ok(())
+    }
+
+    /// Its tag list file, fetched alone when missing (it is small, pinned and checked as
+    /// the other files): the management of a model's tags reads names without the
+    /// model. The model itself stays not downloaded.
+    pub async fn ensure_tag_list(self, models_dir: &Path) -> TaggingResult<PathBuf> {
+        let directory = self.directory(models_dir);
+        let file = self.tag_list_file();
+        let path = directory.join(file.name);
+        if path.exists() {
+            return Ok(path);
+        }
+        let _fetching = TAG_LIST_FETCH.lock().await;
+        tokio::fs::create_dir_all(&directory).await?;
+        let report = |message: String| log_info(LogServiceType::Plugin, message);
+        model_files::ensure_file(&directory, file.name, file.url, file.sha256, &report).await?;
+        Ok(path)
     }
 
     /// Whether it can run now. When its files are missing, starts their download in the
@@ -380,6 +413,9 @@ impl Drop for DownloadGuard {
 }
 
 static DOWNLOADS: LazyLock<Downloads> = LazyLock::new(Downloads::default);
+
+/// Held while a built-in tagger's tag list file downloads, alone or with the model.
+static TAG_LIST_FETCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl From<ModelFileError> for TaggingError {
     fn from(error: ModelFileError) -> Self {

@@ -184,6 +184,7 @@ impl SqliteLibraryStore {
                         .push(MediaItemReference {
                             id: row.get(1)?,
                             conf: row.get(2)?,
+                            model: None,
                         });
                 }
             }
@@ -643,10 +644,12 @@ mod tests {
                 MediaItemReference {
                     id: "tag".into(),
                     conf: None,
+                    model: None,
                 },
                 MediaItemReference {
                     id: "tag".into(),
                     conf: None,
+                    model: None,
                 },
             ]),
             ..Default::default()
@@ -698,6 +701,7 @@ mod tests {
                     tags: Some(vec![MediaItemReference {
                         id: "tag".into(),
                         conf: Some(90),
+                        model: None,
                     }]),
                     series: Some(vec![FileEpisode {
                         id: "collection".into(),
@@ -717,6 +721,7 @@ mod tests {
                     tags: Some(vec![MediaItemReference {
                         id: "tag".into(),
                         conf: None,
+                        model: None,
                     }]),
                     ..Default::default()
                 },
@@ -772,10 +777,12 @@ mod tests {
                 MediaItemReference {
                     id: "replacement".into(),
                     conf: None,
+                    model: None,
                 },
                 MediaItemReference {
                     id: "replacement".into(),
                     conf: None,
+                    model: None,
                 },
             ]),
             ..Default::default()

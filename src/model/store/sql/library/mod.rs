@@ -609,6 +609,34 @@ impl SqliteLibraryStore {
                     );
                 }
 
+                if version < 74 {
+                    // Each mapping names the model that gave its score.
+                    let tx = conn.transaction()?;
+                    let has_model: bool = tx.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('media_tag_mapping')
+                         WHERE name = 'model')",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if !has_model {
+                        tx.execute("ALTER TABLE media_tag_mapping ADD COLUMN model TEXT", [])?;
+                    }
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "074 - MAPPING MODEL.sql"
+                    )))?;
+                    let filled = tagging::backfill_mapping_models(&tx)?;
+                    version = 74;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!(
+                            "Update Library Database to version: {} ({} scores given their model)",
+                            version, filled
+                        ),
+                    );
+                }
+
                 // VACUUM is expensive on large media libraries; schema startup
                 // should be read-only once the database is current.
                 if initial_version != version {

@@ -844,6 +844,7 @@ mod tests {
                     add_tags: Some(vec![MediaItemReference {
                         id: "tag-3".to_string(),
                         conf: None,
+                        model: None,
                     }]),
                     remove_tags: Some(vec!["tag-2".to_string()]),
                     remove_people: Some(vec!["person-1".to_string()]),

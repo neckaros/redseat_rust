@@ -20,7 +20,7 @@ use crate::{
 /// Prefixes of the AI tag ids written among alternative names before they moved to
 /// `otherids`. Ids under another prefix (a custom model named after its file) are moved
 /// when `get_ai_tag` finds them.
-const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
+pub(super) const KNOWN_AI_ID_PREFIXES: [&str; 3] = ["wd-v1-4-tags", "wd-v3", "ram-plus"];
 
 /// `<prefix>:<digits>`, one of `prefixes`: an AI tag id kept among alternative names.
 fn is_ai_id_of(entry: &str, prefixes: &[&str]) -> bool {

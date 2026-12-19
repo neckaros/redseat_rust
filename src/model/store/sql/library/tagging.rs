@@ -4,7 +4,12 @@
 
 use rusqlite::{OptionalExtension, params};
 
+use rs_plugin_common_interfaces::domain::other_ids::OtherIds;
+
+use std::collections::HashMap;
+
 use super::{Result, SqliteLibraryStore};
+use crate::model::{error::Error, tagging::tagging_model_id_prefix};
 use crate::{
     domain::{
         deleted::{RsDeleted, RsDeletedExt},
@@ -48,10 +53,6 @@ fn pending_filter() -> String {
     )
 }
 
-/// Condition on `media_tag_mapping mt` of a score given by a model: 2 to 100. None or 1
-/// is a person's choice, and nothing else (0, -1) is a model's.
-const AI_SCORE: &str = "mt.confidence BETWEEN 2 AND 100";
-
 /// The `otherids` of `tags t` as a JSON array, NULL when they are none or not one (as
 /// `get_tag_by_otherids`: `json_each` fails on malformed JSON, the CASE never reaches it).
 const OTHERIDS: &str = "CASE WHEN json_valid(t.otherids) THEN
@@ -85,16 +86,6 @@ const UNUSED: &str = "t.id NOT IN (SELECT tag_ref FROM media_tag_mapping WHERE t
 const TAG_COLUMNS: &str = "t.id, t.name, t.parent, t.type, t.alt, t.thumb, t.params, t.modified,
     t.added, t.generated, t.path, t.otherids";
 
-/// Condition on `tags t` of the tags whose mappings are a model's: an id of the model
-/// whose prefix is `?1`, and none of the prefixes in the JSON array `?2` (the other
-/// models assigned to the library: one of them may have given the tag).
-fn model_tag_filter() -> String {
-    format!(
-        "{HAS_MODEL_ID} AND NOT EXISTS (SELECT 1 FROM json_each({OTHERIDS}) e, json_each(?2) o
-            WHERE e.type = 'text' AND substr(e.value, 1, length(o.value) + 1) = o.value || ':')"
-    )
-}
-
 /// Deletes tags found [`UNUSED`] in the same transaction, each with its deletion record
 /// (as `add_deleted` writes them). Their delete triggers run as for any tag: with no
 /// relation nor child tag, they have nothing to clean (and skip the scan of the tree).
@@ -127,6 +118,167 @@ fn forget_tagging_errors(tx: &rusqlite::Transaction, model: &str) -> rusqlite::R
     Ok(())
 }
 
+/// Takes the ids of the model whose prefix is `prefix` out of the `otherids` of every
+/// tag, the other entries kept in their order (`NULL` once none is left). Returns the
+/// tags changed, as they are now.
+fn strip_model_ids(tx: &rusqlite::Transaction, prefix: &str) -> rusqlite::Result<Vec<Tag>> {
+    let ids = {
+        let mut query = tx.prepare(&format!("SELECT t.id FROM tags t WHERE {HAS_MODEL_ID}"))?;
+        query
+            .query_map(params![prefix], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    tx.execute(
+        &format!(
+            "UPDATE tags AS t SET otherids = (
+                SELECT CASE WHEN count(*) = 0 THEN NULL ELSE json_group_array(
+                    CASE WHEN e.type IN ('object', 'array') THEN json(e.value) ELSE e.value END)
+                END FROM json_each(t.otherids) e
+                WHERE NOT (e.type = 'text' AND substr(e.value, 1, length(?1) + 1) = ?1 || ':'))
+             WHERE {HAS_MODEL_ID}"
+        ),
+        params![prefix],
+    )?;
+    let mut read = tx.prepare(&format!("SELECT {TAG_COLUMNS} FROM tags t WHERE t.id = ?1"))?;
+    let mut updated = Vec::new();
+    for id in ids {
+        // A tag whose other entries are not text cannot be read as a tag: changed all
+        // the same, only not announced.
+        if let Ok(tag) = read.query_row(params![id], SqliteLibraryStore::row_to_tag) {
+            updated.push(tag);
+        }
+    }
+    Ok(updated)
+}
+
+/// The model of a score at migration 074, one plain rule: the model whose ids the tag
+/// holds when it holds ids of exactly one model (`tag_models`); else the model that
+/// tagged the media when exactly one did (`media_models`, with whether its row is
+/// `legacy`); when several did, the one among them whose id the tag holds, else the one
+/// with a `legacy` row. Anything else is unknown: `None`, kept as a person's.
+fn mapping_model(tag_models: &[String], media_models: &[(String, bool)]) -> Option<String> {
+    if let [model] = tag_models {
+        return Some(model.clone());
+    }
+    let mut models: Vec<(&str, bool)> = Vec::new();
+    for (model, legacy) in media_models {
+        match models.iter_mut().find(|(known, _)| known == model) {
+            Some((_, known_legacy)) => *known_legacy |= *legacy,
+            None => models.push((model, *legacy)),
+        }
+    }
+    let one = |found: Vec<&str>| match found.as_slice() {
+        [model] => Some(model.to_string()),
+        _ => None,
+    };
+    match models.as_slice() {
+        [] => None,
+        [(model, _)] => Some(model.to_string()),
+        _ => one(models
+            .iter()
+            .filter(|(model, _)| tag_models.iter().any(|held| held == model))
+            .map(|(model, _)| *model)
+            .collect())
+        .or_else(|| {
+            one(models
+                .iter()
+                .filter(|(_, legacy)| *legacy)
+                .map(|(model, _)| *model)
+                .collect())
+        }),
+    }
+}
+
+/// Migration 074: gives the scores there are (confidence 2 to 99; 100, 1 and none were
+/// always a person's or an import's) the model that gave them ([`mapping_model`]). The
+/// models are the known prefixes and those of the models that tagged medias of the
+/// library. Returns the rows given a model.
+pub(super) fn backfill_mapping_models(tx: &rusqlite::Transaction) -> rusqlite::Result<usize> {
+    let mut prefixes: Vec<String> = super::tags::KNOWN_AI_ID_PREFIXES
+        .iter()
+        .map(|prefix| prefix.to_string())
+        .collect();
+    let mut tagged: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    {
+        let mut rows = tx.prepare(
+            "SELECT media_ref, model, version FROM media_tagging WHERE version IS NOT NULL",
+        )?;
+        let rows = rows
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (media, path, version) in rows {
+            let prefix = tagging_model_id_prefix(&path);
+            if !prefixes.contains(&prefix) {
+                prefixes.push(prefix.clone());
+            }
+            tagged
+                .entry(media)
+                .or_default()
+                .push((prefix, version == LEGACY_VERSION));
+        }
+    }
+    let mut tag_models: HashMap<String, Vec<String>> = HashMap::new();
+    {
+        let mut rows = tx.prepare("SELECT id, otherids FROM tags WHERE otherids IS NOT NULL")?;
+        let rows = rows
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (tag, otherids) in rows {
+            // Otherids that are not a JSON array hold no id that can be read.
+            let Some(serde_json::Value::Array(ids)) = otherids
+                .as_deref()
+                .and_then(|text| serde_json::from_str(text).ok())
+            else {
+                continue;
+            };
+            let mut models: Vec<String> = Vec::new();
+            for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                if let Some(prefix) = prefixes.iter().find(|prefix| {
+                    id.len() > prefix.len()
+                        && id.starts_with(prefix.as_str())
+                        && id.as_bytes()[prefix.len()] == b':'
+                }) && !models.contains(prefix)
+                {
+                    models.push(prefix.clone());
+                }
+            }
+            if !models.is_empty() {
+                tag_models.insert(tag, models);
+            }
+        }
+    }
+    let scores = {
+        let mut rows = tx.prepare(
+            "SELECT media_ref, tag_ref FROM media_tag_mapping WHERE confidence BETWEEN 2 AND 99",
+        )?;
+        rows.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut update = tx
+        .prepare("UPDATE media_tag_mapping SET model = ?1 WHERE media_ref = ?2 AND tag_ref = ?3")?;
+    let mut filled = 0;
+    for (media, tag) in scores {
+        let model = mapping_model(
+            tag_models.get(&tag).map(Vec::as_slice).unwrap_or_default(),
+            tagged.get(&media).map(Vec::as_slice).unwrap_or_default(),
+        );
+        if let Some(model) = model {
+            filled += update.execute(params![model, media, tag])?;
+        }
+    }
+    Ok(filled)
+}
+
 /// What removing a model's tags from a library changed.
 #[derive(Debug, Default)]
 pub struct RemovedModelTags {
@@ -134,6 +286,87 @@ pub struct RemovedModelTags {
     pub medias: Vec<String>,
     /// The tags deleted, folders last.
     pub tags: Vec<Tag>,
+    /// The tags kept that lost the model's ids.
+    pub updated: Vec<Tag>,
+}
+
+/// The folders the models put their tags in: `ai` (the first root tag of that name,
+/// ignoring the case) and, for a built-in model, its `folder` under it (`ai/wd-v3`).
+fn model_folders(
+    conn: &rusqlite::Connection,
+    folder: Option<&str>,
+) -> rusqlite::Result<ModelFolders> {
+    let ai = conn
+        .query_row(
+            "SELECT id FROM tags WHERE name = 'ai' COLLATE NOCASE AND parent IS NULL
+             ORDER BY added, id LIMIT 1",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()?;
+    let folder = match (&ai, folder) {
+        (Some(ai), Some(folder)) => conn
+            .query_row(
+                "SELECT id FROM tags WHERE name = ?1 COLLATE NOCASE AND parent = ?2
+                 ORDER BY added, id LIMIT 1",
+                params![folder, ai],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?,
+        _ => None,
+    };
+    Ok(ModelFolders { ai, folder })
+}
+
+/// The folders of a model's tags in a library, when they exist.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelFolders {
+    /// The root `ai` folder.
+    pub ai: Option<String>,
+    /// A built-in model's own folder under `ai`.
+    pub folder: Option<String>,
+}
+
+impl ModelFolders {
+    /// The folder the model's AI tags are made in: its own for a built-in model, `ai`
+    /// for a model installed by hand (`builtin` false).
+    pub fn own(&self, builtin: bool) -> Option<&str> {
+        if builtin {
+            self.folder.as_deref()
+        } else {
+            self.ai.as_deref()
+        }
+    }
+}
+
+/// A tag holding an id of a model: one per tag and id it holds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelIdHolder {
+    /// The model's id (`wd-v3:444`).
+    pub model_id: String,
+    pub id: String,
+    pub name: String,
+    pub alt: Vec<String>,
+    pub path: String,
+    pub parent: Option<String>,
+    pub generated: bool,
+    /// The id is the only entry of its `otherids`.
+    pub only_this_id: bool,
+    pub has_children: bool,
+    /// Medias having the tag, all its mappings.
+    pub medias: u64,
+}
+
+/// A change of one tag's `otherids` (see `change_tags_otherids`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OtherIdsChange {
+    pub tag: String,
+    /// Appended when missing (exact match).
+    pub add: Vec<String>,
+    /// Taken out (exact match).
+    pub remove: Vec<String>,
+    /// Also makes the tag no longer generated: a person's choice.
+    pub not_generated: bool,
 }
 
 impl SqliteLibraryStore {
@@ -458,30 +691,16 @@ impl SqliteLibraryStore {
         Ok(moved)
     }
 
-    /// Before a model writes the tags it sees on a media: takes off the media the tags
-    /// it gave it before, so a media tagged again keeps only what the model gives now.
-    /// Only a mapping with a model's score (never a person's choice, a confidence of
-    /// none or 1), to a tag holding an id of the model (`<prefix>:...`) and none of the
-    /// `other_prefixes` (the other models assigned to the library, which may have given
-    /// it). Returns the mappings removed.
-    pub async fn remove_media_model_tags(
-        &self,
-        media_id: String,
-        prefix: String,
-        other_prefixes: Vec<String>,
-    ) -> Result<usize> {
-        let others = serde_json::to_string(&other_prefixes).unwrap_or_else(|_| "[]".into());
+    /// Before a model writes the tags it sees on a media: takes off the media the scores
+    /// it gave it before (`model` is its id prefix), so a media tagged again keeps only
+    /// what the model gives now. Returns the mappings removed.
+    pub async fn remove_media_model_tags(&self, media_id: String, prefix: String) -> Result<usize> {
         let removed = self
             .connection
             .call(move |conn| {
                 Ok(conn.execute(
-                    &format!(
-                        "DELETE FROM media_tag_mapping AS mt WHERE mt.media_ref = ?3
-                         AND {AI_SCORE} AND EXISTS (SELECT 1 FROM tags t
-                            WHERE t.id = mt.tag_ref AND {})",
-                        model_tag_filter()
-                    ),
-                    params![prefix, others, media_id],
+                    "DELETE FROM media_tag_mapping WHERE media_ref = ?1 AND model = ?2",
+                    params![media_id, prefix],
                 )?)
             })
             .await?;
@@ -490,14 +709,14 @@ impl SqliteLibraryStore {
 
     /// Takes a model's tags off the library, in one transaction (see `docs/TAGGING.md`
     /// "Removing a model's tags"):
-    /// 1. the mappings with a model's score to the tags holding an id of the model
-    ///    (`<prefix>:...`) and none of `other_prefixes` (the models still assigned);
+    /// 1. the model's scores (`model` is its id prefix), on every media;
     /// 2. the tags left without any media nor other relation that are its AI tags:
     ///    generated (no person edited them), without child tags, holding no id but the
     ///    model's, and carrying one of its ids or sitting in its `folder` (`ai/<folder>`,
     ///    a built-in model); then that folder and `ai` when left empty, generated and
     ///    holding no other id; each tag deleted with its deletion record;
-    /// 3. what the model did in the library and its start date.
+    /// 3. the model's ids on every tag kept;
+    /// 4. what the model did in the library and its start date.
     pub async fn remove_model_tags(
         &self,
         model: String,
@@ -505,7 +724,6 @@ impl SqliteLibraryStore {
         other_prefixes: Vec<String>,
         folder: Option<String>,
     ) -> Result<RemovedModelTags> {
-        let others = serde_json::to_string(&other_prefixes).unwrap_or_else(|_| "[]".into());
         let removed = self
             .connection
             .call(move |conn| {
@@ -517,47 +735,26 @@ impl SqliteLibraryStore {
                     .chain(other_prefixes.iter().map(String::as_str))
                     .collect();
                 super::tags::move_model_ai_ids_to_otherids(&tx, &prefixes)?;
-                // 1. The model's mappings.
+                // 1. The model's scores.
                 let medias = {
-                    let model_tags =
-                        format!("SELECT t.id FROM tags t WHERE {}", model_tag_filter());
-                    let mut medias = tx.prepare(&format!(
-                        "SELECT DISTINCT mt.media_ref FROM media_tag_mapping mt
-                         WHERE {AI_SCORE} AND mt.tag_ref IN ({model_tags})"
-                    ))?;
+                    let mut medias = tx.prepare(
+                        "SELECT DISTINCT media_ref FROM media_tag_mapping WHERE model = ?1",
+                    )?;
                     let medias = medias
-                        .query_map(params![prefix, others], |row| row.get::<_, String>(0))?
+                        .query_map(params![prefix], |row| row.get::<_, String>(0))?
                         .collect::<rusqlite::Result<Vec<_>>>()?;
                     tx.execute(
-                        &format!(
-                            "DELETE FROM media_tag_mapping AS mt
-                             WHERE {AI_SCORE} AND mt.tag_ref IN ({model_tags})"
-                        ),
-                        params![prefix, others],
+                        "DELETE FROM media_tag_mapping WHERE model = ?1",
+                        params![prefix],
                     )?;
                     medias
                 };
 
                 // 2. Its tags left empty, then its folder and `ai`.
-                let ai = tx
-                    .query_row(
-                        "SELECT id FROM tags WHERE name = 'ai' COLLATE NOCASE AND parent IS NULL
-                         ORDER BY added, id LIMIT 1",
-                        [],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()?;
-                let folder_id = match (&ai, &folder) {
-                    (Some(ai), Some(folder)) => tx
-                        .query_row(
-                            "SELECT id FROM tags WHERE name = ?1 COLLATE NOCASE AND parent = ?2
-                             ORDER BY added, id LIMIT 1",
-                            params![folder, ai],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()?,
-                    _ => None,
-                };
+                let ModelFolders {
+                    ai,
+                    folder: folder_id,
+                } = model_folders(&tx, folder.as_deref())?;
                 let mut tags = {
                     let mut empty = tx.prepare(&format!(
                         "SELECT {TAG_COLUMNS} FROM tags t
@@ -592,17 +789,140 @@ impl SqliteLibraryStore {
                     }
                 }
 
-                // 3. What it did, and its start date.
+                // 3. Its ids on the tags kept (a person's, or shared with a model still
+                // assigned): assigned again, the model starts as one never assigned.
+                let updated = strip_model_ids(&tx, &prefix)?;
+
+                // 4. What it did, and its start date.
                 tx.execute("DELETE FROM media_tagging WHERE model = ?1", params![model])?;
                 tx.execute(
                     "DELETE FROM tagging_models WHERE model = ?1",
                     params![model],
                 )?;
                 tx.commit()?;
-                Ok(RemovedModelTags { medias, tags })
+                Ok(RemovedModelTags {
+                    medias,
+                    tags,
+                    updated,
+                })
             })
             .await?;
         Ok(removed)
+    }
+}
+
+impl SqliteLibraryStore {
+    /// The folders of a model's tags: `ai`, and the built-in `folder` under it.
+    pub async fn get_model_folders(&self, folder: Option<String>) -> Result<ModelFolders> {
+        let folders = self
+            .connection
+            .call(move |conn| Ok(model_folders(conn, folder.as_deref())?))
+            .await?;
+        Ok(folders)
+    }
+
+    /// The tags holding an id of the model whose prefix is `prefix` (`<prefix>:...`, an
+    /// exact text element of their `otherids`): one per tag and id.
+    pub async fn get_model_id_holders(&self, prefix: String) -> Result<Vec<ModelIdHolder>> {
+        let holders = self
+            .connection
+            .call(move |conn| {
+                let mut query = conn.prepare(&format!(
+                    "SELECT DISTINCT e.value, t.id, t.name, t.alt, t.path, t.parent, t.generated,
+                        json_array_length(t.otherids) = 1,
+                        EXISTS (SELECT 1 FROM tags c WHERE c.parent = t.id),
+                        (SELECT count(*) FROM media_tag_mapping m WHERE m.tag_ref = t.id)
+                     FROM tags t, json_each({OTHERIDS}) e
+                     WHERE e.type = 'text' AND substr(e.value, 1, length(?1) + 1) = ?1 || ':'"
+                ))?;
+                let holders = query
+                    .query_map(params![prefix], |row| {
+                        let alt: Option<String> = row.get(3)?;
+                        Ok(ModelIdHolder {
+                            model_id: row.get(0)?,
+                            id: row.get(1)?,
+                            name: row.get(2)?,
+                            alt: alt
+                                .unwrap_or_default()
+                                .split('|')
+                                .map(str::trim)
+                                .filter(|alt| !alt.is_empty())
+                                .map(str::to_string)
+                                .collect(),
+                            path: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                            parent: row.get(5)?,
+                            generated: row.get::<_, Option<bool>>(6)?.unwrap_or(false),
+                            only_this_id: row.get(7)?,
+                            has_children: row.get(8)?,
+                            medias: row.get::<_, i64>(9)?.max(0) as u64,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(holders)
+            })
+            .await?;
+        Ok(holders)
+    }
+
+    /// Changes the `otherids` of tags, all in one transaction: ids appended when missing
+    /// and taken out, exact matches; a tag left without any has `NULL`. A tag whose
+    /// `otherids` is not a JSON array of text is refused (nothing is written), and so is
+    /// a tag that does not exist.
+    pub async fn change_tags_otherids(&self, changes: Vec<OtherIdsChange>) -> Result<()> {
+        self.connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                for change in &changes {
+                    let current: Option<Option<String>> = tx
+                        .query_row(
+                            "SELECT otherids FROM tags WHERE id = ?1",
+                            params![change.tag],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    let Some(current) = current else {
+                        return Ok(Err(Error::TagNotFound(change.tag.clone())));
+                    };
+                    let mut ids: Vec<String> = match current.as_deref().map(str::trim) {
+                        None | Some("") => Vec::new(),
+                        Some(text) => match serde_json::from_str(text) {
+                            Ok(ids) => ids,
+                            Err(_) => {
+                                return Ok(Err(Error::InvalidIdForAction(
+                                    "change the ids of a tag whose ids cannot be read".into(),
+                                    change.tag.clone(),
+                                )));
+                            }
+                        },
+                    };
+                    ids.retain(|id| !change.remove.contains(id));
+                    for id in &change.add {
+                        if !ids.contains(id) {
+                            ids.push(id.clone());
+                        }
+                    }
+                    let column = if ids.is_empty() {
+                        None
+                    } else {
+                        Some(OtherIds::from(ids))
+                    };
+                    if change.not_generated {
+                        tx.execute(
+                            "UPDATE tags SET otherids = ?1, generated = 0 WHERE id = ?2",
+                            params![column, change.tag],
+                        )?;
+                    } else {
+                        tx.execute(
+                            "UPDATE tags SET otherids = ?1 WHERE id = ?2",
+                            params![column, change.tag],
+                        )?;
+                    }
+                }
+                tx.commit()?;
+                Ok(Ok(()))
+            })
+            .await??;
+        Ok(())
     }
 }
 
@@ -1093,14 +1413,26 @@ mod tests {
             .unwrap();
     }
 
-    async fn map(store: &SqliteLibraryStore, media: &str, tag: &str, confidence: Option<u16>) {
-        let (media, tag) = (media.to_string(), tag.to_string());
+    /// Maps a tag to a media, with the model whose score it is (none: a person's).
+    async fn map(
+        store: &SqliteLibraryStore,
+        media: &str,
+        tag: &str,
+        confidence: Option<u16>,
+        model: Option<&str>,
+    ) {
+        let (media, tag, model) = (
+            media.to_string(),
+            tag.to_string(),
+            model.map(str::to_string),
+        );
         store
             .connection
             .call(move |conn| {
                 conn.execute(
-                    "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (?, ?, ?)",
-                    params![media, tag, confidence],
+                    "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence, model)
+                     VALUES (?, ?, ?, ?)",
+                    params![media, tag, confidence, model],
                 )?;
                 Ok(())
             })
@@ -1152,20 +1484,23 @@ mod tests {
         tag(&store, "other", None, true, &["ram-plus:6"]).await;
         tag(&store, "near", None, true, &["wd-v3x:7"]).await;
         tag(&store, "mine", None, false, &[]).await;
-        for tag in ["dog", "merged", "shared", "other", "near"] {
-            map(&store, "a", tag, Some(80)).await;
+        for tag in ["dog", "merged", "shared"] {
+            map(&store, "a", tag, Some(80), Some("wd-v3")).await;
         }
-        map(&store, "a", "chosen", Some(1)).await;
-        map(&store, "a", "mine", None).await;
-        map(&store, "b", "dog", Some(80)).await;
+        map(&store, "a", "other", Some(80), Some("ram-plus")).await;
+        map(&store, "a", "near", Some(80), Some("wd-v3x")).await;
+        // A score without a model is a person's or an import's, 100 or not.
+        map(&store, "a", "chosen", Some(100), None).await;
+        map(&store, "a", "mine", None, None).await;
+        map(&store, "b", "dog", Some(80), Some("wd-v3")).await;
 
         let removed = store
-            .remove_media_model_tags("a".into(), "wd-v3".into(), vec!["ram-plus".into()])
+            .remove_media_model_tags("a".into(), "wd-v3".into())
             .await
             .unwrap();
-        assert_eq!(removed, 2);
-        // A person's choices, a tag another assigned model may have given, other
-        // models' tags (a prefix is matched whole) and other medias stay.
+        assert_eq!(removed, 3);
+        // A person's choices, other models' scores (a prefix is matched whole) and
+        // other medias stay.
         assert_eq!(
             mappings(&store).await,
             pairs(&[
@@ -1173,17 +1508,8 @@ mod tests {
                 ("a", "mine"),
                 ("a", "near"),
                 ("a", "other"),
-                ("a", "shared"),
                 ("b", "dog"),
             ])
-        );
-        // Without the other model assigned, the shared tag goes too.
-        assert_eq!(
-            store
-                .remove_media_model_tags("a".into(), "wd-v3".into(), vec![])
-                .await
-                .unwrap(),
-            1
         );
     }
 
@@ -1231,13 +1557,14 @@ mod tests {
             ("b", "dog"),
             ("a", "edited"),
             ("a", "validated"),
-            ("a", "shared"),
             ("a", "plugin-id"),
         ] {
-            map(&store, media, tag, Some(60)).await;
+            map(&store, media, tag, Some(60), Some("wd-v3")).await;
         }
-        map(&store, "a", "chosen", None).await;
-        map(&store, "b", "mine", Some(1)).await;
+        // The other model gave the shared tag its score on this media.
+        map(&store, "a", "shared", Some(70), Some("ram-plus")).await;
+        map(&store, "a", "chosen", Some(100), None).await;
+        map(&store, "b", "mine", Some(1), None).await;
         let model = "tagger:wd-v3";
         store
             .mark_media_tagged("a".into(), model.into(), "v1".into())
@@ -1272,6 +1599,25 @@ mod tests {
             mappings(&store).await,
             pairs(&[("a", "chosen"), ("a", "shared"), ("b", "mine")])
         );
+        // The tags kept lose the model's ids: assigned again, it starts as one never
+        // assigned.
+        let mut updated: Vec<String> = removed.updated.iter().map(|t| t.id.clone()).collect();
+        updated.sort();
+        // A tag kept for a person's choice on a media too.
+        assert_eq!(
+            updated,
+            ["chosen", "edited", "plugin-id", "shared", "validated"]
+        );
+        for (id, left) in [
+            ("edited", None),
+            ("validated", None),
+            ("shared", Some(vec!["ram-plus:4".to_string()])),
+            ("plugin-id", Some(vec!["tmdb:5".to_string()])),
+            ("chosen", None),
+        ] {
+            let tag = store.get_tag(id).await.unwrap().unwrap();
+            assert_eq!(tag.otherids.map(|ids| ids.into_vec()), left, "{id}");
+        }
         // The folder and `ai` still hold tags.
         assert_eq!(
             tag_ids(&store).await,
@@ -1343,7 +1689,7 @@ mod tests {
         tag(&store, "ai", None, true, &[]).await;
         tag(&store, "dog", Some("ai"), true, &["wd-v1-4-tags:1"]).await;
         tag(&store, "cat", Some("ai"), true, &[]).await;
-        map(&store, "a", "dog", Some(50)).await;
+        map(&store, "a", "dog", Some(50), Some("wd-v1-4-tags")).await;
         let removed = store
             .remove_model_tags(
                 "wd-v1-4-tags.onnx".into(),
@@ -1377,7 +1723,7 @@ mod tests {
         tag(&store, "ai", None, false, &[]).await;
         tag(&store, "wd-v3", Some("ai"), true, &[]).await;
         tag(&store, "dog", Some("wd-v3"), true, &["wd-v3:1"]).await;
-        map(&store, "a", "dog", Some(50)).await;
+        map(&store, "a", "dog", Some(50), Some("wd-v3")).await;
         store
             .remove_model_tags(model.into(), "wd-v3".into(), vec![], Some("wd-v3".into()))
             .await
@@ -1390,7 +1736,7 @@ mod tests {
         tag(&store, "ai", None, true, &[]).await;
         tag(&store, "wd-v3", Some("ai"), true, &["other:5"]).await;
         tag(&store, "dog", Some("wd-v3"), true, &["wd-v3:1"]).await;
-        map(&store, "a", "dog", Some(50)).await;
+        map(&store, "a", "dog", Some(50), Some("wd-v3")).await;
         store
             .remove_model_tags(model.into(), "wd-v3".into(), vec![], Some("wd-v3".into()))
             .await
@@ -1416,7 +1762,7 @@ mod tests {
             })
             .await
             .unwrap();
-        map(&store, "a", "dog", Some(50)).await;
+        map(&store, "a", "dog", Some(50), Some("my-model")).await;
 
         // A re-tag moves them, so the model's scores are found and replaced.
         store
@@ -1456,14 +1802,148 @@ mod tests {
         assert!(tag_ids(&store).await.is_empty());
     }
 
+    #[test]
+    fn the_model_of_a_score_follows_one_rule() {
+        let models = |list: &[&str]| list.iter().map(|m| m.to_string()).collect::<Vec<_>>();
+        let tagged = |list: &[(&str, bool)]| {
+            list.iter()
+                .map(|(m, legacy)| (m.to_string(), *legacy))
+                .collect::<Vec<_>>()
+        };
+        // The tag holds ids of one model.
+        assert_eq!(
+            mapping_model(&models(&["a"]), &tagged(&[("b", true)])),
+            Some("a".into())
+        );
+        // Else the one model that tagged the media.
+        assert_eq!(
+            mapping_model(&models(&[]), &tagged(&[("b", false)])),
+            Some("b".into())
+        );
+        assert_eq!(
+            mapping_model(&models(&["a", "c"]), &tagged(&[("b", false), ("b", true)])),
+            Some("b".into())
+        );
+        // Several: the one whose id the tag holds, else the legacy one.
+        assert_eq!(
+            mapping_model(&models(&["a", "c"]), &tagged(&[("a", false), ("b", true)])),
+            Some("a".into())
+        );
+        assert_eq!(
+            mapping_model(&models(&[]), &tagged(&[("a", false), ("b", true)])),
+            Some("b".into())
+        );
+        // Unknown: a person's.
+        assert_eq!(
+            mapping_model(&models(&[]), &tagged(&[("a", false), ("b", false)])),
+            None
+        );
+        assert_eq!(
+            mapping_model(&models(&["a", "b"]), &tagged(&[("a", true), ("b", true)])),
+            None
+        );
+        assert_eq!(mapping_model(&models(&[]), &tagged(&[])), None);
+    }
+
     #[tokio::test]
-    async fn a_shared_tag_keeps_its_mapping_when_the_other_models_id_is_an_alternative_name() {
+    async fn migration_74_gives_the_scores_there_are_their_model() {
+        let store = library_store().await;
+        for media in ["m1", "m2", "m3", "m4", "m5"] {
+            add_media(&store, media, FileType::Photo, 1).await;
+        }
+        tag(&store, "only-custom", None, true, &["wd-v1-4-tags:1"]).await;
+        tag(&store, "only-v3", None, true, &["wd-v3:1"]).await;
+        tag(&store, "both", None, false, &["wd-v3:2", "ram-plus:2"]).await;
+        tag(&store, "none", None, false, &[]).await;
+        tag(&store, "plugin", None, false, &["tmdb:1"]).await;
+        tag(&store, "hand", None, true, &["my-model:3"]).await;
+        for (media, model, version) in [
+            ("m1", "wd-v1-4-tags.onnx", LEGACY_VERSION),
+            ("m2", "tagger:wd-v3", "v1"),
+            ("m2", "tagger:ram-plus", "v1"),
+            ("m3", "wd-v1-4-tags.onnx", LEGACY_VERSION),
+            ("m3", "tagger:wd-v3", "v1"),
+            ("m5", "my-model.onnx", "custom"),
+        ] {
+            store
+                .mark_media_tagged(media.into(), model.into(), version.into())
+                .await
+                .unwrap();
+        }
+        for (media, tag, confidence) in [
+            ("m1", "only-custom", Some(50)),
+            ("m1", "none", Some(50)),
+            ("m1", "plugin", Some(40)),
+            ("m1", "both", Some(100)),
+            ("m1", "only-v3", Some(1)),
+            ("m1", "hand", None),
+            ("m2", "both", Some(60)),
+            ("m2", "only-v3", Some(60)),
+            ("m2", "none", Some(60)),
+            ("m3", "none", Some(70)),
+            ("m3", "both", Some(70)),
+            ("m4", "none", Some(50)),
+            ("m5", "hand", Some(50)),
+        ] {
+            map(&store, media, tag, confidence, None).await;
+        }
+        execute(
+            &store,
+            "DROP INDEX idx_media_tag_mapping_model;
+             ALTER TABLE media_tag_mapping DROP COLUMN model;
+             PRAGMA user_version = 73;",
+        )
+        .await;
+        store.migrate().await.unwrap();
+        let models = store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT media_ref, tag_ref, model FROM media_tag_mapping
+                     ORDER BY media_ref, tag_ref",
+                )?;
+                let rows = query
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, Option<String>>(2)?,
+                        ))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+            .unwrap();
+        let expected: Vec<(String, String, Option<String>)> = [
+            ("m1", "both", None),
+            ("m1", "hand", None),
+            ("m1", "none", Some("wd-v1-4-tags")),
+            ("m1", "only-custom", Some("wd-v1-4-tags")),
+            ("m1", "only-v3", None),
+            ("m1", "plugin", Some("wd-v1-4-tags")),
+            ("m2", "both", None),
+            ("m2", "none", None),
+            ("m2", "only-v3", Some("wd-v3")),
+            ("m3", "both", Some("wd-v3")),
+            ("m3", "none", Some("wd-v1-4-tags")),
+            ("m4", "none", None),
+            ("m5", "hand", Some("my-model")),
+        ]
+        .into_iter()
+        .map(|(media, tag, model)| (media.into(), tag.into(), model.map(str::to_string)))
+        .collect();
+        assert_eq!(models, expected);
+    }
+
+    #[tokio::test]
+    async fn a_shared_tag_keeps_the_score_another_model_gave() {
         let store = library_store().await;
         add_media(&store, "a", FileType::Photo, 1).await;
         tag(&store, "ai", None, true, &[]).await;
         tag(&store, "cat", Some("ai"), true, &[]).await;
         // Both custom models' ids among its alternative names, from before ids were kept
-        // apart: `other-model` is still assigned and may have given it.
+        // apart: `other-model` gave the score.
         store
             .connection
             .call(|conn| {
@@ -1475,7 +1955,7 @@ mod tests {
             })
             .await
             .unwrap();
-        map(&store, "a", "cat", Some(50)).await;
+        map(&store, "a", "cat", Some(50), Some("other-model")).await;
         let removed = store
             .remove_model_tags(
                 "my-model.onnx".into(),
@@ -1488,6 +1968,12 @@ mod tests {
         assert!(removed.medias.is_empty());
         assert_eq!(mappings(&store).await, pairs(&[("a", "cat")]));
         assert_eq!(tag_ids(&store).await, ["ai", "cat"]);
+        // Only the other model's id is left on it.
+        let cat = store.get_tag("cat").await.unwrap().unwrap();
+        assert_eq!(
+            cat.otherids.map(|ids| ids.into_vec()),
+            Some(vec!["other-model:7".to_string()])
+        );
     }
 
     #[tokio::test]
@@ -1578,7 +2064,7 @@ mod tests {
             "dup2-child",
             "xy-child",
         ] {
-            map(&store, "m", tag, None).await;
+            map(&store, "m", tag, None, None).await;
         }
 
         // Childless tags deleted as a model's removal deletes them: their cascade
@@ -1649,8 +2135,8 @@ mod tests {
              UPDATE tags SET otherids = '[\"wd-v3:2\"]' WHERE id = 'zero';
              UPDATE tags SET otherids = '[\"wd-v3:3\"]' WHERE id = 'minus';
              UPDATE tags SET otherids = '[\"wd-v3:4\"]' WHERE id = 'dog';
-             INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES
-                ('a', 'zero', 0), ('a', 'minus', -1), ('a', 'dog', 2);",
+             INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence, model) VALUES
+                ('a', 'zero', 0, NULL), ('a', 'minus', -1, NULL), ('a', 'dog', 2, 'wd-v3');",
         )
         .await;
         let removed = store
@@ -1665,7 +2151,8 @@ mod tests {
         assert_eq!(removed.medias, ["a"]);
         let mut deleted: Vec<String> = removed.tags.iter().map(|t| t.id.clone()).collect();
         deleted.sort();
-        // Ids that cannot be read may be anyone's; 0 and -1 are no model's scores.
+        // Ids that cannot be read may be anyone's; 0 and -1 without a model are no
+        // model's scores.
         assert_eq!(deleted, ["dog", "empty"]);
         assert_eq!(
             mappings(&store).await,
@@ -1711,7 +2198,7 @@ mod tests {
                         "INSERT INTO medias (id, name, type, added) VALUES (?1, ?1, 'photo', 1)",
                     )?;
                     let mut mapping = tx.prepare(
-                        "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (?1, ?2, 50)",
+                        "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence, model) VALUES (?1, ?2, 50, 'wd-v3')",
                     )?;
                     for i in 0..30000 {
                         let id = format!("m{i}");

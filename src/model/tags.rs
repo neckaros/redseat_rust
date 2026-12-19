@@ -161,7 +161,7 @@ impl ModelController {
     }
 
     /// The lock of `get_ai_tag` for a library.
-    async fn ai_tag_lock(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) async fn ai_tag_lock(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.ai_tag_locks.write().await;
         locks.entry(library_id.to_string()).or_default().clone()
     }
@@ -271,6 +271,7 @@ impl ModelController {
             return Ok(Some(MediaItemReference {
                 id: tag.id,
                 conf: None,
+                model: None,
             }));
         }
 
@@ -281,6 +282,7 @@ impl ModelController {
                     return Ok(Some(MediaItemReference {
                         id: tag.id,
                         conf: None,
+                        model: None,
                     }));
                 }
             }
@@ -297,6 +299,7 @@ impl ModelController {
                 return Ok(Some(MediaItemReference {
                     id: tag.id,
                     conf: Some(80),
+                    model: None,
                 }));
             }
         }
