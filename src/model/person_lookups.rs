@@ -97,7 +97,7 @@ const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A picture's file is left alone this long, used or not: the results or the queued
 /// item using it may not be stored yet.
 const PICTURE_MIN_AGE: Duration = Duration::from_secs(3600);
-const PICTURES_FOLDER: &str = "lookup_pictures";
+pub const PICTURES_FOLDER: &str = "lookup_pictures";
 /// The most a link is read for its picture.
 const LINK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The permits of the links read for their picture, over all the libraries; their

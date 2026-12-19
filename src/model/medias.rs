@@ -71,7 +71,7 @@ use crate::{
     },
     error::RsError,
     model::store::sql::SqlOrder,
-    plugins::sources::{Source, path_provider::PathProvider},
+    plugins::sources::{Source, UnsavedFile, path_provider::PathProvider},
     routes::infos,
     server::get_config,
     tools::{
@@ -701,23 +701,22 @@ impl ModelController {
         Ok(())
     }
 
-    /// Check if a media with the same hash already exists, and remove the source file if so
+    /// Check if a media with the same hash already exists, and remove the written file if
+    /// so. Gives the file back when it is new.
     async fn check_hash_duplicate(
         &self,
-        library_id: &str,
         store: &crate::model::store::sql::library::SqliteLibraryStore,
-        source_path: &str,
+        file: UnsavedFile,
         hash: &str,
         tx_progress: Option<&mpsc::Sender<RsProgress>>,
         upload_id: &str,
-    ) -> RsResult<()> {
+    ) -> RsResult<UnsavedFile> {
         if let Some(existing) = store
             .get_media_by_hash(hash.to_owned(), true)
             .await
             .map(|iwr| iwr.item)
         {
-            let m = self.source_for_library(library_id).await?;
-            m.remove(source_path).await?;
+            file.discard().await?;
             if let Some(tx) = tx_progress {
                 let _ = tx
                     .send(RsProgress {
@@ -734,7 +733,7 @@ impl ModelController {
                 Error::Duplicate(existing.id.to_owned(), MediaElement::Media(existing)).into(),
             );
         }
-        Ok(())
+        Ok(file)
     }
 
     /// Try to load a thumbnail from a URL request
@@ -1290,6 +1289,8 @@ impl ModelController {
             filename.clone()
         };
         let (source, file) = m.writerseek(&disk_filename).await?;
+        // Until it is a media, a write that fails or stops leaves no file behind.
+        let m = UnsavedFile::written(m, source.clone());
         let mut file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
             Box::pin(CtrEncryptWriter::new(file, key)?)
         } else {
@@ -1323,6 +1324,8 @@ impl ModelController {
             .await
             .map_err(|_| Error::ServiceError("Unable to close zip file".to_string(), None))?;
         file.flush().await?;
+        file.shutdown().await?;
+        drop(file);
 
         m.fill_infos(&source, &mut infos).await?;
 
@@ -1332,7 +1335,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.remove(&source).await?;
+                m.discard().await?;
                 //let _ = tx_progress.send(RsProgress { id: upload_id.clone(), total: existing.size, current: existing.size, kind: RsProgressType::Duplicate(existing.id.clone()), filename: Some(existing.name.to_owned()) }).await;
                 return Err(Error::Duplicate(
                     existing.id.to_owned(),
@@ -1368,13 +1371,13 @@ impl ModelController {
             crate::tools::log::LogServiceType::Source,
             format!("update {:?}", infos),
         );
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m);
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         let r = self
@@ -2085,7 +2088,7 @@ impl ModelController {
         } else {
             filename.to_string()
         };
-        let (source, mut file) = m
+        let (source, file) = m
             .writer(
                 &disk_filename,
                 infos.size.map(|s| {
@@ -2098,6 +2101,10 @@ impl ModelController {
                 infos.mimetype.clone(),
             )
             .await?;
+        // Until it is a media, a write that fails or stops leaves no file behind. The
+        // file, bound after, is closed first.
+        let mut m = UnsavedFile::pending(m, source);
+        let mut file = file;
         if let Some(ref key) = encryption_key {
             let mut enc_file = CtrEncryptWriter::new(file, key)?;
             copy(&mut progress_reader, &mut enc_file).await?;
@@ -2107,9 +2114,9 @@ impl ModelController {
             copy(&mut progress_reader, &mut file).await?;
             file.flush().await?;
             file.shutdown().await?;
+            drop(file);
         }
-        let source = source.await??;
-        println!("source: {}", source);
+        let source = m.source().await?;
         drop(progress_reader);
         if !crypted {
             let _ = m.fill_infos(&source, &mut infos).await;
@@ -2120,7 +2127,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.remove(&source).await?;
+                m.discard().await?;
                 let _ = tx_progress
                     .send(RsProgress {
                         media: None,
@@ -2177,13 +2184,13 @@ impl ModelController {
         new_file.kind = file_type_from_mime_or_filename(&new_file.mimetype, &new_file.name);
 
         let store = self.store.get_library_store(library_id)?;
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m);
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         let library: crate::model::libraries::ServerLibraryForRead = self
@@ -2859,6 +2866,8 @@ impl ModelController {
             filename.clone()
         };
         let (source_promise, file) = m.writer(&disk_filename, None, None).await?;
+        // Until it is a media, a write that fails or stops leaves no file behind.
+        let mut m = UnsavedFile::pending(m, source_promise);
         // If library has password, wrap writer with encryption
         let mut enc_writer: Option<CtrEncryptWriter<Pin<Box<dyn tokio::io::AsyncWrite + Send>>>> =
             None;
@@ -2945,11 +2954,7 @@ impl ModelController {
             drop(zip_writer);
             drop(enc_writer);
             drop(plain_writer);
-            let removed = match source_promise.await {
-                Ok(Ok(source)) => m.remove(&source).await,
-                _ => m.remove(&disk_filename).await,
-            };
-            if let Err(removing) = removed {
+            if let Err(removing) = m.discard().await {
                 log_error(
                     LogServiceType::Source,
                     format!("Unable to remove the partial album {disk_filename}: {removing:#}"),
@@ -2966,18 +2971,21 @@ impl ModelController {
             tokio::io::AsyncWriteExt::flush(&mut w).await?;
             tokio::io::AsyncWriteExt::shutdown(&mut w).await?;
         } else if let Some(mut w) = plain_writer {
+            // Shut down, not only dropped: a plugin's upload sends only a finished file.
             w.flush().await?;
-            drop(w);
+            w.shutdown().await?;
         }
 
-        let source = source_promise.await??;
+        let source = m.source().await?;
         m.fill_infos(&source, &mut infos).await?;
 
         // Check for hash duplicate
-        if let Some(hash) = &infos.md5 {
-            self.check_hash_duplicate(library_id, store, &source, hash, None, &upload_id)
-                .await?;
-        }
+        let m = if let Some(hash) = &infos.md5 {
+            self.check_hash_duplicate(store, m, hash, None, &upload_id)
+                .await?
+        } else {
+            m
+        };
 
         // Create media record
         let new_file = MediaForAdd {
@@ -2994,13 +3002,13 @@ impl ModelController {
             ..Default::default()
         };
 
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m);
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
@@ -3283,7 +3291,11 @@ impl ModelController {
         } else {
             filename.clone()
         };
-        let (source, mut file) = m.writerseek(&disk_filename).await?;
+        let (source, file) = m.writerseek(&disk_filename).await?;
+        // Until it is a media, a write that fails or stops leaves no file behind. The
+        // file, bound after, is closed first.
+        let m = UnsavedFile::written(m, source.clone());
+        let mut file = file;
         let write_result: RsResult<()> = if let Some(ref key) = encryption_key {
             match CtrEncryptWriter::new(file, key) {
                 Ok(mut enc_file) => {
@@ -3310,7 +3322,7 @@ impl ModelController {
             result
         };
         if let Err(error) = write_result {
-            if let Err(cleanup_error) = m.remove(&source).await {
+            if let Err(cleanup_error) = m.discard().await {
                 log_error(
                     LogServiceType::Source,
                     format!(
@@ -3326,17 +3338,12 @@ impl ModelController {
         let _ = m.fill_infos(&source, &mut infos).await;
 
         // Check for hash duplicate
-        if let Some(hash) = &infos.md5 {
-            self.check_hash_duplicate(
-                library_id,
-                store,
-                &source,
-                hash,
-                Some(&tx_progress),
-                &upload_id,
-            )
-            .await?;
-        }
+        let m = if let Some(hash) = &infos.md5 {
+            self.check_hash_duplicate(store, m, hash, Some(&tx_progress), &upload_id)
+                .await?
+        } else {
+            m
+        };
 
         // Create media record
         let new_file = MediaForAdd {
@@ -3372,13 +3379,13 @@ impl ModelController {
             );
         }
 
-        store
-            .add_media(MediaForInsert {
-                id: id.clone(),
-                media: new_file,
-            })
+        let insert = MediaForInsert {
+            id: id.clone(),
+            media: new_file,
+        };
+        let inserting = self.store.get_library_store(library_id)?;
+        m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        drop(m);
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 

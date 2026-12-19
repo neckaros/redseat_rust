@@ -809,6 +809,10 @@ not kept.
 `upload_response`, `remove_file`, `file_info`, optional `storage_info`). Each call gets the
 plugin's settings as `plugin_settings` and the library's or backup's credential.
 
+An upload is sent only once the server's writer is shut down: a write stopped before
+fails the upload rather than storing a partial file (`docs/MEDIA_FILES.md` "A file
+written but not saved").
+
 A provider answers **404** when the file is not on the storage: the server turns it into
 `SourcesError::NotFound` (an HTTP 404 for clients; "already gone" when removing). Any
 other code comes back as a plugin error with the plugin's message, and a timeout as 504.

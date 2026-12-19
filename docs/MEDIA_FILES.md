@@ -88,6 +88,46 @@ progress event still says `duplicate`. Only a duplicate with no media to answer 
 movie, show or book added twice) answers `409 Conflict` with the `DUPLICATE` error body
 (`{"type": "DUPLICATE", "id": ..., "element": ...}`).
 
+## A file written but not saved
+
+A file written to a library (an upload, a download, an album, a split album) goes under
+its final name at once, and becomes a media only once written. Until then it is an
+`UnsavedFile` (`src/plugins/sources/mod.rs`): whatever stops it (a failed write, a client
+gone, a duplicate, a database error) removes the file from the storage, tried again for
+a few seconds while Windows still holds it. Nothing is renamed after the write, which a
+plugin's storage would do slowly.
+
+A plugin's storage gets only a finished file: its upload is sent when the writer is shut
+down. A write stopped before (which ends the upload's stream as a shutdown does) fails
+the upload instead of storing what came so far as the whole file. A writer of a library
+or backup is therefore always shut down, never only flushed or dropped.
+
+A server stopped in the middle of a write (a crash, a restart) still leaves the partial
+file under its name: "Clean library" (`clean_library`, admin) moves the files no media
+points to into the recycle bin.
+
+## Temporary files
+
+`TempFilesTask` (`src/tools/scheduler/temp_files.rs`, every hour) removes what nothing
+touched for a day (`TEMP_FILES_MAX_AGE`, `src/tools/temp_files.rs`) in the temporary
+folders: a file by its last change, a folder by the newest change of anything in it, so
+a conversion, download or HLS session still writing keeps its files.
+
+- The server's `.cache`: conversions, downloads, the server's own downloads of its tools.
+  Its `lookup_pictures` stays: those pictures expire on their own (`docs/PLUGINS.md`
+  "Medias of a person, kept"). So do the `hls_*` folders: an HLS session's go with it
+  (or at the next start), as a video can be watched long after its segments were made.
+- `gallery-dl/runs`: run configurations and the folders of runs keeping their cookies
+  (`docs/GALLERY_DL.md`).
+- The `.cache` of each data folder of a library or backup (`libraries/<id>/`, a folder
+  library's `.redseat`, a `data_path`): uploads to a plugin's storage staged there.
+
+What can't be removed (a file still open on Windows) is left to the next pass. A
+duplicate's file is removed at once (`UnsavedFile::discard`, with the same tries); one
+still failing is left to the removal of the drop. The
+startup cleanup still removes the HLS and yt-dlp folders at once, none of them being in
+use after a restart.
+
 ## The account a media comes from
 
 A media's origin names the account that posted it: `user`, its id on the platform (its

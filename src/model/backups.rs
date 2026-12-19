@@ -819,7 +819,9 @@ impl ModelController {
                     crypt_stream.write_encrypted(&buffer[..bytes_read]).await?;
                 }
 
-                crypt_stream.finalize().await?;
+                // Shut down, not only flushed: a plugin's upload sends only a finished file.
+                let mut writer = crypt_stream.finish().await?;
+                writer.shutdown().await?;
 
                 Ok::<_, RsError>(())
             })

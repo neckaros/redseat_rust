@@ -33,6 +33,7 @@ pub mod media_hls_session;
 pub mod model_files;
 pub mod rar;
 pub mod stream_slots;
+pub mod temp_files;
 pub mod test_sample;
 pub mod zip_range;
 

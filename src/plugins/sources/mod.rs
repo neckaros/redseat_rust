@@ -864,7 +864,7 @@ impl AsyncRead for GuardedReader {
     }
 }
 
-type BoxedStringFuture = Pin<Box<dyn Future<Output = RsResult<RsResult<String>>> + Send>>;
+pub type BoxedStringFuture = Pin<Box<dyn Future<Output = RsResult<RsResult<String>>> + Send>>;
 
 #[async_trait]
 pub trait Source: Send + Sync {
@@ -1080,6 +1080,172 @@ impl AsyncSeek for GuardedSeekWriter {
     }
 }
 
+/// Times a file not saved as a media is removed from its storage before giving up: on
+/// Windows a file still being closed can't be removed yet.
+const UNSAVED_REMOVE_ATTEMPTS: u32 = 5;
+const UNSAVED_REMOVE_DELAY: Duration = Duration::from_secs(2);
+
+/// A file written to a library and not saved as a media yet. Dropped before
+/// [`UnsavedFile::saved`] (an error, a client gone, a check failing), the file is removed
+/// from the storage, so a failed write never stays next to the medias looking like one.
+/// Derefs to the storage, which it keeps for the removal.
+pub struct UnsavedFile {
+    storage: Option<Box<dyn Source>>,
+    file: Unsaved,
+}
+
+enum Unsaved {
+    /// The storage gives the file's name once it is written (a plugin's upload).
+    Pending(BoxedStringFuture),
+    Written(String),
+    Nothing,
+}
+
+impl UnsavedFile {
+    /// For a file given by [`Source::writer`]: `source` is the future it returned.
+    pub fn pending(storage: Box<dyn Source>, source: BoxedStringFuture) -> Self {
+        Self {
+            storage: Some(storage),
+            file: Unsaved::Pending(source),
+        }
+    }
+
+    /// For a file whose name in the storage is known ([`Source::writerseek`]).
+    pub fn written(storage: Box<dyn Source>, source: String) -> Self {
+        Self {
+            storage: Some(storage),
+            file: Unsaved::Written(source),
+        }
+    }
+
+    /// The file's name in the storage, once its writer is shut down. A write that failed
+    /// leaves nothing to remove.
+    pub async fn source(&mut self) -> RsResult<String> {
+        // Awaited in place: a caller dropped meanwhile leaves the upload to the removal.
+        let written = match &mut self.file {
+            Unsaved::Pending(future) => future.await,
+            Unsaved::Written(source) => return Ok(source.clone()),
+            Unsaved::Nothing => {
+                return Err(crate::Error::Error(
+                    "The file was not written to the library".to_string(),
+                ));
+            }
+        };
+        match written {
+            Ok(Ok(source)) => {
+                self.file = Unsaved::Written(source.clone());
+                Ok(source)
+            }
+            Ok(Err(error)) | Err(error) => {
+                self.file = Unsaved::Nothing;
+                Err(error)
+            }
+        }
+    }
+
+    /// Removes the file now (a duplicate of a media), waiting for the removal. A write
+    /// that failed left nothing to remove.
+    /// Kept armed until removed: a caller dropped meanwhile, or a removal still failing
+    /// after its tries, leaves the file to the removal of the drop.
+    pub async fn discard(mut self) -> RsResult<()> {
+        let Ok(source) = self.source().await else {
+            return Ok(());
+        };
+        let mut tries = 1;
+        loop {
+            match self.remove(&source).await {
+                Err(error) if is_missing_file_error(&error) => break,
+                Err(error) if tries >= UNSAVED_REMOVE_ATTEMPTS => return Err(error),
+                Err(_) => sleep(UNSAVED_REMOVE_DELAY).await,
+                Ok(()) => break,
+            }
+            tries += 1;
+        }
+        self.file = Unsaved::Nothing;
+        Ok(())
+    }
+
+    /// Saves the file as a media by `insert` (its database row), and keeps it once that
+    /// worked. Runs apart from the caller: a caller dropped meanwhile must not remove the
+    /// file of a row the database still writes.
+    pub async fn save<F>(self, insert: F) -> RsResult<()>
+    where
+        F: Future<Output = RsResult<()>> + Send + 'static,
+    {
+        tokio::spawn(async move {
+            let inserted = insert.await;
+            if inserted.is_ok() {
+                drop(self.saved());
+            }
+            inserted
+        })
+        .await
+        .map_err(|error| crate::Error::Error(format!("Saving the media stopped: {error}")))?
+    }
+
+    /// The file is now a media's: it stays. Gives the storage back.
+    pub fn saved(mut self) -> Box<dyn Source> {
+        self.file = Unsaved::Nothing;
+        self.storage
+            .take()
+            .expect("an unsaved file keeps its storage until saved or dropped")
+    }
+}
+
+impl std::ops::Deref for UnsavedFile {
+    type Target = dyn Source;
+
+    fn deref(&self) -> &Self::Target {
+        self.storage
+            .as_deref()
+            .expect("an unsaved file keeps its storage until saved or dropped")
+    }
+}
+
+impl Drop for UnsavedFile {
+    fn drop(&mut self) {
+        let file = std::mem::replace(&mut self.file, Unsaved::Nothing);
+        if matches!(file, Unsaved::Nothing) {
+            return;
+        }
+        let Some(storage) = self.storage.take() else {
+            return;
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        runtime.spawn(async move {
+            let source = match file {
+                Unsaved::Pending(future) => match future.await {
+                    Ok(Ok(source)) => source,
+                    _ => return,
+                },
+                Unsaved::Written(source) => source,
+                Unsaved::Nothing => return,
+            };
+            remove_unsaved(storage.as_ref(), &source).await;
+        });
+    }
+}
+
+async fn remove_unsaved(storage: &dyn Source, source: &str) {
+    for attempt in 1..=UNSAVED_REMOVE_ATTEMPTS {
+        match storage.remove(source).await {
+            Ok(()) => return,
+            Err(error) if is_missing_file_error(&error) => return,
+            Err(error) if attempt == UNSAVED_REMOVE_ATTEMPTS => {
+                crate::tools::log::log_error(
+                    crate::tools::log::LogServiceType::Source,
+                    format!(
+                        "Unable to remove {source}, written but not saved as a media: {error:#}"
+                    ),
+                );
+            }
+            Err(_) => sleep(UNSAVED_REMOVE_DELAY).await,
+        }
+    }
+}
+
 pub trait LocalSource: Send {
     fn get_full_path(&self, source: String) -> PathBuf;
 
@@ -1094,6 +1260,103 @@ pub async fn local_provider_for_library(library: &ServerLibrary) -> RsResult<Pat
         &library.settings.data_path,
     )
     .await
+}
+
+#[cfg(test)]
+mod unsaved_file_tests {
+    use super::{PathProvider, Source, UnsavedFile};
+    use crate::Error;
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    async fn written(root: &std::path::Path, name: &str) -> UnsavedFile {
+        let storage: Box<dyn Source> = Box::new(PathProvider::new_for_local(root.to_path_buf()));
+        let (source, mut file) = storage.writer(name, None, None).await.unwrap();
+        file.write_all(b"partial").await.unwrap();
+        file.shutdown().await.unwrap();
+        drop(file);
+        UnsavedFile::pending(storage, source)
+    }
+
+    async fn gone(path: &std::path::Path) -> bool {
+        for _ in 0..50 {
+            if !path.exists() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_file_dropped_before_saved_is_removed() {
+        let root = tempfile::tempdir().unwrap();
+        // Dropped before its name was even asked (a write that failed).
+        drop(written(root.path(), "first.bin").await);
+        assert!(gone(&root.path().join("first.bin")).await);
+
+        // Dropped after (a duplicate check or the database failing).
+        let mut file = written(root.path(), "second.bin").await;
+        assert_eq!(file.source().await.unwrap(), "second.bin");
+        drop(file);
+        assert!(gone(&root.path().join("second.bin")).await);
+    }
+
+    #[tokio::test]
+    async fn a_saved_file_stays_and_a_discarded_one_goes_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let mut file = written(root.path(), "kept.bin").await;
+        file.source().await.unwrap();
+        drop(file.saved());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(root.path().join("kept.bin").exists());
+
+        written(root.path(), "duplicate.bin")
+            .await
+            .discard()
+            .await
+            .unwrap();
+        assert!(!root.path().join("duplicate.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_save_outlives_its_caller() {
+        let root = tempfile::tempdir().unwrap();
+        // The caller gone while the row is written: the row lands, the file stays.
+        let file = written(root.path(), "saved.bin").await;
+        let insert = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok(())
+        };
+        let cancelled = tokio::time::timeout(Duration::from_millis(10), file.save(insert)).await;
+        assert!(cancelled.is_err());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(root.path().join("saved.bin").exists());
+
+        // A row that failed: the file goes.
+        let file = written(root.path(), "failed.bin").await;
+        let failed = file
+            .save(async { Err(Error::Error("constraint".into())) })
+            .await;
+        assert!(failed.is_err());
+        assert!(gone(&root.path().join("failed.bin")).await);
+    }
+
+    #[tokio::test]
+    async fn a_write_that_failed_leaves_nothing_to_remove() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("other.bin"), b"a media").unwrap();
+        let storage: Box<dyn Source> = Box::new(PathProvider::new_for_local(root.path().into()));
+        let mut file = UnsavedFile::pending(
+            storage,
+            Box::pin(async {
+                Err::<crate::error::RsResult<String>, _>(Error::Error("stopped".into()))
+            }),
+        );
+        assert!(file.source().await.is_err());
+        file.discard().await.unwrap();
+        assert!(root.path().join("other.bin").exists());
+    }
 }
 
 #[cfg(test)]
