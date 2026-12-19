@@ -185,7 +185,7 @@ async fn handler_exist(
 
 /// The medias of a library with a position, grouped into the cells of a map grid
 /// (`MediaGeoQuery::cell`, in degrees). The query also takes the filters of the media
-/// list, `gpsSquare` for the area shown.
+/// list, as fields or as one JSON `filter`, `gpsSquare` for the area shown.
 async fn handler_geo(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,
@@ -193,6 +193,10 @@ async fn handler_geo(
     Query(query): Query<MediaQuery>,
     Query(geo): Query<MediaGeoQuery>,
 ) -> Result<Json<Vec<MediaGeoCell>>> {
+    let query = match &query.filter {
+        Some(filter) => serde_json::from_str::<MediaQuery>(filter)?,
+        None => query,
+    };
     let cells = mc
         .get_medias_geo(&library_id, query, geo.cell, &user)
         .await?;

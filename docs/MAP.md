@@ -20,8 +20,9 @@ Query:
   longitude, kept between 0.0001 and 180. Cells are aligned on a grid from latitude -90
   and longitude -180, so the same size gives the same cells whatever area is asked: a
   client picks the size from its zoom level and the cells stay put while it pans.
-- Every filter of the media list (`MediaQuery`): `types`, `tags`, `people`, dates,
-  ratings, `text`... Its order, `limit` and `pageKey` are not used.
+- Every filter of the media list (`MediaQuery`), as query fields or as one JSON
+  `filter` like the list takes: `types`, `tags`, `people`, dates, ratings, `text`... Its
+  order, `limit` and `pageKey` are not used.
 - `gpsSquare` for the area shown, below.
 
 The most crowded cells come first, at most 10,000 (`MEDIA_GEO_MAX_CELLS`). The rights are
