@@ -611,14 +611,16 @@ one only over https, one without a domain everywhere. A request waiting for the 
 `selectedFile` asks for a file. Nothing is added to a service unless the user chooses
 to (`POST .../plugins/requests/add`).
 
-A file its host cuts (the connection closed, or idle 5 minutes, before its last byte)
-goes on where it stopped (`resuming_body` in `src/plugins/sources/mod.rs`): the server asks
+A file its host cuts (the connection closed, or idle 5 minutes, or its body ending
+cleanly, before its last byte) goes on where it stopped (`resuming_body` in `src/plugins/sources/mod.rs`): the server asks
 for the rest as a range of the same file (`Range` from the next byte, `If-Range` with its
 strong ETag, else its Last-Modified) and takes only a `206` that starts at that byte, ends
 where the file does and has the same total size. It asks up to 5 times in a row with no
 byte coming in between, 1 then 2… seconds apart; past that, or when the host answers
 anything else, the cut is the read's error. An answer of unknown length or compressed
-can't be placed in its file: a cut ends it.
+can't be placed in its file, and one with neither a strong ETag nor a Last-Modified can't
+ask for the rest of that same file only (a file changed at the same size would be joined
+to the old one): a cut ends them.
 
 ### A streaming manifest
 

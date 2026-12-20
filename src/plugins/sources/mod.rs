@@ -544,10 +544,13 @@ async fn ask_rest(
 /// connection closed or idle before its last byte) goes on with the rest of the file,
 /// asked from the byte where it stopped ([`ask_rest`]), up to [`RESUMES_IN_A_ROW`] times
 /// with no byte coming in between; past them, or once its host answers anything but that
-/// rest, the cut's error ends it. An answer that can't be placed in its file
-/// ([`BodyRange::of`]) is its body only.
+/// rest, the cut's error ends it. A body that ends before its last byte, even cleanly, is
+/// cut. An answer that can't be placed in its file ([`BodyRange::of`]), or that has no
+/// validator to ask for the rest of that same file only (without, a file changed at the
+/// same size would be joined to the old one), is its body only.
 fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinBox {
-    let Some(range) = BodyRange::of(answer.status(), answer.headers()) else {
+    let range = BodyRange::of(answer.status(), answer.headers());
+    let Some(range) = range.filter(|range| range.validator.is_some()) else {
         let body = (answer.bytes_stream()).map_err(io::Error::other);
         return Box::pin(StreamReader::new(body));
     };
@@ -560,7 +563,11 @@ fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinB
         let mut in_a_row = 0;
         loop {
             let mut cut = match body.next().await {
-                None => return,
+                None if at > range.end => return,
+                None => io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("the body ended at byte {at} of {}", range.end + 1),
+                ),
                 Some(Ok(chunk)) => {
                     if !chunk.is_empty() {
                         at += chunk.len() as u64;
@@ -1846,10 +1853,35 @@ mod tests {
         assert_eq!(response.status(), 403);
     }
 
-    /// A host serving `file` (ETag `"v1"`) that closes each answer after `cut` bytes of
-    /// its body, and answers the range asked (206) only when `ranges` and its `If-Range`
-    /// names that file.
-    async fn cutting_host(file: Vec<u8>, cut: usize, ranges: bool) -> String {
+    /// How a [`cutting_host`] answers.
+    #[derive(Clone, Copy)]
+    struct Cutting {
+        /// The bytes of each answer's body before it closes it.
+        cut: usize,
+        /// Whether it answers the range asked (206), when its `If-Range` names the file.
+        ranges: bool,
+        /// Whether its ranges say only the length they send: each ends cleanly before
+        /// the end of the range its `Content-Range` names.
+        short: bool,
+        /// Whether it names the file (ETag `"v1"`).
+        etag: bool,
+    }
+
+    const CUTTING: Cutting = Cutting {
+        cut: 30_000,
+        ranges: true,
+        short: false,
+        etag: true,
+    };
+
+    /// A host serving `file` as `how` says.
+    async fn cutting_host(file: Vec<u8>, how: Cutting) -> String {
+        let Cutting {
+            cut,
+            ranges,
+            short,
+            etag,
+        } = how;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/file.mp4", listener.local_addr().unwrap());
@@ -1882,14 +1914,18 @@ mod tests {
                         ),
                         None => ("200 OK".to_owned(), 0),
                     };
-                    let head = format!(
-                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                    let body = &file[from..(from + cut).min(file.len())];
+                    let length = if short && from > 0 {
+                        body.len()
+                    } else {
                         file.len() - from
+                    };
+                    let etag = if etag { "ETag: \"v1\"\r\n" } else { "" };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nContent-Type: video/mp4\r\n{etag}Connection: close\r\n\r\n"
                     );
                     let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket
-                        .write_all(&file[from..(from + cut).min(file.len())])
-                        .await;
+                    let _ = socket.write_all(body).await;
                     let _ = socket.flush().await;
                 });
             }
@@ -1922,16 +1958,46 @@ mod tests {
     /// where the last answer stopped.
     #[tokio::test]
     async fn a_file_its_host_cuts_is_read_to_its_end() {
-        let url = cutting_host(cut_file(), 30_000, true).await;
+        let url = cutting_host(cut_file(), CUTTING).await;
         let (result, read) = read_cut(url).await;
         assert_eq!(result.unwrap(), 100_000);
         assert!(read == cut_file(), "the file, each byte once and in order");
     }
 
+    /// A rest whose body ends cleanly before the end of its range is cut too: asked
+    /// again, never taken for the end of the file.
+    #[tokio::test]
+    async fn a_rest_ending_before_its_range_is_cut_too() {
+        let how = Cutting {
+            short: true,
+            ..CUTTING
+        };
+        let (result, read) = read_cut(cutting_host(cut_file(), how).await).await;
+        assert_eq!(result.unwrap(), 100_000);
+        assert!(read == cut_file(), "the file, each byte once and in order");
+    }
+
+    /// Without a validator, the rest could be of another file of the same size: the cut
+    /// is the read's error.
+    #[tokio::test]
+    async fn a_cut_file_without_validator_fails() {
+        let how = Cutting {
+            etag: false,
+            ..CUTTING
+        };
+        let (result, read) = read_cut(cutting_host(cut_file(), how).await).await;
+        assert!(result.is_err());
+        assert!(read.len() <= 30_000);
+    }
+
     /// A host that answers no range: the cut is the read's error, after what came.
     #[tokio::test]
     async fn a_cut_file_whose_host_answers_no_range_fails() {
-        let url = cutting_host(cut_file(), 30_000, false).await;
+        let how = Cutting {
+            ranges: false,
+            ..CUTTING
+        };
+        let url = cutting_host(cut_file(), how).await;
         let (result, read) = read_cut(url).await;
         assert!(result.is_err());
         assert!(read.len() <= 30_000);
