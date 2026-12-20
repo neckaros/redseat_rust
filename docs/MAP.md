@@ -79,11 +79,18 @@ starts) reads the position of those photos again from their files, once per libr
   migration for a library that held medias, it holds the id of the last media checked
   (saved every 200 medias) and is removed once the pass is done. A restart resumes after
   it, and a done library is never read again. A pass stopped (the server stopping, an
-  encryption change, 20 files in a row that cannot be read, such as a source offline)
-  starts again an hour later. What is saved never passes files that failed after the
-  last file read: they are read again by that later pass, and a library whose last
-  photos failed is not done. A failure followed by a file read is passed over, and so
-  is a missing file (deleted since).
+  encryption change, 20 files in a row that cannot be read, such as a source offline,
+  a library folder that cannot be read) starts again an hour later. What is saved never
+  passes files that failed after the last file read: they are read again by that later
+  pass, and a library whose last photos failed is not done. A failure followed by a
+  file read is passed over.
+- A missing file (deleted since) is passed over only while the library's source is
+  reachable: a disk or mount gone makes every file look missing. For a local library
+  the source is its folder, reachable when it can be listed and holds something (a disk
+  not mounted leaves an empty folder, or none). It is checked before the pass, after 20
+  missing files in a row and when the photos run out after missing files; a file read
+  proves it too. Not reachable, the pass stops before those missing files. A plugin's
+  source is taken as reachable: an offline plugin fails, it does not answer missing.
 - Each corrected media moves its `modified` forward and comes in `medias` events
   (`Updated`), up to 100 medias an event (see `docs/SSE.md`).
 

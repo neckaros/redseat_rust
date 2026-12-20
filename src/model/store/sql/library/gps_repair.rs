@@ -109,6 +109,20 @@ impl SqliteLibraryStore {
 }
 
 #[cfg(test)]
+impl SqliteLibraryStore {
+    /// Runs SQL on the library database, for tests of other modules.
+    pub(crate) async fn execute_test_batch(&self, sql: String) {
+        self.connection
+            .call(move |conn| {
+                conn.execute_batch(&sql)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
