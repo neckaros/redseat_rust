@@ -490,7 +490,7 @@ pub fn save_image_native(
     image: ImageAndProfile,
     format: ImageFormat,
     quality: Option<u16>,
-    fast: bool,
+    _fast: bool,
 ) -> RsResult<Vec<u8>> {
     let image = if matches!(format, ImageFormat::Jpeg | ImageFormat::Png) {
         image
@@ -506,7 +506,6 @@ pub fn save_image_native(
         let mut buffer = Cursor::new(Vec::new());
         let width = image.image.width();
         let height = image.image.height();
-        let color = image.image.color();
 
         if format == ImageFormat::Avif {
             return Err(RsError::Error(
