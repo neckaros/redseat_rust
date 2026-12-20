@@ -61,7 +61,7 @@ use crate::{
         deleted::RsDeleted,
         library::LibraryType,
         media::{
-            self, ConvertMessage, ConvertProgress, DEFAULT_MIME, RsGpsPosition, VideoMergeRequest,
+            self, ConvertMessage, ConvertProgress, DEFAULT_MIME, MediaGeoCell, VideoMergeRequest,
         },
         plugin,
         plugin_convert_queue::{
@@ -128,6 +128,8 @@ use super::{
 use crate::routes::sse::SseEvent;
 
 pub const CRYPTO_HEADER_SIZE: u64 = 16 + 4 + 4 + 32 + 256;
+/// Smallest map cell of `get_medias_geo`, in degrees (about 11 m).
+pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
 const PLUGIN_CONVERT_CONCURRENCY_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 /// A plugin job fails once its status could not be read this many times in a row...
 const PLUGIN_CONVERT_STATUS_MAX_FAILURES: usize = 3;
@@ -803,6 +805,12 @@ impl ModelController {
         mut query: MediaQuery,
         requesting_user: &ConnectedUser,
     ) -> RsResult<(MediaQuery, LibraryLimits)> {
+        if query.gps_square.iter().any(|value| !value.is_finite()) {
+            return Err(RsError::InvalidParams(format!(
+                "invalid map area: {:?}",
+                query.gps_square
+            )));
+        }
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             // UploadKey: can only see medias uploaded with this key
             query.uploadkey = Some(key.id.clone());
@@ -820,31 +828,36 @@ impl ModelController {
     pub async fn count_medias(
         &self,
         library_id: &str,
-        mut query: MediaQuery,
+        query: MediaQuery,
         requesting_user: &ConnectedUser,
     ) -> RsResult<u64> {
-        if let Ok(key) = requesting_user.check_upload_key(library_id) {
-            query.uploadkey = Some(key.id.clone());
-            let limits = LibraryLimits::default();
-            let store = self.store.get_library_store(library_id)?;
-            let count = store.count_medias(query, limits).await?;
-            return Ok(count);
-        }
-        let limits = requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        let (query, limits) = self
+            .media_listing_scope(library_id, query, requesting_user)
+            .await?;
         let store = self.store.get_library_store(library_id)?;
-        let count = store.count_medias(query, limits).await?;
-        Ok(count)
+        Ok(store.count_medias(query, limits).await?)
     }
-    pub async fn get_locs(
+    /// The medias of `query` with a position, grouped into map cells of `cell` degrees
+    /// (`GET /libraries/{id}/medias/geo`). The cell size is kept between
+    /// `MEDIA_GEO_MIN_CELL` and 180 degrees.
+    pub async fn get_medias_geo(
         &self,
         library_id: &str,
-        precision: Option<u32>,
+        query: MediaQuery,
+        cell: f64,
         requesting_user: &ConnectedUser,
-    ) -> RsResult<Vec<RsGpsPosition>> {
-        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+    ) -> RsResult<Vec<MediaGeoCell>> {
+        if !cell.is_finite() || cell <= 0.0 {
+            return Err(RsError::InvalidParams(format!(
+                "invalid map cell size: {cell}"
+            )));
+        }
+        let cell = cell.clamp(MEDIA_GEO_MIN_CELL, 180.0);
+        let (query, limits) = self
+            .media_listing_scope(library_id, query, requesting_user)
+            .await?;
         let store = self.store.get_library_store(library_id)?;
-        let locs = store.get_medias_locs(precision.unwrap_or(2)).await?;
-        Ok(locs)
+        Ok(store.get_medias_geo(query, cell, limits).await?)
     }
 
     pub async fn get_medias_to_backup(
