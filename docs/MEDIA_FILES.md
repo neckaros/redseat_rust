@@ -23,7 +23,7 @@ Ranges let a player stream and seek encrypted data. CBC decrypts any block on it
 
 ## Password-encrypted libraries (CTR)
 
-Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates.
+Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates. For a range, the nonce is read on its own with a range of its 16 bytes (`read_ctr_nonce`): a plugin's source reads only what the range of its request asks, never the whole file.
 
 ## Album pages (`page`)
 
@@ -150,6 +150,13 @@ medias' `user_name`, and leaves the same tagging for the accounts people already
 to be done once (`pending_tasks`, `account_medias`): the task reading people's links
 does it once the plugins and gallery-dl's sites are loaded (an account written as its
 profile link needs them), trying again every minute after a failure.
+
+## Photo positions
+
+A photo's `lat` and `long` come from its EXIF, signed by its `GPSLatitudeRef` and
+`GPSLongitudeRef`. Photos read before library database version 76 lost that sign; a
+one-time pass reads their position again from the files, reading only the start of each
+file, never decoding it. See `docs/MAP.md` "Where positions come from".
 
 ## Stored images
 

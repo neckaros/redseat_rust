@@ -415,6 +415,31 @@ pub use rs_plugin_common_interfaces::domain::media::{
     MediaFileQuery, MediaQuery, RsSort, RsSortOrder,
 };
 
+/// The range of the CTR nonce that starts a password-encrypted file: its first 16
+/// bytes (the end is inclusive).
+fn ctr_nonce_range() -> RangeDefinition {
+    RangeDefinition {
+        start: Some(0),
+        end: Some(CTR_NONCE_SIZE - 1),
+    }
+}
+
+/// Reads the CTR nonce of a password-encrypted file from what its source answered for
+/// [`ctr_nonce_range`]. The range goes to the read too: a plugin's source answers a
+/// request, which only the read sends, and it would ask for the whole file without it.
+async fn read_ctr_nonce(
+    read: SourceRead,
+    library_id: &str,
+    mc: Option<(ModelController, &ConnectedUser)>,
+) -> RsResult<[u8; 16]> {
+    let mut reader = read
+        .into_reader(Some(library_id), Some(ctr_nonce_range()), None, mc, None)
+        .await?;
+    let mut nonce = [0u8; 16];
+    tokio::io::AsyncReadExt::read_exact(&mut reader.stream, &mut nonce).await?;
+    Ok(nonce)
+}
+
 pub struct MediaSource {
     pub id: String,
     pub source: String,
@@ -1692,25 +1717,14 @@ impl ModelController {
             if let Some(ref original_range) = client_range {
                 // Range request: read nonce separately, then decrypt at offset
                 let nonce_read = m
-                    .get_file(
-                        &existing.source,
-                        Some(RangeDefinition {
-                            start: Some(0),
-                            end: Some(CTR_NONCE_SIZE),
-                        }),
-                    )
+                    .get_file(&existing.source, Some(ctr_nonce_range()))
                     .await?;
-                let mut nonce_read = nonce_read
-                    .into_reader(
-                        Some(library_id),
-                        None,
-                        None,
-                        Some((self.clone(), &requesting_user)),
-                        None,
-                    )
-                    .await?;
-                let mut nonce = [0u8; 16];
-                tokio::io::AsyncReadExt::read_exact(&mut nonce_read.stream, &mut nonce).await?;
+                let nonce = read_ctr_nonce(
+                    nonce_read,
+                    library_id,
+                    Some((self.clone(), requesting_user)),
+                )
+                .await?;
 
                 if let SourceRead::Stream(ref mut stream_reader) = reader_response {
                     // Never decrypt the nonce as data (a suffix longer than the
@@ -6058,5 +6072,56 @@ mod blocker_download_tests {
         let _ = mc.download_given("library", files, &share).await;
         // It can't be run again as its user: it joined nothing.
         assert!(stored(&mc).await[0].waiting.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ctr_nonce_tests {
+    use super::*;
+    use axum::{Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::get};
+    use std::sync::{Arc, Mutex};
+
+    /// The nonce of a file behind a request (a plugin's source) is read with a range of
+    /// its 16 bytes, never by asking the whole file.
+    #[tokio::test]
+    async fn the_nonce_of_a_request_is_one_ranged_read() {
+        let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let file: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
+        let router = Router::new().route(
+            "/file",
+            get({
+                let asked = asked.clone();
+                let file = file.clone();
+                move |headers: HeaderMap| async move {
+                    let range = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    asked.lock().unwrap().push(range.clone());
+                    match range.as_deref() {
+                        Some("bytes=0-15") => (
+                            StatusCode::PARTIAL_CONTENT,
+                            [("content-range", format!("bytes 0-15/{}", file.len()))],
+                            file[..16].to_vec(),
+                        )
+                            .into_response(),
+                        _ => (StatusCode::OK, file).into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+
+        assert_eq!(ctr_nonce_range().resolve(1000), Some((0, 15)));
+        let read = SourceRead::Request(RsRequest {
+            url,
+            status: RsRequestStatus::FinalPrivate,
+            ..Default::default()
+        });
+        let nonce = read_ctr_nonce(read, "library", None).await.unwrap();
+        assert_eq!(nonce.as_slice(), &file[..16]);
+        assert_eq!(*asked.lock().unwrap(), [Some("bytes=0-15".to_string())]);
     }
 }

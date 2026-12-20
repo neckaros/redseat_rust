@@ -1529,6 +1529,15 @@ comes first, then `medias` / `Updated` events with the medias that were tagged, 
 100 medias each (none when there were none). The same happens once for every library after the upgrade that
 brought it, once the server has loaded its plugins and gallery-dl's sites.
 
+### Photo positions repaired
+
+Once per library after the upgrade to library database version 76, a background pass
+reads again the position of photos whose hemisphere was lost (`docs/MAP.md` "Positions
+of photos read before"). Only the medias it corrects come in `medias` / `Updated`
+events, up to 100 medias each, sent every 200 photos checked; none when nothing changed
+(most photos are right already). Their `modified` moved forward, so a client that missed
+the events gets them by syncing on modified dates.
+
 
 ### Person types and plugin metadata refresh
 
