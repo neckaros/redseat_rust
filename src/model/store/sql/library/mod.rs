@@ -18,6 +18,7 @@ pub mod deleted;
 pub mod embeddings;
 pub mod entity_people;
 pub mod episodes;
+pub mod gps_repair;
 pub mod media_progress;
 pub mod media_ratings;
 pub mod medias;
@@ -657,6 +658,25 @@ impl SqliteLibraryStore {
                     )))?;
                     version = 75;
                     conn.pragma_update(None, "user_version", version)?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 76 {
+                    // The photos of a library that held medias before get their
+                    // position checked again (`gps_repair`).
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "076 - GPS HEMISPHERE REPAIR.sql"
+                    )))?;
+                    if initial_version > 0 {
+                        tx.execute("INSERT INTO gps_repair_pending (after) VALUES ('')", [])?;
+                    }
+                    version = 76;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
                     log_info(
                         LogServiceType::Database,
                         format!("Update Library Database to version: {}", version),

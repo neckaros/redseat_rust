@@ -30,6 +30,7 @@ pub mod backup;
 pub mod embedding;
 pub mod encrypt_library;
 pub mod face_recognition;
+pub mod gps_repair;
 pub mod iptv_refresh;
 pub mod person_follows;
 pub mod person_links;
@@ -333,6 +334,7 @@ pub enum RsTaskType {
     PersonLinks,
     Tagging,
     TempFiles,
+    GpsRepair,
 }
 
 #[derive(Debug)]
@@ -399,6 +401,10 @@ impl RsSchedulerItem {
             }
             RsTaskType::TempFiles => {
                 let deserialized: temp_files::TempFilesTask = serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::GpsRepair => {
+                let deserialized: gps_repair::GpsRepairTask = serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
         }

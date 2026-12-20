@@ -44,6 +44,44 @@ The medias are read by position through the index `idx_medias_lat_long` (library
 version 75): only the medias with a position, with `created` and `added`, so the map
 cells of a query without other filters never read the table.
 
+## Where positions come from
+
+A photo's position is read from its EXIF when it is added (`image_infos` in
+`src/tools/image_tools.rs`): `GPSLatitude` and `GPSLongitude` signed by `GPSLatitudeRef`
+("S" negative) and `GPSLongitudeRef` ("W" negative), whatever the order of the fields. A
+video's comes from ffprobe, already signed. Plugins and apps may send positions too. With
+`imagesUseIm` (ImageMagick reads the photos) no position is read from photos.
+
+### Positions of photos read before
+
+Until library database version 76 the references were ignored: a photo taken south of
+the equator or west of Greenwich got a positive latitude or longitude (46°30' N, 1°49' W
+stored as 46.51, 1.82). The database cannot tell such a position from a real one, so a
+background pass (`src/model/gps_repair.rs`, task `GpsRepair`, 3 minutes after the server
+starts) reads the position of those photos again from their files, once per library:
+
+- It checks the photos (not videos) with a position and a positive latitude or
+  longitude; both negative was never read that way. It reads only the EXIF: the first
+  128 KB of the file (one ranged read), and for a local library the whole file when
+  the EXIF block lies further (some HEIC, RAW). The picture is never decoded: about 14 ms
+  a photo on a local disk (35,000 photos in 8 minutes, files not in cache).
+- A coordinate is corrected only when the file says south (or west) and the stored
+  value is the file's with the sign lost. A position set by a person or an app is left
+  as it is, as is one changed while the pass runs. Nothing else of the media changes.
+- Libraries: local ones are read as above. Those of a plugin (a cloud storage) get only
+  the first 128 KB of each photo, with a pause of 250 ms between photos; a photo whose
+  EXIF lies further keeps its position. Libraries their clients encrypt (`crypt`, the
+  server reads no position from them) and virtual libraries (their files are links of
+  other sites) are not read.
+- The marker is the table `gps_repair_pending` of the library database: written by the
+  migration for a library that held medias, it holds the id of the last media checked
+  (saved every 200 medias) and is removed once the pass is done. A restart resumes after
+  it, and a done library is never read again. A pass stopped (the server stopping, an
+  encryption change, 20 files in a row that cannot be read, such as a source offline)
+  starts again an hour later, from the first of those files.
+- Each corrected media moves its `modified` forward and comes in `medias` events
+  (`Updated`), up to 100 medias an event (see `docs/SSE.md`).
+
 ## Clients
 
 The desktop app (GPUI) draws the map itself from Natural Earth data (public domain)

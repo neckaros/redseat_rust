@@ -151,6 +151,13 @@ to be done once (`pending_tasks`, `account_medias`): the task reading people's l
 does it once the plugins and gallery-dl's sites are loaded (an account written as its
 profile link needs them), trying again every minute after a failure.
 
+## Photo positions
+
+A photo's `lat` and `long` come from its EXIF, signed by its `GPSLatitudeRef` and
+`GPSLongitudeRef`. Photos read before library database version 76 lost that sign; a
+one-time pass reads their position again from the files, reading only the start of each
+file, never decoding it. See `docs/MAP.md` "Where positions come from".
+
 ## Stored images
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.

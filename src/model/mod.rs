@@ -18,6 +18,7 @@ pub mod entity_people;
 pub mod entity_search;
 pub mod entity_tags;
 pub mod episodes;
+pub mod gps_repair;
 pub mod history;
 pub mod image_files;
 pub mod media_progresses;
@@ -383,6 +384,19 @@ impl ModelController {
                         .saturating_add(scheduler::webp_images::WEBP_IMAGES_START_DELAY),
                 ),
                 scheduler::webp_images::WebpImagesTask::default(),
+            )
+            .await?;
+        // Photo positions read before their hemisphere was kept, read again from the
+        // files once per library; a library done only has its marker read.
+        scheduler
+            .add(
+                RsTaskType::GpsRepair,
+                scheduler::RsSchedulerWhen::At(
+                    crate::tools::get_time()
+                        .as_secs()
+                        .saturating_add(scheduler::gps_repair::GPS_REPAIR_START_DELAY),
+                ),
+                scheduler::gps_repair::GpsRepairTask::default(),
             )
             .await?;
         // What a stopped write left in the temporary folders, untouched for a day.
