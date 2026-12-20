@@ -645,12 +645,6 @@ where
                         );
                     }
                 }
-                Tag::GPSLatitude => {
-                    if let exif::Value::Rational(ref x) = field.value {
-                        update.lat = Some(to_decimal_coordinate(x));
-                    }
-                }
-
                 Tag::PixelXDimension => {
                     if let exif::Value::Long(ref x) = field.value {
                         update.width = x.first().map(|i| i.to_owned().into());
@@ -678,27 +672,12 @@ where
                             .map(|i| ((i.num as f64 / i.denom as f64) * 1000.0).round() / 1000.0);
                     }
                 }
-                /*  Tag::GPSLatitudeRef => {
-                    let string_value = format!("{}", field.value.display_as(field.tag));
-                    if let "S" = string_value.as_str() {
-                        latitude_sign = -1.0
-                    }
-                }*/
-                Tag::GPSLongitude => {
-                    if let exif::Value::Rational(ref x) = field.value {
-                        update.long = Some(to_decimal_coordinate(x));
-                    }
-                }
-                /*
-                Tag::GPSLongitudeRef => {
-                    let string_value = format!("{}", field.value.display_as(field.tag));
-                    if let "W" = string_value.as_str() {
-                        longitude_sign = -1.0
-                    }
-                }*/
                 _ => {}
             }
         }
+        let gps = exif_gps(&exif);
+        update.lat = gps.lat;
+        update.long = gps.long;
     }
     // for f in exif.fields() {
     //     println!("{} {}: {} ({})",
@@ -739,8 +718,77 @@ where
     Ok(update)
 }
 
-fn to_decimal_coordinate(dms: &[exif::Rational]) -> f64 {
-    dms[0].to_f64() + dms[1].to_f64() / 60.0 + dms[2].to_f64() / 3600.0
+/// A GPS position read from EXIF, each coordinate signed by its reference: south of
+/// the equator a negative latitude, west of Greenwich a negative longitude.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ExifGps {
+    pub lat: Option<f64>,
+    pub long: Option<f64>,
+}
+
+/// The position of an EXIF block. The references (`GPSLatitudeRef` "N" or "S",
+/// `GPSLongitudeRef` "E" or "W") are looked up by tag, so their order among the
+/// fields does not matter. A coordinate without a reference is taken as north or east.
+pub fn exif_gps(exif: &exif::Exif) -> ExifGps {
+    let coordinate = |value: Tag, reference: Tag, negative: u8, max: f64| {
+        let field = exif.get_field(value, In::PRIMARY)?;
+        let exif::Value::Rational(ref dms) = field.value else {
+            return None;
+        };
+        let magnitude = to_decimal_coordinate(dms).filter(|value| *value <= max)?;
+        let negative = exif
+            .get_field(reference, In::PRIMARY)
+            .and_then(|field| coordinate_reference(&field.value))
+            == Some(negative);
+        Some(if negative { -magnitude } else { magnitude })
+    };
+    ExifGps {
+        lat: coordinate(Tag::GPSLatitude, Tag::GPSLatitudeRef, b'S', 90.0),
+        long: coordinate(Tag::GPSLongitude, Tag::GPSLongitudeRef, b'W', 180.0),
+    }
+}
+
+/// The letter of a GPS reference field ("N", "S", "E" or "W"), upper case.
+fn coordinate_reference(value: &exif::Value) -> Option<u8> {
+    let exif::Value::Ascii(ref strings) = *value else {
+        return None;
+    };
+    strings
+        .first()
+        .and_then(|string| string.iter().find(|c| !c.is_ascii_whitespace()))
+        .map(u8::to_ascii_uppercase)
+}
+
+/// Degrees, minutes and seconds to degrees. The minutes and seconds may be missing
+/// (some writers give degrees only); nothing, a zero denominator or a negative value
+/// is no coordinate.
+fn to_decimal_coordinate(dms: &[exif::Rational]) -> Option<f64> {
+    let (degrees, rest) = dms.split_first()?;
+    let part = |index: usize| rest.get(index).map_or(0.0, exif::Rational::to_f64);
+    let value = degrees.to_f64() + part(0) / 60.0 + part(1) / 3600.0;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+/// What the EXIF of the start of a file tells of its position.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ExifGpsRead {
+    /// The EXIF block was read: its position, if it has one.
+    Read(ExifGps),
+    /// The file has no EXIF block.
+    NoExif,
+    /// The bytes given end before the EXIF block does (or before the file says where
+    /// it is): the whole file may tell.
+    Truncated,
+}
+
+/// Reads only the position from the EXIF of a file, or of the start of a file, without
+/// decoding the picture. JPEG, HEIF (HEIC, AVIF), PNG, WebP and TIFF based files.
+pub fn read_exif_gps(bytes: &[u8]) -> ExifGpsRead {
+    match exif::Reader::new().read_from_container(&mut Cursor::new(bytes)) {
+        Ok(exif) => ExifGpsRead::Read(exif_gps(&exif)),
+        Err(exif::Error::NotFound(_)) => ExifGpsRead::NoExif,
+        Err(_) => ExifGpsRead::Truncated,
+    }
 }
 
 #[cfg(test)]
@@ -938,5 +986,152 @@ mod tests {
             let decoded = reader_to_image(&mut source).await.unwrap();
             assert_eq!(image::load_from_memory(&encoded).unwrap(), decoded.image);
         }
+    }
+
+    /// A JPEG holding only an EXIF block with these GPS fields, in this order.
+    fn jpeg_with_gps(fields: &[(Tag, exif::Value)]) -> Vec<u8> {
+        let fields: Vec<exif::Field> = fields
+            .iter()
+            .map(|(tag, value)| exif::Field {
+                tag: *tag,
+                ifd_num: In::PRIMARY,
+                value: value.clone(),
+            })
+            .collect();
+        let mut writer = exif::experimental::Writer::new();
+        for field in &fields {
+            writer.push_field(field);
+        }
+        let mut tiff = Cursor::new(Vec::new());
+        writer
+            .write(&mut tiff, false)
+            .expect("the EXIF block is written");
+        let tiff = tiff.into_inner();
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    fn dms(degrees: u32, minutes: u32, seconds_hundredths: u32) -> exif::Value {
+        exif::Value::Rational(vec![
+            exif::Rational::from((degrees, 1)),
+            exif::Rational::from((minutes, 1)),
+            exif::Rational::from((seconds_hundredths, 100)),
+        ])
+    }
+
+    fn reference(letter: &str) -> exif::Value {
+        exif::Value::Ascii(vec![letter.as_bytes().to_vec()])
+    }
+
+    fn read(bytes: &[u8]) -> ExifGps {
+        match read_exif_gps(bytes) {
+            ExifGpsRead::Read(gps) => gps,
+            other => panic!("no EXIF read: {other:?}"),
+        }
+    }
+
+    fn assert_close(value: Option<f64>, expected: f64) {
+        let value = value.expect("a coordinate");
+        assert!((value - expected).abs() < 1e-4, "{value} is not {expected}");
+    }
+
+    #[test]
+    fn gps_references_sign_the_coordinates_in_any_order() {
+        // 46°30'35.28" and 1°49'07.00": 46.5098 and 1.8186.
+        for (lat_ref, long_ref, lat, long) in [
+            ("N", "E", 46.5098, 1.8186),
+            ("N", "W", 46.5098, -1.8186),
+            ("S", "E", -46.5098, 1.8186),
+            ("S", "W", -46.5098, -1.8186),
+        ] {
+            let value_first = jpeg_with_gps(&[
+                (Tag::GPSLatitude, dms(46, 30, 3528)),
+                (Tag::GPSLongitude, dms(1, 49, 700)),
+                (Tag::GPSLatitudeRef, reference(lat_ref)),
+                (Tag::GPSLongitudeRef, reference(long_ref)),
+            ]);
+            let reference_first = jpeg_with_gps(&[
+                (Tag::GPSLongitudeRef, reference(long_ref)),
+                (Tag::GPSLatitudeRef, reference(lat_ref)),
+                (Tag::GPSLongitude, dms(1, 49, 700)),
+                (Tag::GPSLatitude, dms(46, 30, 3528)),
+            ]);
+            for bytes in [value_first, reference_first] {
+                let gps = read(&bytes);
+                assert_close(gps.lat, lat);
+                assert_close(gps.long, long);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn image_infos_store_a_signed_position() {
+        let bytes = jpeg_with_gps(&[
+            (Tag::GPSLatitudeRef, reference("S")),
+            (Tag::GPSLatitude, dms(33, 51, 3100)),
+            (Tag::GPSLongitudeRef, reference("W")),
+            (Tag::GPSLongitude, dms(70, 40, 0)),
+        ]);
+        let update = image_infos_native(&mut Cursor::new(bytes)).await.unwrap();
+        assert_close(update.lat, -33.8586);
+        assert_close(update.long, -70.6667);
+    }
+
+    #[test]
+    fn short_or_broken_coordinates_are_no_position() {
+        assert_eq!(to_decimal_coordinate(&[]), None);
+        assert_eq!(
+            to_decimal_coordinate(&[exif::Rational::from((46, 1))]),
+            Some(46.0)
+        );
+        assert_close(
+            to_decimal_coordinate(&[exif::Rational::from((46, 1)), exif::Rational::from((30, 1))]),
+            46.5,
+        );
+        assert_eq!(
+            to_decimal_coordinate(&[
+                exif::Rational::from((46, 0)),
+                exif::Rational::from((0, 1)),
+                exif::Rational::from((0, 1)),
+            ]),
+            None
+        );
+        // A latitude past the pole is no latitude.
+        let gps = read(&jpeg_with_gps(&[
+            (Tag::GPSLatitude, dms(91, 0, 0)),
+            (Tag::GPSLongitude, dms(1, 0, 0)),
+        ]));
+        assert_eq!(gps.lat, None);
+        assert_close(gps.long, 1.0);
+        // An empty value is no position, never a panic.
+        let gps = read(&jpeg_with_gps(&[
+            (Tag::GPSLatitude, exif::Value::Rational(vec![])),
+            (Tag::GPSLatitudeRef, reference("S")),
+        ]));
+        assert_eq!(gps, ExifGps::default());
+    }
+
+    #[test]
+    fn the_start_of_a_file_tells_its_position_or_that_more_is_needed() {
+        let bytes = jpeg_with_gps(&[
+            (Tag::GPSLatitude, dms(46, 30, 3528)),
+            (Tag::GPSLatitudeRef, reference("S")),
+        ]);
+        assert_eq!(read_exif_gps(&bytes[..20]), ExifGpsRead::Truncated);
+        assert_eq!(
+            read_exif_gps(&[0xFF, 0xD8, 0xFF, 0xD9]),
+            ExifGpsRead::NoExif
+        );
+
+        let heic = include_bytes!("../../test_data/image.heic");
+        let gps = read(heic);
+        // 49°26'26.55" N, 1°5'38.78" E.
+        assert_close(gps.lat, 49.4407);
+        assert_close(gps.long, 1.0941);
+        assert_eq!(read(&heic[..128 * 1024]), gps);
     }
 }
