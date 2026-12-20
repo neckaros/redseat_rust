@@ -450,6 +450,162 @@ async fn private_read(
     Ok(PrivateRead::Answer(answer))
 }
 
+/// How many times in a row the rest of a file whose body its host cut is asked for, no
+/// byte coming in between.
+const RESUMES_IN_A_ROW: u32 = 5;
+
+/// Where an answer's body sits in its file, to ask for the rest once its host cuts it:
+/// its first and last byte, its file's total size when known, and the `If-Range` that
+/// asks for the rest of that same file only (its strong ETag, else its Last-Modified).
+#[derive(Debug, Clone, PartialEq)]
+struct BodyRange {
+    start: u64,
+    end: u64,
+    total: Option<u64>,
+    validator: Option<HeaderValue>,
+}
+
+impl BodyRange {
+    /// Of a successful answer: a whole file (200) of a known length, or a range (206)
+    /// its `Content-Range` places. `None` for any other: an answer of unknown length, or
+    /// a compressed one (its bytes aren't the file's).
+    fn of(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Option<Self> {
+        use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, ETAG, LAST_MODIFIED};
+        if (headers.get(CONTENT_ENCODING)).is_some_and(|encoding| encoding != "identity") {
+            return None;
+        }
+        let (start, end, total) = match status {
+            reqwest::StatusCode::OK => {
+                let length: u64 = headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()?;
+                (0, length.checked_sub(1)?, Some(length))
+            }
+            reqwest::StatusCode::PARTIAL_CONTENT => {
+                let range = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
+                let range = RangeResponse::from_str(range).ok()?;
+                (range.start?, range.end?, range.size)
+            }
+            _ => return None,
+        };
+        let validator = (headers.get(ETAG))
+            .filter(|tag| !tag.as_bytes().starts_with(b"W/"))
+            .or_else(|| headers.get(LAST_MODIFIED))
+            .cloned();
+        (start <= end).then_some(BodyRange {
+            start,
+            end,
+            total,
+            validator,
+        })
+    }
+
+    /// Whether an answer to the rest asked from byte `at` is that rest of the same file:
+    /// a range (206) from `at` to the same end, of the same total size when both say it.
+    fn continued_by(
+        &self,
+        at: u64,
+        status: reqwest::StatusCode,
+        headers: &reqwest::header::HeaderMap,
+    ) -> bool {
+        status == reqwest::StatusCode::PARTIAL_CONTENT
+            && BodyRange::of(status, headers).is_some_and(|rest| {
+                rest.start == at
+                    && rest.end == self.end
+                    && (self.total.is_none() || rest.total.is_none() || rest.total == self.total)
+            })
+    }
+}
+
+/// The rest of `range`'s file from byte `at`, asked as `request` was: `Ok(None)` when its
+/// host answers anything else ([`BodyRange::continued_by`]), an error when it couldn't be
+/// asked (worth asking again).
+async fn ask_rest(
+    request: &RsRequest,
+    range: &BodyRange,
+    at: u64,
+) -> Result<Option<reqwest::Response>, reqwest::Error> {
+    let rest = Some(RangeDefinition {
+        start: Some(at),
+        end: Some(range.end),
+    });
+    let Ok(mut asked) = streaming_http_client()?
+        .get(request.url.clone())
+        .add_request_headers(request, &rest)
+    else {
+        return Ok(None);
+    };
+    if let Some(validator) = &range.validator {
+        asked = asked.header(reqwest::header::IF_RANGE, validator.clone());
+    }
+    let answer = asked.send().await?;
+    Ok((range.continued_by(at, answer.status(), answer.headers())).then_some(answer))
+}
+
+/// The body of `answer`, the file `request`'s link answered. A body its host cuts (the
+/// connection closed or idle before its last byte) goes on with the rest of the file,
+/// asked from the byte where it stopped ([`ask_rest`]), up to [`RESUMES_IN_A_ROW`] times
+/// with no byte coming in between; past them, or once its host answers anything but that
+/// rest, the cut's error ends it. An answer that can't be placed in its file
+/// ([`BodyRange::of`]) is its body only.
+fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinBox {
+    let Some(range) = BodyRange::of(answer.status(), answer.headers()) else {
+        let body = (answer.bytes_stream()).map_err(io::Error::other);
+        return Box::pin(StreamReader::new(body));
+    };
+    // Read in a task of its own, the rest asked there: the reader stays `Sync`. A reader
+    // dropped ends the task at its next chunk.
+    let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
+    tokio::spawn(async move {
+        let mut body = answer.bytes_stream().boxed();
+        let mut at = range.start;
+        let mut in_a_row = 0;
+        loop {
+            let mut cut = match body.next().await {
+                None => return,
+                Some(Ok(chunk)) => {
+                    if !chunk.is_empty() {
+                        at += chunk.len() as u64;
+                        in_a_row = 0;
+                    }
+                    if tx.send(Ok(chunk)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                Some(Err(error)) => io::Error::other(error),
+            };
+            body = loop {
+                if in_a_row >= RESUMES_IN_A_ROW || at > range.end || tx.is_closed() {
+                    let _ = tx.send(Err(cut)).await;
+                    return;
+                }
+                in_a_row += 1;
+                sleep(Duration::from_secs(in_a_row.into())).await;
+                match ask_rest(&request, &range, at).await {
+                    Ok(Some(rest)) => {
+                        crate::tools::log::log_info(
+                            crate::tools::log::LogServiceType::Source,
+                            format!(
+                                "Resumed {} at byte {at} of {}: {cut}",
+                                request.url,
+                                range.end + 1
+                            ),
+                        );
+                        break rest.bytes_stream().boxed();
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(Err(cut)).await;
+                        return;
+                    }
+                    Err(error) => cut = io::Error::other(error),
+                }
+            };
+        }
+    });
+    Box::pin(StreamReader::new(
+        tokio_stream::wrappers::ReceiverStream::new(rx),
+    ))
+}
+
 impl SourceRead {
     #[async_recursion]
     pub async fn into_reader(
@@ -538,6 +694,8 @@ impl SourceRead {
                             )
                             .into());
                         }
+                        // The request asks again for the rest of a body its host cuts.
+                        let asked = request.clone();
                         let result_headers: &reqwest::header::HeaderMap = r.headers();
                         let accept_range =
                             result_headers.get(reqwest::header::ACCEPT_RANGES).is_some();
@@ -590,19 +748,14 @@ impl SourceRead {
                             None
                         };
 
-                        let stream = r.bytes_stream();
-                        let body_with_io_error =
-                            stream.map_err(|err| io::Error::new(io::ErrorKind::Other, err));
-                        let body_reader = StreamReader::new(body_with_io_error);
-                        let pinned: AsyncReadPinBox = Box::pin(body_reader);
-
+                        let name = request.filename.clone();
                         Ok(FileStreamResult {
-                            stream: pinned,
+                            stream: resuming_body(asked, r),
                             accept_range,
                             size,
                             range: range_response,
                             mime,
-                            name: request.filename,
+                            name,
                             cleanup: None,
                         })
                     }
@@ -1691,6 +1844,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 403);
+    }
+
+    /// A host serving `file` (ETag `"v1"`) that closes each answer after `cut` bytes of
+    /// its body, and answers the range asked (206) only when `ranges` and its `If-Range`
+    /// names that file.
+    async fn cutting_host(file: Vec<u8>, cut: usize, ranges: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file.mp4", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let file = file.clone();
+                tokio::spawn(async move {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        head.extend_from_slice(&buf[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&head).to_lowercase();
+                    let start = (head.lines())
+                        .find_map(|line| line.strip_prefix("range: bytes="))
+                        .and_then(|range| range.split('-').next()?.parse::<usize>().ok())
+                        .filter(|_| ranges && head.contains("if-range: \"v1\""));
+                    let last = file.len() - 1;
+                    let (status, from) = match start {
+                        Some(from) => (
+                            format!(
+                                "206 Partial Content\r\nContent-Range: bytes {from}-{last}/{}",
+                                file.len()
+                            ),
+                            from,
+                        ),
+                        None => ("200 OK".to_owned(), 0),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: video/mp4\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n",
+                        file.len() - from
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket
+                        .write_all(&file[from..(from + cut).min(file.len())])
+                        .await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+        url
+    }
+
+    fn cut_file() -> Vec<u8> {
+        (0..100_000u32).map(|i| (i % 251) as u8).collect()
+    }
+
+    async fn read_cut(url: String) -> (io::Result<usize>, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let request = RsRequest {
+            url,
+            status: RsRequestStatus::FinalPrivate,
+            ..Default::default()
+        };
+        let mut reader = SourceRead::Request(request)
+            .into_reader(None, None, None, None, None)
+            .await
+            .unwrap();
+        assert_eq!(reader.size, Some(100_000));
+        let mut read = Vec::new();
+        let result = reader.stream.read_to_end(&mut read).await;
+        (result, read)
+    }
+
+    /// A file its host cuts again and again is read to its end, each rest asked from
+    /// where the last answer stopped.
+    #[tokio::test]
+    async fn a_file_its_host_cuts_is_read_to_its_end() {
+        let url = cutting_host(cut_file(), 30_000, true).await;
+        let (result, read) = read_cut(url).await;
+        assert_eq!(result.unwrap(), 100_000);
+        assert!(read == cut_file(), "the file, each byte once and in order");
+    }
+
+    /// A host that answers no range: the cut is the read's error, after what came.
+    #[tokio::test]
+    async fn a_cut_file_whose_host_answers_no_range_fails() {
+        let url = cutting_host(cut_file(), 30_000, false).await;
+        let (result, read) = read_cut(url).await;
+        assert!(result.is_err());
+        assert!(read.len() <= 30_000);
+    }
+
+    /// Where an answer sits in its file, and which answer is its rest.
+    #[test]
+    fn a_body_is_placed_in_its_file() {
+        use reqwest::{StatusCode, header::HeaderMap};
+        let headers = |pairs: &[(&'static str, &str)]| {
+            let mut map = HeaderMap::new();
+            for (name, value) in pairs {
+                map.insert(*name, value.parse().unwrap());
+            }
+            map
+        };
+        let whole = BodyRange::of(
+            StatusCode::OK,
+            &headers(&[
+                ("content-length", "100"),
+                ("etag", "W/\"weak\""),
+                ("last-modified", "day"),
+            ]),
+        )
+        .unwrap();
+        assert_eq!((whole.start, whole.end, whole.total), (0, 99, Some(100)));
+        // A weak ETag can't ask for a range: the date does.
+        assert_eq!(whole.validator.as_ref().unwrap(), "day");
+
+        assert_eq!(BodyRange::of(StatusCode::OK, &headers(&[])), None);
+        let gzip = [("content-length", "100"), ("content-encoding", "gzip")];
+        assert_eq!(BodyRange::of(StatusCode::OK, &headers(&gzip)), None);
+
+        let part = BodyRange::of(
+            StatusCode::PARTIAL_CONTENT,
+            &headers(&[("content-range", "bytes 10-99/100")]),
+        )
+        .unwrap();
+        assert_eq!((part.start, part.end, part.total), (10, 99, Some(100)));
+
+        let rest = |range: &str| headers(&[("content-range", range)]);
+        assert!(whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 40-99/100")));
+        assert!(!whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 0-99/100")));
+        assert!(!whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 40-99/200")));
+        assert!(!whole.continued_by(40, StatusCode::OK, &headers(&[("content-length", "100")])));
     }
 }
 
