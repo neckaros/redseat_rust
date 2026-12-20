@@ -481,7 +481,9 @@ impl SqliteLibraryStore {
                     Box::new(east),
                 ));
             } else {
-                // The area crosses the 180th meridian.
+                // The area crosses the 180th meridian. `long IS NOT NULL` lets SQLite
+                // read the index of the medias with a position.
+                where_query.add_where(SqlWhereType::Static("long IS NOT NULL".to_owned()));
                 where_query.add_where(SqlWhereType::Or(vec![
                     SqlWhereType::GreaterOrEqual("long".to_owned(), Box::new(west)),
                     SqlWhereType::SmallerOrEqual("long".to_owned(), Box::new(east)),
@@ -967,10 +969,31 @@ impl SqliteLibraryStore {
     /// `MEDIA_GEO_MAX_CELLS`.
     pub async fn get_medias_geo(
         &self,
-        query: MediaQuery,
+        mut query: MediaQuery,
         cell: f64,
         limits: LibraryLimits,
     ) -> Result<Vec<MediaGeoCell>> {
+        if !cell.is_finite() || cell <= 0.0 {
+            return Err(Error::ServiceError(
+                format!("invalid map cell size: {cell}"),
+                None,
+            ));
+        }
+        // The listing's page and order mean nothing here. An order by date picks the
+        // date that `after` and `before` read, any other reads `modified`, as the
+        // default order does.
+        query.page_key = None;
+        query.limit = None;
+        if !matches!(
+            query.sort,
+            RsSort::Added | RsSort::Modified | RsSort::Created
+        ) {
+            query.sort = RsSort::Modified;
+        }
+        // The last cell of each axis also holds latitude 90 and longitude 180, and a
+        // position outside the world goes to the cell at its edge.
+        let last_lat = ((180.0 / cell).ceil() as i64 - 1).max(0);
+        let last_long = ((360.0 / cell).ceil() as i64 - 1).max(0);
         let fields = media_filter_fields(&query);
         let cells = self
             .connection
@@ -979,18 +1002,22 @@ impl SqliteLibraryStore {
                 where_query.add_where(SqlWhereType::Static(
                     "m.lat IS NOT NULL AND m.long IS NOT NULL".to_owned(),
                 ));
-                // `cell` is a checked float, never text from the request.
+                // `cell` is a finite float above 0, checked above, never text from the
+                // request; `last_lat` and `last_long` are integers. A media with neither
+                // date comes after every dated one.
                 let mut query = conn.prepare(&format!(
                     "{recursive}
-                    SELECT AVG(lat), AVG(long), COUNT(*), id, MAX(COALESCE(created, added, 0))
+                    SELECT AVG(lat), AVG(long), COUNT(*), id,
+                        MAX(COALESCE(created, added, {min}))
                     FROM (SELECT m.id, m.lat, m.long, m.created, m.added{fields}
                         FROM medias AS m {wheres})
-                    GROUP BY CAST((lat + 90.0) / {cell:?} AS INTEGER),
-                        CAST((long + 180.0) / {cell:?} AS INTEGER)
+                    GROUP BY MIN(MAX(CAST((lat + 90.0) / {cell:?} AS INTEGER), 0), {last_lat}),
+                        MIN(MAX(CAST((long + 180.0) / {cell:?} AS INTEGER), 0), {last_long})
                     ORDER BY COUNT(*) DESC
                     LIMIT {MEDIA_GEO_MAX_CELLS}",
                     recursive = where_query.format_recursive(),
                     wheres = where_query.format(),
+                    min = i64::MIN,
                 ))?;
                 let rows = query.query_map(where_query.values(), |row| {
                     Ok(MediaGeoCell {
@@ -2460,12 +2487,81 @@ mod tests {
         assert!((cells[0].long - 2.345).abs() < 1e-9);
         assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
 
-        // A cell as large as the world holds every media with a position.
+        // The largest cell, 180 degrees: the western and the eastern halves.
         let cells = store
             .get_medias_geo(MediaQuery::default(), 180.0, Default::default())
             .await
             .unwrap();
-        assert_eq!(cells.iter().map(|c| c.count).sum::<u64>(), 5);
+        let counts: Vec<u64> = cells.iter().map(|c| c.count).collect();
+        assert_eq!(counts, [3, 2], "{cells:?}");
+    }
+
+    #[tokio::test]
+    async fn the_edges_of_the_world_go_to_its_last_cells() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        for (id, lat, long) in [
+            ("north-east", 90.0, 180.0),
+            ("near-north-east", 89.5, 179.5),
+            ("south-west", -90.0, -180.0),
+            ("past-south-west", -90.5, -180.5),
+        ] {
+            store
+                .add_media(
+                    MediaForAdd {
+                        name: format!("{id}.jpg"),
+                        kind: FileType::Photo,
+                        lat: Some(lat),
+                        long: Some(long),
+                        ..Default::default()
+                    }
+                    .into_insert_with_id(id.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+        let cells = store
+            .get_medias_geo(MediaQuery::default(), 1.0, Default::default())
+            .await
+            .unwrap();
+        let counts: Vec<u64> = cells.iter().map(|c| c.count).collect();
+        assert_eq!(counts, [2, 2], "{cells:?}");
+    }
+
+    #[tokio::test]
+    async fn map_cells_leave_out_the_page_and_order_of_the_listing() {
+        let store = store_with_positions().await;
+        let cells = store
+            .get_medias_geo(
+                MediaQuery {
+                    page_key: Some("1".to_owned()),
+                    limit: Some(1),
+                    sort: RsSort::Rating,
+                    ..Default::default()
+                },
+                1.0,
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cells.len(), 4, "{cells:?}");
+    }
+
+    #[tokio::test]
+    async fn a_tag_of_the_query_is_never_part_of_the_sql() {
+        let store = store_with_positions().await;
+        let tag = "a b'); DROP TABLE medias; --".to_owned();
+        let ids = store
+            .get_media_ids(
+                MediaQuery {
+                    tags: vec![tag.clone(), tag],
+                    ..Default::default()
+                },
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        assert!(ids.is_empty());
     }
 
     #[tokio::test]

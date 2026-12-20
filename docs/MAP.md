@@ -19,25 +19,30 @@ Query:
 - `cell` (`MediaGeoQuery`, required): size of a cell in degrees, of latitude and of
   longitude, kept between 0.0001 and 180. Cells are aligned on a grid from latitude -90
   and longitude -180, so the same size gives the same cells whatever area is asked: a
-  client picks the size from its zoom level and the cells stay put while it pans.
+  client picks the size from its zoom level and the cells stay put while it pans. The
+  last cell of each axis also holds latitude 90 and longitude 180, and a position
+  outside the world goes to the cell at its edge.
 - Every filter of the media list (`MediaQuery`), as query fields or as one JSON
   `filter` like the list takes: `types`, `tags`, `people`, dates, ratings, `text`... Its
-  order, `limit` and `pageKey` are not used.
+  order, `limit` and `pageKey` are not used. `text` matches the name and the
+  description only: unlike the list, no search by content in a library with embeddings.
 - `gpsSquare` for the area shown, below.
 
 The most crowded cells come first, at most 10,000 (`MEDIA_GEO_MAX_CELLS`). The rights are
-those of the media list: the Read role, the delay of a limited user, an upload key's own
-medias.
+those of the media list (`media_listing_scope`, as for its count): the Read role, the
+delay of a limited user, an upload key's own medias; a share link of one file reads
+nothing.
 
 ## The medias of an area: `gpsSquare`
 
 `MediaQuery::gps_square` is `[west, south, east, north]` in degrees, in the media list
 (`GET /libraries/{id}/medias`), its count and the map cells. A west greater than east is
 an area crossing the 180th meridian (west 170, east -160 is the Pacific). Ignored unless
-it holds four values.
+it holds four values; a value that is not a finite number is refused.
 
 The medias are read by position through the index `idx_medias_lat_long` (library database
-version 75).
+version 75): only the medias with a position, with `created` and `added`, so the map
+cells of a query without other filters never read the table.
 
 ## Clients
 

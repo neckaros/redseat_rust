@@ -514,7 +514,8 @@ impl RsQueryBuilder {
         id: Box<T>,
         additional_filter: Option<String>,
     ) {
-        let table_name = format!("{}_{}", table, id.to_string().replace("-", "_"));
+        // Named by position: an id is text from the request, never part of the SQL.
+        let table_name = format!("{}_{}", table, self.columns_recursive.len());
 
         let sql = format!(
             "{}(n) AS (
@@ -621,7 +622,8 @@ impl<'a> QueryBuilder<'a> {
         map_field: &str,
         id: &'a T,
     ) {
-        let table_name = format!("{}_{}", table, id.to_string().replace("-", "_"));
+        // Named by position: an id is text from the request, never part of the SQL.
+        let table_name = format!("{}_{}", table, self.columns_recursive.len());
 
         let sql = format!(
             "{}(n) AS (

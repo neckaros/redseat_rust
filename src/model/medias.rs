@@ -805,6 +805,12 @@ impl ModelController {
         mut query: MediaQuery,
         requesting_user: &ConnectedUser,
     ) -> RsResult<(MediaQuery, LibraryLimits)> {
+        if query.gps_square.iter().any(|value| !value.is_finite()) {
+            return Err(RsError::InvalidParams(format!(
+                "invalid map area: {:?}",
+                query.gps_square
+            )));
+        }
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             // UploadKey: can only see medias uploaded with this key
             query.uploadkey = Some(key.id.clone());
@@ -822,20 +828,14 @@ impl ModelController {
     pub async fn count_medias(
         &self,
         library_id: &str,
-        mut query: MediaQuery,
+        query: MediaQuery,
         requesting_user: &ConnectedUser,
     ) -> RsResult<u64> {
-        if let Ok(key) = requesting_user.check_upload_key(library_id) {
-            query.uploadkey = Some(key.id.clone());
-            let limits = LibraryLimits::default();
-            let store = self.store.get_library_store(library_id)?;
-            let count = store.count_medias(query, limits).await?;
-            return Ok(count);
-        }
-        let limits = requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        let (query, limits) = self
+            .media_listing_scope(library_id, query, requesting_user)
+            .await?;
         let store = self.store.get_library_store(library_id)?;
-        let count = store.count_medias(query, limits).await?;
-        Ok(count)
+        Ok(store.count_medias(query, limits).await?)
     }
     /// The medias of `query` with a position, grouped into map cells of `cell` degrees
     /// (`GET /libraries/{id}/medias/geo`). The cell size is kept between
@@ -843,7 +843,7 @@ impl ModelController {
     pub async fn get_medias_geo(
         &self,
         library_id: &str,
-        mut query: MediaQuery,
+        query: MediaQuery,
         cell: f64,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Vec<MediaGeoCell>> {
@@ -853,12 +853,9 @@ impl ModelController {
             )));
         }
         let cell = cell.clamp(MEDIA_GEO_MIN_CELL, 180.0);
-        let limits = if let Ok(key) = requesting_user.check_upload_key(library_id) {
-            query.uploadkey = Some(key.id.clone());
-            LibraryLimits::default()
-        } else {
-            requesting_user.check_library_role(library_id, LibraryRole::Read)?
-        };
+        let (query, limits) = self
+            .media_listing_scope(library_id, query, requesting_user)
+            .await?;
         let store = self.store.get_library_store(library_id)?;
         Ok(store.get_medias_geo(query, cell, limits).await?)
     }
