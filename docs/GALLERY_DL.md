@@ -347,7 +347,11 @@ but a name the file already has, and
 when some were added, the page's site (`https://<page host>/`) as referer unless its
 headers name one (the file's picture, when it is the file itself or its cover, gets
 them the same way); `finalPublic`
-when it needs no headers, else `finalPrivate`. A video gallery-dl
+when it needs no headers, else `finalPrivate`. A file still without a referer that its
+host refuses (401 or 403 to a quick `HEAD`) and answers with the page's site as
+referer (some image hosts refuse any other, gallery-dl sends it) gets that referer and
+is `finalPrivate`: a file answered without one stays as it is, a redirect when it
+was one. Its picture the same, checked on its own unless it is the file's link. A video gallery-dl
 leaves to yt-dlp (`ytdl:<link>`) is that link, `finalPrivate`: the readers hand a page
 or a playlist to yt-dlp.
 

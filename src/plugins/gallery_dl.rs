@@ -32,6 +32,7 @@ use serde::Serialize;
 
 use super::answered_at_once;
 use super::credentials::{CREDENTIAL_REFUSED, CredentialGate};
+use super::sources::RsRequestHeader;
 use crate::model::{
     blockers::{BlockerGate, Blockers, CHECK_REQUIRED, verify_need, waiting_for_check},
     site_sessions::SiteSessions,
@@ -670,12 +671,95 @@ async fn process(
         keep_cookies: credential.is_none(),
         ..Default::default()
     };
+    let page = request.url.clone();
     let (output, started) = run_in_turn(site, call, credential, gate, blockers, plugin).await;
     let result = output.and_then(|output| {
         resolve(request, &output.posts, &output.cookies)
             .ok_or_else(|| not_found("No such file in this link"))
     });
+    let result = match result {
+        Ok(mut read) => {
+            add_needed_referer(&mut read, &page).await;
+            Ok(read)
+        }
+        Err(error) => Err(error),
+    };
     (result, started)
+}
+
+/// How long the host of a file may take to answer whether it wants a referer.
+const REFERER_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A file its host refuses without a referer (401 or 403) and answers with its page's
+/// site (`page`) as one gets that referer, as gallery-dl reads its files: some image
+/// hosts refuse any other. It is then read through the server only (`finalPrivate`): a
+/// client can't send it. Its thumbnail the same. A file that already has a referer, or
+/// that answers without one, is left as it is (still a redirect when it was one).
+async fn add_needed_referer(request: &mut RsRequest, page: &str) {
+    if !matches!(
+        request.status,
+        RsRequestStatus::FinalPublic | RsRequestStatus::FinalPrivate
+    ) {
+        return;
+    }
+    let Some(referer) = page_site(page) else {
+        return;
+    };
+    let file = refused_without_referer(request, &referer).await;
+    let thumbnail = match request.thumbnail.as_deref() {
+        Some(thumbnail) if thumbnail.url == request.url => file,
+        Some(thumbnail) => refused_without_referer(thumbnail, &referer).await,
+        None => false,
+    };
+    if file {
+        request.referer = Some(referer.clone());
+        request.status = RsRequestStatus::FinalPrivate;
+    }
+    if thumbnail && let Some(thumbnail) = request.thumbnail.as_mut() {
+        thumbnail.referer = Some(referer);
+    }
+}
+
+/// Whether the host refuses the file without a referer (401 or 403) and answers it with
+/// `referer` (a quick `HEAD` each, with the request's headers and the server's session
+/// of the host). A file with a referer of its own, or a manifest, is not asked.
+async fn refused_without_referer(request: &RsRequest, referer: &str) -> bool {
+    if request.manifest.is_some() || has_referer(request) {
+        return false;
+    }
+    async fn status(request: &RsRequest, referer: Option<&str>) -> Option<u16> {
+        let asked = RsRequest {
+            referer: referer.map(str::to_string),
+            ..request.clone()
+        };
+        let answer = reqwest::Client::new()
+            .head(&asked.url)
+            .timeout(REFERER_CHECK_TIMEOUT)
+            .add_request_headers(&asked, &None)
+            .ok()?
+            .send()
+            .await
+            .ok()?;
+        Some(answer.status().as_u16())
+    }
+    matches!(status(request, None).await, Some(401 | 403))
+        && status(request, Some(referer))
+            .await
+            .is_some_and(|status| (200..300).contains(&status))
+}
+
+/// Whether the request names a referer: its own, or in its headers.
+fn has_referer(request: &RsRequest) -> bool {
+    request.referer.is_some()
+        || (request.headers.iter().flatten()).any(|(name, _)| name.eq_ignore_ascii_case("referer"))
+}
+
+/// The site of a page (`https://host/`), as a referer: `None` for a page not http.
+fn page_site(page: &str) -> Option<String> {
+    reqwest::Url::parse(page)
+        .ok()
+        .filter(|page| matches!(page.scheme(), "http" | "https"))
+        .map(|page| format!("{}/", page.origin().ascii_serialization()))
 }
 
 /// A page link of a gallery-dl site no plugin took (one of its domains, else read as
@@ -817,10 +901,7 @@ fn add_run_cookies(request: &mut RsRequest, cookies: &[RsCookie], page: &str) {
     let has_referer =
         (request.headers.iter().flatten()).any(|(name, _)| name.eq_ignore_ascii_case("referer"));
     if added && !has_referer {
-        request.referer = reqwest::Url::parse(page)
-            .ok()
-            .filter(|page| matches!(page.scheme(), "http" | "https"))
-            .map(|page| format!("{}/", page.origin().ascii_serialization()));
+        request.referer = page_site(page);
     }
 }
 
@@ -935,6 +1016,83 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A host serving `/open` to anyone, `/guarded` only with the site's referer, and
+    /// refusing `/closed` whatever the referer.
+    async fn image_host() -> String {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        let router = Router::new()
+            .route("/open", get(|| async { (StatusCode::OK, "image") }))
+            .route(
+                "/guarded",
+                get(|headers: HeaderMap| async move {
+                    let referer = headers.get("referer").and_then(|v| v.to_str().ok());
+                    match referer {
+                        Some("https://site.example/") => (StatusCode::OK, "image"),
+                        _ => (StatusCode::FORBIDDEN, "no"),
+                    }
+                }),
+            )
+            .route("/closed", get(|| async { (StatusCode::FORBIDDEN, "no") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        base
+    }
+
+    #[tokio::test]
+    async fn a_file_refused_without_its_page_as_referer_gets_it() {
+        let base = image_host().await;
+        let page = "https://site.example/img/1";
+        let read = |path: &str, thumbnail: Option<&str>| RsRequest {
+            url: format!("{base}{path}"),
+            status: RsRequestStatus::FinalPublic,
+            thumbnail: thumbnail.map(|path| {
+                Box::new(RsRequest {
+                    url: format!("{base}{path}"),
+                    ..Default::default()
+                })
+            }),
+            ..Default::default()
+        };
+
+        // Refused without a referer, answered with the page's site: it gets it, and is
+        // read through the server. Its thumbnail on the same host too.
+        let mut guarded = read("/guarded", Some("/guarded?thumb"));
+        add_needed_referer(&mut guarded, page).await;
+        assert_eq!(guarded.referer.as_deref(), Some("https://site.example/"));
+        assert_eq!(guarded.status, RsRequestStatus::FinalPrivate);
+        let thumbnail = guarded.thumbnail.unwrap();
+        assert_eq!(thumbnail.referer.as_deref(), Some("https://site.example/"));
+
+        // Answered without one: left as it is, still a redirect; a thumbnail that
+        // wants one gets it alone.
+        let mut open = read("/open", Some("/guarded"));
+        add_needed_referer(&mut open, page).await;
+        assert_eq!(open.referer, None);
+        assert_eq!(open.status, RsRequestStatus::FinalPublic);
+        let thumbnail = open.thumbnail.unwrap();
+        assert_eq!(thumbnail.referer.as_deref(), Some("https://site.example/"));
+
+        // Refused with the referer too: nothing to gain, left as it is.
+        let mut closed = read("/closed", None);
+        add_needed_referer(&mut closed, page).await;
+        assert_eq!(closed.referer, None);
+        assert_eq!(closed.status, RsRequestStatus::FinalPublic);
+
+        // A referer of its own is kept, the host not asked.
+        let mut own = read("/guarded", None);
+        own.referer = Some("https://other.example/".into());
+        add_needed_referer(&mut own, page).await;
+        assert_eq!(own.referer.as_deref(), Some("https://other.example/"));
+        assert_eq!(own.status, RsRequestStatus::FinalPublic);
+
+        // A choice of files is no file to read yet.
+        let mut choice = read("/guarded", None);
+        choice.status = RsRequestStatus::NeedFileSelection;
+        add_needed_referer(&mut choice, page).await;
+        assert_eq!(choice.referer, None);
+    }
 
     fn file(name: &str, extension: &str) -> GalleryDlFile {
         GalleryDlFile {
