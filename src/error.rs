@@ -174,9 +174,6 @@ pub enum Error {
     Trash(#[serde_as(as = "DisplayFromStr")] trash::Error),
 
     #[from]
-    PadError(#[serde_as(as = "DisplayFromStr")] cbc::cipher::inout::PadError),
-
-    #[from]
     InvalidHeaderValue(#[serde_as(as = "DisplayFromStr")] http::header::InvalidHeaderValue),
     #[from]
     ExifError(#[serde_as(as = "DisplayFromStr")] exif::Error),

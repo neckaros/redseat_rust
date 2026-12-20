@@ -509,15 +509,9 @@ pub fn save_image_native(
         let color = image.image.color();
 
         if format == ImageFormat::Avif {
-            let mut encoder = image::codecs::avif::AvifEncoder::new_with_speed_quality(
-                &mut buffer,
-                if fast { 8 } else { 5 },
-                quality.unwrap_or(80) as u8,
-            );
-            if let Some(profile) = image.profile {
-                encoder.set_icc_profile(profile);
-            }
-            encoder.write_image(&image.image.into_bytes(), width, height, color.into())?;
+            return Err(RsError::Error(
+                "Native AVIF encoding is not supported".to_string(),
+            ));
         } else if format == ImageFormat::Jpeg {
             // JPEG has no alpha and 8 bits a channel only.
             let pixels = match image.image {
@@ -855,16 +849,15 @@ mod tests {
         let jpeg = DynamicImage::from_decoder(decoder).unwrap();
         assert!(distance(mean_rgb(&jpeg), p3) < distance(mean_rgb(&jpeg), srgb));
 
-        // AVIF and WebP carry no profile: their pixels are sRGB.
-        for format in [ImageFormat::Avif, ImageFormat::WebP] {
-            let encoded = save_image_native(small.clone(), format, Some(95), true).unwrap();
-            let decoded = image::load_from_memory_with_format(&encoded, format).unwrap();
-            let mean = mean_rgb(&decoded);
-            assert!(
-                distance(mean, srgb) < distance(mean, p3),
-                "{format:?}: {mean:?} should be near {srgb:?}, not {p3:?}"
-            );
-        }
+        // WebP carries no profile: its pixels are sRGB.
+        let encoded = save_image_native(small.clone(), ImageFormat::WebP, Some(95), true).unwrap();
+        let decoded = image::load_from_memory_with_format(&encoded, ImageFormat::WebP).unwrap();
+        let mean = mean_rgb(&decoded);
+        assert!(
+            distance(mean, srgb) < distance(mean, p3),
+            "WebP: {mean:?} should be near {srgb:?}, not {p3:?}"
+        );
+        assert!(save_image_native(small, ImageFormat::Avif, Some(95), true).is_err());
     }
 
     #[tokio::test]
@@ -971,12 +964,8 @@ mod tests {
             .iter()
             .map(|name| fs::read(format!("test_data/{name}")).unwrap())
             .collect();
-        // What a thumbnail is stored as.
-        let thumbnail = ImageAndProfile {
-            image: colors(96, 64),
-            profile: None,
-        };
-        sources.push(save_image_native(thumbnail, ImageFormat::Avif, Some(50), true).unwrap());
+        // A legacy AVIF thumbnail, decoded via dav1d (`avif-native`).
+        sources.push(include_bytes!("../../test_data/sample_64x48.avif").to_vec());
         // What FFmpeg writes for a frame of a 10-bit video.
         sources.push(png(&DynamicImage::ImageRgb16(image::ImageBuffer::from_fn(
             640,

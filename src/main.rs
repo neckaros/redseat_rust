@@ -52,9 +52,6 @@ use tower_http::{
     trace::TraceLayer,
 };
 
-use tracing_subscriber::filter::EnvFilter;
-use tracing_subscriber::fmt::fmt;
-
 mod direct;
 mod domain;
 mod error;

@@ -6,10 +6,10 @@ use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Validation, decode, decode_header, encode,
 };
 use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
-use rsa::pkcs8::der::zeroize::Zeroizing;
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 use tokio::sync::OnceCell;
+use zeroize::Zeroizing;
 
 use crate::error::Error;
 use crate::error::Result;
@@ -133,7 +133,7 @@ async fn load_or_create_local_keys() -> Result<LocalKeys> {
     let pem = match get_server_file_string(LOCAL_KEY_FILE).await? {
         Some(pem) => Zeroizing::new(pem),
         None => {
-            let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384)
+            let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
                 .map_err(|e| Error::Error(format!("Unable to create the signing key: {e}")))?;
             let pem = Zeroizing::new(key_pair.serialize_pem());
             write_server_file(LOCAL_KEY_FILE, pem.as_bytes()).await?;
@@ -216,7 +216,7 @@ mod tests {
     }
 
     fn p384_keys() -> (EncodingKey, DecodingKey) {
-        let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         (
             EncodingKey::from_ec_pem(key_pair.serialize_pem().as_bytes()).unwrap(),
             DecodingKey::from_ec_pem(key_pair.public_key_pem().as_bytes()).unwrap(),
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn local_token_round_trip() {
-        let key_pair = KeyPair::generate(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
         let keys = local_keys_from_pem(&key_pair.serialize_pem()).unwrap();
         let claims = ClaimsLocal {
             cr: "test".to_string(),

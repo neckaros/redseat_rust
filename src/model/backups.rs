@@ -6,7 +6,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures::{TryFutureExt, future::ok};
-use hex_literal::hex;
 use http::{HeaderMap, header, request};
 use nanoid::nanoid;
 use serde::{Deserialize, Serialize};

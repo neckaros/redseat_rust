@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, RwLock};
 
-use rcgen::{Certificate, CertificateParams, DistinguishedName, PKCS_ECDSA_P384_SHA384};
+use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P384_SHA384};
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
     server::{ClientHello, ResolvesServerCert},
@@ -201,17 +201,18 @@ pub struct CertificateRequest {
 /// A fresh ECDSA P-384 key and a CSR for exactly `name`: one DNS subjectAltName, empty subject.
 /// Certificates issued for older P-256 keys are replaced at their next renewal.
 pub fn create_csr(name: &str) -> RsResult<CertificateRequest> {
-    let mut params = CertificateParams::new(vec![name.to_string()]);
-    params.alg = &PKCS_ECDSA_P384_SHA384;
+    let mut params = CertificateParams::new(vec![name.to_string()])
+        .map_err(|e| RsError::Error(format!("Invalid certificate name: {e}")))?;
     params.distinguished_name = DistinguishedName::new();
-    let certificate = Certificate::from_params(params)
+    let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
         .map_err(|e| RsError::Error(format!("Unable to create key pair: {e}")))?;
-    let csr_pem = certificate
-        .serialize_request_pem()
+    let csr_pem = params
+        .serialize_request(&key_pair)
+        .and_then(|csr| csr.pem())
         .map_err(|e| RsError::Error(format!("Unable to create CSR: {e}")))?;
     Ok(CertificateRequest {
         csr_pem,
-        key_pem: certificate.serialize_private_key_pem(),
+        key_pem: key_pair.serialize_pem(),
     })
 }
 
@@ -223,13 +224,10 @@ mod tests {
     const NAME: &str = "*.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud";
 
     fn self_signed(names: Vec<String>) -> (String, String) {
-        let mut params = CertificateParams::new(names);
-        params.alg = &PKCS_ECDSA_P384_SHA384;
-        let certificate = Certificate::from_params(params).unwrap();
-        (
-            certificate.serialize_pem().unwrap(),
-            certificate.serialize_private_key_pem(),
-        )
+        let params = CertificateParams::new(names).unwrap();
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
+        let certificate = params.self_signed(&key_pair).unwrap();
+        (certificate.pem(), key_pair.serialize_pem())
     }
 
     #[test]

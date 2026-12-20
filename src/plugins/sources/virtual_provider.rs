@@ -4,7 +4,6 @@ use axum::async_trait;
 use bytes::Bytes;
 use chrono::{Datelike, Utc};
 use futures::Stream;
-use query_external_ip::SourceError;
 use rs_plugin_common_interfaces::request::RsRequest;
 use tokio::{
     fs::File,

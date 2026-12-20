@@ -23,7 +23,6 @@ use http::header::CONTENT_TYPE;
 use mime::{APPLICATION_OCTET_STREAM, Mime};
 use mime_guess::get_mime_extensions_str;
 use nanoid::nanoid;
-use query_external_ip::SourceError;
 use regex::Regex;
 use rs_plugin_common_interfaces::{
     ElementType, PluginType, RsCookie,

@@ -393,13 +393,8 @@ mod tests {
         }))
     }
 
-    fn avif(width: u32, height: u32) -> Vec<u8> {
-        let image = ImageAndProfile {
-            image: photo(width, height),
-            profile: None,
-        };
-        save_image_native(image, ImageFormat::Avif, Some(50), true).unwrap()
-    }
+    const AVIF_64X48: &[u8] = include_bytes!("../../test_data/sample_64x48.avif");
+    const AVIF_80X120: &[u8] = include_bytes!("../../test_data/sample_80x120.avif");
 
     fn jpeg() -> Vec<u8> {
         let image = ImageAndProfile {
@@ -437,12 +432,12 @@ mod tests {
             let already = root.join(".thumbs/media2.webp");
             let elsewhere = root.join("other/file.avif");
             let stale = root.join(".series/serie1/1.2.Still.webp");
-            write(&thumb, &avif(64, 48), key).await;
-            write(&still, &avif(80, 120), key).await;
+            write(&thumb, AVIF_64X48, key).await;
+            write(&still, AVIF_80X120, key).await;
             write(&downloaded, &jpeg(), key).await;
             write(&already, b"RIFF\0\0\0\0WEBPVP8 already", key).await;
             let already_bytes = fs::read(&already).await.unwrap();
-            write(&elsewhere, &avif(8, 8), key).await;
+            write(&elsewhere, AVIF_64X48, key).await;
             write(&stale, &jpeg(), key).await;
 
             let totals = convert_all(root, key).await;
@@ -496,7 +491,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let broken = root.join(".thumbs/broken.avif");
-        let mut data = avif(32, 32);
+        let mut data = AVIF_64X48.to_vec();
         data.truncate(40);
         write(&broken, &data, None).await;
         let unknown = root.join(".thumbs/unknown.avif");
@@ -526,12 +521,7 @@ mod tests {
         let root = dir.path();
         let names = ["a", "b", "c", "d"];
         for name in names {
-            write(
-                &root.join(format!(".thumbs/{name}.avif")),
-                &avif(16, 16),
-                None,
-            )
-            .await;
+            write(&root.join(format!(".thumbs/{name}.avif")), AVIF_64X48, None).await;
         }
         // A pass stopped in the middle of a file: its staged file was written, the
         // slot not touched yet.
@@ -577,7 +567,7 @@ mod tests {
     async fn leftovers_stay_while_the_library_is_not_available() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(&root.join(".thumbs/a.avif"), &avif(16, 16), None).await;
+        write(&root.join(".thumbs/a.avif"), AVIF_64X48, None).await;
         let staged = root.join(format!(".thumbs/a.webp{CONVERTING_SUFFIX}"));
         fs::write(&staged, b"half").await.unwrap();
 
@@ -601,7 +591,7 @@ mod tests {
     async fn a_file_replaced_during_its_conversion_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(".thumbs/media.avif");
-        write(&path, &avif(16, 16), None).await;
+        write(&path, AVIF_64X48, None).await;
         // A write of the slot while the conversion encodes: under the lock, the
         // `.avif` goes and the new `.webp` is written.
         let lock = IMAGE_FILES_LOCK.lock().await;
@@ -658,7 +648,7 @@ mod tests {
         assert_eq!(name, "m1.Poster.webp");
 
         // A slot not converted yet: its `.avif`, before a stale `.webp`.
-        write(&root.join(".movies/m1.Poster.avif"), &avif(8, 8), None).await;
+        write(&root.join(".movies/m1.Poster.avif"), AVIF_64X48, None).await;
         let (path, mime, name) = open(root, &kind).await.unwrap();
         assert_eq!(path, ".movies/m1.Poster.avif");
         assert_eq!(mime, "image/avif");
@@ -682,7 +672,7 @@ mod tests {
     #[test]
     fn image_types_are_read_from_their_first_bytes() {
         assert_eq!(image_mime(&jpeg()), Some("image/jpeg"));
-        assert_eq!(image_mime(&avif(8, 8)), Some("image/avif"));
+        assert_eq!(image_mime(AVIF_64X48), Some("image/avif"));
         assert_eq!(image_mime(&avif_as_webp()), Some("image/webp"));
         let mut png = std::io::Cursor::new(Vec::new());
         photo(4, 4).write_to(&mut png, ImageFormat::Png).unwrap();

@@ -11,7 +11,6 @@ use crate::{
 use axum::serve::Serve;
 use clap::Parser;
 use nanoid::nanoid;
-use query_external_ip::Consensus;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,7 +25,6 @@ use tokio::{
     io::AsyncWriteExt,
     sync::Mutex,
 };
-use tracing_subscriber::fmt::format;
 
 static CONFIG: OnceLock<Mutex<ServerConfig>> = OnceLock::new();
 

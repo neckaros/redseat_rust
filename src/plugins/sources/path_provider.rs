@@ -12,7 +12,6 @@ use bytes::Bytes;
 use chrono::{Datelike, Utc};
 use futures::Stream;
 use human_bytes::human_bytes;
-use query_external_ip::SourceError;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{File, create_dir_all, remove_file},
