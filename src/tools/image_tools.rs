@@ -774,19 +774,34 @@ fn to_decimal_coordinate(dms: &[exif::Rational]) -> Option<f64> {
 pub enum ExifGpsRead {
     /// The EXIF block was read: its position, if it has one.
     Read(ExifGps),
-    /// The file has no EXIF block.
+    /// The file has no EXIF block, or is of a format whose EXIF is not read (GIF,
+    /// BMP, JPEG XL...): reading more of it would tell nothing.
     NoExif,
     /// The bytes given end before the EXIF block does (or before the file says where
-    /// it is): the whole file may tell.
+    /// it is), or no EXIF block is in them: the rest of the file may tell.
     Truncated,
 }
 
+/// The bytes the EXIF reader looks at to tell the format of a file.
+const EXIF_FORMAT_BYTES: usize = 4096;
+
 /// Reads only the position from the EXIF of a file, or of the start of a file, without
 /// decoding the picture. JPEG, HEIF (HEIC, AVIF), PNG, WebP and TIFF based files.
-pub fn read_exif_gps(bytes: &[u8]) -> ExifGpsRead {
+/// `whole` says whether `bytes` are the whole file: in a part, an EXIF block not found
+/// may lie further (a HEIF whose `meta` box comes after its pictures, a chunk ending
+/// exactly at the end of the part).
+pub fn read_exif_gps(bytes: &[u8], whole: bool) -> ExifGpsRead {
     match exif::Reader::new().read_from_container(&mut Cursor::new(bytes)) {
         Ok(exif) => ExifGpsRead::Read(exif_gps(&exif)),
-        Err(exif::Error::NotFound(_)) => ExifGpsRead::NoExif,
+        // Nothing more to read: no EXIF block, or a broken one.
+        Err(_) if whole => ExifGpsRead::NoExif,
+        // The format is told from the first bytes only: once the reader has them, more
+        // would not make it readable.
+        Err(exif::Error::InvalidFormat("Unknown image format"))
+            if bytes.len() >= EXIF_FORMAT_BYTES =>
+        {
+            ExifGpsRead::NoExif
+        }
         Err(_) => ExifGpsRead::Truncated,
     }
 }
@@ -990,6 +1005,55 @@ mod tests {
 
     /// A JPEG holding only an EXIF block with these GPS fields, in this order.
     fn jpeg_with_gps(fields: &[(Tag, exif::Value)]) -> Vec<u8> {
+        let tiff = tiff_with_gps(fields);
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    /// An ISOBMFF box: its size, its type, its body.
+    fn isobmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut bytes = u32::try_from(body.len() + 8)
+            .unwrap()
+            .to_be_bytes()
+            .to_vec();
+        bytes.extend_from_slice(kind);
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// A HEIF whose `mdat` box (`filler` bytes, then the EXIF item) comes before its
+    /// `meta` box, as some writers lay them out.
+    fn heif_with_gps_after(fields: &[(Tag, exif::Value)], filler: usize) -> Vec<u8> {
+        let ftyp = isobmff_box(b"ftyp", b"heic\0\0\0\0mif1heic");
+        // The EXIF item: the offset of the TIFF header in it (0), then the block.
+        let mut item = 0u32.to_be_bytes().to_vec();
+        item.extend_from_slice(&tiff_with_gps(fields));
+        let mut mdat_body = vec![0u8; filler];
+        mdat_body.extend_from_slice(&item);
+        let item_offset = u32::try_from(ftyp.len() + 8 + filler).unwrap();
+        let mdat = isobmff_box(b"mdat", &mdat_body);
+
+        // infe version 2: item 1, no protection, type Exif, empty name.
+        let infe = isobmff_box(b"infe", b"\x02\0\0\0\0\x01\0\0Exif\0");
+        let mut iinf_body = vec![0, 0, 0, 0, 0, 1];
+        iinf_body.extend_from_slice(&infe);
+        // iloc version 0: 4-byte offsets and lengths, no base offset; item 1, one extent.
+        let mut iloc_body = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
+        iloc_body.extend_from_slice(&item_offset.to_be_bytes());
+        iloc_body.extend_from_slice(&u32::try_from(item.len()).unwrap().to_be_bytes());
+        let mut meta_body = vec![0, 0, 0, 0];
+        meta_body.extend_from_slice(&isobmff_box(b"iinf", &iinf_body));
+        meta_body.extend_from_slice(&isobmff_box(b"iloc", &iloc_body));
+        let meta = isobmff_box(b"meta", &meta_body);
+
+        [ftyp, mdat, meta].concat()
+    }
+
+    fn tiff_with_gps(fields: &[(Tag, exif::Value)]) -> Vec<u8> {
         let fields: Vec<exif::Field> = fields
             .iter()
             .map(|(tag, value)| exif::Field {
@@ -1006,13 +1070,7 @@ mod tests {
         writer
             .write(&mut tiff, false)
             .expect("the EXIF block is written");
-        let tiff = tiff.into_inner();
-        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
-        jpeg.extend_from_slice(&u16::try_from(tiff.len() + 8).unwrap().to_be_bytes());
-        jpeg.extend_from_slice(b"Exif\0\0");
-        jpeg.extend_from_slice(&tiff);
-        jpeg.extend_from_slice(&[0xFF, 0xD9]);
-        jpeg
+        tiff.into_inner()
     }
 
     fn dms(degrees: u32, minutes: u32, seconds_hundredths: u32) -> exif::Value {
@@ -1028,7 +1086,7 @@ mod tests {
     }
 
     fn read(bytes: &[u8]) -> ExifGps {
-        match read_exif_gps(bytes) {
+        match read_exif_gps(bytes, true) {
             ExifGpsRead::Read(gps) => gps,
             other => panic!("no EXIF read: {other:?}"),
         }
@@ -1117,13 +1175,14 @@ mod tests {
 
     #[test]
     fn the_start_of_a_file_tells_its_position_or_that_more_is_needed() {
-        let bytes = jpeg_with_gps(&[
+        let fields = [
             (Tag::GPSLatitude, dms(46, 30, 3528)),
             (Tag::GPSLatitudeRef, reference("S")),
-        ]);
-        assert_eq!(read_exif_gps(&bytes[..20]), ExifGpsRead::Truncated);
+        ];
+        let bytes = jpeg_with_gps(&fields);
+        assert_eq!(read_exif_gps(&bytes[..20], false), ExifGpsRead::Truncated);
         assert_eq!(
-            read_exif_gps(&[0xFF, 0xD8, 0xFF, 0xD9]),
+            read_exif_gps(&[0xFF, 0xD8, 0xFF, 0xD9], true),
             ExifGpsRead::NoExif
         );
 
@@ -1132,6 +1191,33 @@ mod tests {
         // 49°26'26.55" N, 1°5'38.78" E.
         assert_close(gps.lat, 49.4407);
         assert_close(gps.long, 1.0941);
-        assert_eq!(read(&heic[..128 * 1024]), gps);
+        assert_eq!(
+            read_exif_gps(&heic[..128 * 1024], false),
+            ExifGpsRead::Read(gps)
+        );
+
+        // A HEIF whose pictures come before its meta box: the start of the file holds
+        // no EXIF, the whole file does.
+        let heif = heif_with_gps_after(&fields, 200 * 1024);
+        assert_eq!(
+            read_exif_gps(&heif[..128 * 1024], false),
+            ExifGpsRead::Truncated
+        );
+        assert_close(read(&heif).lat, -46.5098);
+        // Without its EXIF item, the whole file has none.
+        let mut no_item = heif.clone();
+        let at = no_item.windows(4).position(|w| w == b"Exif").unwrap();
+        no_item[at..at + 4].copy_from_slice(b"mime");
+        assert_eq!(read_exif_gps(&no_item, true), ExifGpsRead::NoExif);
+    }
+
+    #[test]
+    fn a_format_without_readable_exif_needs_no_more_bytes() {
+        let mut gif = b"GIF89a".to_vec();
+        gif.resize(8 * 1024, 0);
+        assert_eq!(read_exif_gps(&gif, false), ExifGpsRead::NoExif);
+        // Fewer bytes than the format is told from: more may tell.
+        assert_eq!(read_exif_gps(&gif[..100], false), ExifGpsRead::Truncated);
+        assert_eq!(read_exif_gps(&gif[..100], true), ExifGpsRead::NoExif);
     }
 }

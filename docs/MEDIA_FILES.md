@@ -23,7 +23,7 @@ Ranges let a player stream and seek encrypted data. CBC decrypts any block on it
 
 ## Password-encrypted libraries (CTR)
 
-Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates.
+Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates. For a range, the nonce is read on its own with a range of its 16 bytes (`read_ctr_nonce`): a plugin's source reads only what the range of its request asks, never the whole file.
 
 ## Album pages (`page`)
 

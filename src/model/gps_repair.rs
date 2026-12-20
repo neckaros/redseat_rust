@@ -12,6 +12,7 @@ use tokio::io::AsyncReadExt;
 use crate::{
     domain::{library::ServerLibrary, media::FileType},
     error::RsResult,
+    plugins::sources::is_missing_file_error,
     routes::mw_range::RangeDefinition,
     tools::{
         file_tools::file_type_from_mime_or_filename,
@@ -31,6 +32,9 @@ const PREFIX: u64 = 128 * 1024;
 /// Pause after each file of a library on a remote source (a plugin): at most a few
 /// small ranged reads a second.
 const REMOTE_PAUSE: Duration = Duration::from_millis(250);
+/// Bytes read at most when the EXIF block lies past the start of a local file (a RAW
+/// whose EXIF is at its end): a larger file keeps its position.
+const WHOLE_FILE_LIMIT: u64 = 256 * 1024 * 1024;
 /// Failures in a row that stop the pass of a library (its source unreachable): it is
 /// tried again later from the first of them, rather than skipping its photos.
 const FAILURE_STREAK: usize = 20;
@@ -88,12 +92,72 @@ pub fn corrected_position(stored: (f64, f64), file: ExifGps) -> Option<(f64, f64
     (corrected != stored).then_some(corrected)
 }
 
+/// Where the repair of a library resumes. The next batch is read after the last media
+/// handled, but what is saved never passes a failure that may not last (a source
+/// offline, a mount gone): the medias since the first failure of the current streak are
+/// tried again by a later pass. A missing file is no such failure, it is passed over.
+#[derive(Debug, Clone, PartialEq)]
+struct RepairCursor {
+    /// The last media handled: read, passed over or failed.
+    last: String,
+    /// Failures since the last file read.
+    streak: usize,
+    /// The last media handled before the current streak's first failure.
+    before_streak: String,
+}
+
+impl RepairCursor {
+    fn new(after: String) -> Self {
+        Self {
+            before_streak: after.clone(),
+            last: after,
+            streak: 0,
+        }
+    }
+
+    /// A file read: what failed before it is passed over.
+    fn read(&mut self, id: String) {
+        self.streak = 0;
+        self.last = id;
+    }
+
+    /// A media not read (not a photo, its file missing): it neither ends nor counts
+    /// in a streak.
+    fn passed(&mut self, id: String) {
+        self.last = id;
+    }
+
+    /// A file that could not be read. Returns whether the streak stops the pass.
+    fn failed(&mut self, id: String) -> bool {
+        if self.streak == 0 {
+            self.before_streak = self.last.clone();
+        }
+        self.streak += 1;
+        self.last = id;
+        self.streak >= FAILURE_STREAK
+    }
+
+    /// Whether the last files read failed.
+    fn failing(&self) -> bool {
+        self.streak > 0
+    }
+
+    /// What to save: the last media handled, or the one before the current streak.
+    fn resume(&self) -> String {
+        if self.failing() {
+            self.before_streak.clone()
+        } else {
+            self.last.clone()
+        }
+    }
+}
+
 impl ModelController {
     /// Repairs the positions of one library's photos, resuming where an earlier pass
     /// stopped. Corrected medias get `medias` events (`Updated`), up to 100 a event.
     pub async fn repair_library_gps(&self, library_id: &str) -> RsResult<GpsRepairOutcome> {
         let store = self.store.get_library_store(library_id)?;
-        let Some(mut cursor) = store.gps_repair_cursor().await? else {
+        let Some(after) = store.gps_repair_cursor().await? else {
             return Ok(GpsRepairOutcome::Done);
         };
         let Some(library) = self.cache_get_library(library_id).await else {
@@ -108,14 +172,25 @@ impl ModelController {
         let started = Instant::now();
         let mut last_log = Instant::now();
         let (mut checked, mut corrected, mut failed) = (0usize, 0usize, 0usize);
-        let mut streak = 0usize;
-        // The cursor to save when a failure streak stops the pass: the media before
-        // the streak's first failure, so that its medias are tried again.
-        let mut before_streak = cursor.clone();
+        let mut cursor = RepairCursor::new(after);
         let user = ConnectedUser::ServerAdmin;
         loop {
-            let candidates = store.gps_repair_candidates(cursor.clone(), BATCH).await?;
+            let candidates = store
+                .gps_repair_candidates(cursor.last.clone(), BATCH)
+                .await?;
             if candidates.is_empty() {
+                if cursor.failing() {
+                    // The last files failed: tried again later, not left for good.
+                    log_error(
+                        LogServiceType::Scheduler,
+                        format!(
+                            "Photo positions of library {}: its last {} photos could not be read, tried again later",
+                            library.name, cursor.streak
+                        ),
+                    );
+                    store.set_gps_repair_cursor(cursor.resume()).await?;
+                    return Ok(GpsRepairOutcome::Stopped);
+                }
                 store.finish_gps_repair().await?;
                 break;
             }
@@ -128,7 +203,7 @@ impl ModelController {
                         .is_ok()
                     && !self.scheduler.is_cancelled().await;
                 if !usable {
-                    store.set_gps_repair_cursor(cursor).await?;
+                    store.set_gps_repair_cursor(cursor.resume()).await?;
                     self.send_media_update_events(library_id, &corrected_ids, &user)
                         .await;
                     return Ok(GpsRepairOutcome::Stopped);
@@ -137,59 +212,60 @@ impl ModelController {
                     candidate.mimetype.as_deref().unwrap_or_default(),
                     &candidate.name,
                 );
-                if kind == FileType::Photo {
-                    checked += 1;
-                    match self.read_media_gps(library_id, &candidate.id, reach).await {
-                        Ok(read) => {
-                            streak = 0;
-                            let fix = match read {
-                                ExifGpsRead::Read(gps) => {
-                                    corrected_position((candidate.lat, candidate.long), gps)
-                                }
-                                ExifGpsRead::NoExif | ExifGpsRead::Truncated => None,
-                            };
-                            if let Some(fix) = fix {
-                                if store
-                                    .correct_media_position(
-                                        candidate.id.clone(),
-                                        (candidate.lat, candidate.long),
-                                        fix,
-                                    )
-                                    .await?
-                                {
-                                    corrected += 1;
-                                    corrected_ids.push(candidate.id.clone());
-                                }
+                if kind != FileType::Photo {
+                    cursor.passed(candidate.id);
+                    continue;
+                }
+                checked += 1;
+                match self.read_media_gps(library_id, &candidate.id, reach).await {
+                    Ok(read) => {
+                        let fix = match read {
+                            ExifGpsRead::Read(gps) => {
+                                corrected_position((candidate.lat, candidate.long), gps)
+                            }
+                            ExifGpsRead::NoExif | ExifGpsRead::Truncated => None,
+                        };
+                        if let Some(fix) = fix {
+                            if store
+                                .correct_media_position(
+                                    candidate.id.clone(),
+                                    (candidate.lat, candidate.long),
+                                    fix,
+                                )
+                                .await?
+                            {
+                                corrected += 1;
+                                corrected_ids.push(candidate.id.clone());
                             }
                         }
-                        Err(error) => {
-                            failed += 1;
-                            if streak == 0 {
-                                before_streak = cursor.clone();
-                            }
-                            streak += 1;
-                            if streak >= FAILURE_STREAK {
-                                log_error(
-                                    LogServiceType::Scheduler,
-                                    format!(
-                                        "Photo positions of library {}: stopped after {} files it could not read, tried again later (last: {}: {:#})",
-                                        library.name, streak, candidate.id, error
-                                    ),
-                                );
-                                store.set_gps_repair_cursor(before_streak).await?;
-                                self.send_media_update_events(library_id, &corrected_ids, &user)
-                                    .await;
-                                return Ok(GpsRepairOutcome::Stopped);
-                            }
-                        }
+                        cursor.read(candidate.id);
                     }
-                    if reach == GpsRepairReach::Remote {
-                        tokio::time::sleep(REMOTE_PAUSE).await;
+                    Err(error) if is_missing_file_error(&error) => {
+                        failed += 1;
+                        cursor.passed(candidate.id);
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        if cursor.failed(candidate.id.clone()) {
+                            log_error(
+                                LogServiceType::Scheduler,
+                                format!(
+                                    "Photo positions of library {}: stopped after {} files it could not read, tried again later (last: {}: {:#})",
+                                    library.name, cursor.streak, candidate.id, error
+                                ),
+                            );
+                            store.set_gps_repair_cursor(cursor.resume()).await?;
+                            self.send_media_update_events(library_id, &corrected_ids, &user)
+                                .await;
+                            return Ok(GpsRepairOutcome::Stopped);
+                        }
                     }
                 }
-                cursor = candidate.id;
+                if reach == GpsRepairReach::Remote {
+                    tokio::time::sleep(REMOTE_PAUSE).await;
+                }
             }
-            store.set_gps_repair_cursor(cursor.clone()).await?;
+            store.set_gps_repair_cursor(cursor.resume()).await?;
             self.send_media_update_events(library_id, &corrected_ids, &user)
                 .await;
             if last_log.elapsed() >= PROGRESS_LOG_INTERVAL {
@@ -220,7 +296,8 @@ impl ModelController {
     }
 
     /// Reads only the position in a media's EXIF: the start of its file, then for a
-    /// local library the whole file when the EXIF block lies further.
+    /// local library the whole file (up to [`WHOLE_FILE_LIMIT`]) when the EXIF block
+    /// lies further.
     async fn read_media_gps(
         &self,
         library_id: &str,
@@ -228,40 +305,32 @@ impl ModelController {
         reach: GpsRepairReach,
     ) -> RsResult<ExifGpsRead> {
         let prefix = self
-            .read_media_bytes(
-                library_id,
-                media_id,
-                Some(RangeDefinition {
-                    start: Some(0),
-                    end: Some(PREFIX - 1),
-                }),
-            )
+            .read_media_bytes(library_id, media_id, Some(PREFIX))
             .await?;
-        let read = read_exif_gps(&prefix);
         // A file shorter than the prefix was read whole.
-        if read != ExifGpsRead::Truncated
-            || reach != GpsRepairReach::Local
-            || (prefix.len() as u64) < PREFIX
-        {
+        let whole = (prefix.len() as u64) < PREFIX;
+        let read = read_exif_gps(&prefix, whole);
+        if read != ExifGpsRead::Truncated || reach != GpsRepairReach::Local {
             return Ok(read);
         }
-        let whole = self.read_media_bytes(library_id, media_id, None).await?;
-        Ok(read_exif_gps(&whole))
+        let bytes = self.read_media_bytes(library_id, media_id, None).await?;
+        let whole = (bytes.len() as u64) < WHOLE_FILE_LIMIT;
+        Ok(read_exif_gps(&bytes, whole))
     }
 
-    /// The bytes of a media's file (decrypted for a library with a password), at most
-    /// those of `range`.
+    /// The bytes of a media's file (decrypted for a library with a password): its first
+    /// `prefix` bytes (one ranged read), or the whole file up to [`WHOLE_FILE_LIMIT`].
     async fn read_media_bytes(
         &self,
         library_id: &str,
         media_id: &str,
-        range: Option<RangeDefinition>,
+        prefix: Option<u64>,
     ) -> RsResult<Vec<u8>> {
         let user = ConnectedUser::ServerAdmin;
-        let limit = range
-            .as_ref()
-            .and_then(|range| Some(range.end? + 1 - range.start.unwrap_or(0)))
-            .unwrap_or(u64::MAX);
+        let range = prefix.map(|prefix| RangeDefinition {
+            start: Some(0),
+            end: Some(prefix - 1),
+        });
         let reader = self
             .library_file(
                 library_id,
@@ -280,7 +349,11 @@ impl ModelController {
             )
             .await?;
         let mut bytes = Vec::new();
-        reader.stream.take(limit).read_to_end(&mut bytes).await?;
+        reader
+            .stream
+            .take(prefix.unwrap_or(WHOLE_FILE_LIMIT))
+            .read_to_end(&mut bytes)
+            .await?;
         Ok(bytes)
     }
 }
@@ -317,6 +390,35 @@ mod tests {
         assert_eq!(corrected_position((48.85, 2.35), read), None);
         // No position in the file.
         assert_eq!(corrected_position((46.5, 1.8), ExifGps::default()), None);
+    }
+
+    #[test]
+    fn the_cursor_never_passes_files_that_may_be_read_later() {
+        let mut cursor = RepairCursor::new("a".into());
+        cursor.read("b".into());
+        assert_eq!(cursor.resume(), "b");
+
+        // Failures: what is saved stays before them, the next batch is read after them.
+        assert!(!cursor.failed("c".into()));
+        cursor.passed("d".into());
+        assert!(!cursor.failed("e".into()));
+        assert!(cursor.failing());
+        assert_eq!(cursor.resume(), "b");
+        assert_eq!(cursor.last, "e");
+
+        // A file read after them: they are passed over.
+        cursor.read("f".into());
+        assert!(!cursor.failing());
+        assert_eq!(cursor.resume(), "f");
+
+        // A streak long enough stops the pass, saved before its first failure.
+        let mut stop = false;
+        for index in 0..FAILURE_STREAK {
+            stop = cursor.failed(format!("g{index:02}"));
+            assert_eq!(stop, index + 1 == FAILURE_STREAK);
+        }
+        assert!(stop);
+        assert_eq!(cursor.resume(), "f");
     }
 
     #[test]

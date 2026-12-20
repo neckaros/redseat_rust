@@ -62,9 +62,11 @@ starts) reads the position of those photos again from their files, once per libr
 
 - It checks the photos (not videos) with a position and a positive latitude or
   longitude; both negative was never read that way. It reads only the EXIF: the first
-  128 KB of the file (one ranged read), and for a local library the whole file when
-  the EXIF block lies further (some HEIC, RAW). The picture is never decoded: about 14 ms
-  a photo on a local disk (35,000 photos in 8 minutes, files not in cache).
+  128 KB of the file (one ranged read), and for a local library the whole file, up to
+  256 MB, when the EXIF block is not in them (some HEIC, such as one whose `meta` box
+  comes after its pictures, RAW). A format whose EXIF is not read (GIF, BMP, JPEG XL...)
+  is never read further. The picture is never decoded: about 14 ms a photo on a local
+  disk (35,000 photos in 8 minutes, files not in cache).
 - A coordinate is corrected only when the file says south (or west) and the stored
   value is the file's with the sign lost. A position set by a person or an app is left
   as it is, as is one changed while the pass runs. Nothing else of the media changes.
@@ -78,7 +80,10 @@ starts) reads the position of those photos again from their files, once per libr
   (saved every 200 medias) and is removed once the pass is done. A restart resumes after
   it, and a done library is never read again. A pass stopped (the server stopping, an
   encryption change, 20 files in a row that cannot be read, such as a source offline)
-  starts again an hour later, from the first of those files.
+  starts again an hour later. What is saved never passes files that failed after the
+  last file read: they are read again by that later pass, and a library whose last
+  photos failed is not done. A failure followed by a file read is passed over, and so
+  is a missing file (deleted since).
 - Each corrected media moves its `modified` forward and comes in `medias` events
   (`Updated`), up to 100 medias an event (see `docs/SSE.md`).
 
