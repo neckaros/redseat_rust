@@ -455,8 +455,9 @@ async fn private_read(
 const RESUMES_IN_A_ROW: u32 = 5;
 
 /// Where an answer's body sits in its file, to ask for the rest once its host cuts it:
-/// its first and last byte, its file's total size when known, and the `If-Range` that
-/// asks for the rest of that same file only (its strong ETag, else its Last-Modified).
+/// its first and last byte (never the last `u64`), its file's total size when known, and
+/// the `If-Range` that asks for the rest of that same file only (its strong ETag, quoted,
+/// else its Last-Modified, not empty).
 #[derive(Debug, Clone, PartialEq)]
 struct BodyRange {
     start: u64,
@@ -467,30 +468,37 @@ struct BodyRange {
 
 impl BodyRange {
     /// Of a successful answer: a whole file (200) of a known length, or a range (206)
-    /// its `Content-Range` places. `None` for any other: an answer of unknown length, or
-    /// a compressed one (its bytes aren't the file's).
+    /// its `Content-Range` places, its `Content-Length` that range's. `None` for any
+    /// other: an answer of unknown length, or a compressed one (its bytes aren't the
+    /// file's). reqwest takes away the `Content-Encoding` and the `Content-Length` of an
+    /// answer it decompresses: without its length, such an answer is never placed.
     fn of(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> Option<Self> {
         use reqwest::header::{CONTENT_ENCODING, CONTENT_LENGTH, ETAG, LAST_MODIFIED};
-        if (headers.get(CONTENT_ENCODING)).is_some_and(|encoding| encoding != "identity") {
+        if (headers.get_all(CONTENT_ENCODING).iter()).any(|encoding| encoding != "identity") {
             return None;
         }
+        let length: u64 = headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()?;
         let (start, end, total) = match status {
-            reqwest::StatusCode::OK => {
-                let length: u64 = headers.get(CONTENT_LENGTH)?.to_str().ok()?.parse().ok()?;
-                (0, length.checked_sub(1)?, Some(length))
-            }
+            reqwest::StatusCode::OK => (0, length.checked_sub(1)?, Some(length)),
             reqwest::StatusCode::PARTIAL_CONTENT => {
                 let range = headers.get(reqwest::header::CONTENT_RANGE)?.to_str().ok()?;
                 let range = RangeResponse::from_str(range).ok()?;
-                (range.start?, range.end?, range.size)
+                let (start, end) = (range.start?, range.end?);
+                if end.checked_sub(start)?.checked_add(1)? != length {
+                    return None;
+                }
+                (start, end, range.size)
             }
             _ => return None,
         };
-        let validator = (headers.get(ETAG))
-            .filter(|tag| !tag.as_bytes().starts_with(b"W/"))
-            .or_else(|| headers.get(LAST_MODIFIED))
+        let strong = |tag: &&HeaderValue| {
+            let tag = tag.as_bytes();
+            tag.len() >= 2 && tag.starts_with(b"\"") && tag.ends_with(b"\"")
+        };
+        let validator = (headers.get(ETAG).filter(strong))
+            .or_else(|| headers.get(LAST_MODIFIED).filter(|date| !date.is_empty()))
             .cloned();
-        (start <= end).then_some(BodyRange {
+        (end < u64::MAX).then_some(BodyRange {
             start,
             end,
             total,
@@ -499,7 +507,9 @@ impl BodyRange {
     }
 
     /// Whether an answer to the rest asked from byte `at` is that rest of the same file:
-    /// a range (206) from `at` to the same end, of the same total size when both say it.
+    /// a range (206) from `at` to the same end, of the same total size when both say it,
+    /// and of the same validator when it says one (a host ignoring `If-Range` answers the
+    /// range of a changed file with its new one).
     fn continued_by(
         &self,
         at: u64,
@@ -511,6 +521,7 @@ impl BodyRange {
                 rest.start == at
                     && rest.end == self.end
                     && (self.total.is_none() || rest.total.is_none() || rest.total == self.total)
+                    && (rest.validator.is_none() || rest.validator == self.validator)
             })
     }
 }
@@ -545,7 +556,7 @@ async fn ask_rest(
 /// asked from the byte where it stopped ([`ask_rest`]), up to [`RESUMES_IN_A_ROW`] times
 /// with no byte coming in between; past them, or once its host answers anything but that
 /// rest, the cut's error ends it. A body that ends before its last byte, even cleanly, is
-/// cut. An answer that can't be placed in its file ([`BodyRange::of`]), or that has no
+/// cut; one that goes past it fails. An answer that can't be placed in its file ([`BodyRange::of`]), or that has no
 /// validator to ask for the rest of that same file only (without, a file changed at the
 /// same size would be joined to the old one), is its body only.
 fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinBox {
@@ -555,20 +566,32 @@ fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinB
         return Box::pin(StreamReader::new(body));
     };
     // Read in a task of its own, the rest asked there: the reader stays `Sync`. A reader
-    // dropped ends the task at its next chunk.
+    // dropped ends the task at once, whatever it waits for.
     let (tx, rx) = tokio::sync::mpsc::channel::<io::Result<Bytes>>(4);
     tokio::spawn(async move {
         let mut body = answer.bytes_stream().boxed();
         let mut at = range.start;
         let mut in_a_row = 0;
         loop {
-            let mut cut = match body.next().await {
+            let next = tokio::select! {
+                _ = tx.closed() => return,
+                next = body.next() => next,
+            };
+            let mut cut = match next {
                 None if at > range.end => return,
                 None => io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     format!("the body ended at byte {at} of {}", range.end + 1),
                 ),
                 Some(Ok(chunk)) => {
+                    // `at` is at most `range.end + 1`, which is no overflow.
+                    if chunk.len() as u64 > range.end + 1 - at {
+                        let past = format!("the body went past its last byte {}", range.end);
+                        let _ = tx
+                            .send(Err(io::Error::new(io::ErrorKind::InvalidData, past)))
+                            .await;
+                        return;
+                    }
                     if !chunk.is_empty() {
                         at += chunk.len() as u64;
                         in_a_row = 0;
@@ -586,8 +609,14 @@ fn resuming_body(request: RsRequest, answer: reqwest::Response) -> AsyncReadPinB
                     return;
                 }
                 in_a_row += 1;
-                sleep(Duration::from_secs(in_a_row.into())).await;
-                match ask_rest(&request, &range, at).await {
+                let asked = tokio::select! {
+                    _ = tx.closed() => return,
+                    asked = async {
+                        sleep(Duration::from_secs(in_a_row.into())).await;
+                        ask_rest(&request, &range, at).await
+                    } => asked,
+                };
+                match asked {
                     Ok(Some(rest)) => {
                         crate::tools::log::log_info(
                             crate::tools::log::LogServiceType::Source,
@@ -1964,17 +1993,17 @@ mod tests {
         assert!(read == cut_file(), "the file, each byte once and in order");
     }
 
-    /// A rest whose body ends cleanly before the end of its range is cut too: asked
-    /// again, never taken for the end of the file.
+    /// A rest whose length is shorter than its range would end cleanly before the end of
+    /// the file: it is not the rest, and the cut is the read's error, never a short file.
     #[tokio::test]
-    async fn a_rest_ending_before_its_range_is_cut_too() {
+    async fn a_rest_shorter_than_its_range_fails() {
         let how = Cutting {
             short: true,
             ..CUTTING
         };
         let (result, read) = read_cut(cutting_host(cut_file(), how).await).await;
-        assert_eq!(result.unwrap(), 100_000);
-        assert!(read == cut_file(), "the file, each byte once and in order");
+        assert!(result.is_err());
+        assert!(read.len() <= 30_000);
     }
 
     /// Without a validator, the rest could be of another file of the same size: the cut
@@ -2031,17 +2060,58 @@ mod tests {
         let gzip = [("content-length", "100"), ("content-encoding", "gzip")];
         assert_eq!(BodyRange::of(StatusCode::OK, &headers(&gzip)), None);
 
-        let part = BodyRange::of(
-            StatusCode::PARTIAL_CONTENT,
-            &headers(&[("content-range", "bytes 10-99/100")]),
-        )
-        .unwrap();
-        assert_eq!((part.start, part.end, part.total), (10, 99, Some(100)));
+        // An empty or unquoted ETag isn't one; an empty date neither.
+        let loose = [
+            ("content-length", "100"),
+            ("etag", ""),
+            ("last-modified", "day"),
+        ];
+        let loose = BodyRange::of(StatusCode::OK, &headers(&loose)).unwrap();
+        assert_eq!(loose.validator.unwrap(), "day");
+        let none = [
+            ("content-length", "100"),
+            ("etag", "w/x"),
+            ("last-modified", ""),
+        ];
+        assert_eq!(
+            BodyRange::of(StatusCode::OK, &headers(&none))
+                .unwrap()
+                .validator,
+            None
+        );
 
-        let rest = |range: &str| headers(&[("content-range", range)]);
+        let part = |range: &str, length: &str| {
+            let pairs = [("content-range", range), ("content-length", length)];
+            BodyRange::of(StatusCode::PARTIAL_CONTENT, &headers(&pairs))
+        };
+        let tenth = part("bytes 10-99/100", "90").unwrap();
+        assert_eq!((tenth.start, tenth.end, tenth.total), (10, 99, Some(100)));
+        // A range whose length isn't said, or isn't its own (decompressed), is not placed;
+        // nor one that ends on the last byte a u64 counts.
+        let unsaid = [("content-range", "bytes 10-99/100")];
+        assert_eq!(
+            BodyRange::of(StatusCode::PARTIAL_CONTENT, &headers(&unsaid)),
+            None
+        );
+        assert_eq!(part("bytes 10-99/100", "200"), None);
+        let last = format!("bytes {}-{}/*", u64::MAX, u64::MAX);
+        assert_eq!(part(&last, "1"), None);
+
+        let rest = |range: &str| {
+            let length = RangeResponse::from_str(range).unwrap();
+            let length = (length.end.unwrap() - length.start.unwrap() + 1).to_string();
+            headers(&[("content-range", range), ("content-length", &length)])
+        };
         assert!(whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 40-99/100")));
         assert!(!whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 0-99/100")));
         assert!(!whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &rest("bytes 40-99/200")));
+        // The rest of a file changed since (its host ignoring If-Range) is not the rest.
+        let mut changed = rest("bytes 40-99/100");
+        changed.insert("last-modified", "another day".parse().unwrap());
+        assert!(!whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &changed));
+        let mut same = rest("bytes 40-99/100");
+        same.insert("last-modified", "day".parse().unwrap());
+        assert!(whole.continued_by(40, StatusCode::PARTIAL_CONTENT, &same));
         assert!(!whole.continued_by(40, StatusCode::OK, &headers(&[("content-length", "100")])));
     }
 }
