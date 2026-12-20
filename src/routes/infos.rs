@@ -21,7 +21,6 @@ use axum::{
     response::Redirect,
     routing::{get, post},
 };
-use query_external_ip::Consensus;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::{Sleep, sleep};

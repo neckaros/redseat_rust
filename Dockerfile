@@ -10,7 +10,6 @@ RUN apt-get update && apt-get install -y \
     curl \
     pkg-config \
     build-essential \
-    nasm \
   && rm -rf /var/lib/apt/lists/*
 RUN curl --fail --location \
       --output /tmp/sccache.tar.gz \

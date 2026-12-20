@@ -27,7 +27,7 @@ axum = {version = "0.7", features = ["query", "macros", "multipart"]}
 axum-server = { version = "0.7", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.5.0", features = ["cors","trace", "normalize-path", "fs", "compression-gzip", "compression-zstd"] }
+tower-http = { version = "0.6", features = ["cors", "trace", "normalize-path", "fs", "compression-gzip", "compression-zstd"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_with = "3"
@@ -37,25 +37,24 @@ http-body-util = "0.1.0"
 hyper = { version = "1.0.0", features = ["full"] }
 mime = "0.3"
 
-jsonwebtoken = { version = "10", features = ["rust_crypto"] }
-tower = { version = "0.4", features = ["util"] }
+jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+tower = { version = "0.5", features = ["util"] }
 dirs = "5.0.1"
 clap = { version = "4.4.18", features = ["derive"] }
 lazy_static = "1.4.0"
-rsa = "0.9.10"
+zeroize = "1"
 rand = "0.8.5"
-rcgen = "0.12.1"
+rcgen = "0.13"
 x509-parser = "0.16.0"
 chrono = { version = "0.4.33", features = ["serde"]}
 cron = "0.17.0"
-reqwest = { version = "0.12.3", features = ["stream", "gzip"]}
-query_external_ip = "0.1.1"
+reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
 axum-server-dual-protocol = "0.7.0"
 
 rusqlite = { version = "0.31", features = ["bundled","serde_json"] }
 tokio-rusqlite = "0.5.1"
 bytes = "1.11.1"
-derive_more = "0.99.17"
+derive_more = { version = "1", features = ["from"] }
 strum_macros = "0.26.1"
 tokio-util = { version = "0.7.12", features = ["compat", "io", "io-util", "rt"] }
 time = "0.3.47"
@@ -64,7 +63,7 @@ async-stream = "0.3"
 async-trait = "0.1.77"
 mime_guess = "2.0.4"
 
-image = { version = "0.25.5", features = ["nasm", "rayon", "avif-native"] }
+image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 webp = "0.3.1"
 kamadak-exif = "0.6.1"
 
@@ -95,14 +94,11 @@ human_bytes = "0.4.3"
 regex = "1.10.4"
 unidecode = "0.3.0"
 tracing = "0.1.40"
-tracing-subscriber = "0.3.22"
-zip = "8.6.0"
-async_zip = { version = "0.0.19", features = ["full"] }
+zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma", "xz", "ppmd", "zstd"] }
+async_zip = { version = "0.0.19", features = ["tokio", "deflate", "deflate64", "bzip2", "lzma", "xz", "zstd"] }
 unrar-ng = "0.7.7"
 tempfile = "3.27.0"
 trash = "5.0.0"
-cbc = "0.1.2"
-hex-literal = "0.4.1"
 hex = "0.4.3"
 rs_torrent_magnet = "0.3.0"
 # Use the 1.23 API bindings; build.rs enforces the patched system library (>= 1.23.3).
@@ -114,7 +110,7 @@ flate2 = "1.0.35"
 crc32fast = "1.5.0"
 tar = "0.4.43"
 xz2 = "0.1.7"
-imageproc = "0.25.0"
+imageproc = { version = "0.25.0", default-features = false, features = ["rayon"] }
 urlencoding = "2.1.3"
 xml-rs = "0.8"
 bytemuck = { version = "1.24.0", features = ["derive"] }
@@ -129,12 +125,13 @@ fs4 = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
-tower = { version = "0.4", features = ["util"] }
+tower = { version = "0.5", features = ["util"] }
 hyper-util = { version = "0.1", features = ["client", "http1", "client-legacy"] }
-zstd = "0.13"
+zstd = { version = "0.13", default-features = false }
 
 [build-dependencies]
 pkg-config = "0.3"
@@ -157,4 +154,12 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Fast local release iteration (e.g. `cargo build --profile release-local --features gpu`).
+# Leaves `[profile.release]` unchanged for CI and shipped releases.
+[profile.release-local]
+inherits = "release"
+opt-level = 2
+codegen-units = 256
+incremental = true
 

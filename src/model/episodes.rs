@@ -4,7 +4,6 @@ use std::collections::{HashMap, HashSet};
 
 use async_recursion::async_recursion;
 use nanoid::nanoid;
-use query_external_ip::SourceError;
 use rs_plugin_common_interfaces::{
     ImageType, MediaType, PluginType,
     domain::rs_ids::{ApplyRsIds, RsIds},

@@ -17,7 +17,6 @@ use bytes::Bytes;
 use chrono::{Datelike, Utc};
 use futures::{AsyncReadExt, Stream, TryFutureExt, TryStreamExt, ready};
 use nanoid::nanoid;
-use query_external_ip::SourceError;
 use rs_plugin_common_interfaces::{
     provider::{RsProviderAddRequest, RsProviderPath},
     request::RsRequest,
