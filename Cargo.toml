@@ -63,7 +63,7 @@ async-stream = "0.3"
 async-trait = "0.1.77"
 mime_guess = "2.0.4"
 
-image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
 webp = "0.3.1"
 kamadak-exif = "0.6.1"
 
