@@ -824,6 +824,7 @@ pub fn resolve(
                     .zip(&names)
                     .map(|((post, file), name)| RsRequestFiles {
                         name: name.clone(),
+                        size: file.size().unwrap_or_default(),
                         mime: file_mime(file),
                         description: file.description().or(post.text()).map(str::to_string),
                         ..Default::default()
@@ -849,8 +850,8 @@ pub fn resolve(
     } else {
         RsRequestStatus::FinalPublic
     };
-    // The size read was the page's, not the file's.
-    request.size = None;
+    // The size read was the page's, not the file's: the file's, when the site gives it.
+    request.size = file.size();
     // A file's link is often signed and expires.
     request.permanent = false;
     request.filename = Some(names[index].clone());
@@ -1250,6 +1251,38 @@ mod tests {
         .unwrap();
         assert_eq!(chosen.filename.as_deref(), Some("4_a.jpg"));
         assert_eq!(chosen.size, None);
+    }
+
+    #[test]
+    fn a_files_size_the_site_gives_is_listed_and_kept() {
+        let sized = |size: serde_json::Value, name: &str| GalleryDlFile {
+            url: format!("https://cdn.example/{name}.mp4"),
+            fields: json!({"filename": name, "extension": "mp4", "size": size}),
+        };
+        let mut texted = file("c", "mp4");
+        texted.fields["filesize"] = json!("2048");
+        let posts = vec![post(vec![
+            sized(json!(1514635173u64), "a"),
+            sized(json!("large"), "b"),
+            texted,
+        ])];
+        let request = RsRequest {
+            size: Some(1234),
+            ..Default::default()
+        };
+        let choice = resolve(request.clone(), &posts, &[]).unwrap();
+        let sizes: Vec<_> = choice.files.unwrap().into_iter().map(|f| f.size).collect();
+        assert_eq!(sizes, [1514635173, 0, 2048]);
+
+        let chosen = |name: &str| {
+            let request = RsRequest {
+                selected_file: Some(name.into()),
+                ..request.clone()
+            };
+            resolve(request, &posts, &[]).unwrap().size
+        };
+        assert_eq!(chosen("a.mp4"), Some(1514635173));
+        assert_eq!(chosen("b.mp4"), None);
     }
 
     #[test]
