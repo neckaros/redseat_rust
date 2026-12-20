@@ -336,11 +336,15 @@ Only a link of the site ("The site of a link": one of its domains, or read as th
 by gallery-dl, then without the credential). Anything else answers 404 at once, no run. Its files (every post's):
 
 - one file: the file;
-- several: `needFileSelection` with `files` (named `{filename}.{extension}`), unless
-  `selectedFile` names one.
+- several: `needFileSelection` with `files` (named `{filename}.{extension}`, with
+  their `mime`, and their `size` when the site gives one), unless `selectedFile` names
+  one.
 
-The file: its link, its headers (`_http_headers`), `filename`, `mime`, `kind`, not
-permanent; the page's referer and cookies dropped; the cookies the site set during the
+A file's size is its `size`, else `filesize` field (file hosts give one), in bytes: a
+whole number, or one written as text; none otherwise.
+
+The file: its link, its headers (`_http_headers`), `filename`, `mime`, `kind`, its
+`size` when the site gives one (never the page's), not permanent; the page's referer and cookies dropped; the cookies the site set during the
 run ("A run keeping its cookies") for the file's host (their domain is the host or one
 of its parents; a secure one only over https; its path the file's or a parent of it),
 but a name the file already has, and

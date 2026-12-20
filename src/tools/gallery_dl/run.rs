@@ -309,6 +309,19 @@ impl GalleryDlFile {
     pub fn description(&self) -> Option<&str> {
         str_field(&self.fields, "description").filter(|text| !text.trim().is_empty())
     }
+
+    /// Its size in bytes, when the site gives one (`size` or `filesize`, as file hosts
+    /// do): a whole number, or one written as text.
+    pub fn size(&self) -> Option<u64> {
+        ["size", "filesize"].into_iter().find_map(|field| {
+            match self.fields.get(field)? {
+                Value::Number(size) => size.as_u64(),
+                Value::String(size) => size.trim().parse().ok(),
+                _ => None,
+            }
+            .filter(|size| *size > 0)
+        })
+    }
 }
 
 fn str_field<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
