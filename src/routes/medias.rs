@@ -647,6 +647,7 @@ async fn handler_merge(
             mc_clone.send_convert_progress(ConvertMessage {
                 library: library_id_clone,
                 progress: ConvertProgress {
+                    measuring: false,
                     id: request_id,
                     filename: String::new(),
                     converted_id: None,

@@ -262,8 +262,11 @@ impl std::error::Error for VideoError {}
 /// ([`nvenc_support`]): the encoders are in every FFmpeg build, the GPU decides what works.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NvencSupport {
-    /// CUDA and NVENC usable (an H.264 test encode works): the NVENC encoders are used.
+    /// CUDA and NVENC usable (an H.264 test encode works): `h264_nvenc` is used.
     pub cuda: bool,
+    /// HEVC encodes (a test encode with the options always given works; not on Kepler nor
+    /// the first Maxwell): `hevc_nvenc` is used, else `libx265`.
+    pub hevc: bool,
     /// HEVC in 10 bits (Pascal and later; Maxwell encodes HEVC in 8 bits only).
     pub hevc_10bit: bool,
     /// HEVC temporal AQ (Turing and later).
@@ -276,9 +279,10 @@ pub struct NvencSupport {
 pub const HEVC_NVENC_DEFAULT_CQ: u16 = 28;
 
 /// The `crf` (`cq` for NVENC) a conversion to `codec` uses when the request gives none.
-pub fn default_crf(codec: &RsVideoCodec, nvenc: bool) -> u16 {
+pub fn default_crf(codec: &RsVideoCodec, nvenc: &NvencSupport) -> u16 {
     match codec {
-        RsVideoCodec::H265 if nvenc => HEVC_NVENC_DEFAULT_CQ,
+        RsVideoCodec::H265 if nvenc.hevc => HEVC_NVENC_DEFAULT_CQ,
+        RsVideoCodec::H264 if nvenc.cuda => 24,
         RsVideoCodec::H265 => 26,
         RsVideoCodec::AV1 => 32,
         _ => 24,
@@ -289,8 +293,14 @@ pub fn default_crf(codec: &RsVideoCodec, nvenc: bool) -> u16 {
 /// options `hevc_nvenc` has (`ffmpeg -h encoder=hevc_nvenc`), no `-qmin`/`-qmax` (they
 /// would pin the quality around `cq` and defeat the constant-quality mode), and what the
 /// GPU can't do left out (FFmpeg refuses the encode otherwise). With `gpu_frames` (decoded
-/// by the GPU in the right format already), no pixel format.
-pub fn hevc_nvenc_args(cq: u16, support: &NvencSupport, gpu_frames: bool) -> Vec<String> {
+/// by the GPU in the right format already), no pixel format. `level_51` is whether the
+/// picture fits level 5.1 ([`fits_hevc_level_51`]).
+pub fn hevc_nvenc_args(
+    cq: u16,
+    support: &NvencSupport,
+    gpu_frames: bool,
+    level_51: bool,
+) -> Vec<String> {
     let mut args: Vec<&str> = vec![
         "hevc_nvenc",
         "-preset:v",
@@ -321,8 +331,12 @@ pub fn hevc_nvenc_args(cq: u16, support: &NvencSupport, gpu_frames: bool) -> Vec
         args.extend(["-pix_fmt", pixel_format]);
     }
     // Without a level, NVENC picks the lowest the size allows (4 for 1080p) and caps the
-    // bitrate to it (12 Mb/s), whatever `cq`: 5.1 (40 Mb/s), as 4K players decode.
-    args.extend(["-level", "5.1"]);
+    // bitrate to it (12 Mb/s), whatever `cq`: 5.1 (40 Mb/s), as 4K players decode. A
+    // picture beyond 5.1 (4K above 60 fps, above 4K) gets the level NVENC picks, 5.2 or 6.x,
+    // whose caps are higher (NVENC refuses 5.1 then).
+    if level_51 {
+        args.extend(["-level", "5.1"]);
+    }
     if support.hevc_b_frames {
         args.extend(["-bf", "3", "-b_ref_mode", "middle"]);
     } else {
@@ -334,13 +348,27 @@ pub fn hevc_nvenc_args(cq: u16, support: &NvencSupport, gpu_frames: bool) -> Vec
     args.into_iter().map(String::from).collect()
 }
 
+/// Luma samples of a picture, and per second, at HEVC level 5.1.
+const HEVC_LEVEL_51_PICTURE: f64 = 8_912_896.0;
+const HEVC_LEVEL_51_RATE: f64 = 534_773_760.0;
+
+/// Whether a `width` x `height` video at `fps` fits HEVC level 5.1 (up to 4K at 60 fps);
+/// an unknown frame rate is taken as 30.
+pub fn fits_hevc_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
+    let picture = width as f64 * height as f64;
+    let fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
+    picture <= HEVC_LEVEL_51_PICTURE && picture * fps <= HEVC_LEVEL_51_RATE
+}
+
 static NVENC_SUPPORT: OnceCell<NvencSupport> = OnceCell::const_new();
 
 /// What NVENC can do here, found once (and kept) by tiny test encodes; not kept while
-/// FFmpeg can't run (not yet downloaded), so a later call looks again.
+/// FFmpeg can't run (being downloaded, failing) or a test encode can't tell (timed out,
+/// NVENC sessions all taken), so a later call looks again.
 pub async fn nvenc_support() -> NvencSupport {
     let found = NVENC_SUPPORT
         .get_or_try_init(|| async {
+            let _lock = FFMPEG_LOCK.read().await;
             let support = probe_nvenc_support(&VideoCommandBuilder::get_ffmpeg_path()).await?;
             log_info(
                 LogServiceType::Other,
@@ -355,15 +383,43 @@ pub async fn nvenc_support() -> NvencSupport {
 async fn probe_nvenc_support(ffmpeg: &Path) -> std::io::Result<NvencSupport> {
     let encoders = Command::new(ffmpeg)
         .args(["-hide_banner", "-encoders"])
+        .stdin(Stdio::null())
         .output()
         .await?;
+    if !encoders.status.success() {
+        return Err(std::io::Error::other("ffmpeg -encoders failed"));
+    }
     let encoders = String::from_utf8_lossy(&encoders.stdout);
     if !encoders.contains("h264_nvenc") {
         return Ok(NvencSupport::default()); // FFmpeg built without NVENC
     }
     // Initializing CUDA fails fast when the driver or the device is missing.
-    let cuda = nvenc_test_encode(ffmpeg, "h264_nvenc", &[]).await;
-    if !cuda || !encoders.contains("hevc_nvenc") {
+    let cuda = nvenc_test_encode(ffmpeg, "h264_nvenc", &[]).await?;
+    // The options `hevc_nvenc_args` always gives.
+    let hevc = cuda
+        && encoders.contains("hevc_nvenc")
+        && nvenc_test_encode(
+            ffmpeg,
+            "hevc_nvenc",
+            &[
+                "-preset:v",
+                "p7",
+                "-tune:v",
+                "hq",
+                "-rc:v",
+                "vbr",
+                "-multipass",
+                "fullres",
+                "-rc-lookahead",
+                "20",
+                "-spatial-aq",
+                "1",
+                "-bf",
+                "0",
+            ],
+        )
+        .await?;
+    if !hevc {
         return Ok(NvencSupport {
             cuda,
             ..Default::default()
@@ -371,25 +427,32 @@ async fn probe_nvenc_support(ffmpeg: &Path) -> std::io::Result<NvencSupport> {
     }
     Ok(NvencSupport {
         cuda,
+        hevc,
         hevc_10bit: nvenc_test_encode(
             ffmpeg,
             "hevc_nvenc",
             &["-profile:v", "main10", "-pix_fmt", "p010le"],
         )
-        .await,
-        hevc_temporal_aq: nvenc_test_encode(ffmpeg, "hevc_nvenc", &["-temporal-aq", "1"]).await,
+        .await?,
+        hevc_temporal_aq: nvenc_test_encode(ffmpeg, "hevc_nvenc", &["-temporal-aq", "1"]).await?,
         hevc_b_frames: nvenc_test_encode(
             ffmpeg,
             "hevc_nvenc",
             &["-bf", "3", "-b_ref_mode", "middle"],
         )
-        .await,
+        .await?,
     })
 }
 
-/// Whether a one-frame encode with `encoder` and `options` works (5 s at most): NVENC
-/// checks what the GPU can do as it opens, so an unsupported option fails it at once.
-async fn nvenc_test_encode(ffmpeg: &Path, encoder: &str, options: &[&str]) -> bool {
+/// Whether a one-frame encode with `encoder` and `options` works: NVENC checks what the
+/// GPU can do as it opens, so an unsupported option fails it at once. An error when it
+/// can't tell: FFmpeg not run, no answer in 10 s (a GPU waking up), or every NVENC session
+/// taken (NVENC's "out of memory").
+async fn nvenc_test_encode(
+    ffmpeg: &Path,
+    encoder: &str,
+    options: &[&str],
+) -> std::io::Result<bool> {
     let mut command = Command::new(ffmpeg);
     command
         .args(["-hide_banner", "-v", "error", "-f", "lavfi", "-i"])
@@ -399,10 +462,19 @@ async fn nvenc_test_encode(ffmpeg: &Path, encoder: &str, options: &[&str]) -> bo
         .args(["-f", "null", "-"])
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    matches!(
-        timeout(Duration::from_secs(5), command.output()).await,
-        Ok(Ok(out)) if out.status.success()
-    )
+    let out = timeout(Duration::from_secs(10), command.output())
+        .await
+        .map_err(|_| std::io::Error::other(format!("{encoder} test encode timed out")))??;
+    if out.status.success() {
+        return Ok(true);
+    }
+    let error = String::from_utf8_lossy(&out.stderr).to_lowercase();
+    if error.contains("out of memory") {
+        return Err(std::io::Error::other(format!(
+            "{encoder}: no NVENC session free"
+        )));
+    }
+    Ok(false)
 }
 
 #[derive(Debug)]
@@ -797,13 +869,22 @@ impl VideoCommandBuilder {
             Some(RsVideoCodec::H265) => {
                 self.add_out_option("-c:v");
 
-                if self.nvenc.cuda {
+                if self.nvenc.hevc {
                     let cq = crf.unwrap_or(HEVC_NVENC_DEFAULT_CQ);
-                    for arg in hevc_nvenc_args(cq, &self.nvenc, self.gpu_frames) {
+                    let level_51 = match self.get_probe_result().await {
+                        Ok(probe) => match (probe.size(), probe.video_stream()) {
+                            ((Some(width), Some(height)), Some(stream)) => {
+                                fits_hevc_level_51(width, height, stream.fps())
+                            }
+                            _ => true,
+                        },
+                        Err(_) => true,
+                    };
+                    for arg in hevc_nvenc_args(cq, &self.nvenc, self.gpu_frames, level_51) {
                         self.add_out_option(arg);
                     }
                 } else {
-                    let cq = crf.unwrap_or(default_crf(&RsVideoCodec::H265, false));
+                    let cq = crf.unwrap_or(default_crf(&RsVideoCodec::H265, &self.nvenc));
 
                     self.add_out_option("libx265");
 
@@ -835,7 +916,7 @@ impl VideoCommandBuilder {
                 }
             }
             Some(RsVideoCodec::H264) => {
-                let cq = crf.unwrap_or(default_crf(&RsVideoCodec::H264, self.nvenc.cuda));
+                let cq = crf.unwrap_or(default_crf(&RsVideoCodec::H264, &self.nvenc));
                 self.add_out_option("-c:v");
                 if self.nvenc.cuda {
                     self.add_out_option("h264_nvenc");
@@ -873,7 +954,7 @@ impl VideoCommandBuilder {
 
                 self.add_out_option("-crf");
                 self.add_out_option(
-                    crf.unwrap_or(default_crf(&RsVideoCodec::AV1, false))
+                    crf.unwrap_or(default_crf(&RsVideoCodec::AV1, &self.nvenc))
                         .to_string(),
                 );
 
@@ -1625,11 +1706,12 @@ mod tests {
     fn hevc_nvenc_keeps_its_constant_quality() {
         let all = NvencSupport {
             cuda: true,
+            hevc: true,
             hevc_10bit: true,
             hevc_temporal_aq: true,
             hevc_b_frames: true,
         };
-        let args = hevc_nvenc_args(31, &all, false);
+        let args = hevc_nvenc_args(31, &all, false, true);
         assert_eq!(args[0], "hevc_nvenc");
         assert!(has_pair(&args, "-cq:v", "31"));
         assert!(has_pair(&args, "-rc:v", "vbr"));
@@ -1669,9 +1751,10 @@ mod tests {
         // A Maxwell GPU: 8-bit HEVC only, no temporal AQ, no B-frames.
         let maxwell = NvencSupport {
             cuda: true,
+            hevc: true,
             ..Default::default()
         };
-        let args = hevc_nvenc_args(28, &maxwell, false);
+        let args = hevc_nvenc_args(28, &maxwell, false, true);
         assert!(has_pair(&args, "-profile:v", "main"));
         assert!(has_pair(&args, "-pix_fmt", "nv12"));
         assert!(has_pair(&args, "-bf", "0"));
@@ -1682,8 +1765,21 @@ mod tests {
         );
         assert!(!args.iter().any(|a| a == "main10" || a == "p010le"));
         // Frames decoded by the GPU keep their format.
-        let args = hevc_nvenc_args(28, &maxwell, true);
+        let args = hevc_nvenc_args(28, &maxwell, true, true);
         assert!(!args.iter().any(|a| a == "-pix_fmt"));
+        // A picture beyond level 5.1 gets the level NVENC picks.
+        let args = hevc_nvenc_args(28, &maxwell, false, false);
+        assert!(!args.iter().any(|a| a == "-level"));
+    }
+
+    #[test]
+    fn level_51_holds_up_to_4k_at_60_fps() {
+        assert!(fits_hevc_level_51(1920, 1080, Some(120.0)));
+        assert!(fits_hevc_level_51(3840, 2160, Some(60.0)));
+        assert!(fits_hevc_level_51(2160, 3840, None));
+        assert!(!fits_hevc_level_51(3840, 2160, Some(120.0)));
+        assert!(!fits_hevc_level_51(5312, 2988, Some(30.0)));
+        assert!(!fits_hevc_level_51(7680, 4320, Some(24.0)));
     }
 
     #[test]

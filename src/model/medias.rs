@@ -4438,6 +4438,7 @@ impl ModelController {
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
+                measuring: false,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: item.converted_id.clone(),
@@ -4584,6 +4585,7 @@ impl ModelController {
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
+                measuring: false,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: None,
@@ -4699,6 +4701,7 @@ impl ModelController {
                 self.send_convert_progress(ConvertMessage {
                     library: item.library_id.clone(),
                     progress: ConvertProgress {
+                        measuring: false,
                         id: item.id.clone(),
                         filename: item.filename.clone(),
                         converted_id: item.converted_id.clone(),
@@ -4724,6 +4727,7 @@ impl ModelController {
                 self.send_convert_progress(ConvertMessage {
                     library: item.library_id.clone(),
                     progress: ConvertProgress {
+                        measuring: false,
                         id: item.id.clone(),
                         filename: item.filename.clone(),
                         converted_id: item.converted_id.clone(),
@@ -4888,6 +4892,7 @@ impl ModelController {
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
+                measuring: false,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: Some(media_result.id),
@@ -4922,6 +4927,7 @@ impl ModelController {
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
+                measuring: false,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: item.converted_id.clone(),
@@ -4971,6 +4977,7 @@ impl ModelController {
         source: &str,
         work_dir: &std::path::Path,
         cancel: &CancellationToken,
+        on_progress: &(dyn Fn(f64) + Send + Sync),
     ) -> crate::Result<Option<u16>> {
         let Some(codec) = request.codec.as_ref() else {
             return Ok(None);
@@ -4985,7 +4992,7 @@ impl ModelController {
             );
             return Ok(None);
         }
-        match vmaf::find_crf(source, codec, target as f64, work_dir, cancel).await {
+        match vmaf::find_crf(source, codec, target as f64, work_dir, cancel, on_progress).await {
             Ok(choice) => {
                 log_info(
                     LogServiceType::Other,
@@ -5065,6 +5072,40 @@ impl ModelController {
         let dest = local.get_full_path(&dest_source);
         PathProvider::ensure_filepath(&dest).await?;
 
+        if let Some(target) = element.request.vmaf {
+            // Next to the conversion's own output: the samples are what it would write.
+            let work_dir = local.get_full_path(&format!(".cache/vmaf-{}", nanoid!()));
+            // Before the conversion's progress starts: its events carry the `crf` found, and
+            // its remaining time counts from the conversion. While it measures: `measuring`, and `percent` how far the measure is.
+            let measuring = |percent: f64| {
+                self.send_convert_progress(ConvertMessage {
+                    library: element.library.clone(),
+                    progress: ConvertProgress {
+                        percent,
+                        filename: filename.clone(),
+                        status: RsVideoTranscodeStatus::Processing,
+                        id: element.request.id.clone(),
+                        request: Some(element.request.clone()),
+                        measuring: true,
+                        ..Default::default()
+                    },
+                })
+            };
+            measuring(0.0);
+            if let Some(crf) = Self::convert_target_crf(
+                &element.request,
+                target,
+                &path,
+                &work_dir,
+                &cancel,
+                &measuring,
+            )
+            .await?
+            {
+                element.request.crf = Some(crf);
+            }
+        }
+
         let mc_progress = self.clone();
         let lib_progress = element.library.to_string();
         let request_progress = element.request.clone();
@@ -5086,6 +5127,7 @@ impl ModelController {
                 let message = ConvertMessage {
                     library: lib_progress.clone(),
                     progress: ConvertProgress {
+                        measuring: false,
                         percent,
                         converted_id: None,
                         filename: name_progress.clone(),
@@ -5099,17 +5141,6 @@ impl ModelController {
                 mc_progress.send_convert_progress(message);
             }
         });
-
-        if let Some(target) = element.request.vmaf {
-            // Next to the conversion's own output: the samples are what it would write.
-            let work_dir = local.get_full_path(&format!(".cache/vmaf-{}", nanoid!()));
-            if let Some(crf) =
-                Self::convert_target_crf(&element.request, target, &path, &work_dir, &cancel)
-                    .await?
-            {
-                element.request.crf = Some(crf);
-            }
-        }
 
         let mut video_builder = VideoCommandBuilder::new(path).await;
         video_builder.set_progress(tx_progress);
@@ -5284,6 +5315,7 @@ impl ModelController {
         let message = ConvertMessage {
             library: library_id.to_string(),
             progress: ConvertProgress {
+                measuring: false,
                 id: request.id.clone(),
                 filename: output_filename.clone(),
                 converted_id: None,
@@ -5317,6 +5349,7 @@ impl ModelController {
                     let message = ConvertMessage {
                         library: lib_progress.clone(),
                         progress: ConvertProgress {
+                            measuring: false,
                             percent: overall,
                             converted_id: None,
                             filename: String::new(),
@@ -5372,6 +5405,7 @@ impl ModelController {
                     let message = ConvertMessage {
                         library: lib_progress.clone(),
                         progress: ConvertProgress {
+                            measuring: false,
                             percent: overall,
                             converted_id: None,
                             filename: String::new(),
@@ -5412,6 +5446,7 @@ impl ModelController {
         self.send_convert_progress(ConvertMessage {
             library: library_id.to_string(),
             progress: ConvertProgress {
+                measuring: false,
                 id: request.id.clone(),
                 filename: output_filename.clone(),
                 converted_id: None,
@@ -5485,6 +5520,7 @@ impl ModelController {
                 self.send_convert_progress(ConvertMessage {
                     library: library_id.to_string(),
                     progress: ConvertProgress {
+                        measuring: false,
                         id: request.id.clone(),
                         filename: output_filename,
                         converted_id: Some(media.id.clone()),
@@ -5502,6 +5538,7 @@ impl ModelController {
                 self.send_convert_progress(ConvertMessage {
                     library: library_id.to_string(),
                     progress: ConvertProgress {
+                        measuring: false,
                         id: request.id.clone(),
                         filename: output_filename,
                         converted_id: None,

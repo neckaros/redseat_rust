@@ -134,6 +134,7 @@ impl VideoConvertQueueElement {
             id: request.id.clone(),
             plugin_id,
             status: ConvertProgress {
+                measuring: false,
                 id: request.id.clone(),
                 filename,
                 converted_id: None,

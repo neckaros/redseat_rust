@@ -680,6 +680,10 @@ interface ConvertProgress {
   status: string; // queued | pending | downloading | processing | completed | failed | canceled
   remainingSecondes?: number | null;
   request?: VideoConvertRequest | null;
+  // True while the server measures the quality to keep for a request's `vmaf`, before
+  // converting: status `processing`, `percent` how far the measure is (never going
+  // back). Left out otherwise; the conversion's own events then start again from 0.
+  measuring?: boolean;
 }
 
 interface ConvertMessage {
