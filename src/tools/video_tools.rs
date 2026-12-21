@@ -496,6 +496,9 @@ pub struct VideoCommandBuilder {
     nvenc: NvencSupport,
     /// Frames decoded on the GPU ([`Self::decode_on_gpu`]): the encoder gets them as they are.
     gpu_frames: bool,
+    /// The picture's size or frame rate may differ from the source's (resized, padded,
+    /// reframed, another frame rate): the HEVC level is left to NVENC.
+    picture_changed: bool,
     probe: Option<FfprobeResult>,
     cleanup_files: Vec<String>,
     /// Stops ffmpeg when cancelled ([`Self::run_file`]).
@@ -524,6 +527,7 @@ impl VideoCommandBuilder {
             progress: None,
             nvenc,
             gpu_frames: false,
+            picture_changed: false,
             probe: None,
             cleanup_files: vec![],
             cancel: None,
@@ -552,6 +556,7 @@ impl VideoCommandBuilder {
             progress: None,
             nvenc: NvencSupport::default(),
             gpu_frames: false,
+            picture_changed: false,
             probe: None,
             cleanup_files: vec![],
             cancel: None,
@@ -813,6 +818,7 @@ impl VideoCommandBuilder {
     /// Ex: 500x500^
     pub fn set_size(&mut self, width: Option<String>, height: Option<String>) -> &mut Self {
         if width.is_some() || height.is_some() {
+            self.picture_changed = true;
             self.add_video_effect(format!(
                 "scale={}:{}",
                 width.unwrap_or("-1".to_owned()),
@@ -825,6 +831,7 @@ impl VideoCommandBuilder {
     /// Scale video to fit within width x height while preserving aspect ratio,
     /// then pad with black bars to exactly width x height, centering the video.
     pub fn set_pad_to_resolution(&mut self, width: u32, height: u32) -> &mut Self {
+        self.picture_changed = true;
         self.add_video_effect(format!(
             "scale={}:{}:force_original_aspect_ratio=decrease,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black",
             width, height, width, height
@@ -839,6 +846,7 @@ impl VideoCommandBuilder {
     }
 
     pub fn set_framerate(&mut self, fr: u16) -> &mut Self {
+        self.picture_changed = true;
         self.add_video_effect(format!("tblend=all_mode=average,fps={}", fr));
         self
     }
@@ -873,18 +881,21 @@ impl VideoCommandBuilder {
 
                 if self.nvenc.hevc {
                     let cq = crf.unwrap_or(HEVC_NVENC_DEFAULT_CQ);
-                    let level_51 = match self.get_probe_result().await {
-                        Ok(probe) => match probe.converted_video_stream() {
-                            Some(stream) => match (stream.width, stream.height) {
-                                (Some(width), Some(height)) => {
-                                    fits_hevc_level_51(width, height, stream.fps())
-                                }
-                                _ => true,
+                    // 5.1 only when the output is known to fit: the source's picture,
+                    // unchanged.
+                    let level_51 = !self.picture_changed
+                        && match self.get_probe_result().await {
+                            Ok(probe) => match probe.converted_video_stream() {
+                                Some(stream) => match (stream.width, stream.height) {
+                                    (Some(width), Some(height)) => {
+                                        fits_hevc_level_51(width, height, stream.fps())
+                                    }
+                                    _ => false,
+                                },
+                                None => false,
                             },
-                            None => true,
-                        },
-                        Err(_) => true,
-                    };
+                            Err(_) => false,
+                        };
                     for arg in hevc_nvenc_args(cq, &self.nvenc, self.gpu_frames, level_51) {
                         self.add_out_option(arg);
                     }
@@ -1000,6 +1011,7 @@ impl VideoCommandBuilder {
         aspect_ratio: String,
         alignment: VideoAlignment,
     ) -> RsResult<&mut Self> {
+        self.picture_changed = true;
         let mut splitted = aspect_ratio.split('/');
         let num = splitted.next().ok_or(Error::Error(format!(
             "Unable to parse ratio {}",
