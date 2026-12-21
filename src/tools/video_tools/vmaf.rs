@@ -109,8 +109,12 @@ pub struct CrfChoice {
 }
 
 /// Fall of the worst sample's VMAF per `crf` step assumed while a single `crf` is
-/// measured (then the measured slope is used).
-const ASSUMED_SLOPE: f64 = 0.5;
+/// measured (then the measured slope is used): near the targets, real videos lose about
+/// 0.9 to 1.6 points per `crf`.
+const ASSUMED_SLOPE: f64 = 1.0;
+/// The target the encoders' default `crf` keeps about: the search starts one `crf` higher
+/// per point of target below it, one lower per point above ([`start_crf`]).
+const DEFAULT_CRF_TARGET: f64 = 95.0;
 /// `crf` values scored at most by a search.
 pub const MAX_CANDIDATES: usize = 8;
 /// Guesses by interpolation before the search halves its interval instead (scores too
@@ -135,14 +139,22 @@ fn bracket(worst: &BTreeMap<u16, f64>, target: f64) -> (Option<u16>, Option<u16>
     (passing, failing)
 }
 
+/// Where the search for `target` starts in `range`: the encoder's `default` `crf` moved by
+/// the distance of `target` to [`DEFAULT_CRF_TARGET`] at [`ASSUMED_SLOPE`] (VMAF 85 from
+/// 10 `crf` above the default), so the first guess lands near the answer.
+pub fn start_crf(default: u16, target: f64, range: &RangeInclusive<u16>) -> u16 {
+    let start = default as f64 + ((DEFAULT_CRF_TARGET - target) / ASSUMED_SLOPE).round();
+    start.clamp(*range.start() as f64, *range.end() as f64) as u16
+}
+
 /// The next `crf` to score, from the worst sample score of each `crf` scored (`worst`),
 /// or `None` once the boundary is known: the highest passing `crf` next to the lowest
 /// failing one, or an end of the range reached. The first is `start`; then the crossing
-/// of the target is guessed by a line through two scores (the two around the target, or
-/// the two nearest the side not yet explored; one score and [`ASSUMED_SLOPE`] at first),
-/// or, without `interpolate`, with too flat a slope, or when the line between a passing
-/// and a failing `crf` points beyond them with more than 5 `crf` left between (a curved
-/// score: guessing on would creep one `crf` at a time), the middle of what is left.
+/// of the target is guessed by a line through the two scores nearest the target (one
+/// score and [`ASSUMED_SLOPE`] at first), kept between the highest passing and the lowest
+/// failing `crf`; or, without `interpolate`, with too flat a slope, or when the line
+/// points beyond a passing and a failing `crf` with more than 5 `crf` left between (a
+/// curved score: guessing on would creep one `crf` at a time), the middle of what is left.
 pub fn next_candidate(
     worst: &BTreeMap<u16, f64>,
     range: &RangeInclusive<u16>,
@@ -160,17 +172,11 @@ pub fn next_candidate(
     if low > high {
         return None;
     }
-    let points: Vec<(f64, f64)> = match (passing, failing) {
-        (Some(p), Some(f)) => vec![(p as f64, worst[&p]), (f as f64, worst[&f])],
-        // All passing so far: the two highest; all failing: the two lowest.
-        (Some(_), None) => worst
-            .iter()
-            .rev()
-            .take(2)
-            .map(|(c, s)| (*c as f64, *s))
-            .collect(),
-        _ => worst.iter().take(2).map(|(c, s)| (*c as f64, *s)).collect(),
-    };
+    // The two scores nearest the target, the nearest first: far ones would bend the line
+    // (VMAF falls faster as `crf` rises).
+    let mut points: Vec<(f64, f64)> = worst.iter().map(|(c, s)| (*c as f64, *s)).collect();
+    points.sort_by(|a, b| (a.1 - target).abs().total_cmp(&(b.1 - target).abs()));
+    points.truncate(2);
     let slope = match points.as_slice() {
         [(c1, s1), (c2, s2)] => (s1 - s2) / (c2 - c1),
         _ => ASSUMED_SLOPE,
@@ -192,7 +198,7 @@ pub fn next_candidate(
 }
 
 /// The highest `crf` of `range` whose samples all keep `target` (`score` gives each
-/// sample's mean VMAF at a `crf`), from `start` (the encoder's default), guessed from the
+/// sample's mean VMAF at a `crf`), from `start` ([`start_crf`]), guessed from the
 /// scores ([`next_candidate`]): VMAF falls smoothly as `crf` rises, so a few `crf` values
 /// are scored, at most [`MAX_CANDIDATES`]. None passing gives the lowest of the range. An
 /// error of `score` stops the search.
@@ -319,7 +325,7 @@ pub async fn find_crf(
     let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
     let windows = sample_windows(duration);
     let nvenc = nvenc_support().await;
-    let start = default_crf(codec, &nvenc);
+    let start = start_crf(default_crf(codec, &nvenc), target, &range);
     // An NVENC encode reads the samples decoded by the GPU (NVDEC), in the pixel format
     // the encoder gets; back to the CPU for good once that fails (a source NVDEC can't
     // decode, like 4:4:4 or 10-bit H.264).
@@ -691,7 +697,7 @@ mod tests {
         assert_eq!(choice.crf, 30);
         assert!(choice.passed);
         assert_eq!(tried[0], 28, "starts from the default");
-        assert_eq!(tried, vec![28, 32, 30, 31], "interpolated, then confirmed");
+        assert_eq!(tried, vec![28, 30, 31], "interpolated, then confirmed");
         // Each crf scored once.
         let mut unique = tried.clone();
         unique.sort();
@@ -702,7 +708,7 @@ mod tests {
 
     #[test]
     fn a_smooth_score_takes_about_three_crf() {
-        // Half a point per crf (as measured on real videos), a bit curved.
+        // Half a point per crf (flatter than the assumed slope), a bit curved.
         let score = |crf: u16| {
             let x = crf as f64;
             vec![108.0 - 0.45 * x - 0.002 * x * x; 4]
@@ -749,11 +755,11 @@ mod tests {
     #[test]
     fn the_next_crf_is_where_the_line_crosses_the_target() {
         let range = 16..=40;
-        // One score: the assumed slope (half a point per crf).
+        // One score: the assumed slope (a point per crf).
         let worst = BTreeMap::from([(28, 97.0)]);
-        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(32));
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(30));
         let worst = BTreeMap::from([(28, 93.0)]);
-        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(24));
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(26));
         // Two around the target: between them.
         let worst = BTreeMap::from([(28, 97.0), (36, 93.0)]);
         assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(32));
@@ -764,13 +770,73 @@ mod tests {
         assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(30));
         assert_eq!(next_candidate(&worst, &range, 28, 95.0, false), Some(32));
         // Never past the end of the range.
-        let worst = BTreeMap::from([(34, 99.0)]);
-        assert_eq!(next_candidate(&worst, &range, 34, 95.0, true), Some(40));
+        let worst = BTreeMap::from([(38, 99.0)]);
+        assert_eq!(next_candidate(&worst, &range, 38, 95.0, true), Some(40));
         // A line pointing below what is left between a passing and a failing crf (a
         // score falling faster at the end): the middle, not one crf higher at a time.
         let range = 16..=51;
         let worst = BTreeMap::from([(28, 98.0), (51, 10.0)]);
         assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(39));
+        // More scores: the line through the two nearest the target, not through the
+        // ends of the bracket (it crept 35, 37, 38 from the far 51 on a real video).
+        let worst = BTreeMap::from([
+            (28, 97.17),
+            (35, 91.19),
+            (37, 88.52),
+            (38, 86.92),
+            (51, 57.33),
+        ]);
+        assert_eq!(next_candidate(&worst, &range, 28, 85.0, true), Some(39));
+    }
+
+    #[test]
+    fn the_search_starts_from_the_target() {
+        let range = 16..=51;
+        assert_eq!(start_crf(28, 95.0, &range), 28);
+        assert_eq!(start_crf(28, 93.0, &range), 30);
+        assert_eq!(start_crf(28, 85.0, &range), 38);
+        assert_eq!(start_crf(28, 99.0, &range), 24);
+        // Within the range.
+        assert_eq!(start_crf(28, 40.0, &range), 51);
+        assert_eq!(start_crf(24, 100.0, &(20..=51)), 20);
+    }
+
+    #[test]
+    fn a_low_target_is_found_in_few_crf() {
+        // The worst sample scores of a real 1080p video (between them: a line), where
+        // VMAF 85 took 8 crf from the default 28.
+        let measured = [
+            (28.0, 97.17),
+            (35.0, 91.19),
+            (37.0, 88.52),
+            (38.0, 86.92),
+            (44.0, 74.5),
+            (51.0, 57.33),
+        ];
+        let score = move |crf: u16| {
+            let x = crf as f64;
+            let i = measured.windows(2).position(|w| x <= w[1].0).unwrap_or(0);
+            let ((c1, s1), (c2, s2)) = (measured[i], measured[i + 1]);
+            let x = x.max(c1);
+            vec![s1 + (s2 - s1) * (x - c1) / (c2 - c1); 4]
+        };
+        let range = 16..=51;
+        let best = range
+            .clone()
+            .filter(|c| score(*c)[0] >= 85.0)
+            .max()
+            .unwrap();
+        for start in [start_crf(28, 85.0, &range), 28] {
+            let mut tried = vec![];
+            let choice = block_on(search_crf(range.clone(), start, 85.0, |crf| {
+                tried.push(crf);
+                let scores = score(crf);
+                async move { Ok(scores) }
+            }))
+            .unwrap();
+            assert_eq!(choice.crf, best, "from {start}: {tried:?}");
+            assert!(tried.len() <= 4, "from {start}: {tried:?}");
+        }
     }
 
     #[test]
