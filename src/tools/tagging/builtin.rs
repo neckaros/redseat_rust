@@ -105,6 +105,16 @@ impl BuiltinTagger {
         )
     }
 
+    /// Where it runs: RAM++ stays on the CPU. Its INT8 layers (integer matrix products)
+    /// have no GPU kernel and go back to the CPU anyway: on the GPU it was slower, used
+    /// nearly as much CPU and gave other tags at their thresholds (`builtin_gpu_matches_cpu`).
+    pub fn device(self) -> super::TaggingDevice {
+        match self {
+            Self::WdV3 => super::TaggingDevice::Auto,
+            Self::RamPlus => super::TaggingDevice::Cpu,
+        }
+    }
+
     /// The path of its plugin row.
     pub fn plugin_path(self) -> String {
         format!("{PATH_PREFIX}{}", self.id())
@@ -736,11 +746,20 @@ mod tests {
         let models = smoke_models_dir();
         tagger.ensure_files(&models).await.unwrap();
         let started = Instant::now();
-        let model =
-            super::super::Tagger::load_async(tagger.tagging_files(&models), tagger.description())
-                .await
-                .unwrap();
-        println!("{} loaded in {:?}", tagger.name(), started.elapsed());
+        let model = super::super::Tagger::load_async(
+            tagger.tagging_files(&models),
+            tagger.description(),
+            super::super::TaggingDevice::Auto,
+        )
+        .await
+        .unwrap();
+        println!(
+            "{} loaded in {:?}, on the GPU: {} {:?}",
+            tagger.name(),
+            started.elapsed(),
+            model.on_gpu(),
+            model.gpu_error()
+        );
         let image = std::fs::read("test_data/image.jpg").unwrap();
         let started = Instant::now();
         let tags = model.tag_image_async(image).await.unwrap();
@@ -762,6 +781,81 @@ mod tests {
     #[ignore = "downloads the model"]
     async fn builtin_wd_v3_smoke() {
         smoke(BuiltinTagger::WdV3).await;
+    }
+
+    /// The same tags on the GPU as on the CPU, and the time and CPU time of each: a load
+    /// then a video's worth of frames (22), at their size (512). The built-in models that
+    /// run on the GPU, or every one with `REDSEAT_TAGGING_TEST_ALL` (to see if one should).
+    /// Needs a `gpu` build. Run with
+    /// `cargo test --features gpu --bin redseat-rust builtin_gpu_matches_cpu -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "downloads the models, needs a GPU"]
+    async fn builtin_gpu_matches_cpu() {
+        use super::super::{Tagger, TaggingDevice};
+        assert!(crate::tools::onnx::gpu_supported(), "no GPU in this build");
+        let models = smoke_models_dir();
+        // At the size of the frames and thumbnails a media is tagged from.
+        let image = image::open("test_data/image.jpg")
+            .unwrap()
+            .thumbnail(512, 512);
+        let all = std::env::var("REDSEAT_TAGGING_TEST_ALL").is_ok();
+        for tagger in BuiltinTagger::ALL {
+            if !all && tagger.device() == TaggingDevice::Cpu {
+                continue;
+            }
+            tagger.ensure_files(&models).await.unwrap();
+            let mut runs = Vec::new();
+            for device in [TaggingDevice::Cpu, TaggingDevice::Auto] {
+                let started = Instant::now();
+                let model =
+                    Tagger::load_async(tagger.tagging_files(&models), tagger.description(), device)
+                        .await
+                        .unwrap();
+                let loaded = started.elapsed();
+                assert_eq!(
+                    model.on_gpu(),
+                    device == TaggingDevice::Auto,
+                    "{:?}",
+                    model.gpu_error()
+                );
+                let started = Instant::now();
+                let cpu = crate::tools::onnx::process_cpu_time();
+                let mut tags = Vec::new();
+                for _ in 0..22 {
+                    tags = model.tag_decoded(&image).unwrap();
+                }
+                println!(
+                    "{} {device:?}: loaded in {loaded:?}, 22 images in {:?}, CPU time {:?}",
+                    tagger.name(),
+                    started.elapsed(),
+                    crate::tools::onnx::process_cpu_time() - cpu
+                );
+                runs.push(tags);
+            }
+            let ids = |tags: &[super::super::PredictionTagResult]| -> Vec<(String, f32)> {
+                tags.iter()
+                    .map(|tag| (tag.tag.id.clone(), tag.probability))
+                    .collect()
+            };
+            println!("CPU {:?}", ids(&runs[0]));
+            println!("GPU {:?}", ids(&runs[1]));
+            let names = |tags: &[super::super::PredictionTagResult]| -> Vec<String> {
+                let mut names: Vec<String> = tags.iter().map(|tag| tag.tag.id.clone()).collect();
+                names.sort();
+                names
+            };
+            assert_eq!(names(&runs[0]), names(&runs[1]), "{}", tagger.name());
+            for cpu in &runs[0] {
+                let gpu = runs[1].iter().find(|gpu| gpu.tag.id == cpu.tag.id).unwrap();
+                assert!(
+                    (cpu.probability - gpu.probability).abs() < 1.0,
+                    "{}: {} on the CPU, {} on the GPU",
+                    cpu.tag.id,
+                    cpu.probability,
+                    gpu.probability
+                );
+            }
+        }
     }
 
     /// Downloads RAM++ (about 873 MB) and tags a sample image. Run with

@@ -8,7 +8,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let models = root.join("models");
 
-        let service = FaceRecognitionService::new_async(models.to_str().unwrap())
+        let service = FaceRecognitionService::new_async(models.to_str().unwrap(), true)
             .await
             .unwrap();
 
@@ -46,7 +46,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let models = root.join("models");
 
-        let service = FaceRecognitionService::new_async(models.to_str().unwrap())
+        let service = FaceRecognitionService::new_async(models.to_str().unwrap(), true)
             .await
             .unwrap();
 
@@ -81,7 +81,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let models = root.join("models");
 
-        let service = FaceRecognitionService::new_async(models.to_str().unwrap())
+        let service = FaceRecognitionService::new_async(models.to_str().unwrap(), true)
             .await
             .unwrap();
 
@@ -110,7 +110,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let models = root.join("models");
 
-        let service = FaceRecognitionService::new_async(models.to_str().unwrap())
+        let service = FaceRecognitionService::new_async(models.to_str().unwrap(), true)
             .await
             .unwrap();
 
@@ -124,5 +124,58 @@ mod tests {
             !faces.is_empty(),
             "No face detected in REDSEAT_FACE_TEST_IMAGE"
         );
+    }
+
+    /// The same faces on the GPU as on the CPU, and the time of each. Needs a `gpu`
+    /// build. Run with
+    /// `cargo test --features gpu --bin redseat-rust faces_gpu_match_cpu -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore = "needs a GPU"]
+    async fn faces_gpu_match_cpu() {
+        assert!(crate::tools::onnx::gpu_supported(), "no GPU in this build");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let models = root.join("models");
+        let images = [
+            image::open(root.join("test_data").join("face1.jpg")).unwrap(),
+            image::open(root.join("test_data").join("face2.webp")).unwrap(),
+        ];
+        let mut runs = Vec::new();
+        for gpu in [false, true] {
+            let started = std::time::Instant::now();
+            let service = FaceRecognitionService::new_async(models.to_str().unwrap(), gpu)
+                .await
+                .unwrap();
+            let loaded = started.elapsed();
+            let started = std::time::Instant::now();
+            let cpu = crate::tools::onnx::process_cpu_time();
+            let mut faces = Vec::new();
+            for _ in 0..10 {
+                faces.clear();
+                for image in &images {
+                    faces.extend(
+                        service
+                            .detect_and_extract_faces_async(image.clone())
+                            .await
+                            .unwrap(),
+                    );
+                }
+            }
+            println!(
+                "GPU {gpu}: loaded in {loaded:?}, 20 images in {:?}, CPU time {:?}, {} faces",
+                started.elapsed(),
+                crate::tools::onnx::process_cpu_time() - cpu,
+                faces.len()
+            );
+            runs.push(faces);
+        }
+        assert_eq!(runs[0].len(), runs[1].len());
+        for (cpu, gpu) in runs[0].iter().zip(&runs[1]) {
+            let shift = (cpu.bbox.x1 - gpu.bbox.x1).abs() + (cpu.bbox.y1 - gpu.bbox.y1).abs();
+            let similarity =
+                crate::model::people::cosine_similarity(&cpu.embedding, &gpu.embedding);
+            println!("box moved {shift:.2} px, embedding similarity {similarity:.5}");
+            assert!(shift < 2.0);
+            assert!(similarity > 0.99);
+        }
     }
 }

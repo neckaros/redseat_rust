@@ -139,6 +139,10 @@ const PLUGIN_CONVERT_STATUS_ERROR: &str = "Unable to retrieve conversion status"
 const PLUGIN_CONVERT_FINALIZATION_ERROR: &str = "Unable to save converted video";
 const PLUGIN_CONVERT_SUBMISSION_ERROR: &str = "Unable to start conversion";
 
+/// Side of the square a video frame fits in (`get_video_thumb`): the frames thumbnails,
+/// tagging and faces read.
+const VIDEO_THUMB_SIZE: u32 = 512;
+
 #[derive(Clone)]
 pub(super) struct VideoProcessingImage {
     pub buffer: Vec<u8>,
@@ -3831,9 +3835,12 @@ impl ModelController {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Read)?;
 
         let uri = self.get_media_uri(library_id, media_id, None).await?;
-        let thumb = video_tools::thumb_video(&uri, time).await?;
-        let mut cursor = std::io::Cursor::new(thumb);
-        let thumb = resize_image_reader(Box::pin(cursor), 512, format, quality, false).await?;
+        // Scaled by FFmpeg: a 4K frame written as a PNG, then decoded and scaled here, was
+        // most of the CPU of the tagging and face passes on 4K videos.
+        let thumb = video_tools::thumb_video_scaled(&uri, time, VIDEO_THUMB_SIZE).await?;
+        let cursor = std::io::Cursor::new(thumb);
+        let thumb =
+            resize_image_reader(Box::pin(cursor), VIDEO_THUMB_SIZE, format, quality, false).await?;
         Ok(thumb)
     }
 

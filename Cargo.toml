@@ -17,9 +17,9 @@ path = "src/main.rs"
 #inherits = "release"
 
 [features]
-# Media embeddings on the GPU, through the WebGPU provider of ONNX Runtime. The
-# libraries it needs must then ship beside the binary, or it embeds on the CPU: see
-# docs/EMBEDDINGS.md.
+# Media embeddings, AI tagging and face models on the GPU, through the WebGPU provider
+# of ONNX Runtime. The libraries it needs must then ship beside the binary, or they run
+# on the CPU: see docs/EMBEDDINGS.md and docs/TAGGING.md.
 gpu = ["ort/webgpu"]
 
 [dependencies]

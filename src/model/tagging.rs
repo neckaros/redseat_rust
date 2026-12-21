@@ -33,7 +33,7 @@ use crate::{
     error::{RsError, RsResult},
     plugins::{get_plugin_fodler, sources::error::SourcesError},
     routes::sse::SseEvent,
-    server::get_server_local_path,
+    server::{get_server_local_path, tagging_on_cpu},
     tools::{
         array_tools::replace_add_remove_from_array,
         get_time,
@@ -41,8 +41,8 @@ use crate::{
         log::{LogServiceType, log_error, log_info},
         scheduler::{RsSchedulerWhen, RsTaskType, tagging::TaggingTask},
         tagging::{
-            BuiltinTagger, PredictionTagResult, Readiness, TagList, Tagger, TaggingResult,
-            read_tag_list_async,
+            BuiltinTagger, PredictionTagResult, Readiness, TagList, Tagger, TaggingDevice,
+            TaggingResult, read_tag_list_async,
         },
     },
 };
@@ -142,7 +142,28 @@ struct OnnxTagger(Arc<Tagger>);
 #[async_trait]
 impl MediaTagger for OnnxTagger {
     async fn tag(&self, image: Vec<u8>) -> TaggingResult<Vec<PredictionTagResult>> {
-        self.0.clone().tag_image_async(image).await
+        let tags = self.0.clone().tag_image_async(image).await;
+        report_device(&self.0);
+        tags
+    }
+}
+
+/// What was last logged about where the models run: logged again only when it changes
+/// (a model is loaded for each media).
+static TAGGING_DEVICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn report_device(tagger: &Tagger) {
+    let state = if tagger.on_gpu() {
+        "Tagging on the GPU".to_string()
+    } else if let Some(error) = tagger.gpu_error() {
+        format!("Tagging on the CPU, the GPU failed: {error}")
+    } else {
+        "Tagging on the CPU".to_string()
+    };
+    let mut last = TAGGING_DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    if last.as_deref() != Some(state.as_str()) {
+        log_info(LogServiceType::Scheduler, state.clone());
+        *last = Some(state);
     }
 }
 
@@ -216,14 +237,23 @@ impl TaggingBackend for OnnxTaggingBackend {
     }
 
     async fn load(&self, plugin: &Plugin) -> RsResult<Arc<dyn MediaTagger>> {
-        let (files, description) = match Self::model(plugin).await? {
-            TaggingModel::Custom { files, description } => (files, description),
+        let (files, description, device) = match Self::model(plugin).await? {
+            TaggingModel::Custom { files, description } => {
+                (files, description, TaggingDevice::Auto)
+            }
             TaggingModel::Builtin(tagger) => (
                 tagger.tagging_files(&models_dir().await?),
                 tagger.description(),
+                tagger.device(),
             ),
         };
-        let tagger = Tagger::load_async(files, description).await?;
+        let device = if tagging_on_cpu() {
+            TaggingDevice::Cpu
+        } else {
+            device
+        };
+        let tagger = Tagger::load_async(files, description, device).await?;
+        report_device(&tagger);
         Ok(Arc::new(OnnxTagger(tagger)))
     }
 
