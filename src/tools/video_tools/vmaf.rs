@@ -30,11 +30,16 @@ pub const SHORT_VIDEO_SECONDS: f64 = 20.0;
 /// the 4K model.
 const MODEL_4K_ABOVE_LINES: u32 = 1080;
 
-/// Refuses a request the server can't convert: a `vmaf` outside (0, 100], and, for a
-/// conversion of the server (`plugin` false), a `vmaf` on anything but a plain re-encode
-/// (H.264, H.265 or AV1, the picture unchanged), the only conversion its samples can
-/// measure. A plugin's conversion gets the request as it is.
+/// Refuses a request the server can't convert: a `min_gain` outside [0, 100], a `vmaf`
+/// outside (0, 100], and, for a conversion of the server (`plugin` false), a `vmaf` on
+/// anything but a plain re-encode (H.264, H.265 or AV1, the picture unchanged), the only
+/// conversion its samples can measure. A plugin's conversion gets the request as it is.
 pub fn check_request(request: &VideoConvertRequest, plugin: bool) -> RsResult<()> {
+    if let Some(gain) = request.min_gain
+        && !(0.0..=100.0).contains(&gain)
+    {
+        return Err(RsError::InvalidParams(format!("minGain: {gain}")));
+    }
     let Some(target) = request.vmaf else {
         return Ok(());
     };
@@ -1064,6 +1069,19 @@ mod tests {
         }
         assert!(!dir.join("work").exists(), "samples removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_min_gain_outside_0_to_100_is_refused() {
+        let request = |gain: f32| VideoConvertRequest {
+            min_gain: Some(gain),
+            ..Default::default()
+        };
+        assert!(check_request(&request(15.0), false).is_ok());
+        assert!(check_request(&request(0.0), true).is_ok());
+        assert!(check_request(&request(-1.0), false).is_err());
+        assert!(check_request(&request(101.0), true).is_err());
+        assert!(check_request(&request(f32::NAN), false).is_err());
     }
 
     #[test]

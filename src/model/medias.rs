@@ -4274,6 +4274,13 @@ impl ModelController {
                     let Err(error) = result else {
                         continue;
                     };
+                    // Its `canceled` progress, with what it saves, is sent already.
+                    if matches!(
+                        error,
+                        crate::Error::Model(crate::model::error::Error::ConvertGainTooSmall(_))
+                    ) {
+                        continue;
+                    }
                     if encryption_unavailable && !cancel.is_cancelled() {
                         tokio::time::sleep(Duration::from_secs(60)).await;
                         continue;
@@ -4439,6 +4446,7 @@ impl ModelController {
             library: item.library_id.clone(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: item.converted_id.clone(),
@@ -4586,6 +4594,7 @@ impl ModelController {
             library: item.library_id.clone(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: None,
@@ -4702,6 +4711,7 @@ impl ModelController {
                     library: item.library_id.clone(),
                     progress: ConvertProgress {
                         measuring: false,
+                        gain: None,
                         id: item.id.clone(),
                         filename: item.filename.clone(),
                         converted_id: item.converted_id.clone(),
@@ -4728,6 +4738,7 @@ impl ModelController {
                     library: item.library_id.clone(),
                     progress: ConvertProgress {
                         measuring: false,
+                        gain: None,
                         id: item.id.clone(),
                         filename: item.filename.clone(),
                         converted_id: item.converted_id.clone(),
@@ -4893,6 +4904,7 @@ impl ModelController {
             library: item.library_id.clone(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: Some(media_result.id),
@@ -4928,6 +4940,7 @@ impl ModelController {
             library: item.library_id.clone(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: item.id.clone(),
                 filename: item.filename.clone(),
                 converted_id: item.converted_id.clone(),
@@ -4967,10 +4980,9 @@ impl ModelController {
         }
     }
 
-    /// The `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"), found on
-    /// samples of `source` written in `work_dir`; `None` when it can't be measured (no
-    /// `libvmaf`, a failed measure): the conversion then uses the request's `crf`. Fails
-    /// only once cancelled.
+    /// The `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"),
+    /// found on samples of `source` written in `work_dir`; `None` when it can't be measured (no `libvmaf`, a failed measure): the
+    /// conversion then uses the request's `crf`. Fails only once cancelled.
     async fn convert_target_crf(
         request: &VideoConvertRequest,
         target: f32,
@@ -5017,6 +5029,38 @@ impl ModelController {
                 Ok(None)
             }
         }
+    }
+
+    /// Ends a conversion saving `gain` percent, less than its request's `min_gain`: its
+    /// last progress (`canceled`, with `gain`), and the error the queue knows it by.
+    fn convert_gain_too_small(
+        &self,
+        library: &str,
+        request: &VideoConvertRequest,
+        filename: &str,
+        gain: f32,
+    ) -> crate::Error {
+        log_info(
+            LogServiceType::Other,
+            format!(
+                "Convert {}: saves {gain:.1}%, less than {:?}%, source kept",
+                request.id, request.min_gain
+            ),
+        );
+        self.send_convert_progress(ConvertMessage {
+            library: library.to_string(),
+            progress: ConvertProgress {
+                percent: 1.0,
+                filename: filename.to_string(),
+                done: true,
+                status: RsVideoTranscodeStatus::Canceled,
+                id: request.id.clone(),
+                request: Some(request.clone()),
+                gain: Some(gain),
+                ..Default::default()
+            },
+        });
+        Error::ConvertGainTooSmall(gain).into()
     }
 
     pub async fn convert_element(
@@ -5076,7 +5120,8 @@ impl ModelController {
             // Next to the conversion's own output: the samples are what it would write.
             let work_dir = local.get_full_path(&format!(".cache/vmaf-{}", nanoid!()));
             // Before the conversion's progress starts: its events carry the `crf` found, and
-            // its remaining time counts from the conversion. While it measures: `measuring`, and `percent` how far the measure is.
+            // its remaining time counts from the conversion. While it measures:
+            // `measuring`, and `percent` how far the measure is.
             let measuring = |percent: f64| {
                 self.send_convert_progress(ConvertMessage {
                     library: element.library.clone(),
@@ -5128,6 +5173,7 @@ impl ModelController {
                     library: lib_progress.clone(),
                     progress: ConvertProgress {
                         measuring: false,
+                        gain: None,
                         percent,
                         converted_id: None,
                         filename: name_progress.clone(),
@@ -5142,7 +5188,7 @@ impl ModelController {
             }
         });
 
-        let mut video_builder = VideoCommandBuilder::new(path).await;
+        let mut video_builder = VideoCommandBuilder::new(path.clone()).await;
         video_builder.set_progress(tx_progress);
         video_builder.set_cancel(cancel);
 
@@ -5173,6 +5219,18 @@ impl ModelController {
             let _ = local.remove(&dest_source).await;
             return Err(error.into());
         }
+        let gain = file_gain(&path, &dest).await;
+        if let (Some(min_gain), Some(gain)) = (element.request.min_gain, gain)
+            && gain < min_gain
+        {
+            let _ = local.remove(&dest_source).await;
+            return Err(self.convert_gain_too_small(
+                &element.library,
+                &element.request,
+                &filename,
+                gain,
+            ));
+        }
         let message = ConvertMessage {
             library: element.library.to_string(),
             progress: ConvertProgress {
@@ -5183,6 +5241,7 @@ impl ModelController {
                 status: RsVideoTranscodeStatus::Completed,
                 id: progress_id.clone(),
                 request: Some(element.request.clone()),
+                gain,
                 ..Default::default()
             },
         };
@@ -5243,6 +5302,7 @@ impl ModelController {
                         status: RsVideoTranscodeStatus::Completed,
                         id: progress_id.clone(),
                         request: Some(element.request.clone()),
+                        gain,
                         ..Default::default()
                     },
                 };
@@ -5316,6 +5376,7 @@ impl ModelController {
             library: library_id.to_string(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: request.id.clone(),
                 filename: output_filename.clone(),
                 converted_id: None,
@@ -5350,6 +5411,7 @@ impl ModelController {
                         library: lib_progress.clone(),
                         progress: ConvertProgress {
                             measuring: false,
+                            gain: None,
                             percent: overall,
                             converted_id: None,
                             filename: String::new(),
@@ -5406,6 +5468,7 @@ impl ModelController {
                         library: lib_progress.clone(),
                         progress: ConvertProgress {
                             measuring: false,
+                            gain: None,
                             percent: overall,
                             converted_id: None,
                             filename: String::new(),
@@ -5447,6 +5510,7 @@ impl ModelController {
             library: library_id.to_string(),
             progress: ConvertProgress {
                 measuring: false,
+                gain: None,
                 id: request.id.clone(),
                 filename: output_filename.clone(),
                 converted_id: None,
@@ -5521,6 +5585,7 @@ impl ModelController {
                     library: library_id.to_string(),
                     progress: ConvertProgress {
                         measuring: false,
+                        gain: None,
                         id: request.id.clone(),
                         filename: output_filename,
                         converted_id: Some(media.id.clone()),
@@ -5539,6 +5604,7 @@ impl ModelController {
                     library: library_id.to_string(),
                     progress: ConvertProgress {
                         measuring: false,
+                        gain: None,
                         id: request.id.clone(),
                         filename: output_filename,
                         converted_id: None,
@@ -6223,4 +6289,15 @@ mod ctr_nonce_tests {
         assert_eq!(nonce.as_slice(), &file[..16]);
         assert_eq!(*asked.lock().unwrap(), [Some("bytes=0-15".to_string())]);
     }
+}
+
+/// The percent of `source`'s size the file `converted` saves (negative when larger);
+/// `None` when either can't be read.
+async fn file_gain(
+    source: impl AsRef<std::path::Path>,
+    converted: impl AsRef<std::path::Path>,
+) -> Option<f32> {
+    let source = tokio::fs::metadata(source).await.ok()?.len();
+    let converted = tokio::fs::metadata(converted).await.ok()?.len();
+    (source > 0).then(|| ((1.0 - converted as f64 / source as f64) * 100.0) as f32)
 }
