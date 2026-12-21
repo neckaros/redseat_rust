@@ -36,6 +36,7 @@ use tools::text_tools::{Printable, ToHms};
 use super::file_tools::executable_dir;
 use super::log::{LogServiceType, log_error, log_info, log_warn};
 
+pub mod vmaf;
 pub mod ytdl;
 use lazy_static::lazy_static;
 

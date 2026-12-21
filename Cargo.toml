@@ -84,7 +84,7 @@ http = "1.1.0"
 base64 = "0.22.1"
 extism = "1.13.0"
 psl = "2"
-rs-plugin-common-interfaces = { version = "0.74.0", features = ["rusqlite"] }
+rs-plugin-common-interfaces = { version = "0.75.0", features = ["rusqlite"] }
 redseat-crypto = { version = "0.2.1", features = ["tokio"] }
 async-recursion = "1.1.0"
 async-compression = { version = "0.4.6", features = ["tokio"] }

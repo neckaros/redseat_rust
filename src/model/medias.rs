@@ -77,7 +77,7 @@ use crate::{
         file_tools::{filename_from_path, remove_extension},
         image_tools::{IMAGES_MIME_FULL_BROWSER_SUPPORT, convert_image_reader, image_infos},
         recognition,
-        video_tools::VideoCommandBuilder,
+        video_tools::{VideoCommandBuilder, vmaf},
     },
 };
 
@@ -4171,6 +4171,7 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> crate::Result<()> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Write)?;
+        vmaf::check_request(&request, plugin_id.is_some())?;
         self.ensure_library_encryption_writable(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
         let media = store
@@ -4960,6 +4961,57 @@ impl ModelController {
         }
     }
 
+    /// The `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"), found on
+    /// samples of `source` written in `work_dir`; `None` when it can't be measured (no
+    /// `libvmaf`, a failed measure): the conversion then uses the request's `crf`. Fails
+    /// only once cancelled.
+    async fn convert_target_crf(
+        request: &VideoConvertRequest,
+        target: f32,
+        source: &str,
+        work_dir: &std::path::Path,
+        cancel: &CancellationToken,
+    ) -> crate::Result<Option<u16>> {
+        let Some(codec) = request.codec.as_ref() else {
+            return Ok(None);
+        };
+        if !vmaf::libvmaf_available().await {
+            log_warn(
+                LogServiceType::Other,
+                format!(
+                    "Convert {}: no libvmaf in FFmpeg, crf {:?} used for VMAF {target}",
+                    request.id, request.crf
+                ),
+            );
+            return Ok(None);
+        }
+        match vmaf::find_crf(source, codec, target as f64, work_dir, cancel).await {
+            Ok(choice) => {
+                log_info(
+                    LogServiceType::Other,
+                    format!(
+                        "Convert {}: crf {} for VMAF {target} (kept: {}), scores {:?}",
+                        request.id, choice.crf, choice.passed, choice.scores
+                    ),
+                );
+                Ok(Some(choice.crf))
+            }
+            Err(_) if cancel.is_cancelled() => {
+                Err(RsError::Error("Conversion canceled".to_string()).into())
+            }
+            Err(error) => {
+                log_warn(
+                    LogServiceType::Other,
+                    format!(
+                        "Convert {}: VMAF {target} not measured ({error:?}), crf {:?} used",
+                        request.id, request.crf
+                    ),
+                );
+                Ok(None)
+            }
+        }
+    }
+
     pub async fn convert_element(
         &self,
         mut element: VideoConvertQueueElement,
@@ -5047,6 +5099,17 @@ impl ModelController {
                 mc_progress.send_convert_progress(message);
             }
         });
+
+        if let Some(target) = element.request.vmaf {
+            // Next to the conversion's own output: the samples are what it would write.
+            let work_dir = local.get_full_path(&format!(".cache/vmaf-{}", nanoid!()));
+            if let Some(crf) =
+                Self::convert_target_crf(&element.request, target, &path, &work_dir, &cancel)
+                    .await?
+            {
+                element.request.crf = Some(crf);
+            }
+        }
 
         let mut video_builder = VideoCommandBuilder::new(path).await;
         video_builder.set_progress(tx_progress);
