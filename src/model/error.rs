@@ -62,6 +62,9 @@ pub enum Error {
     TaggingModelPrefixAssigned(String),
     LibraryEncryptionInProgress(String),
     LibraryEncryptionUnavailable(String),
+    /// A conversion that would save less than its request's `min_gain`: the percent it
+    /// saves. Its `canceled` progress is sent already.
+    ConvertGainTooSmall(f32),
     InvalidLibraryEncryptionRequest(String),
     InvalidLibrarySettings(String),
     InvalidBackupSchedule(String),

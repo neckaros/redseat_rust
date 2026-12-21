@@ -648,6 +648,7 @@ async fn handler_merge(
                 library: library_id_clone,
                 progress: ConvertProgress {
                     measuring: false,
+                    gain: None,
                     id: request_id,
                     filename: String::new(),
                     converted_id: None,

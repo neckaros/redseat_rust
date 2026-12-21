@@ -684,6 +684,10 @@ interface ConvertProgress {
   // converting: status `processing`, `percent` how far the measure is (never going
   // back). Left out otherwise; the conversion's own events then start again from 0.
   measuring?: boolean;
+  // On the last event (`done`), the percent of the source's size the conversion saved
+  // (negative when larger): with `completed`, or with `canceled` when it saved less than
+  // the request's `minGain` (the source kept, no new media). Left out otherwise.
+  gain?: number;
 }
 
 interface ConvertMessage {
