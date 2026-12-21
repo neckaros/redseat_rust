@@ -174,15 +174,22 @@ impl DeviceSession {
         self.gpu_error.as_deref()
     }
 
-    /// Every output of a run with `input` as the input `name`, in the model's order.
-    pub fn run_f32(&mut self, name: &str, input: &Tensor<f32>) -> ort::Result<Vec<OwnedOutput>> {
-        match Self::run_on(&mut self.session, name, input) {
+    /// The first `count` outputs of a run with `input` as the input `name`, in the model's
+    /// order: only those are read as `f32`, so outputs of another type after them (a
+    /// custom model's labels) are left alone.
+    pub fn run_f32(
+        &mut self,
+        name: &str,
+        input: &Tensor<f32>,
+        count: usize,
+    ) -> ort::Result<Vec<OwnedOutput>> {
+        match Self::run_on(&mut self.session, name, input, count) {
             Err(error) if self.on_gpu => {
                 self.gpu_error = Some(error.to_string());
                 self.session =
                     Self::session(&self.path, self.threads, false).map_err(ort::Error::new)?;
                 self.on_gpu = false;
-                Self::run_on(&mut self.session, name, input)
+                Self::run_on(&mut self.session, name, input, count)
             }
             result => result,
         }
@@ -192,10 +199,12 @@ impl DeviceSession {
         session: &mut Session,
         name: &str,
         input: &Tensor<f32>,
+        count: usize,
     ) -> ort::Result<Vec<OwnedOutput>> {
         let outputs = session.run(ort::inputs![name => input])?;
         outputs
             .values()
+            .take(count)
             .map(|value| {
                 let (shape, data) = value.try_extract_tensor::<f32>()?;
                 Ok(OwnedOutput {

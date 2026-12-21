@@ -186,9 +186,13 @@ impl FaceRecognitionService {
         })
     }
 
-    /// Every output of `session` run on `input`, its first input. A model the GPU fails
-    /// to run moves to the CPU, logged.
-    fn run_model(session: &Mutex<DeviceSession>, input: Tensor<f32>) -> RsResult<Vec<OwnedOutput>> {
+    /// The first `count` outputs of `session` run on `input`, its first input. A model
+    /// the GPU fails to run moves to the CPU, logged.
+    fn run_model(
+        session: &Mutex<DeviceSession>,
+        input: Tensor<f32>,
+        count: usize,
+    ) -> RsResult<Vec<OwnedOutput>> {
         let mut session = session
             .lock()
             .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
@@ -199,7 +203,7 @@ impl FaceRecognitionService {
             .name()
             .to_string();
         let on_gpu = session.on_gpu();
-        let outputs = session.run_f32(&name, &input)?;
+        let outputs = session.run_f32(&name, &input, count)?;
         if on_gpu && !session.on_gpu() {
             log_info(
                 LogServiceType::Other,
@@ -537,7 +541,7 @@ impl FaceRecognitionService {
             }
         }
 
-        let outputs = Self::run_model(&self.detection_session, Tensor::from_array(input)?)?;
+        let outputs = Self::run_model(&self.detection_session, Tensor::from_array(input)?, 9)?;
 
         // SCRFD format: outputs[0,1,2]=scores, outputs[3,4,5]=bbox, outputs[6,7,8]=kps
         // Process all 3 pyramid levels (stride 8, 16, 32)
@@ -782,7 +786,7 @@ impl FaceRecognitionService {
 
         // 2. Run Inference
         // The model typically has one output: [1, 212] (flattened x,y pairs) OR [1, 106, 2]
-        let outputs = Self::run_model(&self.alignment_session, tensor)?;
+        let outputs = Self::run_model(&self.alignment_session, tensor, 1)?;
         let data = &outputs
             .first()
             .ok_or(RsError::Error(
@@ -835,7 +839,7 @@ impl FaceRecognitionService {
 
         // ArcFace input name usually "input" or "data"
         // Let's get the first input name dynamically
-        let output = Self::run_model(&self.recognition_session, tensor)?
+        let output = Self::run_model(&self.recognition_session, tensor, 1)?
             .into_iter()
             .next()
             .ok_or(RsError::Error(

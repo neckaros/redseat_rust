@@ -280,7 +280,7 @@ impl Tagger {
                 .map_err(|_| TaggingError::Model("tagging model lock poisoned".into()))?;
             // The first output, the scores.
             let scores = session
-                .run_f32(&self.input_name, &input)?
+                .run_f32(&self.input_name, &input, 1)?
                 .into_iter()
                 .next()
                 .ok_or_else(|| TaggingError::Model("the model gave no scores".into()))?;
