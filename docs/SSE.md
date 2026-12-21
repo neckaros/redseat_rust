@@ -483,7 +483,8 @@ its own.
 Either way each request's download is followed by `upload_progress` events carrying its
 `uploadId` (set one on the request to recognize it; else the media's id) and `media`, the
 id given up front. A file downloaded sends its progress, then `Finished`, or `Duplicate`
-(whose `media` names the media already in the library), or `Failed` with its message. A
+(whose `media` names the media already in the library), or `Failed` with its message;
+that end is its last event. A
 virtual library stores the link without downloading: its only event is its end, `Finished`
 or `Failed`. A request of several files with none chosen
 downloads nothing: its event is `{"needFileSelection": request}`, the request's `files`

@@ -8,25 +8,15 @@ use crate::domain::progress::RsProgress;
 
 const PROGRESS_UPDATE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Sends the bytes read so far every few MB, in the order read. It sends nothing once
+/// the read ends: the caller says how it ended (analysing, added, failed), and an event
+/// sent after that would hide it.
 pub struct ProgressReader<R> {
     pub inner: R,
     pub bytes_read: usize,
     pub bytes_reported: usize,
     pub progress_template: RsProgress,
     pub sender: Sender<RsProgress>,
-}
-
-impl<R> Drop for ProgressReader<R> {
-    fn drop(&mut self) {
-        let sender = self.sender.clone();
-        let mut new_progress = self.progress_template.clone();
-        new_progress.current = Some(self.bytes_read as u64);
-        new_progress.total = Some(self.bytes_read as u64);
-
-        tokio::spawn(async move {
-            let _ = sender.send(new_progress).await;
-        });
-    }
 }
 
 impl<R> ProgressReader<R> {
@@ -62,5 +52,65 @@ impl<R: AsyncRead + Unpin> AsyncRead for ProgressReader<R> {
             }
         }
         poll
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::progress::RsProgressType;
+    use tokio::io::AsyncReadExt;
+
+    /// Gives `good` bytes, then fails, like a host closing the connection early.
+    struct CutReader {
+        good: usize,
+    }
+
+    impl AsyncRead for CutReader {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.good == 0 {
+                return Poll::Ready(Err(io::Error::from(io::ErrorKind::UnexpectedEof)));
+            }
+            let n = self.good.min(buf.remaining());
+            buf.put_slice(&vec![0; n]);
+            self.good -= n;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cut_read_sends_no_progress_after_it() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        let template = RsProgress {
+            id: "a".into(),
+            total: Some(100 * 1024 * 1024),
+            current: Some(0),
+            kind: RsProgressType::Transfert,
+            filename: None,
+            media: None,
+        };
+        let mut reader = ProgressReader::new(
+            CutReader {
+                good: 10 * 1024 * 1024,
+            },
+            template,
+            tx,
+        );
+        let mut sink = Vec::new();
+        assert!(reader.read_to_end(&mut sink).await.is_err());
+        drop(reader);
+        tokio::task::yield_now().await;
+
+        let mut events = Vec::new();
+        while let Some(progress) = rx.recv().await {
+            events.push(progress);
+        }
+        assert!(!events.is_empty(), "progress while reading");
+        // Each says the size announced: none claims the read ended, done.
+        assert!(events.iter().all(|p| p.total == Some(100 * 1024 * 1024)));
     }
 }
