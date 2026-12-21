@@ -1538,6 +1538,14 @@ comes first, then `medias` / `Updated` events with the medias that were tagged, 
 100 medias each (none when there were none). The same happens once for every library after the upgrade that
 brought it, once the server has loaded its plugins and gallery-dl's sites.
 
+### People merged
+
+`POST /libraries/:libraryId/people/merge` moves a person's faces, medias and credits to
+another person, then deletes them (`people` / `Deleted`). The medias they were on then
+come in `medias` / `Updated` events, up to 100 medias each, now naming the person merged
+into. Their `modified` moved forward too, so a client that missed the events gets them
+by syncing on modified dates.
+
 ### Photo positions repaired
 
 Once per library after the upgrade to library database version 76, a background pass
