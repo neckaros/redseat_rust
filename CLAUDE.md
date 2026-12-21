@@ -32,7 +32,7 @@ redseat-rust/
 |------|----------|-------|
 | Add API endpoint | `src/routes/` | Nest under existing entity router |
 | Modify media processing | `src/model/medias.rs` | 1609 lines, spawns background tasks |
-| Face recognition logic | `src/model/people.rs` + `src/tools/recognition.rs` | ONNX inference, clustering |
+| Face recognition logic | `src/model/people.rs` + `src/tools/recognition.rs` | ONNX inference (GPU in a `gpu` build, `DeviceSession` in `src/tools/onnx.rs`, see `docs/TAGGING.md` "CPU or GPU"), clustering |
 | Database schema | `src/model/store/sql/library/*.sql` | Numbered migrations, triggers |
 | Plugin development | `src/plugins/` | WASM via Extism, `Source` trait. See `docs/PLUGINS.md` (instances, `rs_cache_*` and `rs_http_request` host functions, provider errors), keep it updated |
 | External tool wrappers | `src/tools/video_tools.rs` | FFmpeg builder pattern |
@@ -144,7 +144,7 @@ cargo watch -c -w src -x "run --bin redseat-rust"
 
 # Build
 cargo build --release
-cargo build --release --features gpu # Media embeddings on the GPU, see docs/EMBEDDINGS.md
+cargo build --release --features gpu # Embeddings, tagging and face models on the GPU, see docs/EMBEDDINGS.md and docs/TAGGING.md
 
 # Test
 cargo test                           # Some tests need ffmpeg/yt-dlp
@@ -169,6 +169,8 @@ docker run -v redseat_config:/root/.config/redseat -p 8080:8080 neckaros/redseat
 | `REDSEAT_LAN_IPS` | Comma-separated LAN addresses to report for direct HTTPS (Docker) |
 | `REDSEAT_EMBEDDINGS_CPU` | `true` keeps media embeddings on the CPU in a `gpu` build |
 | `REDSEAT_EMBEDDINGS_THREADS` | CPU threads of the embedding model (default: up to 4) |
+| `REDSEAT_TAGGING_CPU` | `true` keeps the AI tagging models on the CPU in a `gpu` build |
+| `REDSEAT_FACES_CPU` | `true` keeps the face recognition models on the CPU in a `gpu` build |
 
 ## SUBDIRECTORY AGENTS
 

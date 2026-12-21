@@ -1,5 +1,6 @@
 use crate::error::{RsError, RsResult};
 use crate::tools::log::{LogServiceType, log_info};
+use crate::tools::onnx::{DeviceSession, OwnedOutput};
 use futures::StreamExt;
 use image::ImageBuffer;
 use image::{
@@ -8,10 +9,7 @@ use image::{
 use imageproc::geometric_transformations::{Interpolation, Projection, warp};
 use nalgebra::{Matrix2, Matrix3, Point2, SVD, Vector2};
 use ndarray::{Array, Array4, ArrayD, Axis};
-use ort::{
-    session::{Session, SessionInputs, builder::GraphOptimizationLevel},
-    value::Tensor,
-};
+use ort::value::Tensor;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::fs;
@@ -140,45 +138,82 @@ pub struct DetectedFace {
 
 #[derive(Clone)]
 pub struct FaceRecognitionService {
-    detection_session: Arc<Mutex<Session>>,   // det_10g
-    alignment_session: Arc<Mutex<Session>>,   // 2d106det
-    recognition_session: Arc<Mutex<Session>>, // w600k_r50
+    detection_session: Arc<Mutex<DeviceSession>>, // det_10g
+    alignment_session: Arc<Mutex<DeviceSession>>, // 2d106det
+    recognition_session: Arc<Mutex<DeviceSession>>, // w600k_r50
 }
 
 impl FaceRecognitionService {
-    pub async fn new_async(models_path: &str) -> RsResult<Self> {
+    /// The models of `models_path`, on the GPU when `gpu` and it works (see
+    /// `DeviceSession`), else on the CPU.
+    pub async fn new_async(models_path: &str, gpu: bool) -> RsResult<Self> {
         // Download missing models first
         ensure_models_exist(models_path).await?;
 
         // Then load synchronously in spawn_blocking
         let path = models_path.to_string();
-        tokio::task::spawn_blocking(move || Self::new(&path))
+        tokio::task::spawn_blocking(move || Self::new(&path, gpu))
             .await
             .map_err(|e| RsError::Error(format!("Join error: {}", e)))?
     }
 
-    pub fn new(models_path: &str) -> RsResult<Self> {
-        // CRITICAL: Set intra_threads(1) to prevent CPU thrashing
-        let detection_session = crate::tools::onnx::session_builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(1)?
-            .commit_from_file(format!("{}/det_10g.onnx", models_path))?;
-
-        let alignment_session = crate::tools::onnx::session_builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(1)?
-            .commit_from_file(format!("{}/2d106det.onnx", models_path))?;
-
-        let recognition_session = crate::tools::onnx::session_builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(1)?
-            .commit_from_file(format!("{}/w600k_r50.onnx", models_path))?;
+    pub fn new(models_path: &str, gpu: bool) -> RsResult<Self> {
+        // On the CPU, one thread each: several medias are scanned side by side.
+        let load = |file: &str| -> RsResult<DeviceSession> {
+            let path = Path::new(models_path).join(file);
+            let session = DeviceSession::load(&path, 1, gpu)?;
+            let place = if session.on_gpu() {
+                "the GPU".to_string()
+            } else if let Some(error) = session.gpu_error() {
+                format!("the CPU, the GPU failed: {error}")
+            } else {
+                "the CPU".to_string()
+            };
+            log_info(
+                LogServiceType::Other,
+                format!("Face model {file} on {place}"),
+            );
+            Ok(session)
+        };
+        let detection_session = load("det_10g.onnx")?;
+        let alignment_session = load("2d106det.onnx")?;
+        let recognition_session = load("w600k_r50.onnx")?;
 
         Ok(Self {
             detection_session: Arc::new(Mutex::new(detection_session)),
             alignment_session: Arc::new(Mutex::new(alignment_session)),
             recognition_session: Arc::new(Mutex::new(recognition_session)),
         })
+    }
+
+    /// The first `count` outputs of `session` run on `input`, its first input. A model
+    /// the GPU fails to run moves to the CPU, logged.
+    fn run_model(
+        session: &Mutex<DeviceSession>,
+        input: Tensor<f32>,
+        count: usize,
+    ) -> RsResult<Vec<OwnedOutput>> {
+        let mut session = session
+            .lock()
+            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
+        let name = session
+            .inputs()
+            .first()
+            .ok_or(RsError::Error("Unable to get input name".to_string()))?
+            .name()
+            .to_string();
+        let on_gpu = session.on_gpu();
+        let outputs = session.run_f32(&name, &input, count)?;
+        if on_gpu && !session.on_gpu() {
+            log_info(
+                LogServiceType::Other,
+                format!(
+                    "A face model moved to the CPU, the GPU failed: {}",
+                    session.gpu_error().unwrap_or_default()
+                ),
+            );
+        }
+        Ok(outputs)
     }
 
     // CRITICAL: Async wrapper using spawn_blocking
@@ -506,25 +541,7 @@ impl FaceRecognitionService {
             }
         }
 
-        let input_tensor_value = Tensor::from_array(input)?;
-        let session = self
-            .detection_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let name = session
-            .inputs()
-            .iter()
-            .next()
-            .ok_or(RsError::Error("Unable to get input name".to_string()))?
-            .name()
-            .to_string();
-        drop(session);
-
-        let mut session = self
-            .detection_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let outputs = session.run(ort::inputs![name => input_tensor_value])?;
+        let outputs = Self::run_model(&self.detection_session, Tensor::from_array(input)?, 9)?;
 
         // SCRFD format: outputs[0,1,2]=scores, outputs[3,4,5]=bbox, outputs[6,7,8]=kps
         // Process all 3 pyramid levels (stride 8, 16, 32)
@@ -547,22 +564,12 @@ impl FaceRecognitionService {
             let bbox_tensor = &outputs[level_idx + fmc];
             let kps_tensor = &outputs[level_idx + fmc * 2]; // keypoints at outputs[6,7,8]
 
-            let (scores_shape, scores_data) = scores_tensor.try_extract_tensor::<f32>()?;
-            let scores_shape_vec: Vec<usize> = (0..scores_shape.len())
-                .map(|i| scores_shape[i] as usize)
-                .collect();
             let scores_arr =
-                ArrayD::from_shape_vec(scores_shape_vec.as_slice(), scores_data.to_vec())?;
-            let (bbox_shape, bbox_data) = bbox_tensor.try_extract_tensor::<f32>()?;
-            let bbox_shape_vec: Vec<usize> = (0..bbox_shape.len())
-                .map(|i| bbox_shape[i] as usize)
-                .collect();
-            let bbox_arr = ArrayD::from_shape_vec(bbox_shape_vec.as_slice(), bbox_data.to_vec())?;
-            let (kps_shape, kps_data) = kps_tensor.try_extract_tensor::<f32>()?;
-            let kps_shape_vec: Vec<usize> = (0..kps_shape.len())
-                .map(|i| kps_shape[i] as usize)
-                .collect();
-            let kps_arr = ArrayD::from_shape_vec(kps_shape_vec.as_slice(), kps_data.to_vec())?;
+                ArrayD::from_shape_vec(scores_tensor.shape.as_slice(), scores_tensor.data.clone())?;
+            let bbox_arr =
+                ArrayD::from_shape_vec(bbox_tensor.shape.as_slice(), bbox_tensor.data.clone())?;
+            let kps_arr =
+                ArrayD::from_shape_vec(kps_tensor.shape.as_slice(), kps_tensor.data.clone())?;
 
             // Generate anchor centers for this level
             let height = input_height / stride;
@@ -779,18 +786,13 @@ impl FaceRecognitionService {
 
         // 2. Run Inference
         // The model typically has one output: [1, 212] (flattened x,y pairs) OR [1, 106, 2]
-        let session = self
-            .alignment_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let input_name = session.inputs()[0].name().to_string();
-        drop(session);
-        let mut session = self
-            .alignment_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let outputs = session.run(ort::inputs![input_name.as_str() => tensor])?;
-        let (_, data) = outputs[0].try_extract_tensor::<f32>()?;
+        let outputs = Self::run_model(&self.alignment_session, tensor, 1)?;
+        let data = &outputs
+            .first()
+            .ok_or(RsError::Error(
+                "The alignment model gave no output".to_string(),
+            ))?
+            .data;
 
         // 3. Parse Output
         // Handle both [1, 212] and [1, 106, 2] shapes automatically
@@ -837,32 +839,13 @@ impl FaceRecognitionService {
 
         // ArcFace input name usually "input" or "data"
         // Let's get the first input name dynamically
-        let session = self
-            .recognition_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let name = session
-            .inputs()
-            .iter()
+        let output = Self::run_model(&self.recognition_session, tensor, 1)?
+            .into_iter()
             .next()
             .ok_or(RsError::Error(
-                "Unable to get input name for recognition".to_string(),
-            ))?
-            .name()
-            .to_string();
-        drop(session);
-
-        let mut session = self
-            .recognition_session
-            .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
-        let outputs = session.run(ort::inputs![name => tensor])?;
-        let (embedding_shape, embedding_data) = outputs[0].try_extract_tensor::<f32>()?;
-        let embedding_shape_vec: Vec<usize> = (0..embedding_shape.len())
-            .map(|i| embedding_shape[i] as usize)
-            .collect();
-        let embedding =
-            ArrayD::from_shape_vec(embedding_shape_vec.as_slice(), embedding_data.to_vec())?;
+                "The recognition model gave no output".to_string(),
+            ))?;
+        let embedding = ArrayD::from_shape_vec(output.shape.as_slice(), output.data)?;
 
         // Validate embedding shape
         let embedding_size = embedding.len();

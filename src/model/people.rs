@@ -99,7 +99,8 @@ impl ModelController {
             }
         }
 
-        let service = FaceRecognitionService::new_async("models").await?;
+        let service =
+            FaceRecognitionService::new_async("models", !crate::server::faces_on_cpu()).await?;
 
         let mut guard = FACE_RECOGNITION_SERVICE.lock().unwrap();
         if let Some(existing) = &*guard {

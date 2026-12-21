@@ -13,11 +13,9 @@ use std::{
 };
 
 use image::DynamicImage;
-use ort::{
-    inputs,
-    session::{Session, builder::GraphOptimizationLevel},
-    value::{Tensor, ValueType},
-};
+use ort::value::{Tensor, ValueType};
+
+use crate::tools::onnx::DeviceSession;
 use serde::{Deserialize, Serialize};
 
 pub mod builtin;
@@ -145,13 +143,24 @@ impl TaggingFiles {
     }
 }
 
+/// Where a tagging model runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TaggingDevice {
+    /// The GPU when the build has it and it works, else the CPU.
+    #[default]
+    Auto,
+    Cpu,
+}
+
+/// Threads of a model on the CPU (the nodes the GPU can't run stay there too).
+const CPU_THREADS: usize = 4;
+
 /// A loaded tagging model, shared so one load serves every image of a run.
 pub struct Tagger {
     description: ModelDescription,
     /// Locked inside blocking code only, never across an await.
-    session: Mutex<Session>,
+    session: Mutex<DeviceSession>,
     input_name: String,
-    output_name: String,
     size: u32,
     tags: Vec<Option<PredictionTag>>,
     /// The threshold of each tag, at its index.
@@ -159,8 +168,14 @@ pub struct Tagger {
 }
 
 impl Tagger {
-    /// Blocking: run it off the async executor, or use [`Tagger::load_async`].
-    pub fn load(files: &TaggingFiles, description: ModelDescription) -> TaggingResult<Self> {
+    /// Blocking: run it off the async executor, or use [`Tagger::load_async`]. On the GPU
+    /// with [`TaggingDevice::Auto`] when it can be used, else, or when the GPU fails to load
+    /// or run it, on the CPU ([`Tagger::gpu_error`] says why; see `DeviceSession`).
+    pub fn load(
+        files: &TaggingFiles,
+        description: ModelDescription,
+        device: TaggingDevice,
+    ) -> TaggingResult<Self> {
         let tags = read_tag_list(&files.tags, &description)?;
         let own_thresholds = match &files.thresholds {
             Some(path) => {
@@ -187,10 +202,8 @@ impl Tagger {
             })
             .collect();
 
-        let session = crate::tools::onnx::session_builder()?
-            .with_optimization_level(GraphOptimizationLevel::Level3)?
-            .with_intra_threads(4)?
-            .commit_from_file(&files.model)?;
+        let session =
+            DeviceSession::load(&files.model, CPU_THREADS, device == TaggingDevice::Auto)?;
         let input = session
             .inputs()
             .first()
@@ -209,13 +222,11 @@ impl Tagger {
             ));
         }
         let input_name = input.name().to_string();
-        let output_name = output.name().to_string();
 
         Ok(Self {
             description,
             session: Mutex::new(session),
             input_name,
-            output_name,
             size,
             tags,
             thresholds,
@@ -225,9 +236,28 @@ impl Tagger {
     pub async fn load_async(
         files: TaggingFiles,
         description: ModelDescription,
+        device: TaggingDevice,
     ) -> TaggingResult<Arc<Self>> {
-        let tagger = tokio::task::spawn_blocking(move || Self::load(&files, description)).await??;
+        let tagger =
+            tokio::task::spawn_blocking(move || Self::load(&files, description, device)).await??;
         Ok(Arc::new(tagger))
+    }
+
+    /// Whether the model runs on the GPU now.
+    pub fn on_gpu(&self) -> bool {
+        self.session
+            .lock()
+            .map(|session| session.on_gpu())
+            .unwrap_or(false)
+    }
+
+    /// Why the GPU, asked for, was not used or stopped being used: it failed to load the
+    /// model or to run it.
+    pub fn gpu_error(&self) -> Option<String> {
+        self.session
+            .lock()
+            .ok()
+            .and_then(|session| session.gpu_error().map(str::to_string))
     }
 
     pub fn description(&self) -> &ModelDescription {
@@ -248,15 +278,21 @@ impl Tagger {
                 .session
                 .lock()
                 .map_err(|_| TaggingError::Model("tagging model lock poisoned".into()))?;
-            let outputs = session.run(inputs![self.input_name.as_str() => input])?;
-            let (shape, data) = outputs[self.output_name.as_str()].try_extract_tensor::<f32>()?;
+            // The first output, the scores.
+            let scores = session
+                .run_f32(&self.input_name, &input, 1)?
+                .into_iter()
+                .next()
+                .ok_or_else(|| TaggingError::Model("the model gave no scores".into()))?;
             // The scores of the one image of the batch.
-            let per_image = if shape.len() > 1 {
-                shape.iter().skip(1).product::<i64>().max(0) as usize
+            let per_image = if scores.shape.len() > 1 {
+                scores.shape.iter().skip(1).product::<usize>()
             } else {
-                data.len()
+                scores.data.len()
             };
-            data[..per_image.min(data.len())].to_vec()
+            let mut data = scores.data;
+            data.truncate(per_image);
+            data
         };
         Ok(select_tags(
             &scores,
@@ -468,13 +504,21 @@ mod tests {
         let description = ModelDescription::custom(prefix, bgr, false);
 
         let started = std::time::Instant::now();
-        let tagger = Tagger::load_async(TaggingFiles::beside(model.clone()), description.clone())
-            .await
-            .unwrap();
+        let tagger = Tagger::load_async(
+            TaggingFiles::beside(model.clone()),
+            description.clone(),
+            TaggingDevice::Auto,
+        )
+        .await
+        .unwrap();
         println!("model loaded in {:?}", started.elapsed());
-        let other = Tagger::load_async(TaggingFiles::beside(model), description)
-            .await
-            .unwrap();
+        let other = Tagger::load_async(
+            TaggingFiles::beside(model),
+            description,
+            TaggingDevice::Auto,
+        )
+        .await
+        .unwrap();
 
         // The same loaded model must serve every image of a run.
         let mut runs = Vec::new();

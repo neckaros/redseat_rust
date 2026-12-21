@@ -13,14 +13,14 @@ use std::{
 };
 
 use image::imageops::FilterType;
-#[cfg(feature = "gpu")]
-use ort::ep::{self, ExecutionProvider};
 use ort::{
     memory::Allocator,
     session::{Session, builder::GraphOptimizationLevel},
     value::{Tensor, TensorRef},
 };
 use tokenizers::Tokenizer;
+
+use crate::tools::onnx::{GPU_LIBRARY, gpu_built_in, gpu_library_present};
 
 use super::{
     super::model_files, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError,
@@ -220,60 +220,13 @@ struct ImageSessions {
     gpu_backbone: Option<Session>,
 }
 
-/// The library the GPU provider of ONNX Runtime lives in, on Windows.
-const GPU_LIBRARY: &str = "webgpu_dawn.dll";
-
-/// Whether the ONNX Runtime of this build can run a graph on the GPU, and the
-/// library it needs for that is there.
-pub fn gpu_supported() -> bool {
-    gpu_built_in() && gpu_library_present()
-}
-
-#[cfg(feature = "gpu")]
-fn gpu_built_in() -> bool {
-    ep::WebGPU::is_available().unwrap_or(false)
-}
-
-/// The GPU provider is only compiled in the `gpu` build.
-#[cfg(not(feature = "gpu"))]
-fn gpu_built_in() -> bool {
-    false
-}
-
-/// The server links the GPU library so that Windows loads it on first use, not at
-/// startup (see `build.rs`): it starts without it. Using the GPU without it would
-/// end the process, so the library is loaded here first, where failing is an answer.
-#[cfg(windows)]
-fn gpu_library_present() -> bool {
-    unsafe extern "system" {
-        fn LoadLibraryW(name: *const u16) -> *mut std::ffi::c_void;
-    }
-    let name: Vec<u16> = GPU_LIBRARY.encode_utf16().chain([0]).collect();
-    // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
-    !unsafe { LoadLibraryW(name.as_ptr()) }.is_null()
-}
-
-/// Elsewhere the library is loaded with the program, which would not run without it.
-#[cfg(not(windows))]
-fn gpu_library_present() -> bool {
-    true
-}
-
 fn load_session(path: PathBuf, threads: usize, gpu: bool) -> EmbeddingResult<Session> {
     let mut builder = crate::tools::onnx::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(threads)?;
     if gpu {
         // Fails instead of quietly leaving the graph on the CPU: the caller reports it.
-        #[cfg(feature = "gpu")]
-        {
-            builder = builder
-                .with_execution_providers([ep::WebGPU::default().build().error_on_failure()])?;
-        }
-        #[cfg(not(feature = "gpu"))]
-        return Err(EmbeddingError::Model(
-            "this build has no GPU provider".to_string(),
-        ));
+        builder = crate::tools::onnx::on_gpu(builder).map_err(EmbeddingError::Model)?;
     }
     Ok(builder.commit_from_file(path)?)
 }
@@ -880,7 +833,7 @@ mod tests {
         ensure_files(&directory, &|message| println!("{message}"))
             .await
             .unwrap();
-        if !gpu_supported() {
+        if !crate::tools::onnx::gpu_supported() {
             println!("this build has no GPU support, nothing to compare");
             return;
         }

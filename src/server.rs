@@ -40,6 +40,8 @@ const ENV_PORT_FORWARDED: &str = "REDSEAT_PORT_FORWARDED";
 const ENV_LAN_IPS: &str = "REDSEAT_LAN_IPS";
 const ENV_EMBEDDINGS_CPU: &str = "REDSEAT_EMBEDDINGS_CPU";
 const ENV_EMBEDDINGS_THREADS: &str = "REDSEAT_EMBEDDINGS_THREADS";
+const ENV_TAGGING_CPU: &str = "REDSEAT_TAGGING_CPU";
+const ENV_FACES_CPU: &str = "REDSEAT_FACES_CPU";
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct ServerConfig {
     pub id: Option<String>,
@@ -108,6 +110,22 @@ impl ServerConfig {
 /// Media embeddings stay on the CPU, even in a build that can use the GPU.
 pub fn embeddings_on_cpu() -> bool {
     env::var(ENV_EMBEDDINGS_CPU)
+        .ok()
+        .and_then(|val| val.parse::<bool>().ok())
+        .unwrap_or(false)
+}
+
+/// AI tagging models stay on the CPU, even in a build that can use the GPU.
+pub fn tagging_on_cpu() -> bool {
+    env::var(ENV_TAGGING_CPU)
+        .ok()
+        .and_then(|val| val.parse::<bool>().ok())
+        .unwrap_or(false)
+}
+
+/// Face recognition models stay on the CPU, even in a build that can use the GPU.
+pub fn faces_on_cpu() -> bool {
+    env::var(ENV_FACES_CPU)
         .ok()
         .and_then(|val| val.parse::<bool>().ok())
         .unwrap_or(false)

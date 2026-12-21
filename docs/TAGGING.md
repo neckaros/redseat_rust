@@ -11,6 +11,7 @@ installed by hand in the plugins folder with its tag list beside it.
 | Part | Location |
 | --- | --- |
 | Loading and running a model (`Tagger`), error type, tag types | `src/tools/tagging/mod.rs` |
+| Where a model runs, GPU or CPU (shared with the face models) | `DeviceSession` in `src/tools/onnx.rs` |
 | The model description | `src/tools/tagging/description.rs` |
 | Image to input tensor | `src/tools/tagging/preprocess.rs` |
 | Tag list and thresholds files | `src/tools/tagging/labels.rs` |
@@ -139,6 +140,38 @@ is still assigned: no failure row comes back after a removal.
 
 With events on (`/predict`), a media whose tags changed (added, or only taken off) gets
 one media event.
+
+## CPU or GPU
+
+A model runs on the GPU in a `gpu` build (`cargo build --release --features gpu`, the
+WebGPU provider of ONNX Runtime, see `EMBEDDINGS.md` "GPU" for the libraries it needs),
+else on the CPU with 4 threads (RAM++ always, see below). `DeviceSession`
+(`src/tools/onnx.rs`) decides, the same way for the face models:
+
+- The GPU is tried when the build has it and its library is there
+  (`tools::onnx::gpu_supported`). A model the GPU fails to load is loaded on the CPU.
+- A run that fails on the GPU (lost, out of memory: the GPU is shared with other
+  programs) says nothing about the image: the model moves to the CPU for the rest of
+  its run, and the image goes through it there. The next model loaded tries the GPU
+  again (a model is loaded for each media).
+- The log says where the models run, once, and again only when it changes ("Tagging on
+  the GPU", "Tagging on the CPU, the GPU failed: ...").
+- `REDSEAT_TAGGING_CPU=true` keeps the tagging on the CPU (`REDSEAT_FACES_CPU=true` the
+  face models). Like any environment variable, it takes a restart.
+
+Measured on a Ryzen 5 5600X and an RTX 3090 (release build, `builtin_gpu_matches_cpu`
+and `faces_gpu_match_cpu`), on a video's worth of frames at 512 pixels:
+
+| Model | CPU: time, CPU used | GPU: time, CPU used | Results |
+| --- | --- | --- | --- |
+| WD v3, 22 frames | 20.2 s, 56.8 s | 3.8 s, 1.9 s | the same tags |
+| RAM++, 22 frames | 25.0 s, 73.5 s | 40.2 s, 60.0 s | other tags at their thresholds |
+| Face models, 20 images | 8.3 s, 7.6 s | 2.6 s, 1.8 s | the same boxes and embeddings |
+
+So **RAM++ stays on the CPU** (`BuiltinTagger::device`): its INT8 layers (integer matrix
+products, `MatMulInteger`) have no GPU kernel and go back to the CPU anyway, with the
+image copied back and forth. A custom model tries the GPU; a quantized one may be slower
+there, which `REDSEAT_TAGGING_CPU` settles. A model's load takes 3 to 4 s on either.
 
 ## AI tags
 
@@ -276,8 +309,8 @@ but for a few at their threshold, at half the size, loaded in 2.2 s instead of 5
 tagged a photo in about 2.1 s instead of 3.4 s (debug build on a Ryzen 5 5600X CPU,
 decoding and resizing included).
 
-Both run with the same ONNX Runtime session builder as the custom models
-(`crate::tools::onnx::session_builder`). Each puts its tags in its own folder,
+Both run like the custom models, on the GPU when it can be used (see "CPU or GPU").
+Each puts its tags in its own folder,
 `ai/wd-v3/` and `ai/ram-plus/` (see "AI tags").
 
 ### Downloads
@@ -465,7 +498,9 @@ its models one after the other, by plugin path:
 A media is tagged from the same images as at import: a photo from its stored
 thumbnail (at most 512 pixels on its long side, larger than the inputs of the
 built-in models, 448 and 384), a video from its thumbnail and frames taken along it
-(`video_processing_images`). Its tags are written as at import, then one `medias`
+(`video_processing_images`), each scaled by FFmpeg to fit in 512 pixels before it leaves
+it (`get_video_thumb`): a 4K frame written whole as a PNG, then decoded and scaled by the
+server, took more CPU than the models on 4K videos. The face scan reads the same frames. Its tags are written as at import, then one `medias`
 event (`Updated`) is sent for the media. Progress is sent as `tagging_progress`
 events (see `SSE.md`).
 

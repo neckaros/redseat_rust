@@ -123,7 +123,8 @@ cargo build --release --features gpu
   ship them. When one is missing the server still starts, says so in the log when a
   pass begins, and embeds on the CPU. For `webgpu_dawn.dll` that takes two things:
   `build.rs` has Windows load it on first use instead of at startup, and
-  `gpu_library_present` in `gemma.rs` loads it before the GPU is touched. On Linux
+  `gpu_library_present` in `src/tools/onnx.rs` loads it before the GPU is touched (the
+  tagging and face models check it the same way, see `TAGGING.md` "CPU or GPU"). On Linux
   and macOS the library is loaded with the program, which does not start without it.
 - **Platforms.** Only tried on Windows x86_64 with an NVIDIA card (Direct3D 12).
   `ort` also has this runtime for Linux x86_64 and macOS arm64; a target without
