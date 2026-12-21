@@ -1,0 +1,1096 @@
+//! Target quality of a conversion (`VideoConvertRequest::vmaf`): the highest `crf` whose
+//! encode keeps a VMAF score against the source, measured on a few samples of the video.
+//! See docs/MEDIA_FILES.md "Target quality (`vmaf`)".
+
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use rs_plugin_common_interfaces::RsVideoCodec;
+use rs_plugin_common_interfaces::video::{VideoConvertInterval, VideoConvertRequest};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+use tokio::sync::OnceCell;
+use tokio_util::sync::CancellationToken;
+
+use super::{FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video};
+use crate::error::{RsError, RsResult};
+use crate::tools::log::{LogServiceType, log_info, log_warn};
+
+/// Samples of a video long enough to have several.
+pub const SAMPLE_COUNT: usize = 4;
+/// Length of a sample, in seconds.
+pub const SAMPLE_SECONDS: f64 = 4.0;
+/// A video shorter than this (seconds) is measured whole, as one sample.
+pub const SHORT_VIDEO_SECONDS: f64 = 20.0;
+/// Sources whose picture is larger than 1080p (shorter side above this) are scored with
+/// the 4K model.
+const MODEL_4K_ABOVE_LINES: u32 = 1080;
+
+/// Refuses a request the server can't convert: a `vmaf` outside (0, 100], and, for a
+/// conversion of the server (`plugin` false), a `vmaf` on anything but a plain re-encode
+/// (H.264, H.265 or AV1, the picture unchanged), the only conversion its samples can
+/// measure. A plugin's conversion gets the request as it is.
+pub fn check_request(request: &VideoConvertRequest, plugin: bool) -> RsResult<()> {
+    let Some(target) = request.vmaf else {
+        return Ok(());
+    };
+    if !(target > 0.0 && target <= 100.0) {
+        return Err(RsError::InvalidParams(format!("vmaf: {target}")));
+    }
+    if !plugin && !is_plain_reencode(request) {
+        return Err(RsError::InvalidParams("vmaf: not a plain re-encode".into()));
+    }
+    Ok(())
+}
+
+/// A conversion to H.264, H.265 or AV1 that keeps the picture as it is (size, crop,
+/// frame rate, overlays, texts, cut): its samples compare frame to frame with the source.
+pub fn is_plain_reencode(request: &VideoConvertRequest) -> bool {
+    request
+        .codec
+        .as_ref()
+        .is_some_and(|c| crf_range(c).is_some())
+        && request.width.is_none()
+        && request.height.is_none()
+        && request.crop_width.is_none()
+        && request.crop_height.is_none()
+        && request.aspect_ratio.is_none()
+        && request.framerate.is_none()
+        && request.overlay.is_none()
+        && request.texts.as_ref().is_none_or(|t| t.is_empty())
+        && request.intervals.is_empty()
+}
+
+/// The `crf` (`cq` for NVENC) values the search tries for `codec`: from near transparent
+/// to the encoder's end of scale (x264, x265, h264_nvenc and hevc_nvenc are on a 0-51
+/// scale, SVT-AV1 on 0-63), so a low target (a small file for phones) is reached too.
+/// `None` for a codec the search doesn't handle.
+pub fn crf_range(codec: &RsVideoCodec) -> Option<RangeInclusive<u16>> {
+    match codec {
+        RsVideoCodec::H264 | RsVideoCodec::H265 => Some(16..=51),
+        RsVideoCodec::AV1 => Some(16..=63),
+        _ => None,
+    }
+}
+
+/// Where the samples of a video of `duration` seconds are, as (start, length) in
+/// seconds: [`SAMPLE_COUNT`] samples of [`SAMPLE_SECONDS`] centered at 1/8, 3/8, 5/8 and
+/// 7/8 of the video, or the whole video, one sample, when shorter than
+/// [`SHORT_VIDEO_SECONDS`].
+pub fn sample_windows(duration: f64) -> Vec<(f64, f64)> {
+    if duration < SHORT_VIDEO_SECONDS {
+        return vec![(0.0, duration)];
+    }
+    (0..SAMPLE_COUNT)
+        .map(|i| {
+            let center = duration * (2 * i + 1) as f64 / (2 * SAMPLE_COUNT) as f64;
+            ((center - SAMPLE_SECONDS / 2.0).max(0.0), SAMPLE_SECONDS)
+        })
+        .collect()
+}
+
+/// The `crf` chosen and every score measured: per `crf` tried, each sample's mean VMAF.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CrfChoice {
+    pub crf: u16,
+    /// Whether `crf` keeps the target; false when none of the range does (`crf` is then
+    /// the lowest of the range).
+    pub passed: bool,
+    pub scores: BTreeMap<u16, Vec<f64>>,
+}
+
+/// Fall of the worst sample's VMAF per `crf` step assumed while a single `crf` is
+/// measured (then the measured slope is used).
+const ASSUMED_SLOPE: f64 = 0.5;
+/// `crf` values scored at most by a search.
+pub const MAX_CANDIDATES: usize = 8;
+/// Guesses by interpolation before the search halves its interval instead (scores too
+/// noisy to interpolate).
+const MAX_INTERPOLATIONS: usize = 4;
+/// A slope flatter than this (VMAF per `crf`) is not interpolated: halving instead.
+const MIN_SLOPE: f64 = 0.05;
+
+/// Highest `crf` keeping `target` below the lowest failing one, and that lowest failing
+/// one, among the worst sample scores `worst` measured.
+fn bracket(worst: &BTreeMap<u16, f64>, target: f64) -> (Option<u16>, Option<u16>) {
+    let failing = worst
+        .iter()
+        .filter(|(_, score)| **score < target)
+        .map(|(crf, _)| *crf)
+        .min();
+    let passing = worst
+        .iter()
+        .filter(|(crf, score)| **score >= target && failing.is_none_or(|f| **crf < f))
+        .map(|(crf, _)| *crf)
+        .max();
+    (passing, failing)
+}
+
+/// The next `crf` to score, from the worst sample score of each `crf` scored (`worst`),
+/// or `None` once the boundary is known: the highest passing `crf` next to the lowest
+/// failing one, or an end of the range reached. The first is `start`; then the crossing
+/// of the target is guessed by a line through two scores (the two around the target, or
+/// the two nearest the side not yet explored; one score and [`ASSUMED_SLOPE`] at first),
+/// or, without `interpolate`, with too flat a slope, or when the line between a passing
+/// and a failing `crf` points beyond them with more than 5 `crf` left between (a curved
+/// score: guessing on would creep one `crf` at a time), the middle of what is left.
+pub fn next_candidate(
+    worst: &BTreeMap<u16, f64>,
+    range: &RangeInclusive<u16>,
+    start: u16,
+    target: f64,
+    interpolate: bool,
+) -> Option<u16> {
+    let (first, last) = (*range.start() as i64, *range.end() as i64);
+    if worst.is_empty() {
+        return Some(start.clamp(*range.start(), *range.end()));
+    }
+    let (passing, failing) = bracket(worst, target);
+    let low = passing.map_or(first, |crf| crf as i64 + 1);
+    let high = failing.map_or(last, |crf| crf as i64 - 1);
+    if low > high {
+        return None;
+    }
+    let points: Vec<(f64, f64)> = match (passing, failing) {
+        (Some(p), Some(f)) => vec![(p as f64, worst[&p]), (f as f64, worst[&f])],
+        // All passing so far: the two highest; all failing: the two lowest.
+        (Some(_), None) => worst
+            .iter()
+            .rev()
+            .take(2)
+            .map(|(c, s)| (*c as f64, *s))
+            .collect(),
+        _ => worst.iter().take(2).map(|(c, s)| (*c as f64, *s)).collect(),
+    };
+    let slope = match points.as_slice() {
+        [(c1, s1), (c2, s2)] => (s1 - s2) / (c2 - c1),
+        _ => ASSUMED_SLOPE,
+    };
+    let middle = low + (high - low) / 2;
+    let guess = if interpolate && slope.is_finite() && slope >= MIN_SLOPE {
+        let (crf, score) = points[0];
+        let guess = (crf + (score - target) / slope).floor();
+        let bracketed = passing.is_some() && failing.is_some();
+        if bracketed && (guess < low as f64 || guess > high as f64) && high - low > 4 {
+            middle
+        } else {
+            guess.clamp(low as f64, high as f64) as i64
+        }
+    } else {
+        middle
+    };
+    Some(guess.clamp(low, high) as u16)
+}
+
+/// The highest `crf` of `range` whose samples all keep `target` (`score` gives each
+/// sample's mean VMAF at a `crf`), from `start` (the encoder's default), guessed from the
+/// scores ([`next_candidate`]): VMAF falls smoothly as `crf` rises, so a few `crf` values
+/// are scored, at most [`MAX_CANDIDATES`]. None passing gives the lowest of the range. An
+/// error of `score` stops the search.
+pub async fn search_crf<F, Fut>(
+    range: RangeInclusive<u16>,
+    start: u16,
+    target: f64,
+    mut score: F,
+) -> RsResult<CrfChoice>
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = RsResult<Vec<f64>>>,
+{
+    let mut scores: BTreeMap<u16, Vec<f64>> = BTreeMap::new();
+    let mut worst: BTreeMap<u16, f64> = BTreeMap::new();
+    while scores.len() < MAX_CANDIDATES {
+        // The first guess comes from `start`, not an interpolation.
+        let interpolate = scores.len() <= MAX_INTERPOLATIONS;
+        let Some(crf) = next_candidate(&worst, &range, start, target, interpolate) else {
+            break;
+        };
+        let measured = score(crf).await?;
+        let lowest = if measured.is_empty() || measured.iter().any(|s| s.is_nan()) {
+            f64::NEG_INFINITY
+        } else {
+            measured.iter().copied().fold(f64::INFINITY, f64::min)
+        };
+        worst.insert(crf, lowest);
+        scores.insert(crf, measured);
+    }
+    let (passing, _) = bracket(&worst, target);
+    Ok(CrfChoice {
+        crf: passing.unwrap_or(*range.start()),
+        passed: passing.is_some(),
+        scores,
+    })
+}
+
+static LIBVMAF: OnceCell<bool> = OnceCell::const_new();
+
+/// Whether FFmpeg has the `libvmaf` filter, looked once (not kept while FFmpeg can't run
+/// or fails).
+pub async fn libvmaf_available() -> bool {
+    LIBVMAF
+        .get_or_try_init(|| async {
+            let _lock = FFMPEG_LOCK.read().await;
+            let out = Command::new(VideoCommandBuilder::get_ffmpeg_path())
+                .args(["-hide_banner", "-filters"])
+                .stdin(Stdio::null())
+                .output()
+                .await?;
+            if !out.status.success() {
+                return Err(std::io::Error::other("ffmpeg -filters failed"));
+            }
+            let filters = String::from_utf8_lossy(&out.stdout);
+            Ok::<_, std::io::Error>(
+                filters
+                    .lines()
+                    .any(|line| line.split_whitespace().nth(1) == Some("libvmaf")),
+            )
+        })
+        .await
+        .copied()
+        .unwrap_or(false)
+}
+
+/// The VMAF model for a picture of `width` x `height`: the 4K model above 1080p, scored
+/// at the source's own size, never downscaled (that would hide the loss of fine detail a
+/// 4K screen shows).
+pub fn vmaf_model(width: u32, height: u32) -> &'static str {
+    if width.min(height) > MODEL_4K_ABOVE_LINES {
+        "vmaf_4k_v0.6.1"
+    } else {
+        "vmaf_v0.6.1"
+    }
+}
+
+/// Removes its folder ([`Self::remove`], or when dropped): the samples go whatever ends
+/// the search.
+struct WorkDir(PathBuf);
+
+impl WorkDir {
+    async fn remove(self) {
+        let _ = tokio::fs::remove_dir_all(&self.0).await;
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for WorkDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Finds the `crf` of a conversion of `source` to `codec` keeping `target`: each sample
+/// encoded with the conversion's own settings ([`VideoCommandBuilder::set_video_codec`])
+/// and scored against the source, in `work_dir` (created, then removed); the next sample
+/// is encoded while one is scored. Stops once `cancel` is cancelled.
+pub async fn find_crf(
+    source: &str,
+    codec: &RsVideoCodec,
+    target: f64,
+    work_dir: &Path,
+    cancel: &CancellationToken,
+    on_progress: &(dyn Fn(f64) + Send + Sync),
+) -> RsResult<CrfChoice> {
+    let range = crf_range(codec).ok_or(RsError::InvalidParams(format!("vmaf: {codec:?}")))?;
+    // Absolute: the scoring runs in `work_dir`.
+    let source = std::path::absolute(source)?;
+    let source = source
+        .to_str()
+        .ok_or(RsError::Error(format!("vmaf: source path {source:?}")))?;
+    let work_dir = std::path::absolute(work_dir)?;
+    let probe = probe_video(source).await?;
+    let duration = probe
+        .duration()
+        .filter(|d| *d > 0.0)
+        .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
+    // The stream the conversion encodes, sampled and scored.
+    let video = probe
+        .converted_video_stream()
+        .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+    let stream = video.index;
+    let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
+    let windows = sample_windows(duration);
+    let nvenc = nvenc_support().await;
+    let start = default_crf(codec, &nvenc);
+    // An NVENC encode reads the samples decoded by the GPU (NVDEC), in the pixel format
+    // the encoder gets; back to the CPU for good once that fails (a source NVDEC can't
+    // decode, like 4:4:4 or 10-bit H.264).
+    let gpu_format = match codec {
+        RsVideoCodec::H265 if nvenc.hevc_10bit => "p010le",
+        _ => "nv12",
+    };
+    let gpu_decode = AtomicBool::new(match codec {
+        RsVideoCodec::H264 => nvenc.cuda,
+        RsVideoCodec::H265 => nvenc.hevc,
+        _ => false,
+    });
+
+    tokio::fs::create_dir_all(&work_dir).await?;
+    let work = WorkDir(work_dir);
+    let started = std::time::Instant::now();
+    let sampler = Sampler {
+        source,
+        codec,
+        work_dir: &work.0,
+        cancel,
+        stream,
+        gpu_format,
+        gpu_decode: &gpu_decode,
+    };
+    let progress = SearchProgress::new(windows.len(), on_progress);
+    let (windows_ref, sampler_ref, progress_ref) = (&windows, &sampler, &progress);
+    let searched = search_crf(range, start, target, |crf| async move {
+        let candidate_started = std::time::Instant::now();
+        let candidate = progress_ref.candidate_started();
+        let mut scores = Vec::with_capacity(windows_ref.len());
+        let mut encoded = sampler_ref.encode(crf, 0, windows_ref[0]).await;
+        for index in 0..windows_ref.len() {
+            let sample = encoded?;
+            let scoring = sampler_ref.score(&sample, windows_ref[index], model);
+            let (score, next) = match windows_ref.get(index + 1) {
+                Some(window) => {
+                    let (score, next) =
+                        tokio::join!(scoring, sampler_ref.encode(crf, index + 1, *window));
+                    (score, Some(next))
+                }
+                None => (scoring.await, None),
+            };
+            let _ = tokio::fs::remove_file(&sample).await;
+            scores.push(score?);
+            progress_ref.sample_scored(candidate);
+            match next {
+                Some(next) => encoded = next,
+                None => break,
+            }
+        }
+        log_info(
+            LogServiceType::Other,
+            format!(
+                "VMAF of crf {crf}: {scores:?} in {:.1}s",
+                candidate_started.elapsed().as_secs_f64()
+            ),
+        );
+        Ok(scores)
+    })
+    .await;
+    work.remove().await;
+    let choice = searched?;
+    log_info(
+        LogServiceType::Other,
+        format!(
+            "VMAF {target}: crf {} ({}) in {:.1}s with {model}, {} samples, {} crf scored",
+            choice.crf,
+            if choice.passed {
+                "kept"
+            } else {
+                "none kept it"
+            },
+            started.elapsed().as_secs_f64(),
+            windows.len(),
+            choice.scores.len()
+        ),
+    );
+    Ok(choice)
+}
+
+/// How many `crf` a search usually scores: what its progress counts on until it scores
+/// more.
+const EXPECTED_CANDIDATES: usize = 3;
+
+/// The progress of a search, told as samples scored out of those it expects to score:
+/// [`EXPECTED_CANDIDATES`] `crf` of every sample, more once it scores more. An estimate
+/// that never goes back (it waits instead) and never reaches 1 (the search ends first).
+struct SearchProgress<'a> {
+    samples_per_crf: usize,
+    candidates: AtomicUsize,
+    scored: AtomicUsize,
+    told: Mutex<f64>,
+    on_progress: &'a (dyn Fn(f64) + Send + Sync),
+}
+
+impl<'a> SearchProgress<'a> {
+    fn new(samples_per_crf: usize, on_progress: &'a (dyn Fn(f64) + Send + Sync)) -> Self {
+        Self {
+            samples_per_crf: samples_per_crf.max(1),
+            candidates: AtomicUsize::new(0),
+            scored: AtomicUsize::new(0),
+            told: Mutex::new(0.0),
+            on_progress,
+        }
+    }
+
+    /// A `crf` starts being scored: its number, from 1.
+    fn candidate_started(&self) -> usize {
+        self.candidates.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    /// A sample of the `candidate`-th `crf` was scored.
+    fn sample_scored(&self, candidate: usize) {
+        let scored = self.scored.fetch_add(1, Ordering::Relaxed) + 1;
+        let fraction = search_fraction(scored, candidate, self.samples_per_crf);
+        let told = {
+            let Ok(mut told) = self.told.lock() else {
+                return;
+            };
+            if fraction <= *told {
+                return;
+            }
+            *told = fraction;
+            fraction
+        };
+        (self.on_progress)(told);
+    }
+}
+
+/// How far a search is once `scored` samples are scored, the `candidate`-th `crf` being
+/// scored: out of [`EXPECTED_CANDIDATES`] `crf` (or `candidate`, when more) of
+/// `samples_per_crf` samples, below 1.
+fn search_fraction(scored: usize, candidate: usize, samples_per_crf: usize) -> f64 {
+    let expected = samples_per_crf * candidate.max(EXPECTED_CANDIDATES);
+    (scored as f64 / expected as f64).min(0.99)
+}
+
+/// Encodes and scores the samples of a search.
+struct Sampler<'a> {
+    source: &'a str,
+    codec: &'a RsVideoCodec,
+    work_dir: &'a Path,
+    cancel: &'a CancellationToken,
+    /// Index of the source's stream sampled (the one the conversion encodes).
+    stream: isize,
+    /// Pixel format of the frames NVDEC gives the encoder.
+    gpu_format: &'static str,
+    /// Whether the samples are still decoded by the GPU.
+    gpu_decode: &'a AtomicBool,
+}
+
+impl Sampler<'_> {
+    /// Encodes the sample `index`, (start, length) `window`, at `crf`: decoded by the GPU
+    /// while that works, else by the CPU.
+    async fn encode(&self, crf: u16, index: usize, window: (f64, f64)) -> RsResult<PathBuf> {
+        let to = self.work_dir.join(format!("sample-{index}-{crf}.mp4"));
+        if self.gpu_decode.load(Ordering::Relaxed) {
+            let gpu = encode_sample(self, crf, window, &to, Some(self.gpu_format)).await;
+            match gpu {
+                Ok(()) => return Ok(to),
+                Err(error) if self.cancel.is_cancelled() => return Err(error),
+                Err(error) => {
+                    self.gpu_decode.store(false, Ordering::Relaxed);
+                    log_warn(
+                        LogServiceType::Other,
+                        format!("VMAF samples: GPU decoding failed ({error:?}), CPU decoding"),
+                    );
+                }
+            }
+        }
+        encode_sample(self, crf, window, &to, None).await?;
+        Ok(to)
+    }
+
+    async fn score(&self, sample: &Path, window: (f64, f64), model: &str) -> RsResult<f64> {
+        score_sample(
+            self.source,
+            self.stream,
+            sample,
+            window.0,
+            window.1,
+            model,
+            self.work_dir,
+            self.cancel,
+        )
+        .await
+    }
+}
+
+/// Encodes the sample `window` (start, length) of the source, video only, exactly as the
+/// conversion would at `crf` (`-ss` and `-t` on the input: frame-accurate as it
+/// re-encodes, the same frames [`score_sample`] reads), decoded by the GPU into
+/// `gpu_format` when given. Not rotated (a GPU decode can't be): kept as coded, as the
+/// scoring reads both.
+async fn encode_sample(
+    sampler: &Sampler<'_>,
+    crf: u16,
+    (at, length): (f64, f64),
+    to: &Path,
+    gpu_format: Option<&str>,
+) -> RsResult<()> {
+    let mut builder = VideoCommandBuilder::new(sampler.source.to_string()).await;
+    builder.set_cancel(sampler.cancel.clone());
+    builder
+        .add_input_option("-noautorotate")
+        .add_input_option("-ss")
+        .add_input_option(at.to_string())
+        .add_input_option("-t")
+        .add_input_option(length.to_string());
+    match gpu_format {
+        Some(format) => {
+            builder.decode_on_gpu(format, sampler.stream);
+        }
+        None => {
+            builder
+                .add_out_option("-map")
+                .add_out_option(format!("0:{}", sampler.stream));
+        }
+    }
+    builder.remove_audio();
+    builder.add_out_option("-sn").add_out_option("-dn");
+    builder
+        .set_video_codec(Some(sampler.codec.clone()), Some(crf))
+        .await;
+    let to = to
+        .to_str()
+        .ok_or(RsError::Error(format!("vmaf: sample path {to:?}")))?;
+    builder.run_file(to).await
+}
+
+/// The mean VMAF of `sample` (in `work_dir`) against the same part of `source`
+/// (absolute), its stream `stream`, both at their own size and as coded (not rotated), in 10 bits, frame by
+/// frame until the shorter ends; every second frame scored. Read from libvmaf's JSON log,
+/// written in `work_dir`.
+async fn score_sample(
+    source: &str,
+    stream: isize,
+    sample: &Path,
+    at: f64,
+    length: f64,
+    model: &str,
+    work_dir: &Path,
+    cancel: &CancellationToken,
+) -> RsResult<f64> {
+    let log_name = format!(
+        "{}.json",
+        sample
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "vmaf".to_string())
+    );
+    let log_path = work_dir.join(&log_name);
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(16))
+        .unwrap_or(4);
+    // libvmaf compares its first input (distorted) to its second (reference), pairing
+    // frames by timestamp: both get their frame number as timestamp, in one time base, as
+    // the containers' own timestamps round differently (a frame paired with its neighbor
+    // every few frames). The log is named relative to the working folder: a Windows path
+    // would need escaping.
+    // A frame left over at the end of one (a sample a frame short) is not scored against
+    // a repeated frame of the other.
+    let filter = format!(
+        "[0:v:0]settb=AVTB,setpts=N,format=yuv420p10le[dist];\
+         [1:{stream}]settb=AVTB,setpts=N,format=yuv420p10le[ref];\
+         [dist][ref]libvmaf=model=version={model}:n_threads={threads}:n_subsample=2:log_fmt=json:log_path={log_name}:shortest=1:repeatlast=0"
+    );
+    let sample_name = sample
+        .file_name()
+        .ok_or(RsError::Error(format!("vmaf: sample path {sample:?}")))?;
+    let ffmpeg = std::path::absolute(VideoCommandBuilder::get_ffmpeg_path())?;
+    let mut command = Command::new(ffmpeg);
+    command
+        .current_dir(work_dir)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-v",
+            "error",
+            "-noautorotate",
+            "-i",
+        ])
+        .arg(sample_name)
+        .args([
+            "-noautorotate",
+            "-ss",
+            &at.to_string(),
+            "-t",
+            &length.to_string(),
+            "-i",
+            source,
+        ])
+        .args(["-lavfi", &filter, "-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let (status, stderr) = {
+        let _lock = FFMPEG_LOCK.read().await;
+        let mut child = command.spawn()?;
+        let mut stderr_pipe = child.stderr.take();
+        let reading = tokio::spawn(async move {
+            let mut text = Vec::new();
+            if let Some(pipe) = stderr_pipe.as_mut() {
+                let _ = pipe.read_to_end(&mut text).await;
+            }
+            text
+        });
+        tokio::select! {
+            status = child.wait() => (status?, reading.await.unwrap_or_default()),
+            _ = cancel.cancelled() => {
+                // Waits for FFmpeg to end: its files can then be removed.
+                let _ = child.kill().await;
+                return Err(RsError::Error("Conversion canceled".into()));
+            }
+        }
+    };
+    let log = tokio::fs::read_to_string(&log_path).await;
+    let _ = tokio::fs::remove_file(&log_path).await;
+    if !status.success() {
+        return Err(RsError::Error(format!(
+            "vmaf: ffmpeg failed: {}",
+            String::from_utf8_lossy(&stderr).trim()
+        )));
+    }
+    parse_vmaf_log(&log?).ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+}
+
+/// The pooled mean VMAF of a libvmaf JSON log (`pooled_metrics.vmaf.mean`; the metric
+/// of a model may be named after it, like `vmaf_4k`).
+pub fn parse_vmaf_log(log: &str) -> Option<f64> {
+    let json: serde_json::Value = serde_json::from_str(log).ok()?;
+    let pooled = json.get("pooled_metrics")?.as_object()?;
+    let metric = pooled.get("vmaf").or_else(|| {
+        pooled
+            .iter()
+            .find(|(name, _)| name.starts_with("vmaf") && !name.contains("motion"))
+            .map(|(_, metric)| metric)
+    })?;
+    metric.get("mean")?.as_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rs_plugin_common_interfaces::video::VideoTextOverlay;
+
+    fn block_on<F: std::future::Future>(future: F) -> F::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(future)
+    }
+
+    /// A score falling by one point per `crf` from 100 at `crf` 0, the same on each sample.
+    fn linear(crf: u16) -> Vec<f64> {
+        vec![100.0 - crf as f64; 4]
+    }
+
+    #[test]
+    fn the_highest_crf_keeping_the_target_is_found() {
+        let mut tried = vec![];
+        let choice = block_on(search_crf(16..=40, 28, 70.0, |crf| {
+            tried.push(crf);
+            async move { Ok(linear(crf)) }
+        }))
+        .unwrap();
+        assert_eq!(choice.crf, 30);
+        assert!(choice.passed);
+        assert_eq!(tried[0], 28, "starts from the default");
+        assert_eq!(tried, vec![28, 32, 30, 31], "interpolated, then confirmed");
+        // Each crf scored once.
+        let mut unique = tried.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), tried.len());
+        assert_eq!(choice.scores.len(), tried.len());
+    }
+
+    #[test]
+    fn a_smooth_score_takes_about_three_crf() {
+        // Half a point per crf (as measured on real videos), a bit curved.
+        let score = |crf: u16| {
+            let x = crf as f64;
+            vec![108.0 - 0.45 * x - 0.002 * x * x; 4]
+        };
+        for target in [93.0, 95.0, 96.5] {
+            let mut tried = vec![];
+            let choice = block_on(search_crf(16..=40, 28, target, |crf| {
+                tried.push(crf);
+                let scores = score(crf);
+                async move { Ok(scores) }
+            }))
+            .unwrap();
+            let best = (16..=40u16)
+                .filter(|c| score(*c)[0] >= target)
+                .max()
+                .unwrap();
+            assert_eq!(choice.crf, best, "target {target}");
+            assert!(tried.len() <= 4, "target {target}: {tried:?}");
+        }
+    }
+
+    #[test]
+    fn a_score_jumping_around_stops_after_the_most_crf() {
+        let choice = block_on(search_crf(16..=55, 32, 90.0, |crf| async move {
+            Ok(vec![if crf % 2 == 0 { 99.0 } else { 50.0 }; 4])
+        }))
+        .unwrap();
+        assert!(choice.scores.len() <= MAX_CANDIDATES);
+        assert!(!choice.passed || choice.scores[&choice.crf][0] >= 90.0);
+    }
+
+    #[test]
+    fn the_boundary_known_ends_the_search() {
+        let range = 16..=40;
+        let worst = BTreeMap::from([(28, 96.0), (30, 95.2), (31, 94.8)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), None);
+        // The top of the range passing, or its bottom failing, ends it too.
+        let worst = BTreeMap::from([(28, 99.0), (40, 98.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), None);
+        let worst = BTreeMap::from([(28, 90.0), (16, 92.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), None);
+    }
+
+    #[test]
+    fn the_next_crf_is_where_the_line_crosses_the_target() {
+        let range = 16..=40;
+        // One score: the assumed slope (half a point per crf).
+        let worst = BTreeMap::from([(28, 97.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(32));
+        let worst = BTreeMap::from([(28, 93.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(24));
+        // Two around the target: between them.
+        let worst = BTreeMap::from([(28, 97.0), (36, 93.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(32));
+        // A flat slope, or no interpolation: the middle of what is left.
+        let worst = BTreeMap::from([(28, 97.0), (30, 97.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(35));
+        let worst = BTreeMap::from([(28, 97.0), (36, 90.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(30));
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, false), Some(32));
+        // Never past the end of the range.
+        let worst = BTreeMap::from([(34, 99.0)]);
+        assert_eq!(next_candidate(&worst, &range, 34, 95.0, true), Some(40));
+        // A line pointing below what is left between a passing and a failing crf (a
+        // score falling faster at the end): the middle, not one crf higher at a time.
+        let range = 16..=51;
+        let worst = BTreeMap::from([(28, 98.0), (51, 10.0)]);
+        assert_eq!(next_candidate(&worst, &range, 28, 95.0, true), Some(39));
+    }
+
+    #[test]
+    fn a_score_falling_fast_at_the_end_of_the_range_is_still_found() {
+        // Flat, then falling off a cliff: crossing 95 at 33.
+        let score = |crf: u16| {
+            let x = crf as f64;
+            vec![
+                if x <= 30.0 {
+                    98.0 - 0.1 * (x - 16.0)
+                } else {
+                    96.6 - 0.8 * (x - 30.0).powf(1.6)
+                };
+                4
+            ]
+        };
+        let best = (16..=51u16).filter(|c| score(*c)[0] >= 95.0).max().unwrap();
+        let choice = block_on(search_crf(16..=51, 28, 95.0, |crf| {
+            let scores = score(crf);
+            async move { Ok(scores) }
+        }))
+        .unwrap();
+        assert_eq!(choice.crf, best, "{:?}", choice.scores.keys());
+        assert!(choice.passed);
+    }
+
+    #[test]
+    fn every_sample_must_keep_the_target() {
+        // One sample (a hard scene) loses 5 points more than the others.
+        let choice = block_on(search_crf(16..=40, 28, 70.0, |crf| async move {
+            let mut scores = linear(crf);
+            scores[2] -= 5.0;
+            Ok(scores)
+        }))
+        .unwrap();
+        assert_eq!(choice.crf, 25);
+    }
+
+    #[test]
+    fn a_noisy_score_still_gives_a_crf_measured_keeping_it() {
+        // Not monotone: the search can't find the best, but what it gives kept the target.
+        let noise = [0.0, 3.0, -2.5, 1.5, -1.0, 2.0, -3.0];
+        let choice = block_on(search_crf(16..=40, 28, 70.0, |crf| async move {
+            Ok(vec![
+                100.0 - crf as f64 + noise[crf as usize % noise.len()];
+                4
+            ])
+        }))
+        .unwrap();
+        assert!(choice.passed);
+        assert!(choice.scores[&choice.crf].iter().all(|s| *s >= 70.0));
+        assert!((27..=33).contains(&choice.crf), "{}", choice.crf);
+    }
+
+    #[test]
+    fn none_keeping_the_target_gives_the_lowest_crf() {
+        let choice = block_on(search_crf(16..=40, 28, 99.0, |crf| async move {
+            Ok(linear(crf))
+        }))
+        .unwrap();
+        assert_eq!(choice.crf, 16);
+        assert!(!choice.passed);
+        assert!(choice.scores.contains_key(&16));
+    }
+
+    #[test]
+    fn all_keeping_the_target_gives_the_highest_crf() {
+        let choice = block_on(search_crf(16..=55, 32, 10.0, |crf| async move {
+            Ok(linear(crf))
+        }))
+        .unwrap();
+        assert_eq!(choice.crf, 55);
+        assert!(choice.passed);
+    }
+
+    #[test]
+    fn a_start_outside_the_range_is_brought_into_it() {
+        let mut tried = vec![];
+        let choice = block_on(search_crf(16..=40, 60, 70.0, |crf| {
+            tried.push(crf);
+            async move { Ok(linear(crf)) }
+        }))
+        .unwrap();
+        assert_eq!(tried[0], 40);
+        assert_eq!(choice.crf, 30);
+    }
+
+    #[test]
+    fn a_failed_measure_stops_the_search() {
+        let result = block_on(search_crf(16..=40, 28, 70.0, |_| async {
+            Err(RsError::Error("ffmpeg".into()))
+        }));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn a_long_video_has_four_samples_spread_over_it() {
+        let windows = sample_windows(800.0);
+        assert_eq!(
+            windows,
+            vec![(98.0, 4.0), (298.0, 4.0), (498.0, 4.0), (698.0, 4.0)]
+        );
+        let windows = sample_windows(20.0);
+        assert_eq!(windows.len(), 4);
+        assert!(windows.iter().all(|(at, length)| at + length <= 20.0));
+    }
+
+    #[test]
+    fn a_short_video_is_one_sample_the_whole_video() {
+        assert_eq!(sample_windows(12.5), vec![(0.0, 12.5)]);
+    }
+
+    fn plain(codec: RsVideoCodec, vmaf: f32) -> VideoConvertRequest {
+        VideoConvertRequest {
+            codec: Some(codec),
+            vmaf: Some(vmaf),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_plain_reencode_with_a_target_is_accepted() {
+        for codec in [RsVideoCodec::H264, RsVideoCodec::H265, RsVideoCodec::AV1] {
+            assert!(check_request(&plain(codec, 95.0), false).is_ok());
+        }
+        assert!(check_request(&plain(RsVideoCodec::H265, 100.0), false).is_ok());
+        // Without a target anything goes.
+        let request = VideoConvertRequest {
+            width: Some("640".into()),
+            ..Default::default()
+        };
+        assert!(check_request(&request, false).is_ok());
+        // An empty list of texts changes nothing.
+        let request = VideoConvertRequest {
+            texts: Some(vec![]),
+            ..plain(RsVideoCodec::H265, 95.0)
+        };
+        assert!(check_request(&request, false).is_ok());
+    }
+
+    #[test]
+    fn a_target_outside_0_to_100_is_refused() {
+        for vmaf in [0.0, -1.0, 100.5, f32::NAN, f32::INFINITY] {
+            let request = plain(RsVideoCodec::H265, vmaf);
+            assert!(matches!(
+                check_request(&request, false),
+                Err(RsError::InvalidParams(_))
+            ));
+            assert!(check_request(&request, true).is_err(), "plugin too: {vmaf}");
+        }
+    }
+
+    #[test]
+    fn a_target_on_a_changed_picture_is_refused_but_a_plugin_gets_it() {
+        let base = plain(RsVideoCodec::H265, 95.0);
+        let changed = [
+            VideoConvertRequest {
+                width: Some("1280".into()),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                height: Some("720".into()),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                crop_width: Some(100),
+                crop_height: Some(100),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                aspect_ratio: Some("1/1".into()),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                framerate: Some(24),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                overlay: Some(Default::default()),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                texts: Some(vec![VideoTextOverlay::default()]),
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                intervals: vec![VideoConvertInterval::default()],
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                codec: None,
+                ..base.clone()
+            },
+            VideoConvertRequest {
+                codec: Some(RsVideoCodec::Custom("vp9".into())),
+                ..base.clone()
+            },
+        ];
+        for request in changed {
+            assert!(
+                matches!(
+                    check_request(&request, false),
+                    Err(RsError::InvalidParams(_))
+                ),
+                "{request:?}"
+            );
+            assert!(check_request(&request, true).is_ok(), "{request:?}");
+        }
+    }
+
+    #[test]
+    fn sources_above_1080p_use_the_4k_model() {
+        assert_eq!(vmaf_model(1920, 1080), "vmaf_v0.6.1");
+        assert_eq!(vmaf_model(1080, 1920), "vmaf_v0.6.1");
+        assert_eq!(vmaf_model(1280, 720), "vmaf_v0.6.1");
+        assert_eq!(vmaf_model(3840, 2160), "vmaf_4k_v0.6.1");
+        assert_eq!(vmaf_model(2560, 1440), "vmaf_4k_v0.6.1");
+    }
+
+    #[test]
+    fn the_mean_is_read_from_the_libvmaf_log() {
+        let log = r#"{"version":"3.0.0","frames":[],"pooled_metrics":{"integer_motion":{"mean":3.2},"vmaf":{"min":90.1,"max":99.0,"mean":95.42,"harmonic_mean":95.3}}}"#;
+        assert_eq!(parse_vmaf_log(log), Some(95.42));
+        let log = r#"{"pooled_metrics":{"integer_motion2":{"mean":1.0},"vmaf_4k":{"mean":97.5}}}"#;
+        assert_eq!(parse_vmaf_log(log), Some(97.5));
+        assert_eq!(parse_vmaf_log("not json"), None);
+        assert_eq!(parse_vmaf_log(r#"{"pooled_metrics":{}}"#), None);
+    }
+
+    /// A real search with the server's FFmpeg on a generated clip: `cargo test vmaf_real
+    /// -- --ignored --nocapture`, with FFmpeg (libvmaf) next to the test binary.
+    /// `VMAF_TEST_SIZE` (1920x1080), `VMAF_TEST_SECONDS` (30), `VMAF_TEST_NOISE` (8: grain
+    /// changing every frame; 20 keeps any encode under 95), `VMAF_TEST_TARGET` (95), or
+    /// `VMAF_TEST_SOURCE`, a video to measure instead.
+    #[tokio::test]
+    #[ignore]
+    async fn vmaf_real_search_on_a_generated_clip() {
+        let size = std::env::var("VMAF_TEST_SIZE").unwrap_or("1920x1080".into());
+        let seconds = std::env::var("VMAF_TEST_SECONDS").unwrap_or("30".into());
+        let noise = std::env::var("VMAF_TEST_NOISE").unwrap_or("8".into());
+        let target: f64 = std::env::var("VMAF_TEST_TARGET")
+            .ok()
+            .and_then(|t| t.parse().ok())
+            .unwrap_or(95.0);
+        let dir = std::env::temp_dir().join(format!("rs-vmaf-test-{}", nanoid::nanoid!(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A video of yours (only read), or a generated one.
+        let source = match std::env::var("VMAF_TEST_SOURCE") {
+            Ok(path) => PathBuf::from(path),
+            Err(_) => {
+                let source = dir.join("source.mkv");
+                let status = Command::new(VideoCommandBuilder::get_ffmpeg_path())
+                    .args(["-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i"])
+                    .arg(format!(
+                        "testsrc2=s={size}:r=30,noise=alls={noise}:allf=t,format=yuv420p"
+                    ))
+                    .args([
+                        "-t",
+                        &seconds,
+                        "-c:v",
+                        "libx264",
+                        "-qp",
+                        "0",
+                        "-preset",
+                        "ultrafast",
+                    ])
+                    .arg(&source)
+                    .status()
+                    .await
+                    .unwrap();
+                assert!(status.success());
+                source
+            }
+        };
+        assert!(libvmaf_available().await);
+        println!("NVENC: {:?}", nvenc_support().await);
+        let started = std::time::Instant::now();
+        let choice = find_crf(
+            source.to_str().unwrap(),
+            &RsVideoCodec::H265,
+            target,
+            &dir.join("work"),
+            &CancellationToken::new(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
+        println!(
+            "chosen crf {} (kept: {}) in {:.1}s",
+            choice.crf,
+            choice.passed,
+            started.elapsed().as_secs_f64()
+        );
+        for (crf, scores) in &choice.scores {
+            println!("  crf {crf}: {scores:?}");
+        }
+        assert!(!dir.join("work").exists(), "samples removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_progress_counts_on_three_crf_then_waits() {
+        // 4 samples per crf: 12 expected.
+        assert_eq!(search_fraction(3, 1, 4), 0.25);
+        assert_eq!(search_fraction(6, 2, 4), 0.5);
+        assert_eq!(search_fraction(12, 3, 4), 0.99);
+        // A fourth crf: out of 16 now, lower than told before (the progress waits).
+        assert_eq!(search_fraction(13, 4, 4), 13.0 / 16.0);
+        // A short video: one sample per crf.
+        assert!((search_fraction(1, 1, 1) - 1.0 / 3.0).abs() < 1e-9);
+
+        let told = std::sync::Mutex::new(Vec::new());
+        let on_progress = |fraction: f64| told.lock().unwrap().push(fraction);
+        let progress = SearchProgress::new(4, &on_progress);
+        for candidate in 1..=4 {
+            assert_eq!(progress.candidate_started(), candidate);
+            for _ in 0..4 {
+                progress.sample_scored(candidate);
+            }
+        }
+        let told = told.into_inner().unwrap();
+        assert!(
+            told.windows(2).all(|w| w[0] < w[1]),
+            "never goes back: {told:?}"
+        );
+        assert!(told.iter().all(|f| *f < 1.0));
+    }
+}

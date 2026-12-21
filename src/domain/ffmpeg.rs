@@ -31,6 +31,31 @@ impl FfprobeResult {
         }
     }
 
+    /// The video stream FFmpeg converts when no stream is mapped: the largest picture, a
+    /// stream marked default counting 5 million pixels more, a cover (attached picture)
+    /// only without anything else; the first on a tie.
+    pub fn converted_video_stream(&self) -> Option<&FfprobeStream> {
+        let score = |stream: &FfprobeStream| -> u64 {
+            let disposition = stream.disposition.clone().unwrap_or_default();
+            if disposition.attached_pic != 0 {
+                return 1;
+            }
+            let area = stream.width.unwrap_or(0) as u64 * stream.height.unwrap_or(0) as u64;
+            area + if disposition.default != 0 {
+                5_000_000
+            } else {
+                0
+            }
+        };
+        self.streams
+            .iter()
+            .filter(|x| x.codec_type == CodecType::Video)
+            .fold(None, |best: Option<&FfprobeStream>, stream| match best {
+                Some(best) if score(best) >= score(stream) => Some(best),
+                _ => Some(stream),
+            })
+    }
+
     pub fn video_stream(&self) -> Option<&FfprobeStream> {
         self.streams
             .iter()
@@ -62,6 +87,17 @@ pub struct FfprobeStream {
     pub nb_frames: Option<String>,
     pub tags: Option<StreamTags>,
     pub r_frame_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<StreamDisposition>,
+}
+
+/// What ffprobe says a stream is for (1 or 0).
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default)]
+pub struct StreamDisposition {
+    #[serde(default)]
+    pub default: i64,
+    #[serde(default)]
+    pub attached_pic: i64,
 }
 
 impl FfprobeStream {
@@ -113,4 +149,38 @@ pub struct StreamTags {
     number_of_frames: Option<String>,
     #[serde(rename = "DURATION")]
     duration: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_converted_stream_is_the_largest_picture_not_a_cover() {
+        let probe: FfprobeResult = serde_json::from_value(serde_json::json!({
+            "format": { "duration": "10.0" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "width": 600, "height": 600,
+                  "disposition": { "default": 0, "attached_pic": 1 } },
+                { "index": 1, "codec_type": "audio" },
+                { "index": 2, "codec_type": "video", "width": 1280, "height": 720 },
+                { "index": 3, "codec_type": "video", "width": 1920, "height": 1080,
+                  "disposition": { "default": 0, "attached_pic": 0 } },
+                { "index": 4, "codec_type": "video", "width": 1920, "height": 1080 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(probe.converted_video_stream().map(|s| s.index), Some(3));
+        // A stream marked default wins over a somewhat larger one.
+        let probe: FfprobeResult = serde_json::from_value(serde_json::json!({
+            "format": { "duration": "10.0" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "width": 2560, "height": 1440 },
+                { "index": 1, "codec_type": "video", "width": 1920, "height": 1080,
+                  "disposition": { "default": 1 } }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(probe.converted_video_stream().map(|s| s.index), Some(1));
+    }
 }
