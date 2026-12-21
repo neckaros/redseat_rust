@@ -1323,7 +1323,9 @@ impl VideoCommandBuilder {
             }
             let line_spit = line.split('=').collect::<Vec<&str>>();
 
-            if line_spit[0] == "frame" {
+            // `-progress` lines are one `key=value`; ffmpeg's stats line on stderr
+            // ("frame=  100 fps= 29 ...") is not progress.
+            if line_spit.len() == 2 && line_spit[0] == "frame" {
                 if let Some(frames) = frames {
                     let frame_number = line_spit[1].parse::<isize>();
                     if let Ok(frame_number) = frame_number {
