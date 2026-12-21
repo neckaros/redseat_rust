@@ -611,6 +611,21 @@ one only over https, one without a domain everywhere. A request waiting for the 
 `selectedFile` asks for a file. Nothing is added to a service unless the user chooses
 to (`POST .../plugins/requests/add`).
 
+A file its host cuts (the connection closed, or idle 5 minutes, or its body ending
+cleanly, before its last byte) goes on where it stopped (`resuming_body` in
+`src/plugins/sources/mod.rs`): the server asks for the rest as a range of the same file
+(`Range` from the next byte, `If-Range` with its strong ETag, quoted, else its
+Last-Modified) and takes only a `206` that starts at that byte, ends where the file does,
+has the same total size, a `Content-Length` that is its range's, and the same validator
+when it says one (a host ignoring `If-Range` answers with the new file's). It asks up to 5
+times in a row with no byte coming in between, 1 then 2… seconds apart; past that, or
+when the host answers anything else, the cut is the read's error. A body going past its
+last byte fails. An answer of unknown length or compressed (reqwest takes the length away
+from an answer it decompresses) can't be placed in its file, and one with neither a strong
+ETag nor a Last-Modified can't ask for the rest of that same file only (a file changed at
+the same size would be joined to the old one): a cut ends them. A reader dropped stops
+the read at once, a rest being asked included.
+
 ### A streaming manifest
 
 A request with a `manifest` (`{kind: "dash" | "hls", data?, fallback?}`) is a video
