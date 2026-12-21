@@ -1070,7 +1070,8 @@ mod tests {
                     INSERT INTO media_people_mapping (media_ref, people_ref) VALUES
                         ('alone', 'source'), ('both', 'source'), ('both', 'target'),
                         ('untouched', 'other');
-                    UPDATE medias SET modified = 1;",
+                    UPDATE medias SET modified = 1;
+                    UPDATE medias SET modified = 4000000000000 WHERE id = 'alone';",
                 )?;
                 Ok(())
             })
@@ -1103,9 +1104,11 @@ mod tests {
             })
             .await
             .unwrap();
-        for (id, modified) in modified {
-            assert_eq!(modified > 1, id != "untouched", "{id}");
-        }
+        // Forward, also from a date ahead of the clock.
+        let modified: std::collections::HashMap<String, i64> = modified.into_iter().collect();
+        assert_eq!(modified["alone"], 4000000000001);
+        assert!(modified["both"] > 1);
+        assert_eq!(modified["untouched"], 1);
         let people: Vec<(&str, &str)> = people
             .iter()
             .map(|(m, p)| (m.as_str(), p.as_str()))

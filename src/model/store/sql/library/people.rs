@@ -1158,13 +1158,6 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                     let rows = query.query_map([&source_id], |row| row.get::<_, String>(0))?;
                     rows.collect::<rusqlite::Result<Vec<_>>>()?
                 };
-                // Moving a mapping is an update, which no trigger sees.
-                tx.execute(
-                    "UPDATE medias SET modified = round((julianday('now') - 2440587.5)*86400.0 * 1000)
-                     WHERE id IN (SELECT media_ref FROM media_people_mapping WHERE people_ref = ?)",
-                    [&source_id],
-                )?;
-
                 // 1. Update people_faces table
                 let faces_affected = tx.execute(
                     "UPDATE people_faces SET people_ref = ? WHERE people_ref = ?",
@@ -1187,6 +1180,17 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 tx.execute(
                     "UPDATE media_people_mapping SET people_ref = ? WHERE people_ref = ?",
                     params![target_id, source_id],
+                )?;
+
+                // Moving a mapping is an update, which no trigger sees. After the moves (a
+                // removed duplicate's trigger sets the clock's time), and always forward, even
+                // past a date ahead of the clock.
+                tx.execute(
+                    "UPDATE medias SET modified = max(
+                        round((julianday('now') - 2440587.5)*86400.0 * 1000),
+                        ifnull(modified, 0) + 1)
+                     WHERE id IN (SELECT value FROM json_each(?))",
+                    [serde_json::to_string(&medias).unwrap_or_default()],
                 )?;
 
                 // Preserve book/movie/show credits when the source person is merged away.
