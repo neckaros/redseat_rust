@@ -306,8 +306,12 @@ pub async fn find_crf(
         .duration()
         .filter(|d| *d > 0.0)
         .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
-    let (width, height) = probe.size();
-    let model = vmaf_model(width.unwrap_or(0), height.unwrap_or(0));
+    // The stream the conversion encodes, sampled and scored.
+    let video = probe
+        .converted_video_stream()
+        .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+    let stream = video.index;
+    let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
     let windows = sample_windows(duration);
     let nvenc = nvenc_support().await;
     let start = default_crf(codec, &nvenc);
@@ -332,6 +336,7 @@ pub async fn find_crf(
         codec,
         work_dir: &work.0,
         cancel,
+        stream,
         gpu_format,
         gpu_decode: &gpu_decode,
     };
@@ -454,6 +459,8 @@ struct Sampler<'a> {
     codec: &'a RsVideoCodec,
     work_dir: &'a Path,
     cancel: &'a CancellationToken,
+    /// Index of the source's stream sampled (the one the conversion encodes).
+    stream: isize,
     /// Pixel format of the frames NVDEC gives the encoder.
     gpu_format: &'static str,
     /// Whether the samples are still decoded by the GPU.
@@ -486,6 +493,7 @@ impl Sampler<'_> {
     async fn score(&self, sample: &Path, window: (f64, f64), model: &str) -> RsResult<f64> {
         score_sample(
             self.source,
+            self.stream,
             sample,
             window.0,
             window.1,
@@ -517,8 +525,15 @@ async fn encode_sample(
         .add_input_option(at.to_string())
         .add_input_option("-t")
         .add_input_option(length.to_string());
-    if let Some(format) = gpu_format {
-        builder.decode_on_gpu(format);
+    match gpu_format {
+        Some(format) => {
+            builder.decode_on_gpu(format, sampler.stream);
+        }
+        None => {
+            builder
+                .add_out_option("-map")
+                .add_out_option(format!("0:{}", sampler.stream));
+        }
     }
     builder.remove_audio();
     builder.add_out_option("-sn").add_out_option("-dn");
@@ -532,11 +547,12 @@ async fn encode_sample(
 }
 
 /// The mean VMAF of `sample` (in `work_dir`) against the same part of `source`
-/// (absolute), both at their own size and as coded (not rotated), in 10 bits, frame by
+/// (absolute), its stream `stream`, both at their own size and as coded (not rotated), in 10 bits, frame by
 /// frame until the shorter ends; every second frame scored. Read from libvmaf's JSON log,
 /// written in `work_dir`.
 async fn score_sample(
     source: &str,
+    stream: isize,
     sample: &Path,
     at: f64,
     length: f64,
@@ -564,7 +580,7 @@ async fn score_sample(
     // a repeated frame of the other.
     let filter = format!(
         "[0:v:0]settb=AVTB,setpts=N,format=yuv420p10le[dist];\
-         [1:v:0]settb=AVTB,setpts=N,format=yuv420p10le[ref];\
+         [1:{stream}]settb=AVTB,setpts=N,format=yuv420p10le[ref];\
          [dist][ref]libvmaf=model=version={model}:n_threads={threads}:n_subsample=2:log_fmt=json:log_path={log_name}:shortest=1:repeatlast=0"
     );
     let sample_name = sample

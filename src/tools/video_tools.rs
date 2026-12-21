@@ -728,10 +728,12 @@ impl VideoCommandBuilder {
         self.nvenc.cuda
     }
 
-    /// Decodes the input on the GPU (NVDEC) into frames of `format` (`nv12`, `p010le`)
-    /// that stay there for an NVENC encoder; before [`Self::set_video_codec`]. FFmpeg fails
-    /// on a source NVDEC can't decode.
-    pub fn decode_on_gpu(&mut self, format: &str) -> &mut Self {
+    /// Decodes the input's stream `stream` (its index) on the GPU (NVDEC) into frames of
+    /// `format` (`nv12`, `p010le`) that stay there for an NVENC encoder; first of the video
+    /// effects, before [`Self::set_video_codec`]. FFmpeg fails on a source NVDEC can't
+    /// decode.
+    pub fn decode_on_gpu(&mut self, format: &str, stream: isize) -> &mut Self {
+        self.current_effect_input = format!("0:{stream}");
         self.add_input_option("-hwaccel")
             .add_input_option("cuda")
             .add_input_option("-hwaccel_output_format")
@@ -872,11 +874,14 @@ impl VideoCommandBuilder {
                 if self.nvenc.hevc {
                     let cq = crf.unwrap_or(HEVC_NVENC_DEFAULT_CQ);
                     let level_51 = match self.get_probe_result().await {
-                        Ok(probe) => match (probe.size(), probe.video_stream()) {
-                            ((Some(width), Some(height)), Some(stream)) => {
-                                fits_hevc_level_51(width, height, stream.fps())
-                            }
-                            _ => true,
+                        Ok(probe) => match probe.converted_video_stream() {
+                            Some(stream) => match (stream.width, stream.height) {
+                                (Some(width), Some(height)) => {
+                                    fits_hevc_level_51(width, height, stream.fps())
+                                }
+                                _ => true,
+                            },
+                            None => true,
                         },
                         Err(_) => true,
                     };
