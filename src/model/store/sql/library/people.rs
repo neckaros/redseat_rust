@@ -23,6 +23,13 @@ use crate::{
     tools::{array_tools::replace_add_remove_from_array, serialization::optional_serde_to_string},
 };
 
+/// What a person's merge into another moved: their faces, and the medias they were on.
+#[derive(Debug, Default)]
+pub struct TransferredPerson {
+    pub faces: usize,
+    pub medias: Vec<String>,
+}
+
 impl SqliteLibraryStore {
     pub(super) const PEOPLE_FIELDS: &str = "id, name, socials, type, alt, portrait, params, birthday, modified, added, posterv, generated, imdb, slug, tmdb, trakt, death, gender, country, bio, otherids";
 
@@ -1125,13 +1132,17 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
         Ok(())
     }
 
+    /// Moves everything of a person to another, in one transaction: their faces, their
+    /// medias and their credits. The medias they were on have their `modified` moved
+    /// forward (a client syncing on modified dates reads them again) and are answered, for
+    /// the events, with the number of faces moved.
     pub async fn transfer_faces_between_people(
         &self,
         source_person_id: &str,
         target_person_id: &str,
-    ) -> Result<usize> {
+    ) -> Result<TransferredPerson> {
         if source_person_id == target_person_id {
-            return Ok(0);
+            return Ok(TransferredPerson::default());
         }
         let source_id = source_person_id.to_string();
         let target_id = target_person_id.to_string();
@@ -1140,6 +1151,13 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
             .call(move |conn| {
                 let tx = conn.transaction()?;
 
+                let medias = {
+                    let mut query = tx.prepare(
+                        "SELECT DISTINCT media_ref FROM media_people_mapping WHERE people_ref = ?",
+                    )?;
+                    let rows = query.query_map([&source_id], |row| row.get::<_, String>(0))?;
+                    rows.collect::<rusqlite::Result<Vec<_>>>()?
+                };
                 // 1. Update people_faces table
                 let faces_affected = tx.execute(
                     "UPDATE people_faces SET people_ref = ? WHERE people_ref = ?",
@@ -1159,9 +1177,20 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 )?;
 
                 // Update remaining source mappings to target
-                let mappings_affected = tx.execute(
+                tx.execute(
                     "UPDATE media_people_mapping SET people_ref = ? WHERE people_ref = ?",
                     params![target_id, source_id],
+                )?;
+
+                // Moving a mapping is an update, which no trigger sees. After the moves (a
+                // removed duplicate's trigger sets the clock's time), and always forward, even
+                // past a date ahead of the clock.
+                tx.execute(
+                    "UPDATE medias SET modified = max(
+                        round((julianday('now') - 2440587.5)*86400.0 * 1000),
+                        ifnull(modified, 0) + 1)
+                     WHERE id IN (SELECT value FROM json_each(?))",
+                    [serde_json::to_string(&medias).unwrap_or_default()],
                 )?;
 
                 // Preserve book/movie/show credits when the source person is merged away.
@@ -1197,7 +1226,10 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 }
 
                 tx.commit()?;
-                Ok(faces_affected)
+                Ok(TransferredPerson {
+                    faces: faces_affected,
+                    medias,
+                })
             })
             .await?;
         Ok(res)

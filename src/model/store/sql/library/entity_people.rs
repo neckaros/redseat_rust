@@ -1043,6 +1043,86 @@ mod tests {
         }
     }
 
+    /// A client syncing on modified dates must see the medias name the person merged into.
+    #[tokio::test]
+    async fn person_merge_moves_their_medias_modified_dates_forward() {
+        let store = store().await;
+        for id in ["source", "target", "other"] {
+            store
+                .add_person(PersonForInsert {
+                    id: id.into(),
+                    person: PersonForAdd {
+                        name: id.into(),
+                        ..Default::default()
+                    },
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .connection
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO medias (id, name, type, mimetype) VALUES
+                        ('alone', 'a', 'photo', 'image/jpeg'),
+                        ('both', 'b', 'photo', 'image/jpeg'),
+                        ('untouched', 'c', 'photo', 'image/jpeg');
+                    INSERT INTO media_people_mapping (media_ref, people_ref) VALUES
+                        ('alone', 'source'), ('both', 'source'), ('both', 'target'),
+                        ('untouched', 'other');
+                    UPDATE medias SET modified = 1;
+                    UPDATE medias SET modified = 4000000000000 WHERE id = 'alone';",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let mut transferred = store
+            .transfer_faces_between_people("source", "target")
+            .await
+            .unwrap();
+        transferred.medias.sort();
+        assert_eq!(transferred.medias, vec!["alone", "both"]);
+        let (modified, people) = store
+            .connection
+            .call(|conn| {
+                let modified = conn
+                    .prepare("SELECT id, modified FROM medias ORDER BY id")?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let people = conn
+                    .prepare(
+                        "SELECT media_ref, people_ref FROM media_people_mapping ORDER BY media_ref",
+                    )?
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((modified, people))
+            })
+            .await
+            .unwrap();
+        // Forward, also from a date ahead of the clock.
+        let modified: std::collections::HashMap<String, i64> = modified.into_iter().collect();
+        assert_eq!(modified["alone"], 4000000000001);
+        assert!(modified["both"] > 1);
+        assert_eq!(modified["untouched"], 1);
+        let people: Vec<(&str, &str)> = people
+            .iter()
+            .map(|(m, p)| (m.as_str(), p.as_str()))
+            .collect();
+        assert_eq!(
+            people,
+            vec![
+                ("alone", "target"),
+                ("both", "target"),
+                ("untouched", "other")
+            ]
+        );
+    }
+
     #[tokio::test]
     async fn credit_ranks_survive_person_merges() {
         let store = store().await;

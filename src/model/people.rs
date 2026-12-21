@@ -1685,7 +1685,7 @@ impl ModelController {
 
         // Transfer faces
         let store = self.store.get_library_store(library_id)?;
-        let faces_transferred = store
+        let transferred = store
             .transfer_faces_between_people(source_person_id, target_person_id)
             .await?;
 
@@ -1693,7 +1693,20 @@ impl ModelController {
         self.remove_person(library_id, source_person_id, requesting_user)
             .await?;
 
-        Ok(faces_transferred)
+        // Their medias now name the person merged into (a person can be on thousands).
+        if !transferred.medias.is_empty() {
+            let (mc, library) = (self.clone(), library_id.to_string());
+            tokio::spawn(async move {
+                mc.send_media_update_events(
+                    &library,
+                    &transferred.medias,
+                    &ConnectedUser::ServerAdmin,
+                )
+                .await;
+            });
+        }
+
+        Ok(transferred.faces)
     }
 
     pub async fn get_medias_for_face_processing(
