@@ -17,7 +17,7 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video, without_query,
+    FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video_until, without_query,
 };
 use crate::error::{RsError, RsResult};
 use crate::tools::log::{LogServiceType, log_info, log_warn};
@@ -322,7 +322,7 @@ pub async fn find_crf(
     };
     let source = source.as_str();
     let work_dir = std::path::absolute(work_dir)?;
-    let probe = probe_video(source).await?;
+    let probe = probe_video_until(source, cancel).await?;
     let duration = probe
         .duration()
         .filter(|d| *d > 0.0)

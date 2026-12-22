@@ -130,6 +130,9 @@ pub const CRYPTO_HEADER_SIZE: u64 = 16 + 4 + 4 + 32 + 256;
 /// Smallest map cell of `get_medias_geo`, in degrees (about 11 m).
 pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
 const PLUGIN_CONVERT_CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the server measures the quality of a plugin's job at most (a source that
+/// stalls would hold the next ones): the job then keeps its own `crf`.
+const PLUGIN_CONVERT_MEASURE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// A plugin job fails once its status could not be read this many times in a row...
 const PLUGIN_CONVERT_STATUS_MAX_FAILURES: usize = 3;
 /// ...over this long at least: a converter starting cold (a serverless one) answers
@@ -4592,7 +4595,12 @@ impl ModelController {
         drop(measures);
         let mc = self.clone();
         tokio::spawn(async move {
-            let result = mc.measure_plugin_convert_job(&id, &cancel).await;
+            let result = tokio::time::timeout(
+                PLUGIN_CONVERT_MEASURE_TIMEOUT,
+                mc.measure_plugin_convert_job(&id, &cancel),
+            )
+            .await
+            .unwrap_or_else(|_| Err(RsError::Error("timed out".to_string()).into()));
             if let Err(error) = &result
                 && !cancel.is_cancelled()
             {
@@ -4638,7 +4646,11 @@ impl ModelController {
         // Read through the server: the file may be in a plugin's storage, or encrypted. No
         // encryption guard held here, the route takes its own.
         let source = self
-            .get_media_uri(&item.library_id, &item.media_id, Some(7200))
+            .get_media_uri(
+                &item.library_id,
+                &item.media_id,
+                Some(PLUGIN_CONVERT_MEASURE_TIMEOUT.as_secs()),
+            )
             .await?;
         let work_dir = get_server_local_path()
             .await?

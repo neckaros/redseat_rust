@@ -311,11 +311,13 @@ pub fn crf_for_encoder(codec: &RsVideoCodec, crf: u16, from_hw: bool, to_hw: boo
         (true, false) => -nvenc_crf_offset(codec),
         _ => 0,
     };
-    let crf = crf as i32 + offset;
-    match vmaf::crf_range(codec) {
-        Some(range) => crf.clamp(*range.start() as i32, *range.end() as i32) as u16,
-        None => crf.max(0) as u16,
-    }
+    // The encoders' own scale, wider than the search's; not 0: lossless for x264, no
+    // constant quality for NVENC.
+    let highest = match codec {
+        RsVideoCodec::AV1 => 63,
+        _ => 51,
+    };
+    (crf as i32 + offset).clamp(1, highest) as u16
 }
 
 /// `text` without the query of the URL `uri`, which carries a temporary token.
@@ -838,7 +840,8 @@ impl VideoCommandBuilder {
         if let Some(probe) = &self.probe {
             Ok(probe.clone())
         } else {
-            let probe = probe_video(&self.path).await?;
+            let cancel = self.cancel.clone().unwrap_or_default();
+            let probe = probe_video_until(&self.path, &cancel).await?;
             self.probe = Some(probe.clone());
             Ok(probe)
         }
@@ -1565,6 +1568,17 @@ pub async fn video_hardware() -> Result<Vec<String>, Error> {
     Ok(results)
 }
 
+/// [`probe_video`], stopped once `cancel` is cancelled (a source by URL may stall).
+pub async fn probe_video_until(
+    uri: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<FfprobeResult, Error> {
+    tokio::select! {
+        probe = probe_video(uri) => probe,
+        _ = cancel.cancelled() => Err(Error::Error("Conversion canceled".to_string())),
+    }
+}
+
 pub async fn probe_video(uri: &str) -> Result<FfprobeResult, Error> {
     let _lock = FFPROBE_LOCK.read().await;
     let output = Command::new(VideoCommandBuilder::get_ffprobe_path())
@@ -1576,6 +1590,8 @@ pub async fn probe_video(uri: &str) -> Result<FfprobeResult, Error> {
         .arg("-of")
         .arg("json")
         .arg(uri)
+        // A dropped probe stops ffprobe.
+        .kill_on_drop(true)
         .output()
         .await
         .map_err(|_| Error::Error("unable to probe video".to_owned()))?;
@@ -1957,8 +1973,9 @@ mod tests {
         assert_eq!(crf_for_encoder(&h265, 22, false, false), 22);
         assert_eq!(crf_for_encoder(&RsVideoCodec::H264, 20, false, true), 25);
         assert_eq!(crf_for_encoder(&RsVideoCodec::AV1, 30, false, true), 30);
-        // Kept in the encoder's scale.
-        assert_eq!(crf_for_encoder(&h265, 18, true, false), 16);
+        // Below what the search tries, within the encoder's scale.
+        assert_eq!(crf_for_encoder(&h265, 20, true, false), 13);
+        assert_eq!(crf_for_encoder(&h265, 5, true, false), 1);
         assert_eq!(crf_for_encoder(&h265, 50, false, true), 51);
     }
 
