@@ -16,7 +16,9 @@ use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use super::{FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video};
+use super::{
+    FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video, without_query,
+};
 use crate::error::{RsError, RsResult};
 use crate::tools::log::{LogServiceType, log_info, log_warn};
 
@@ -33,7 +35,8 @@ const MODEL_4K_ABOVE_LINES: u32 = 1080;
 /// Refuses a request the server can't convert: a `min_gain` outside [0, 100], a `vmaf`
 /// outside (0, 100], and, for a conversion of the server (`plugin` false), a `vmaf` on
 /// anything but a plain re-encode (H.264, H.265 or AV1, the picture unchanged), the only
-/// conversion its samples can measure. A plugin's conversion gets the request as it is.
+/// conversion its samples can measure. A plugin gets any other request as it is, not
+/// measured.
 pub fn check_request(request: &VideoConvertRequest, plugin: bool) -> RsResult<()> {
     if let Some(gain) = request.min_gain
         && !(0.0..=100.0).contains(&gain)
@@ -297,7 +300,8 @@ impl Drop for WorkDir {
 /// Finds the `crf` of a conversion of `source` to `codec` keeping `target`: each sample
 /// encoded with the conversion's own settings ([`VideoCommandBuilder::set_video_codec`])
 /// and scored against the source, in `work_dir` (created, then removed); the next sample
-/// is encoded while one is scored. Stops once `cancel` is cancelled.
+/// is encoded while one is scored. `source` is a file or an `http` URL. Stops once
+/// `cancel` is cancelled.
 pub async fn find_crf(
     source: &str,
     codec: &RsVideoCodec,
@@ -308,10 +312,15 @@ pub async fn find_crf(
 ) -> RsResult<CrfChoice> {
     let range = crf_range(codec).ok_or(RsError::InvalidParams(format!("vmaf: {codec:?}")))?;
     // Absolute: the scoring runs in `work_dir`.
-    let source = std::path::absolute(source)?;
-    let source = source
-        .to_str()
-        .ok_or(RsError::Error(format!("vmaf: source path {source:?}")))?;
+    let source = if source.starts_with("http://") || source.starts_with("https://") {
+        source.to_string()
+    } else {
+        let path = std::path::absolute(source)?;
+        path.to_str()
+            .ok_or(RsError::Error(format!("vmaf: source path {path:?}")))?
+            .to_string()
+    };
+    let source = source.as_str();
     let work_dir = std::path::absolute(work_dir)?;
     let probe = probe_video(source).await?;
     let duration = probe
@@ -335,12 +344,7 @@ pub async fn find_crf(
         RsVideoCodec::AV1 => "p010le",
         _ => "nv12",
     };
-    let gpu_decode = AtomicBool::new(match codec {
-        RsVideoCodec::H264 => nvenc.cuda,
-        RsVideoCodec::H265 => nvenc.hevc,
-        RsVideoCodec::AV1 => nvenc.av1,
-        _ => false,
-    });
+    let gpu_decode = AtomicBool::new(nvenc.encodes(codec));
 
     tokio::fs::create_dir_all(&work_dir).await?;
     let work = WorkDir(work_dir);
@@ -652,7 +656,7 @@ async fn score_sample(
     if !status.success() {
         return Err(RsError::Error(format!(
             "vmaf: ffmpeg failed: {}",
-            String::from_utf8_lossy(&stderr).trim()
+            without_query(String::from_utf8_lossy(&stderr).trim(), source)
         )));
     }
     parse_vmaf_log(&log?).ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))

@@ -1,5 +1,6 @@
 use std::str::FromStr;
 
+use rs_plugin_common_interfaces::video::VideoConvertRequest;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use crate::{
@@ -186,41 +187,21 @@ impl SqliteStore {
     pub async fn list_queued_plugin_convert_jobs(
         &self,
         plugin_id: &str,
-        limit: Option<usize>,
     ) -> Result<Vec<PluginConvertQueueItem>> {
         let plugin_id = plugin_id.to_string();
         let row = self
             .server_store
             .call(move |conn| {
-                let sql = if limit.is_some() {
-                    format!(
-                        "SELECT {} FROM plugin_convert_queue
-                         WHERE plugin_id = ? AND status = ?
-                         ORDER BY added ASC LIMIT ?",
-                        PLUGIN_CONVERT_COLUMNS
-                    )
-                } else {
-                    format!(
-                        "SELECT {} FROM plugin_convert_queue
-                         WHERE plugin_id = ? AND status = ?
-                         ORDER BY added ASC",
-                        PLUGIN_CONVERT_COLUMNS
-                    )
-                };
-
-                let mut stmt = conn.prepare(&sql)?;
-                let queued = PluginConvertQueueStatus::Queued.to_string();
-                let rows = if let Some(limit) = limit {
-                    stmt.query_map(
-                        params![plugin_id, queued, limit],
-                        Self::row_to_plugin_convert_queue_item,
-                    )?
-                } else {
-                    stmt.query_map(
-                        params![plugin_id, queued],
-                        Self::row_to_plugin_convert_queue_item,
-                    )?
-                };
+                let mut stmt = conn.prepare(&format!(
+                    "SELECT {} FROM plugin_convert_queue
+                     WHERE plugin_id = ? AND status = ?
+                     ORDER BY added ASC",
+                    PLUGIN_CONVERT_COLUMNS
+                ))?;
+                let rows = stmt.query_map(
+                    params![plugin_id, PluginConvertQueueStatus::Queued.to_string()],
+                    Self::row_to_plugin_convert_queue_item,
+                )?;
                 let rows = rows.collect::<std::result::Result<Vec<_>, _>>()?;
                 Ok(rows)
             })
@@ -293,6 +274,31 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Replaces the request of a job its plugin doesn't have yet.
+    pub async fn update_plugin_convert_request(
+        &self,
+        id: &str,
+        request: &VideoConvertRequest,
+    ) -> Result<()> {
+        let id = id.to_string();
+        let request_json = serde_json::to_string(request)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE plugin_convert_queue SET request_json = ? WHERE id = ? AND status = ?",
+                    params![
+                        request_json,
+                        id,
+                        PluginConvertQueueStatus::Queued.to_string()
+                    ],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_plugin_convert_queue_item(&self, id: &str) -> Result<()> {
         let id = id.to_string();
         self.server_store
@@ -309,7 +315,7 @@ impl SqliteStore {
 mod tests {
     use std::{collections::HashMap, sync::RwLock};
 
-    use rs_plugin_common_interfaces::video::{RsVideoFormat, VideoConvertRequest};
+    use rs_plugin_common_interfaces::video::RsVideoFormat;
     use tokio_rusqlite::Connection;
 
     use crate::model::store::{SqliteStore, sql::migrate_database};
@@ -359,6 +365,19 @@ mod tests {
             .unwrap();
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].request.id, "convert-1");
+
+        // The crf measured for it, before its plugin gets it.
+        let mut request = queued[0].request.clone();
+        request.crf = Some(29);
+        store
+            .update_plugin_convert_request("convert-1", &request)
+            .await
+            .unwrap();
+        let queued = store
+            .list_queued_plugin_convert_jobs("plugin-1")
+            .await
+            .unwrap();
+        assert_eq!(queued[0].request.crf, Some(29));
 
         assert_eq!(
             store

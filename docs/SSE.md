@@ -684,7 +684,9 @@ interface ConvertProgress {
   request?: VideoConvertRequest | null;
   // True while the server measures the quality to keep for a request's `vmaf`, before
   // converting: status `processing`, `percent` how far the measure is (never going
-  // back). Left out otherwise; the conversion's own events then start again from 0.
+  // back). Left out otherwise; the conversion's own events then start again from 0. A
+  // plugin's job is measured by the server too: it is `queued` again until its plugin
+  // takes it.
   measuring?: boolean;
   // On the last event (`done`), the percent of the source's size the conversion saved
   // (negative when larger): with `completed`, or with `canceled` when it saved less than

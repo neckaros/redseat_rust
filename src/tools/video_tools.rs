@@ -279,6 +279,53 @@ pub struct NvencSupport {
     pub av1: bool,
 }
 
+impl NvencSupport {
+    /// Whether conversions to `codec` are encoded by the GPU.
+    pub fn encodes(&self, codec: &RsVideoCodec) -> bool {
+        match codec {
+            RsVideoCodec::H264 => self.cuda,
+            RsVideoCodec::H265 => self.hevc,
+            RsVideoCodec::AV1 => self.av1,
+            _ => false,
+        }
+    }
+}
+
+/// How many `crf` above the software encoder's NVENC keeps the same quality (VMAF 85 to
+/// 95), the mean rounded down: measured with the settings of [`VideoCommandBuilder::set_video_codec`]
+/// on four 1080p and 4K videos, 5.5 to 9.4 for HEVC, 3.1 to 7.9 for H.264. Not measured
+/// for AV1, whose two encoders share one scale.
+fn nvenc_crf_offset(codec: &RsVideoCodec) -> i32 {
+    match codec {
+        RsVideoCodec::H265 => 7,
+        RsVideoCodec::H264 => 5,
+        _ => 0,
+    }
+}
+
+/// The `crf` keeping on another encoder of `codec` about the quality `crf` keeps on this
+/// one, each encoder being hardware (`true`) or software: an estimate.
+pub fn crf_for_encoder(codec: &RsVideoCodec, crf: u16, from_hw: bool, to_hw: bool) -> u16 {
+    let offset = match (from_hw, to_hw) {
+        (false, true) => nvenc_crf_offset(codec),
+        (true, false) => -nvenc_crf_offset(codec),
+        _ => 0,
+    };
+    let crf = crf as i32 + offset;
+    match vmaf::crf_range(codec) {
+        Some(range) => crf.clamp(*range.start() as i32, *range.end() as i32) as u16,
+        None => crf.max(0) as u16,
+    }
+}
+
+/// `text` without the query of the URL `uri`, which carries a temporary token.
+fn without_query(text: &str, uri: &str) -> String {
+    match uri.split_once('?') {
+        Some((file, _)) => text.replace(uri, file),
+        None => text.to_string(),
+    }
+}
+
 /// The `cq` of `hevc_nvenc` when the request gives no `crf`.
 pub const HEVC_NVENC_DEFAULT_CQ: u16 = 28;
 
@@ -401,10 +448,12 @@ pub fn hqdn3d_params(denoise: VideoDenoise) -> &'static str {
 const LEVEL_51_PICTURE: f64 = 8_912_896.0;
 const LEVEL_51_RATE: f64 = 534_773_760.0;
 
-/// Whether a `width` x `height` picture at `fps` is within level 5.1's sample counts;
-/// an unknown frame rate is taken as 30.
+/// Whether a `width` x `height` picture at `fps` is within level 5.1's sample counts, as
+/// NVENC counts them: whole blocks of 64 (it refuses 5.1 for a 4098x2160); an unknown
+/// frame rate is taken as 30.
 fn fits_level_51_samples(width: u32, height: u32, fps: Option<f64>) -> bool {
-    let picture = width as f64 * height as f64;
+    let blocks = |side: u32| side.div_ceil(64) as f64 * 64.0;
+    let picture = blocks(width) * blocks(height);
     let fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
     picture <= LEVEL_51_PICTURE && picture * fps <= LEVEL_51_RATE
 }
@@ -1375,7 +1424,10 @@ impl VideoCommandBuilder {
             // A dropped run stops ffmpeg.
             .kill_on_drop(true);
 
-        println!("Video command: {}", self.cmd.printable());
+        println!(
+            "Video command: {}",
+            without_query(&self.cmd.printable().to_string(), &path)
+        );
 
         // Run the child command
         let mut child = self.cmd.spawn()?;
@@ -1400,7 +1452,7 @@ impl VideoCommandBuilder {
             let Some(line) = line else {
                 break;
             };
-            let line = line?;
+            let line = without_query(&line?, &path);
 
             if line.contains("error") {
                 log_error(LogServiceType::Other, format!("ffmpeg error: {}", line));
@@ -1897,6 +1949,30 @@ mod tests {
     }
 
     #[test]
+    fn a_crf_moves_to_the_other_encoder() {
+        let h265 = RsVideoCodec::H265;
+        assert_eq!(crf_for_encoder(&h265, 22, false, true), 29);
+        assert_eq!(crf_for_encoder(&h265, 29, true, false), 22);
+        assert_eq!(crf_for_encoder(&h265, 29, true, true), 29);
+        assert_eq!(crf_for_encoder(&h265, 22, false, false), 22);
+        assert_eq!(crf_for_encoder(&RsVideoCodec::H264, 20, false, true), 25);
+        assert_eq!(crf_for_encoder(&RsVideoCodec::AV1, 30, false, true), 30);
+        // Kept in the encoder's scale.
+        assert_eq!(crf_for_encoder(&h265, 18, true, false), 16);
+        assert_eq!(crf_for_encoder(&h265, 50, false, true), 51);
+    }
+
+    #[test]
+    fn a_token_is_left_out_of_a_logged_line() {
+        let uri = "http://localhost:8080/medias/1?sharetoken=abc";
+        assert_eq!(
+            without_query(&format!("{uri}: Server returned 404"), uri),
+            "http://localhost:8080/medias/1: Server returned 404"
+        );
+        assert_eq!(without_query("a.mp4: bad", "a.mp4"), "a.mp4: bad");
+    }
+
+    #[test]
     fn level_51_holds_up_to_4k_at_60_fps() {
         assert!(fits_hevc_level_51(1920, 1080, Some(120.0)));
         assert!(fits_hevc_level_51(3840, 2160, Some(60.0)));
@@ -1904,6 +1980,10 @@ mod tests {
         assert!(!fits_hevc_level_51(3840, 2160, Some(120.0)));
         assert!(!fits_hevc_level_51(5312, 2988, Some(30.0)));
         assert!(!fits_hevc_level_51(7680, 4320, Some(24.0)));
+        // Counted in whole blocks of 64: just past 4096x2176.
+        assert!(fits_hevc_level_51(4096, 2160, Some(60.0)));
+        assert!(!fits_hevc_level_51(4098, 2160, Some(30.0)));
+        assert!(!fits_av1_level_51(4098, 2160, Some(30.0)));
         // Few samples, a side too long.
         assert!(!fits_hevc_level_51(9000, 900, Some(30.0)));
         // AV1 also caps the width at 8192 and the height at 4352.

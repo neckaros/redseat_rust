@@ -181,15 +181,12 @@ fn merge_params(wasm_params: &[CustomParam], db_params: &[CustomParam]) -> Vec<C
 }
 
 impl ModelController {
-    pub(super) async fn clear_plugin_convert_concurrency_limit_cache(
-        &self,
-        plugin_id: Option<&str>,
-    ) {
-        let mut limits = self.plugin_convert_concurrency_limits.write().await;
+    pub(super) async fn clear_plugin_convert_capabilities_cache(&self, plugin_id: Option<&str>) {
+        let mut capabilities = self.plugin_convert_capabilities.write().await;
         if let Some(plugin_id) = plugin_id {
-            limits.remove(plugin_id);
+            capabilities.remove(plugin_id);
         } else {
-            limits.clear();
+            capabilities.clear();
         }
     }
 
@@ -315,8 +312,7 @@ impl ModelController {
     pub async fn reload_plugins(&self, requesting_user: &ConnectedUser) -> RsResult<()> {
         requesting_user.check_role(&UserRole::Admin)?;
         self.plugin_manager.reload().await?;
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         Ok(())
     }
 
@@ -366,7 +362,7 @@ impl ModelController {
         }
         // Its libraries or its credential may have changed.
         self.refresh_library_sign_ins().await;
-        self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
+        self.clear_plugin_convert_capabilities_cache(Some(plugin_id))
             .await;
         let mut plugin =
             self.store
@@ -418,8 +414,7 @@ impl ModelController {
         };
         self.store.add_plugin(plugin.clone()).await?;
         self.refresh_library_sign_ins().await;
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         let plugin = self.get_plugin(plugin.id, &requesting_user).await?;
         Ok(plugin)
     }
@@ -457,8 +452,7 @@ impl ModelController {
             self.queue_tagging_passes(&tagging_libraries).await;
         }
         self.refresh_library_sign_ins().await;
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         let plugin = self.get_plugin(plugin.id, &requesting_user).await?;
         Ok(plugin)
     }
@@ -480,7 +474,7 @@ impl ModelController {
 
         self.store.remove_plugin(plugin_id.to_string()).await?;
         self.refresh_library_sign_ins().await;
-        self.clear_plugin_convert_concurrency_limit_cache(Some(plugin_id))
+        self.clear_plugin_convert_capabilities_cache(Some(plugin_id))
             .await;
         // A site's runtime stays while another plugin row still uses it.
         if gallery_dl::path_category(&plugin.path).is_some()
