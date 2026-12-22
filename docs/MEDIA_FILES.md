@@ -151,6 +151,27 @@ to be done once (`pending_tasks`, `account_medias`): the task reading people's l
 does it once the plugins and gallery-dl's sites are loaded (an account written as its
 profile link needs them), trying again every minute after a failure.
 
+## Tags of people
+
+A person has tags of their own (`Person::tags`, tag ids; `PATCH
+/libraries/{libraryId}/people/{id}` with `addTags` and `removeTags`, `tags` when creating
+one; an id the library lacks is ignored, an upload key changes none), stored in
+`people_tag_mapping` (migration 077).
+
+- **A media filter by a tag also finds the medias of the people who have it**, or have a
+  tag under it: read when the query runs (`build_media_query`, so the listing, its count,
+  the map, the ids and the backups filtered by tag), never copied on the medias. A tag
+  taken off a person, a face corrected or people merged change what is found at once,
+  and tagging a person of thousands of medias writes one row and sends one `people`
+  event. A media's own tags (`relations.tags`) stay what is on the media itself.
+- With several tags, each must be found, on the media or on any of its people.
+- `tagsConfidence` applies to the medias' own tags: a person's have no confidence.
+- A change of a person's tags moves the person's `modified`, not their medias'.
+- Deleting a tag takes it off its people (triggers); merging it moves it (`merge_tag`);
+  merging people gives the tags of both to the one kept. Removing a model's tags keeps
+  one that a person has (`UNUSED`).
+- Books, movies, shows and channels are not found by the tags of their people.
+
 ## Photo positions
 
 A photo's `lat` and `long` come from its EXIF, signed by its `GPSLatitudeRef` and

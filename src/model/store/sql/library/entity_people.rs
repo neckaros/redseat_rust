@@ -131,7 +131,7 @@ impl SqliteLibraryStore {
         let mut query = conn.prepare(&Self::people_relations_sql(entity))?;
         let mut rows = query.query([serde_json::json!(ids)])?;
         while let Some(row) = rows.next()? {
-            let id: String = row.get(Self::PEOPLE_FIELDS.split(',').count() + 4)?;
+            let id: String = row.get(Self::PEOPLE_FIELDS_COUNT + 4)?;
             if let Some(relations) = snapshots.get_mut(&id) {
                 relations
                     .people_details
@@ -255,11 +255,7 @@ impl SqliteLibraryStore {
     }
 
     fn person_credit_fields(entity: PeopleEntity) -> String {
-        let person = Self::PEOPLE_FIELDS
-            .split(',')
-            .map(|field| format!("p.{}", field.trim()))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let person = Self::people_fields("p");
         let confidence = if matches!(entity, PeopleEntity::Book) {
             "m.confidence"
         } else {
@@ -284,7 +280,7 @@ impl SqliteLibraryStore {
                     )
                 })
         }
-        let offset = Self::PEOPLE_FIELDS.split(',').count();
+        let offset = Self::PEOPLE_FIELDS_COUNT;
         Ok(PersonWithRoles {
             person: Self::row_to_person(row)?,
             roles: values(row, offset)?,
@@ -352,7 +348,7 @@ impl SqliteLibraryStore {
         }
         let mut query = conn.prepare(&format!(
             "SELECT {} FROM people WHERE {} ORDER BY id LIMIT 2",
-            Self::PEOPLE_FIELDS,
+            Self::people_fields("people"),
             conditions.join(" OR "),
         ))?;
         let mut matches = query.query_map(params_from_iter(values), Self::row_to_person)?;
@@ -425,7 +421,7 @@ impl SqliteLibraryStore {
                 ])?;
                 (incoming.id, Some(ElementAction::Added))
             };
-            let person = tx.query_row(&format!("SELECT {} FROM people WHERE id = ?", Self::PEOPLE_FIELDS), [&id], Self::row_to_person)?;
+            let person = tx.query_row(&format!("SELECT {} FROM people WHERE id = ?", Self::people_fields("people")), [&id], Self::row_to_person)?;
             tx.commit()?;
             Ok(Some((person, action)))
         }).await?)

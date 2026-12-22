@@ -577,10 +577,11 @@ impl ModelController {
                 tags: tags.to_vec(),
             });
         }
-        // The medias and books that had the merged tag, on the target now.
-        if !merged.medias.is_empty() || !merged.books.is_empty() {
+        // The people, medias and books that had the merged tag, on the target now.
+        if !merged.people.is_empty() || !merged.medias.is_empty() || !merged.books.is_empty() {
             let (mc, library) = (self.clone(), library_id.to_string());
             tokio::spawn(async move {
+                mc.send_people_update_events(&library, &merged.people).await;
                 mc.send_media_update_events(&library, &merged.medias, &ConnectedUser::ServerAdmin)
                     .await;
                 mc.send_book_update_events(&library, &merged.books).await;
@@ -1317,6 +1318,54 @@ mod ai_tag_tests {
         drop(writing);
         merging.await.unwrap().unwrap();
         assert_eq!(ids(&stored(&mc, &mine.id).await), ["wd-v3:1"]);
+    }
+
+    #[tokio::test]
+    async fn merges_tell_the_people_whose_tags_changed() {
+        use crate::{domain::people::PersonForAdd, routes::sse::SseEvent};
+
+        async fn told(
+            events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+            id: &str,
+        ) -> Vec<String> {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let event = tokio::time::timeout_at(deadline, events.recv())
+                    .await
+                    .expect("the person's event")
+                    .unwrap();
+                if let SseEvent::People(message) = event {
+                    if message.people[0].person.id == id {
+                        return message.people[0].person.tags.clone().unwrap_or_default();
+                    }
+                }
+            }
+        }
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let old = my_tag(&mc, "Old").await;
+        let mine = my_tag(&mc, "Mine").await;
+        let mut people = Vec::new();
+        for (name, tags) in [("Alice", Some(vec![old.id.clone()])), ("Bob", None)] {
+            let person = PersonForAdd {
+                name: name.into(),
+                tags,
+                ..Default::default()
+            };
+            people.push(mc.add_pesron(LIBRARY, person, &ADMIN).await.unwrap());
+        }
+        assert_eq!(people[0].tags, Some(vec![old.id.clone()]));
+
+        let mut events = mc.sse_tx.subscribe();
+        mc.merge_tag(LIBRARY, old.id.clone(), mine.id.clone(), &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(told(&mut events, &people[0].id).await, [mine.id.clone()]);
+
+        mc.merge_people(LIBRARY, &people[0].id, &people[1].id, &ADMIN)
+            .await
+            .unwrap();
+        assert_eq!(told(&mut events, &people[1].id).await, [mine.id.clone()]);
     }
 
     #[tokio::test]

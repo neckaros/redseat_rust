@@ -96,7 +96,7 @@ const ONLY_MODEL_IDS: &str = concat!(
     ")))"
 );
 
-/// Condition on `tags t`: no media, book, channel, movie or show has it, and no tag is
+/// Condition on `tags t`: no media, book, channel, movie, show or person has it, and no tag is
 /// under it. Lists read once per query (only the medias' mappings have an index on
 /// their tag), not once per tag.
 const UNUSED: &str = "t.id NOT IN (SELECT tag_ref FROM media_tag_mapping WHERE tag_ref IS NOT NULL)
@@ -104,6 +104,7 @@ const UNUSED: &str = "t.id NOT IN (SELECT tag_ref FROM media_tag_mapping WHERE t
     AND t.id NOT IN (SELECT tag_ref FROM channel_tag_mapping)
     AND t.id NOT IN (SELECT tag_ref FROM movie_tag_mapping)
     AND t.id NOT IN (SELECT tag_ref FROM serie_tag_mapping)
+    AND t.id NOT IN (SELECT tag_ref FROM people_tag_mapping)
     AND t.id NOT IN (SELECT parent FROM tags WHERE parent IS NOT NULL)";
 
 const TAG_COLUMNS: &str = "t.id, t.name, t.parent, t.type, t.alt, t.thumb, t.params, t.modified,
@@ -1584,6 +1585,29 @@ mod tests {
                 ("b", "dog"),
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn removing_a_models_tags_keeps_those_put_on_people() {
+        let store = library_store().await;
+        tag(&store, "dog", None, true, &["wd-v3:1"]).await;
+        tag(&store, "cat", None, true, &["wd-v3:2"]).await;
+        store
+            .add_person(crate::model::people::PersonForInsert {
+                id: "alice".into(),
+                person: crate::domain::people::PersonForAdd {
+                    name: "Alice".into(),
+                    tags: Some(vec!["dog".into()]),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        store
+            .remove_model_tags("plugin".into(), "wd-v3".into(), vec![], None)
+            .await
+            .unwrap();
+        assert_eq!(tag_ids(&store).await, ["dog"]);
     }
 
     #[tokio::test]

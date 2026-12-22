@@ -261,13 +261,15 @@ impl ModelController {
     pub async fn add_pesron(
         &self,
         library_id: &str,
-        new_person: PersonForAdd,
+        mut new_person: PersonForAdd,
         requesting_user: &ConnectedUser,
     ) -> Result<Person> {
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             if !key.people {
                 return Err(Error::ShareTokenInsufficient);
             }
+            // As for an update: an upload key puts no tag on people.
+            new_person.tags = None;
         } else {
             requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         }
@@ -1660,6 +1662,36 @@ impl ModelController {
         }
     }
 
+    /// `people` events (`Updated`) with `person_ids`, up to 100 people each, each read
+    /// just before its event.
+    pub(crate) async fn send_people_update_events(&self, library_id: &str, person_ids: &[String]) {
+        let Ok(store) = self.store.get_library_store(library_id) else {
+            return;
+        };
+        for ids in person_ids.chunks(super::tagging::ITEMS_AN_EVENT) {
+            let mut people = Vec::new();
+            for id in ids {
+                match store.get_person(id).await {
+                    Ok(Some(person)) => people.push(PersonWithAction {
+                        action: ElementAction::Updated,
+                        person,
+                    }),
+                    Ok(None) => {}
+                    Err(error) => log_error(
+                        LogServiceType::Other,
+                        format!("Unable to read person {id} for their event: {error:#}"),
+                    ),
+                }
+            }
+            if !people.is_empty() {
+                self.send_people(PeopleMessage {
+                    library: library_id.to_string(),
+                    people,
+                });
+            }
+        }
+    }
+
     pub async fn merge_people(
         &self,
         library_id: &str,
@@ -1693,6 +1725,11 @@ impl ModelController {
         self.remove_person(library_id, source_person_id, requesting_user)
             .await?;
 
+        // The person merged into has their tags too.
+        if transferred.tagged {
+            self.send_people_update_events(library_id, &[target_person_id.to_string()])
+                .await;
+        }
         // Their medias now name the person merged into (a person can be on thousands).
         if !transferred.medias.is_empty() {
             let (mc, library) = (self.clone(), library_id.to_string());

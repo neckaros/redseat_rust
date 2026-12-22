@@ -340,7 +340,8 @@ received it, as a merge through the tags route does.
 
 Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Updated`)
 with the medias that had the merged tag, now on the tag that received it, and `books`
-events (`Updated`) with the books that had it, up to 100 each, in the background once
+events (`Updated`) with the books that had it (`people` events first, for the people who
+had it), up to 100 each, in the background once
 the merge is done, as for a removal of a model's tags. Their `modified` moved forward
 too. The merged tag's descendants are not deleted: they move under the tag that
 received it and come in the `tags` (`Updated`) events with it, up to 100 tags each.
@@ -1545,6 +1546,20 @@ another person, then deletes them (`people` / `Deleted`). The medias they were o
 come in `medias` / `Updated` events, up to 100 medias each, now naming the person merged
 into. Their `modified` moved forward too, so a client that missed the events gets them
 by syncing on modified dates.
+
+The person merged into gets the tags of the other: a `people` / `Updated` event with
+them, when it changes their tags.
+
+### Tags of people
+
+A change of a person's tags (`addTags`, `removeTags`) sends their `people` / `Updated`
+event, with `tags` (tag ids, left out when none), and no `medias` event: the medias are
+found through the person (`docs/MEDIA_FILES.md` "Tags of people"). A client showing
+medias filtered by a tag reads them again on a `people` event. A tag merge sends
+`people` / `Updated` events with the people who had the merged tag, up to 100 each,
+before those of the medias. A tag deleted sends only its `tags` / `Deleted` event, as for
+the medias: clients take it off people themselves; the `modified` of those people moved
+forward too.
 
 ### Photo positions repaired
 

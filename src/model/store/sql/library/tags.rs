@@ -128,6 +128,8 @@ pub struct MergedTag {
     pub medias: Vec<String>,
     /// The books that had it.
     pub books: Vec<String>,
+    /// The people who had it.
+    pub people: Vec<String>,
     /// The merged tag, deleted.
     pub deleted: Vec<Tag>,
     /// Its descendants, now under the target (their paths changed).
@@ -332,6 +334,7 @@ impl SqliteLibraryStore {
                 };
                 let medias = refs("media_tag_mapping", "media_ref")?;
                 let books = refs("book_tag_mapping", "book_ref")?;
+                let people = refs("people_tag_mapping", "people_ref")?;
 
                 let mut add_alts = Vec::new();
                 if old.name.to_lowercase() != target.name.to_lowercase() {
@@ -382,6 +385,7 @@ impl SqliteLibraryStore {
                 Ok(Ok(MergedTag {
                     medias,
                     books,
+                    people,
                     deleted: vec![old],
                     moved,
                 }))
@@ -539,6 +543,13 @@ impl SqliteLibraryStore {
                     params![&migrate_to, id],
                 )?;
                 tx.execute("DELETE FROM serie_tag_mapping WHERE tag_ref = ?", [&id])?;
+                // People: added and deleted, never updated, so the triggers bump `modified`.
+                tx.execute(
+                    "INSERT OR IGNORE INTO people_tag_mapping (people_ref, tag_ref)
+                     SELECT people_ref, ?1 FROM people_tag_mapping WHERE tag_ref = ?2",
+                    params![&migrate_to, id],
+                )?;
+                tx.execute("DELETE FROM people_tag_mapping WHERE tag_ref = ?", [&id])?;
             }
 
             if update.name.is_some() || update.parent.is_some() {

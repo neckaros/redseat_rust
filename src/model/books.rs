@@ -734,6 +734,7 @@ impl ModelController {
                                     country: person.country.clone(),
                                     bio: person.bio.clone(),
                                     otherids: Some(otherids),
+                                    tags: None,
                                 },
                                 requesting_user,
                             )

@@ -504,37 +504,22 @@ impl RsQueryBuilder {
         self.columns_update.push(format!("{} = NULL", column));
     }
 
-    pub fn add_recursive<T: ToSql + Display + 'static>(
-        &mut self,
-        table: String,
-        mapping_table: String,
-        map_key: String,
-        map_field: String,
-        id: Box<T>,
-        additional_filter: Option<String>,
-    ) {
+    /// A row `id` of `table` and every row under it (by `parent`), as a table of the query
+    /// (`WITH RECURSIVE`) whose name is answered, for a condition to read.
+    pub fn add_subtree(&mut self, table: &str, id: Box<dyn ToSql>) -> String {
         // Named by position: an id is text from the request, never part of the SQL.
-        let table_name = format!("{}_{}", table, self.columns_recursive.len());
-
-        let sql = format!(
-            "{}(n) AS (
+        let name = format!("{}_{}", table, self.columns_recursive.len());
+        self.columns_recursive.push(format!(
+            "{name}(n) AS (
             VALUES(?)
             UNION
-            SELECT id FROM {}, {}
-             WHERE {}.parent={}.n)",
-            table_name, table, table_name, table, table_name
-        );
-        self.columns_recursive.push(sql);
+            SELECT id FROM {table}, {name}
+             WHERE {table}.parent={name}.n)"
+        ));
         self.values_recursive.push(id);
-        self.wheres.push(SqlWhereType::Static(format!(
-            "id IN (SELECT tm.{} FROM {} tm WHERE {} IN {}{})",
-            map_key,
-            mapping_table,
-            map_field,
-            table_name,
-            additional_filter.unwrap_or("".to_string())
-        )));
+        name
     }
+
     pub fn format_recursive(&self) -> String {
         if !self.columns_recursive.is_empty() {
             format!("WITH RECURSIVE {} ", self.columns_recursive.join(", "))
