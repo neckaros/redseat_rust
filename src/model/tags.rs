@@ -479,7 +479,7 @@ impl ModelController {
         check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store(library_id)?;
-        store.update_tag(&tag_id, update.clone()).await?;
+        let holders = store.update_tag(&tag_id, update.clone()).await?;
         let tag = store
             .get_tag(&tag_id)
             .await?
@@ -504,7 +504,28 @@ impl ModelController {
                 })
                 .collect(),
         });
+        self.tell_tag_holders(library_id, holders);
         Ok(tag)
+    }
+
+    /// In the background: `people`, `medias` and `books` events (`Updated`) with what had
+    /// a tag whose relations moved to another.
+    fn tell_tag_holders(
+        &self,
+        library_id: &str,
+        holders: super::store::sql::library::tags::TagHolders,
+    ) {
+        if holders.people.is_empty() && holders.medias.is_empty() && holders.books.is_empty() {
+            return;
+        }
+        let (mc, library) = (self.clone(), library_id.to_string());
+        tokio::spawn(async move {
+            mc.send_people_update_events(&library, &holders.people)
+                .await;
+            mc.send_media_update_events(&library, &holders.medias, &ConnectedUser::ServerAdmin)
+                .await;
+            mc.send_book_update_events(&library, &holders.books).await;
+        });
     }
 
     /// Merges the tag `old_id` into `into` (a person's request, the tags route). Holds
@@ -577,16 +598,8 @@ impl ModelController {
                 tags: tags.to_vec(),
             });
         }
-        // The people, medias and books that had the merged tag, on the target now.
-        if !merged.people.is_empty() || !merged.medias.is_empty() || !merged.books.is_empty() {
-            let (mc, library) = (self.clone(), library_id.to_string());
-            tokio::spawn(async move {
-                mc.send_people_update_events(&library, &merged.people).await;
-                mc.send_media_update_events(&library, &merged.medias, &ConnectedUser::ServerAdmin)
-                    .await;
-                mc.send_book_update_events(&library, &merged.books).await;
-            });
-        }
+        // What had the merged tag has the target now.
+        self.tell_tag_holders(library_id, merged.holders);
         Ok(new_tag)
     }
 
@@ -1362,10 +1375,92 @@ mod ai_tag_tests {
             .unwrap();
         assert_eq!(told(&mut events, &people[0].id).await, [mine.id.clone()]);
 
+        // Relations moved by an edit of the tag tell the same.
+        let other = my_tag(&mc, "Other").await;
+        for (from, into) in [(&mine, &other), (&other, &mine)] {
+            let update = TagForUpdate {
+                migrate_to: Some(into.id.clone()),
+                ..Default::default()
+            };
+            mc.update_tag(LIBRARY, from.id.clone(), update, &ADMIN)
+                .await
+                .unwrap();
+            assert_eq!(told(&mut events, &people[0].id).await, [into.id.clone()]);
+        }
+
         mc.merge_people(LIBRARY, &people[0].id, &people[1].id, &ADMIN)
             .await
             .unwrap();
         assert_eq!(told(&mut events, &people[1].id).await, [mine.id.clone()]);
+    }
+
+    #[tokio::test]
+    async fn who_may_change_people_and_their_tags() {
+        use crate::{
+            domain::people::{PersonForAdd, PersonForUpdate},
+            error::RsError,
+            model::error::Error as ModelError,
+            tools::auth::{ClaimsLocal, ClaimsLocalType},
+        };
+
+        let mc = ModelController::for_tests(LIBRARY).await;
+        let mine = my_tag(&mc, "Mine").await;
+        let named = |name: &str| PersonForAdd {
+            name: name.into(),
+            tags: Some(vec![mine.id.clone()]),
+            ..Default::default()
+        };
+        let tagged = || PersonForUpdate {
+            remove_tags: Some(vec![mine.id.clone()]),
+            add_alts: Some(vec!["Al".into()]),
+            ..Default::default()
+        };
+        let alice = mc
+            .add_pesron(LIBRARY, named("Alice"), &ADMIN)
+            .await
+            .unwrap();
+
+        // An upload key adds a person and names, never tags.
+        let key = ConnectedUser::UploadKey(crate::model::users::UploadKey {
+            id: "key".into(),
+            library: LIBRARY.into(),
+            expiry: None,
+            tags: false,
+            people: true,
+        });
+        let bob = mc.add_pesron(LIBRARY, named("Bob"), &key).await.unwrap();
+        assert_eq!((bob.name.as_str(), bob.tags), ("Bob", None));
+        let updated = mc
+            .update_person(LIBRARY, alice.id.clone(), tagged(), &key)
+            .await
+            .unwrap();
+        assert_eq!(updated.tags, Some(vec![mine.id.clone()]));
+        assert_eq!(updated.alt, Some(vec!["Al".to_string()]));
+
+        // A share link to one file changes nobody.
+        let share = ConnectedUser::Share(ClaimsLocal {
+            cr: "c".into(),
+            kind: ClaimsLocalType::File(LIBRARY.into(), "media".into()),
+            exp: u64::MAX,
+        });
+        fn refused<T>(result: Result<T, RsError>) -> bool {
+            matches!(
+                result,
+                Err(RsError::Model(ModelError::ShareTokenInsufficient))
+            )
+        }
+        assert!(matches!(
+            mc.add_pesron(LIBRARY, named("New"), &share).await,
+            Err(ModelError::ShareTokenInsufficient)
+        ));
+        assert!(refused(
+            mc.update_person(LIBRARY, alice.id.clone(), tagged(), &share)
+                .await
+        ));
+        assert!(refused(
+            mc.merge_people(LIBRARY, &bob.id, &alice.id, &share).await
+        ));
+        assert!(refused(mc.remove_person(LIBRARY, &alice.id, &share).await));
     }
 
     #[tokio::test]

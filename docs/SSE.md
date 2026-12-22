@@ -338,7 +338,8 @@ usual tag events: moving a model's id or copying another model's choices sends `
 person's sends `tags` (`Deleted`) with the merged tag and (`Updated`) with the tag that
 received it, as a merge through the tags route does.
 
-Any tag merge (the tags route, a move, a copy) then sends `medias` events (`Updated`)
+Any tag merge (the tags route, a move, a copy), and an edit moving a tag's relations to
+another (`migrateTo`), then sends `medias` events (`Updated`)
 with the medias that had the merged tag, now on the tag that received it, and `books`
 events (`Updated`) with the books that had it (`people` events first, for the people who
 had it), up to 100 each, in the background once

@@ -590,7 +590,8 @@ impl SqliteLibraryStore {
         let tag_filter = query
             .tags_confidence
             .map(|conf| format!(" and (IFNULL(confidence, 100) >= {conf})"))
-            .unwrap_or_default();
+            // A tag refused on a media (-1) is not on it.
+            .unwrap_or_else(|| " and (IFNULL(confidence, 100) != -1)".to_owned());
         for tag in query.tags {
             // On the media, or on a person of it: a person's tags have no confidence.
             let tags = where_query.add_subtree("tags", Box::new(tag));

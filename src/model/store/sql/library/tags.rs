@@ -121,15 +121,19 @@ pub(super) fn move_model_ai_ids_to_otherids(
     Ok(changed)
 }
 
+/// What has a tag: what a change moving it to another tag must tell of.
+#[derive(Debug, Default)]
+pub struct TagHolders {
+    pub medias: Vec<String>,
+    pub books: Vec<String>,
+    pub people: Vec<String>,
+}
+
 /// What a merge of a tag into another changed (see `SqliteLibraryStore::merge_tag`).
 #[derive(Debug, Default)]
 pub struct MergedTag {
-    /// The medias that had the merged tag, now on the target.
-    pub medias: Vec<String>,
-    /// The books that had it.
-    pub books: Vec<String>,
-    /// The people who had it.
-    pub people: Vec<String>,
+    /// What had the merged tag, now on the target.
+    pub holders: TagHolders,
     /// The merged tag, deleted.
     pub deleted: Vec<Tag>,
     /// Its descendants, now under the target (their paths changed).
@@ -325,17 +329,6 @@ impl SqliteLibraryStore {
                         into,
                     )));
                 }
-                let refs = |table: &str, column: &str| -> rusqlite::Result<Vec<String>> {
-                    let mut query = tx.prepare(&format!(
-                        "SELECT DISTINCT {column} FROM {table} WHERE tag_ref = ? AND {column} IS NOT NULL"
-                    ))?;
-                    let rows = query.query_map([&old_id], |row| row.get::<_, String>(0))?;
-                    rows.collect()
-                };
-                let medias = refs("media_tag_mapping", "media_ref")?;
-                let books = refs("book_tag_mapping", "book_ref")?;
-                let people = refs("people_tag_mapping", "people_ref")?;
-
                 let mut add_alts = Vec::new();
                 if old.name.to_lowercase() != target.name.to_lowercase() {
                     add_alts.push(old.name.clone());
@@ -361,9 +354,10 @@ impl SqliteLibraryStore {
                     migrate_to: Some(into.clone()),
                     ..Default::default()
                 };
-                if let Err(error) = Self::update_tag_tx(&tx, &old_id, relations)? {
-                    return Ok(Err(error));
-                }
+                let holders = match Self::update_tag_tx(&tx, &old_id, relations)? {
+                    Ok(holders) => holders,
+                    Err(error) => return Ok(Err(error)),
+                };
                 // Its children move under the target, their subtrees with them.
                 for child in descendants.iter().filter(|tag| tag.parent.as_deref() == Some(old_id.as_str())) {
                     let moved = TagForUpdate {
@@ -383,9 +377,7 @@ impl SqliteLibraryStore {
                 Self::remove_tag_tx(&tx, &old_id)?;
                 tx.commit()?;
                 Ok(Ok(MergedTag {
-                    medias,
-                    books,
-                    people,
+                    holders,
                     deleted: vec![old],
                     moved,
                 }))
@@ -394,19 +386,38 @@ impl SqliteLibraryStore {
         Ok(merged)
     }
 
-    pub async fn update_tag(&self, tag_id: &str, update: TagForUpdate) -> Result<()> {
+    /// Changes a tag. Answers what had it when its relations moved to another tag
+    /// (`migrate_to`), nothing otherwise.
+    pub async fn update_tag(&self, tag_id: &str, update: TagForUpdate) -> Result<TagHolders> {
         let id = tag_id.to_string();
-        self.connection
+        let holders = self
+            .connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                if let Err(error) = Self::update_tag_tx(&tx, &id, update)? {
-                    return Ok(Err(error));
-                }
+                let holders = match Self::update_tag_tx(&tx, &id, update)? {
+                    Ok(holders) => holders,
+                    Err(error) => return Ok(Err(error)),
+                };
                 tx.commit()?;
-                Ok(Ok(()))
+                Ok(Ok(holders))
             })
             .await??;
-        Ok(())
+        Ok(holders)
+    }
+
+    fn tag_holders(tx: &rusqlite::Transaction, id: &str) -> rusqlite::Result<TagHolders> {
+        let refs = |table: &str, column: &str| -> rusqlite::Result<Vec<String>> {
+            let mut query = tx.prepare(&format!(
+                "SELECT DISTINCT {column} FROM {table} WHERE tag_ref = ? AND {column} IS NOT NULL"
+            ))?;
+            let rows = query.query_map([id], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        };
+        Ok(TagHolders {
+            medias: refs("media_tag_mapping", "media_ref")?,
+            books: refs("book_tag_mapping", "book_ref")?,
+            people: refs("people_tag_mapping", "people_ref")?,
+        })
     }
 
     /// The writes of [`Self::update_tag`], in the caller's transaction.
@@ -414,8 +425,9 @@ impl SqliteLibraryStore {
         tx: &rusqlite::Transaction,
         id: &str,
         update: TagForUpdate,
-    ) -> rusqlite::Result<std::result::Result<(), Error>> {
+    ) -> rusqlite::Result<std::result::Result<TagHolders, Error>> {
         {
+            let mut holders = TagHolders::default();
             let existing_tag = tx.query_row(
                 "SELECT id, name, parent, type, alt, thumb, params, modified, added, generated, path, otherids FROM tags WHERE id = ?",
                 [&id], Self::row_to_tag,
@@ -423,6 +435,24 @@ impl SqliteLibraryStore {
             let Some(existing_tag) = existing_tag else {
                 return Ok(Err(Error::TagNotFound(id.to_string())));
             };
+            // The relations move to another tag, one the library has: they are deleted here.
+            if let Some(into) = &update.migrate_to {
+                if into == id {
+                    return Ok(Err(Error::InvalidIdForAction(
+                        "move the relations of a tag to itself".into(),
+                        into.clone(),
+                    )));
+                }
+                let exists: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tags WHERE id = ?)",
+                    [into],
+                    |row| row.get(0),
+                )?;
+                if !exists {
+                    return Ok(Err(Error::TagNotFound(into.clone())));
+                }
+                holders = Self::tag_holders(tx, id)?;
+            }
             // Validate against identities before changing any parent links.
             if let Some(parent_id) = update.parent.as_deref().filter(|id| !id.is_empty()) {
                 let cyclic: bool = tx.query_row(
@@ -585,7 +615,7 @@ impl SqliteLibraryStore {
                 )?;
             }
 
-            Ok(Ok(()))
+            Ok(Ok(holders))
         }
     }
 
@@ -793,6 +823,35 @@ mod tests {
                 .unwrap();
         }
         store
+    }
+
+    #[tokio::test]
+    async fn relations_move_only_to_another_tag_the_library_has() {
+        let store = tag_root_store().await;
+        store
+            .connection
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO people(id, name) VALUES ('alice', 'Alice');
+                     INSERT INTO people_tag_mapping(people_ref, tag_ref) VALUES ('alice', 't');",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let move_to = async |into: &str| {
+            let update = TagForUpdate {
+                migrate_to: Some(into.into()),
+                ..Default::default()
+            };
+            store.update_tag("t", update).await
+        };
+        let tags = async || store.get_person("alice").await.unwrap().unwrap().tags;
+        assert!(move_to("t").await.is_err());
+        assert!(move_to("missing").await.is_err());
+        assert_eq!(tags().await, Some(vec!["t".to_string()]));
+        assert_eq!(move_to("other").await.unwrap().people, ["alice"]);
+        assert_eq!(tags().await, Some(vec!["other".to_string()]));
     }
 
     #[tokio::test]
@@ -1451,10 +1510,10 @@ mod tests {
             .unwrap();
         let mut merged = store.merge_tag("t", "other").await.unwrap();
         // An old database's row without a media is skipped, never read.
-        merged.medias.sort();
-        assert_eq!(merged.medias, ["m1", "m2", "m3"]);
-        merged.books.sort();
-        assert_eq!(merged.books, ["b1", "b2"]);
+        merged.holders.medias.sort();
+        assert_eq!(merged.holders.medias, ["m1", "m2", "m3"]);
+        merged.holders.books.sort();
+        assert_eq!(merged.holders.books, ["b1", "b2"]);
         assert_eq!(
             merged
                 .deleted
