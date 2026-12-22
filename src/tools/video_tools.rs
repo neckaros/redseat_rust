@@ -415,10 +415,12 @@ pub fn fits_hevc_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
     fits_level_51_samples(width, height, fps) && width.max(height) <= 8444
 }
 
-/// Whether a `width` x `height` video at `fps` fits AV1 level 5.1: its sample counts, a
-/// width up to 8192 and a height up to 4352 (a portrait 4K fits, a 1440x5120 doesn't).
+/// Whether a `width` x `height` video at `fps` fits AV1 level 5.1 whichever way it is
+/// rotated (the conversion applies a rotation the probe doesn't read): its sample counts,
+/// and no side above 4352, the level's height cap (its width cap, 8192, is then met). A
+/// portrait or landscape 4K fits, a 5120x1440 doesn't.
 pub fn fits_av1_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
-    fits_level_51_samples(width, height, fps) && width <= 8192 && height <= 4352
+    fits_level_51_samples(width, height, fps) && width.max(height) <= 4352
 }
 
 static NVENC_SUPPORT: OnceCell<NvencSupport> = OnceCell::const_new();
@@ -1909,7 +1911,8 @@ mod tests {
         assert!(fits_av1_level_51(2160, 3840, None));
         assert!(fits_hevc_level_51(1440, 5120, Some(30.0)));
         assert!(!fits_av1_level_51(1440, 5120, Some(30.0)));
-        assert!(!fits_av1_level_51(8400, 1000, Some(30.0)));
+        // Rotated by the conversion, it would be 1440x5120.
+        assert!(!fits_av1_level_51(5120, 1440, Some(30.0)));
     }
 
     #[test]
