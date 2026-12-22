@@ -274,6 +274,9 @@ pub struct NvencSupport {
     pub hevc_temporal_aq: bool,
     /// HEVC B-frames used as references (Turing and later; before, no HEVC B-frames).
     pub hevc_b_frames: bool,
+    /// AV1 encodes (a test encode with [`av1_nvenc_args`] works; Ada Lovelace and later):
+    /// `av1_nvenc` is used, else `libsvtav1`.
+    pub av1: bool,
 }
 
 /// The `cq` of `hevc_nvenc` when the request gives no `crf`.
@@ -349,6 +352,39 @@ pub fn hevc_nvenc_args(
     args.into_iter().map(String::from).collect()
 }
 
+/// The `av1_nvenc` options of a conversion at constant quality `cq` (0 to 63, the scale of
+/// SVT-AV1's `crf`), after `-c:v`: the HEVC ones ([`hevc_nvenc_args`]) for a GPU that encodes
+/// AV1, which does everything they ask (10 bits, temporal AQ, B-frames as references).
+/// AV1 level 5.1 has HEVC's limits ([`fits_hevc_level_51`]) and the same bitrate caps.
+pub fn av1_nvenc_args(cq: u16, gpu_frames: bool, level_51: bool) -> Vec<String> {
+    let mut args: Vec<&str> = vec![
+        "av1_nvenc",
+        "-preset:v",
+        "p7",
+        "-tune:v",
+        "hq",
+        "-rc:v",
+        "vbr",
+        "-multipass",
+        "fullres",
+        "-rc-lookahead",
+        "20",
+        "-cq:v",
+    ];
+    let cq = cq.to_string();
+    args.push(&cq);
+    args.extend(["-b:v", "0", "-spatial-aq", "1", "-aq-strength", "15"]);
+    args.extend(["-temporal-aq", "1"]);
+    if !gpu_frames {
+        args.extend(["-pix_fmt", "p010le"]);
+    }
+    if level_51 {
+        args.extend(["-level", "5.1"]);
+    }
+    args.extend(["-bf", "3", "-b_ref_mode", "middle", "-g", "250"]);
+    args.into_iter().map(String::from).collect()
+}
+
 /// The `hqdn3d` strengths (spatial luma, spatial chroma, temporal luma, temporal chroma)
 /// of a `denoise`; on a 1080p H.264 at CRF 23, `hevc_nvenc` at the same `cq` saved about
 /// 7, 10 and 12 % more.
@@ -407,6 +443,12 @@ async fn probe_nvenc_support(ffmpeg: &Path) -> std::io::Result<NvencSupport> {
     }
     // Initializing CUDA fails fast when the driver or the device is missing.
     let cuda = nvenc_test_encode(ffmpeg, "h264_nvenc", &[]).await?;
+    // Every option a conversion gives.
+    let av1_args = av1_nvenc_args(32, false, true);
+    let av1_options: Vec<&str> = av1_args[1..].iter().map(String::as_str).collect();
+    let av1 = cuda
+        && encoders.contains("av1_nvenc")
+        && nvenc_test_encode(ffmpeg, "av1_nvenc", &av1_options).await?;
     // The options `hevc_nvenc_args` always gives.
     let hevc = cuda
         && encoders.contains("hevc_nvenc")
@@ -434,11 +476,13 @@ async fn probe_nvenc_support(ffmpeg: &Path) -> std::io::Result<NvencSupport> {
     if !hevc {
         return Ok(NvencSupport {
             cuda,
+            av1,
             ..Default::default()
         });
     }
     Ok(NvencSupport {
         cuda,
+        av1,
         hevc,
         hevc_10bit: nvenc_test_encode(
             ffmpeg,
@@ -886,6 +930,24 @@ impl VideoCommandBuilder {
         self
     }
 
+    /// Whether the output is known to fit level 5.1 ([`fits_hevc_level_51`]): the source's
+    /// picture, unchanged, and fitting.
+    async fn output_fits_level_51(&mut self) -> bool {
+        if self.picture_changed {
+            return false;
+        }
+        match self.get_probe_result().await {
+            Ok(probe) => match probe.converted_video_stream() {
+                Some(stream) => match (stream.width, stream.height) {
+                    (Some(width), Some(height)) => fits_hevc_level_51(width, height, stream.fps()),
+                    _ => false,
+                },
+                None => false,
+            },
+            Err(_) => false,
+        }
+    }
+
     pub async fn set_video_codec(
         &mut self,
         codec: Option<RsVideoCodec>,
@@ -897,21 +959,7 @@ impl VideoCommandBuilder {
 
                 if self.nvenc.hevc {
                     let cq = crf.unwrap_or(HEVC_NVENC_DEFAULT_CQ);
-                    // 5.1 only when the output is known to fit: the source's picture,
-                    // unchanged.
-                    let level_51 = !self.picture_changed
-                        && match self.get_probe_result().await {
-                            Ok(probe) => match probe.converted_video_stream() {
-                                Some(stream) => match (stream.width, stream.height) {
-                                    (Some(width), Some(height)) => {
-                                        fits_hevc_level_51(width, height, stream.fps())
-                                    }
-                                    _ => false,
-                                },
-                                None => false,
-                            },
-                            Err(_) => false,
-                        };
+                    let level_51 = self.output_fits_level_51().await;
                     for arg in hevc_nvenc_args(cq, &self.nvenc, self.gpu_frames, level_51) {
                         self.add_out_option(arg);
                     }
@@ -978,26 +1026,31 @@ impl VideoCommandBuilder {
                 }
             }
             Some(RsVideoCodec::AV1) => {
+                let cq = crf.unwrap_or(default_crf(&RsVideoCodec::AV1, &self.nvenc));
                 self.add_out_option("-c:v");
-                self.add_out_option("libsvtav1");
+                if self.nvenc.av1 {
+                    let level_51 = self.output_fits_level_51().await;
+                    for arg in av1_nvenc_args(cq, self.gpu_frames, level_51) {
+                        self.add_out_option(arg);
+                    }
+                } else {
+                    self.add_out_option("libsvtav1");
 
-                self.add_out_option("-preset");
-                self.add_out_option("10");
+                    self.add_out_option("-preset");
+                    self.add_out_option("10");
 
-                self.add_out_option("-crf");
-                self.add_out_option(
-                    crf.unwrap_or(default_crf(&RsVideoCodec::AV1, &self.nvenc))
-                        .to_string(),
-                );
+                    self.add_out_option("-crf");
+                    self.add_out_option(cq.to_string());
 
-                self.add_out_option("-g");
-                self.add_out_option("240");
+                    self.add_out_option("-g");
+                    self.add_out_option("240");
 
-                self.add_out_option("-pix_fmt");
-                self.add_out_option("yuv420p10le");
+                    self.add_out_option("-pix_fmt");
+                    self.add_out_option("yuv420p10le");
 
-                self.add_out_option("-svtav1-params");
-                self.add_out_option("tune=0:film-grain=8");
+                    self.add_out_option("-svtav1-params");
+                    self.add_out_option("tune=0:film-grain=8");
+                }
 
                 if self.format.is_none() {
                     self.add_out_option("-movflags");
@@ -1745,6 +1798,7 @@ mod tests {
             hevc_10bit: true,
             hevc_temporal_aq: true,
             hevc_b_frames: true,
+            av1: true,
         };
         let args = hevc_nvenc_args(31, &all, false, true);
         assert_eq!(args[0], "hevc_nvenc");
@@ -1805,6 +1859,26 @@ mod tests {
         // A picture beyond level 5.1 gets the level NVENC picks.
         let args = hevc_nvenc_args(28, &maxwell, false, false);
         assert!(!args.iter().any(|a| a == "-level"));
+    }
+
+    #[test]
+    fn av1_nvenc_keeps_its_constant_quality() {
+        let args = av1_nvenc_args(40, false, true);
+        assert_eq!(args[0], "av1_nvenc");
+        assert!(has_pair(&args, "-cq:v", "40"));
+        assert!(has_pair(&args, "-rc:v", "vbr"));
+        assert!(has_pair(&args, "-b:v", "0"));
+        assert!(has_pair(&args, "-pix_fmt", "p010le"));
+        assert!(has_pair(&args, "-level", "5.1"));
+        assert!(!args.iter().any(|a| a == "-qmin" || a == "-qmax"));
+        let options: Vec<&String> = args.iter().filter(|a| a.starts_with('-')).collect();
+        let mut unique = options.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), options.len(), "{options:?}");
+        // Frames decoded by the GPU keep their format; beyond 5.1, NVENC's level.
+        let args = av1_nvenc_args(40, true, false);
+        assert!(!args.iter().any(|a| a == "-pix_fmt" || a == "-level"));
     }
 
     #[test]

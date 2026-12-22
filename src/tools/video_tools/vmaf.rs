@@ -72,7 +72,8 @@ pub fn is_plain_reencode(request: &VideoConvertRequest) -> bool {
 
 /// The `crf` (`cq` for NVENC) values the search tries for `codec`: from near transparent
 /// to the encoder's end of scale (x264, x265, h264_nvenc and hevc_nvenc are on a 0-51
-/// scale, SVT-AV1 on 0-63), so a low target (a small file for phones) is reached too.
+/// scale, SVT-AV1 and av1_nvenc on 0-63), so a low target (a small file for phones) is
+/// reached too.
 /// `None` for a codec the search doesn't handle.
 pub fn crf_range(codec: &RsVideoCodec) -> Option<RangeInclusive<u16>> {
     match codec {
@@ -331,11 +332,13 @@ pub async fn find_crf(
     // decode, like 4:4:4 or 10-bit H.264).
     let gpu_format = match codec {
         RsVideoCodec::H265 if nvenc.hevc_10bit => "p010le",
+        RsVideoCodec::AV1 => "p010le",
         _ => "nv12",
     };
     let gpu_decode = AtomicBool::new(match codec {
         RsVideoCodec::H264 => nvenc.cuda,
         RsVideoCodec::H265 => nvenc.hevc,
+        RsVideoCodec::AV1 => nvenc.av1,
         _ => false,
     });
 
