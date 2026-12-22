@@ -1,5 +1,7 @@
 # REDSEAT-RUST KNOWLEDGE BASE
 
+@AGENTS.md
+
 ## OVERVIEW
 
 Media server with face recognition, WASM plugins, and encrypted library support. Rust/Axum/SQLite/ONNX stack. Daemon-supervised architecture with auto-restart on crash.
