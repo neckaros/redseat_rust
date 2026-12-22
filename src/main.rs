@@ -369,6 +369,10 @@ async fn app() -> Result<(Router, ModelController)> {
         .nest("/uploadkeys", routes::upload_keys::routes(mc.clone()))
         .nest("/backups", routes::backups::routes(mc.clone()))
         .nest("/plugins", routes::plugins::routes(mc.clone()))
+        .nest(
+            "/convert-samples",
+            routes::convert_samples::routes(mc.clone()),
+        )
         .nest("/sse", routes::sse::routes(mc.clone()))
         .route("/socket.io/", axum::routing::any(socket_io_fallback))
         .fallback(fallback)
