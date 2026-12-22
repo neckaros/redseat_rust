@@ -65,13 +65,17 @@ impl ModelController {
         request.vmaf.is_some() && vmaf::is_plain_reencode(request)
     }
 
-    /// How many jobs of a plugin are being measured.
+    /// How many places of a plugin its measures take: its jobs being measured, and the
+    /// small jobs of measures given up it still runs.
     pub(super) async fn plugin_convert_jobs_measuring(&self, plugin_id: &str) -> usize {
+        let leftovers = self.plugin_convert_leftovers.read().await;
+        let leftovers = leftovers.values().filter(|p| *p == plugin_id).count();
         let measures = self.plugin_convert_measures.read().await;
-        measures
+        let measuring = measures
             .values()
             .filter(|measure| !measure.done && measure.plugin == plugin_id)
-            .count()
+            .count();
+        leftovers + measuring
     }
 
     /// Starts measuring the queued plugin job `item`, in its own task, unless a measure (of
@@ -360,8 +364,9 @@ impl ModelController {
     }
 
     /// Has the plugin of `item` encode `samples` (served as `served`) at `crf` with the
-    /// job's own settings, into `to`. Its small job is cancelled when it fails, lasts too
-    /// long or `cancel` is cancelled, and cleaned from the plugin once ended.
+    /// job's own settings, into `to`. Its small job is then cleaned from the plugin; one
+    /// that fails, lasts too long or whose `cancel` is cancelled is ended apart
+    /// ([`Self::end_plugin_encode`]).
     async fn encode_samples_on_plugin(
         &self,
         item: &PluginConvertQueueItem,
@@ -405,50 +410,54 @@ impl ModelController {
             }
             _ = cancel.cancelled() => Err(RsError::Error("Conversion canceled".to_string())),
         };
-        if result.is_err() {
-            let _ = self
-                .convert_cancel(RsRequest::default(), &job, plugin)
-                .await;
-        }
-        // One still running (a plugin that can't cancel) would write its files after a
-        // clean, and nothing would remove them: left to the plugin's own cleaning.
-        let ended = match &result {
-            Ok(()) => true,
-            Err(_) => self.convert_status(&job, plugin).await.is_ok_and(|status| {
-                matches!(
-                    status.status,
-                    RsVideoTranscodeStatus::Completed
-                        | RsVideoTranscodeStatus::Failed
-                        | RsVideoTranscodeStatus::Canceled
-                )
-            }),
-        };
-        if ended {
+        if result.is_ok() {
             let _ = self.convert_clean(&job, plugin).await;
+        } else {
+            self.end_plugin_encode(job, plugin.to_string()).await;
         }
         result
     }
 
-    /// Waits for the plugin's `job` to end and downloads what it made into `to`.
-    async fn fetch_plugin_encode(
+    /// Cancels the plugin's small `job` in its own task, and cleans it once ended: a plugin
+    /// that can't cancel runs it to its end, its place taken until then, and would write
+    /// its files after an earlier clean.
+    async fn end_plugin_encode(&self, job: String, plugin: String) {
+        self.plugin_convert_leftovers
+            .write()
+            .await
+            .insert(job.clone(), plugin.clone());
+        let mc = self.clone();
+        tokio::spawn(async move {
+            let _ = mc.convert_cancel(RsRequest::default(), &job, &plugin).await;
+            // Not answering, or running for that long: left to the plugin's own cleaning.
+            let ended = timeout(MEASURE_TIMEOUT, mc.plugin_encode_ended(&job, &plugin)).await;
+            if matches!(ended, Ok(Ok(_))) {
+                let _ = mc.convert_clean(&job, &plugin).await;
+            }
+            mc.plugin_convert_leftovers.write().await.remove(&job);
+        });
+    }
+
+    /// Waits for the plugin's `job` to end, and says how (completed, failed or canceled).
+    /// An error when its status can't be read for a while.
+    async fn plugin_encode_ended(
         &self,
-        item: &PluginConvertQueueItem,
         job: &str,
-        to: &Path,
-    ) -> RsResult<()> {
-        let plugin = item.plugin_id.as_str();
+        plugin: &str,
+    ) -> RsResult<RsVideoTranscodeStatus> {
         let mut failures: Option<(usize, Instant)> = None;
         loop {
             sleep(PLUGIN_TEST_POLL).await;
             match self.convert_status(job, plugin).await {
                 Ok(status) => {
                     failures = None;
-                    match status.status {
-                        RsVideoTranscodeStatus::Completed => break,
-                        RsVideoTranscodeStatus::Failed | RsVideoTranscodeStatus::Canceled => {
-                            return Err(RsError::Error("samples not encoded".to_string()));
-                        }
-                        _ => {}
+                    if matches!(
+                        status.status,
+                        RsVideoTranscodeStatus::Completed
+                            | RsVideoTranscodeStatus::Failed
+                            | RsVideoTranscodeStatus::Canceled
+                    ) {
+                        return Ok(status.status);
                     }
                 }
                 // As for a job: a converter starting cold answers errors for a while.
@@ -462,6 +471,20 @@ impl ModelController {
                     }
                 }
             }
+        }
+    }
+
+    /// Waits for the plugin's `job` to end and downloads what it made into `to`.
+    async fn fetch_plugin_encode(
+        &self,
+        item: &PluginConvertQueueItem,
+        job: &str,
+        to: &Path,
+    ) -> RsResult<()> {
+        let plugin = item.plugin_id.as_str();
+        let ended = self.plugin_encode_ended(job, plugin).await?;
+        if !matches!(ended, RsVideoTranscodeStatus::Completed) {
+            return Err(RsError::Error("samples not encoded".to_string()));
         }
         let link = self.convert_link(job, plugin).await?;
         let mut reader = SourceRead::Request(link)

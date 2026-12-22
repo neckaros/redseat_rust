@@ -183,6 +183,9 @@ pub struct ModelController {
         Arc<RwLock<HashMap<String, (RsVideoCapabilities, std::time::Instant)>>>,
     /// Quality measures of queued plugin jobs, by job id, until their plugin gets them.
     pub plugin_convert_measures: Arc<RwLock<HashMap<String, PluginConvertMeasure>>>,
+    /// Small jobs of measures given up, by job id: their plugin. Each keeps its place there
+    /// until it ends.
+    pub plugin_convert_leftovers: Arc<RwLock<HashMap<String, String>>>,
     /// Samples converter plugins may download (`/convert-samples/:id`), by an id only they
     /// are told.
     pub convert_samples: Arc<RwLock<HashMap<String, std::path::PathBuf>>>,
@@ -266,6 +269,7 @@ impl ModelController {
             plugin_convert_scheduler_running: Arc::new(RwLock::new(false)),
             plugin_convert_capabilities: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_measures: Arc::new(RwLock::new(HashMap::new())),
+            plugin_convert_leftovers: Arc::new(RwLock::new(HashMap::new())),
             convert_samples: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_status_failures: Arc::new(RwLock::new(HashMap::new())),
 
