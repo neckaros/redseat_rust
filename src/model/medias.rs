@@ -4706,9 +4706,15 @@ impl ModelController {
         // Stopped as by a cancel when it lasts too long, its processes ended and its files
         // removed.
         let stop = cancel.child_token();
+        let measured_codec =
+            video_tools::measuring_codec(&codec, &video_tools::nvenc_support().await, plugin_hw);
+        let measured_request = VideoConvertRequest {
+            codec: Some(measured_codec.clone()),
+            ..item.request.clone()
+        };
         let found = {
             let measure = Self::convert_target_crf(
-                &item.request,
+                &measured_request,
                 target,
                 &source,
                 &work_dir,
@@ -4738,11 +4744,15 @@ impl ModelController {
         let mut request = item.request.clone();
         if let Some(choice) = found {
             let (found, server_hw) = (choice.crf, choice.hardware);
-            let crf = video_tools::crf_for_encoder(&codec, found, server_hw, plugin_hw);
+            let crf = video_tools::crf_for_encoder(
+                found,
+                (&measured_codec, server_hw),
+                (&codec, plugin_hw),
+            );
             log_info(
                 LogServiceType::Source,
                 format!(
-                    "Plugin convert job {id}: crf {crf} for VMAF {target} (server: {found}, hardware {server_hw}, plugin: hardware {plugin_hw})"
+                    "Plugin convert job {id}: crf {crf} for VMAF {target} (server: {found} in {measured_codec:?}, hardware {server_hw}, plugin: {codec:?}, hardware {plugin_hw})"
                 ),
             );
             request.crf = Some(crf);

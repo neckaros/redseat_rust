@@ -293,8 +293,8 @@ impl NvencSupport {
 
 /// How many `crf` above the software encoder's NVENC keeps the same quality (VMAF 85 to
 /// 95), the mean rounded down: measured with the settings of [`VideoCommandBuilder::set_video_codec`]
-/// on four 1080p and 4K videos, 5.5 to 9.4 for HEVC, 3.1 to 7.9 for H.264. Not measured
-/// for AV1, whose two encoders share one scale.
+/// on four 1080p and 4K videos, 5.5 to 9.4 for HEVC, 3.1 to 7.9 for H.264. None for AV1:
+/// -4.8 to 16.3 from one video to the next, no number is right ([`measuring_codec`]).
 fn nvenc_crf_offset(codec: &RsVideoCodec) -> i32 {
     match codec {
         RsVideoCodec::H265 => 7,
@@ -303,14 +303,36 @@ fn nvenc_crf_offset(codec: &RsVideoCodec) -> i32 {
     }
 }
 
-/// The `crf` keeping on another encoder of `codec` about the quality `crf` keeps on this
-/// one, each encoder being hardware (`true`) or software: an estimate.
-pub fn crf_for_encoder(codec: &RsVideoCodec, crf: u16, from_hw: bool, to_hw: bool) -> u16 {
-    let offset = match (from_hw, to_hw) {
-        (false, true) => nvenc_crf_offset(codec),
-        (true, false) => -nvenc_crf_offset(codec),
+/// How many `cq` above `hevc_nvenc`'s `av1_nvenc` keeps the same quality: 7.8 to 12.7 on
+/// the same four videos (VMAF 90 to 97).
+const AV1_NVENC_ABOVE_HEVC: i32 = 10;
+
+/// The codec whose samples tell best, on this server, the quality of a `codec` encoded
+/// elsewhere (`to_hw`: by a GPU): `codec`, but H.265 for an AV1 of a GPU when this one's
+/// encodes H.265 and not AV1. The two NVENC encoders keep a steady distance, SVT-AV1 and
+/// `av1_nvenc` don't.
+pub fn measuring_codec(codec: &RsVideoCodec, nvenc: &NvencSupport, to_hw: bool) -> RsVideoCodec {
+    match codec {
+        RsVideoCodec::AV1 if to_hw && nvenc.hevc && !nvenc.av1 => RsVideoCodec::H265,
+        _ => codec.clone(),
+    }
+}
+
+/// The `crf` keeping with the encoder `to` about the quality `crf` keeps with the encoder
+/// `from`, each a codec and whether it is hardware: an estimate. The codecs are the same,
+/// or those of [`measuring_codec`].
+pub fn crf_for_encoder(crf: u16, from: (&RsVideoCodec, bool), to: (&RsVideoCodec, bool)) -> u16 {
+    let ((measured, from_hw), (codec, to_hw)) = (from, to);
+    let between = match (measured, codec) {
+        (RsVideoCodec::H265, RsVideoCodec::AV1) => AV1_NVENC_ABOVE_HEVC,
         _ => 0,
     };
+    let offset = between
+        + match (from_hw, to_hw) {
+            (false, true) => nvenc_crf_offset(measured),
+            (true, false) => -nvenc_crf_offset(measured),
+            _ => 0,
+        };
     // The encoders' own scale, wider than the search's; not 0: lossless for x264, no
     // constant quality for NVENC.
     let highest = match codec {
@@ -1965,17 +1987,38 @@ mod tests {
 
     #[test]
     fn a_crf_moves_to_the_other_encoder() {
-        let h265 = RsVideoCodec::H265;
-        assert_eq!(crf_for_encoder(&h265, 22, false, true), 29);
-        assert_eq!(crf_for_encoder(&h265, 29, true, false), 22);
-        assert_eq!(crf_for_encoder(&h265, 29, true, true), 29);
-        assert_eq!(crf_for_encoder(&h265, 22, false, false), 22);
-        assert_eq!(crf_for_encoder(&RsVideoCodec::H264, 20, false, true), 25);
-        assert_eq!(crf_for_encoder(&RsVideoCodec::AV1, 30, false, true), 30);
+        let moved = |codec: RsVideoCodec, crf, from_hw, to_hw| {
+            crf_for_encoder(crf, (&codec, from_hw), (&codec, to_hw))
+        };
+        assert_eq!(moved(RsVideoCodec::H265, 22, false, true), 29);
+        assert_eq!(moved(RsVideoCodec::H265, 29, true, false), 22);
+        assert_eq!(moved(RsVideoCodec::H265, 29, true, true), 29);
+        assert_eq!(moved(RsVideoCodec::H265, 22, false, false), 22);
+        assert_eq!(moved(RsVideoCodec::H264, 20, false, true), 25);
+        assert_eq!(moved(RsVideoCodec::AV1, 30, false, true), 30);
         // Below what the search tries, within the encoder's scale.
-        assert_eq!(crf_for_encoder(&h265, 20, true, false), 13);
-        assert_eq!(crf_for_encoder(&h265, 5, true, false), 1);
-        assert_eq!(crf_for_encoder(&h265, 50, false, true), 51);
+        assert_eq!(moved(RsVideoCodec::H265, 20, true, false), 13);
+        assert_eq!(moved(RsVideoCodec::H265, 5, true, false), 1);
+        assert_eq!(moved(RsVideoCodec::H265, 50, false, true), 51);
+        // Measured in H.265 for an AV1 GPU, on AV1's longer scale.
+        let (h265, av1) = (RsVideoCodec::H265, RsVideoCodec::AV1);
+        assert_eq!(crf_for_encoder(30, (&h265, true), (&av1, true)), 40);
+        assert_eq!(crf_for_encoder(51, (&h265, true), (&av1, true)), 61);
+    }
+
+    #[test]
+    fn an_av1_of_another_gpu_is_measured_in_h265_by_one_without_av1() {
+        let hevc = NvencSupport {
+            cuda: true,
+            hevc: true,
+            ..Default::default()
+        };
+        let av1 = NvencSupport { av1: true, ..hevc };
+        let measured = |nvenc, to_hw| measuring_codec(&RsVideoCodec::AV1, nvenc, to_hw);
+        assert_eq!(measured(&hevc, true), RsVideoCodec::H265);
+        assert_eq!(measured(&av1, true), RsVideoCodec::AV1);
+        assert_eq!(measured(&hevc, false), RsVideoCodec::AV1);
+        assert_eq!(measured(&NvencSupport::default(), true), RsVideoCodec::AV1);
     }
 
     #[test]
