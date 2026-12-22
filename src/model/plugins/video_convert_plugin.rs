@@ -182,7 +182,6 @@ impl ModelController {
         request: VideoConvertRequest,
         plugin_id: &str,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
-        let plugin_with_credentials = self.get_plugin_with_credential(plugin_id).await?;
         let temp_url =
             ModelController::get_temporary_read_url(library_id, media_id, Some(21600)).await?;
         let media = self
@@ -204,6 +203,16 @@ impl ModelController {
                 ..Default::default()
             }
         };
+        self.convert_submit_source(source, request, plugin_id).await
+    }
+    /// Hands `source`, a link the plugin can download, to it for a conversion.
+    pub async fn convert_submit_source(
+        &self,
+        source: RsRequest,
+        request: VideoConvertRequest,
+        plugin_id: &str,
+    ) -> RsResult<RsVideoTranscodeJobStatus> {
+        let plugin_with_credentials = self.get_plugin_with_credential(plugin_id).await?;
         let jobrequest = RsVideoTranscodeJobPluginRequest {
             job: RsVideoTranscodeJob { source, request },
             credentials: plugin_with_credentials

@@ -17,8 +17,8 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FFMPEG_LOCK, NvencSupport, VideoCommandBuilder, default_crf, nvenc_support, probe_video_until,
-    without_query,
+    FFMPEG_LOCK, FFPROBE_LOCK, NvencSupport, VideoCommandBuilder, default_crf, nvenc_support,
+    probe_video_until, without_query,
 };
 use crate::error::{RsError, RsResult};
 use crate::tools::log::{LogServiceType, log_info, log_warn};
@@ -29,6 +29,9 @@ pub const SAMPLE_COUNT: usize = 4;
 pub const SAMPLE_SECONDS: f64 = 4.0;
 /// A video shorter than this (seconds) is measured whole, as one sample.
 pub const SHORT_VIDEO_SECONDS: f64 = 20.0;
+/// The most the samples cut for another machine may last together, in seconds: each
+/// starts at the keyframe before its place, far before it in a video with few of them.
+const MAX_CUT_SECONDS: f64 = 60.0;
 /// Sources whose picture is larger than 1080p (shorter side above this) are scored with
 /// the 4K model.
 const MODEL_4K_ABOVE_LINES: u32 = 1080;
@@ -107,8 +110,8 @@ pub fn sample_windows(duration: f64) -> Vec<(f64, f64)> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CrfChoice {
     pub crf: u16,
-    /// Whether `crf` keeps the target; false when none of the range does (`crf` is then
-    /// the lowest of the range).
+    /// Whether `crf` keeps the target; false when none scored does (`crf` is then the
+    /// lowest of the range, or the best guess of [`search_crf_within`]).
     pub passed: bool,
     pub scores: BTreeMap<u16, Vec<f64>>,
     /// Whether the samples were encoded by the GPU ([`find_crf`]): `crf` is on that
@@ -130,6 +133,16 @@ pub const MAX_CANDIDATES: usize = 8;
 const MAX_INTERPOLATIONS: usize = 4;
 /// A slope flatter than this (VMAF per `crf`) is not interpolated: halving instead.
 const MIN_SLOPE: f64 = 0.05;
+
+/// When a search stops before the boundary is known.
+#[derive(Debug, Clone, Copy)]
+pub struct SearchLimits {
+    /// `crf` values scored at most.
+    pub candidates: usize,
+    /// A `crf` whose worst sample keeps the target by less than this is good enough: 0
+    /// looks for the highest.
+    pub close: f64,
+}
 
 /// Highest `crf` keeping `target` below the lowest failing one, and that lowest failing
 /// one, among the worst sample scores `worst` measured.
@@ -214,6 +227,31 @@ pub async fn search_crf<F, Fut>(
     range: RangeInclusive<u16>,
     start: u16,
     target: f64,
+    score: F,
+) -> RsResult<CrfChoice>
+where
+    F: FnMut(u16) -> Fut,
+    Fut: Future<Output = RsResult<Vec<f64>>>,
+{
+    let limits = SearchLimits {
+        candidates: MAX_CANDIDATES,
+        close: 0.0,
+    };
+    let lowest = *range.start();
+    let mut choice = search_crf_within(range, start, target, limits, score).await?;
+    if !choice.passed {
+        choice.crf = lowest;
+    }
+    Ok(choice)
+}
+
+/// [`search_crf`] within `limits`. Stopped by them before one passes, it gives the next
+/// `crf` it would score: the best guess, not measured.
+pub async fn search_crf_within<F, Fut>(
+    range: RangeInclusive<u16>,
+    start: u16,
+    target: f64,
+    limits: SearchLimits,
     mut score: F,
 ) -> RsResult<CrfChoice>
 where
@@ -222,7 +260,7 @@ where
 {
     let mut scores: BTreeMap<u16, Vec<f64>> = BTreeMap::new();
     let mut worst: BTreeMap<u16, f64> = BTreeMap::new();
-    while scores.len() < MAX_CANDIDATES {
+    while scores.len() < limits.candidates {
         // The first guess comes from `start`, not an interpolation.
         let interpolate = scores.len() <= MAX_INTERPOLATIONS;
         let Some(crf) = next_candidate(&worst, &range, start, target, interpolate) else {
@@ -236,10 +274,16 @@ where
         };
         worst.insert(crf, lowest);
         scores.insert(crf, measured);
+        if lowest >= target && lowest < target + limits.close {
+            break;
+        }
     }
     let (passing, _) = bracket(&worst, target);
+    let crf = passing
+        .or_else(|| next_candidate(&worst, &range, start, target, true))
+        .unwrap_or(*range.start());
     Ok(CrfChoice {
-        crf: passing.unwrap_or(*range.start()),
+        crf,
         passed: passing.is_some(),
         scores,
         hardware: false,
@@ -302,6 +346,19 @@ impl Drop for WorkDir {
     }
 }
 
+/// `source` for an FFmpeg run in another folder: a path made absolute, an `http` URL as
+/// it is.
+fn absolute_source(source: &str) -> RsResult<String> {
+    if source.starts_with("http://") || source.starts_with("https://") {
+        return Ok(source.to_string());
+    }
+    let path = std::path::absolute(source)?;
+    Ok(path
+        .to_str()
+        .ok_or(RsError::Error(format!("vmaf: source path {path:?}")))?
+        .to_string())
+}
+
 /// Finds the `crf` of a conversion of `source` to `codec` keeping `target`: each sample
 /// encoded with the conversion's own settings ([`VideoCommandBuilder::set_video_codec`])
 /// and scored against the source, in `work_dir` (created, then removed); the next sample
@@ -316,26 +373,18 @@ pub async fn find_crf(
     on_progress: &(dyn Fn(f64) + Send + Sync),
 ) -> RsResult<CrfChoice> {
     let range = crf_range(codec).ok_or(RsError::InvalidParams(format!("vmaf: {codec:?}")))?;
-    // Absolute: the scoring runs in `work_dir`.
-    let source = if source.starts_with("http://") || source.starts_with("https://") {
-        source.to_string()
-    } else {
-        let path = std::path::absolute(source)?;
-        path.to_str()
-            .ok_or(RsError::Error(format!("vmaf: source path {path:?}")))?
-            .to_string()
-    };
+    let source = absolute_source(source)?;
     let source = source.as_str();
     let work_dir = std::path::absolute(work_dir)?;
     let probe = probe_video_until(source, cancel).await?;
-    let duration = probe
-        .duration()
-        .filter(|d| *d > 0.0)
-        .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
     // The stream the conversion encodes, sampled and scored.
     let video = probe
         .converted_video_stream()
         .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+    let duration = probe
+        .stream_duration(video)
+        .filter(|d| *d > 0.0)
+        .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
     let stream = video.index;
     let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
     let windows = sample_windows(duration);
@@ -588,6 +637,23 @@ async fn score_sample(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> RsResult<f64> {
+    let window = Some((at, length));
+    let log = vmaf_log(source, stream, window, sample, model, 2, work_dir, cancel).await?;
+    parse_vmaf_log(&log).ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+}
+
+/// libvmaf's JSON log of `sample` against `source`, whole or its part `window` (start,
+/// length), one frame scored out of `subsample`: see [`score_sample`].
+async fn vmaf_log(
+    source: &str,
+    stream: isize,
+    window: Option<(f64, f64)>,
+    sample: &Path,
+    model: &str,
+    subsample: u32,
+    work_dir: &Path,
+    cancel: &CancellationToken,
+) -> RsResult<String> {
     let log_name = format!(
         "{}.json",
         sample
@@ -609,34 +675,46 @@ async fn score_sample(
     let filter = format!(
         "[0:v:0]settb=AVTB,setpts=N,format=yuv420p10le[dist];\
          [1:{stream}]settb=AVTB,setpts=N,format=yuv420p10le[ref];\
-         [dist][ref]libvmaf=model=version={model}:n_threads={threads}:n_subsample=2:log_fmt=json:log_path={log_name}:shortest=1:repeatlast=0"
+         [dist][ref]libvmaf=model=version={model}:n_threads={threads}:n_subsample={subsample}:log_fmt=json:log_path={log_name}:shortest=1:repeatlast=0"
     );
     let sample_name = sample
         .file_name()
         .ok_or(RsError::Error(format!("vmaf: sample path {sample:?}")))?;
+    let mut command = ffmpeg_in(work_dir)?;
+    command
+        .args(["-noautorotate", "-i"])
+        .arg(sample_name)
+        .arg("-noautorotate");
+    if let Some((at, length)) = window {
+        command.args(["-ss", &at.to_string(), "-t", &length.to_string()]);
+    }
+    command
+        .args(["-i", source])
+        .args(["-lavfi", &filter, "-f", "null", "-"]);
+    let ran = run_ffmpeg(command, source, cancel).await;
+    let log = tokio::fs::read_to_string(&log_path).await;
+    let _ = tokio::fs::remove_file(&log_path).await;
+    ran?;
+    Ok(log?)
+}
+
+/// An FFmpeg run in `work_dir`, saying only its errors.
+fn ffmpeg_in(work_dir: &Path) -> RsResult<Command> {
     let ffmpeg = std::path::absolute(VideoCommandBuilder::get_ffmpeg_path())?;
     let mut command = Command::new(ffmpeg);
     command
         .current_dir(work_dir)
-        .args([
-            "-hide_banner",
-            "-nostdin",
-            "-v",
-            "error",
-            "-noautorotate",
-            "-i",
-        ])
-        .arg(sample_name)
-        .args([
-            "-noautorotate",
-            "-ss",
-            &at.to_string(),
-            "-t",
-            &length.to_string(),
-            "-i",
-            source,
-        ])
-        .args(["-lavfi", &filter, "-f", "null", "-"])
+        .args(["-hide_banner", "-nostdin", "-v", "error"]);
+    Ok(command)
+}
+
+/// Runs an FFmpeg reading `source` to its end, stopped once `cancel` is cancelled.
+async fn run_ffmpeg(
+    mut command: Command,
+    source: &str,
+    cancel: &CancellationToken,
+) -> RsResult<()> {
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -661,29 +739,256 @@ async fn score_sample(
             }
         }
     };
-    let log = tokio::fs::read_to_string(&log_path).await;
-    let _ = tokio::fs::remove_file(&log_path).await;
     if !status.success() {
         return Err(RsError::Error(format!(
             "vmaf: ffmpeg failed: {}",
             without_query(String::from_utf8_lossy(&stderr).trim(), source)
         )));
     }
-    parse_vmaf_log(&log?).ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+    Ok(())
 }
 
-/// The pooled mean VMAF of a libvmaf JSON log (`pooled_metrics.vmaf.mean`; the metric
-/// of a model may be named after it, like `vmaf_4k`).
-pub fn parse_vmaf_log(log: &str) -> Option<f64> {
+/// Samples of a video cut from it as they are (no re-encode) and joined in one file, for
+/// another machine to encode; its encode is then scored here against them.
+pub struct CutSamples {
+    work: WorkDir,
+    file: PathBuf,
+    /// When each frame its decoder gives is shown, in seconds, in order.
+    times: Vec<f64>,
+    /// How many of these each sample has, in the file's order.
+    frames: Vec<usize>,
+    model: &'static str,
+}
+
+impl CutSamples {
+    /// Cuts the samples of `source` (a file or an `http` URL), at the same places as
+    /// [`find_crf`]'s, in `work_dir` (created, removed with them). Cut without decoding,
+    /// each starts at the keyframe before its place. Their rotation is dropped: encoded
+    /// as coded, as the score reads them. An error when they last more than
+    /// [`MAX_CUT_SECONDS`].
+    pub async fn cut(
+        source: &str,
+        work_dir: &Path,
+        cancel: &CancellationToken,
+    ) -> RsResult<CutSamples> {
+        let source = absolute_source(source)?;
+        let work_dir = std::path::absolute(work_dir)?;
+        let probe = probe_video_until(&source, cancel).await?;
+        let video = probe
+            .converted_video_stream()
+            .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+        let duration = probe
+            .stream_duration(video)
+            .filter(|d| *d > 0.0)
+            .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
+        let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
+        let map = format!("0:{}", video.index);
+        tokio::fs::create_dir_all(&work_dir).await?;
+        let work = WorkDir(work_dir);
+        let mut counts = vec![];
+        let mut seconds = 0.0;
+        let mut list = String::new();
+        for (index, (at, length)) in sample_windows(duration).into_iter().enumerate() {
+            let name = format!("cut-{index}.mkv");
+            let mut command = ffmpeg_in(&work.0)?;
+            command
+                .args(["-display_rotation", "0"])
+                .args(["-ss", &at.to_string(), "-t", &length.to_string()])
+                .args(["-i", &source, "-map", &map, "-c", "copy"])
+                .args(["-avoid_negative_ts", "make_zero", "-y", &name]);
+            run_ffmpeg(command, &source, cancel).await?;
+            let packets = video_times(&work.0.join(&name), "packet", cancel).await?;
+            seconds += packets.iter().copied().fold(0.0, f64::max);
+            if seconds > MAX_CUT_SECONDS {
+                return Err(RsError::Error(
+                    "vmaf: samples too long, few keyframes".into(),
+                ));
+            }
+            counts.push(packets.len());
+            list.push_str(&format!("file '{name}'\n"));
+        }
+        tokio::fs::write(work.0.join("cuts.txt"), list).await?;
+        let mut command = ffmpeg_in(&work.0)?;
+        command
+            .args(["-f", "concat", "-i", "cuts.txt", "-map", "0:v:0"])
+            .args(["-c", "copy", "-y", "samples.mkv"]);
+        run_ffmpeg(command, &source, cancel).await?;
+        let file = work.0.join("samples.mkv");
+        let packets = video_times(&file, "packet", cancel).await?;
+        if packets.len() != counts.iter().sum::<usize>() {
+            return Err(RsError::Error("vmaf: samples not joined whole".into()));
+        }
+        // Not every frame in the file is decoded: the first ones of a cut may need frames
+        // before it (an open GOP).
+        let mut times = video_times(&file, "frame", cancel).await?;
+        times.sort_by(f64::total_cmp);
+        let frames = frames_of_samples(&packets, &counts, &times);
+        Ok(CutSamples {
+            work,
+            file,
+            times,
+            frames,
+            model,
+        })
+    }
+
+    /// The samples, one after the other in one video.
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+
+    /// Where an encode of them can be written, removed with them.
+    pub fn encode_path(&self, name: &str) -> PathBuf {
+        self.work.0.join(name)
+    }
+
+    /// Each sample's mean VMAF in `encoded` ([`Self::encode_path`]), an encode of
+    /// [`Self::file`]: one frame scored out of 3. An error when it hasn't the same frames
+    /// at the same times (they couldn't be paired): a variable frame rate loses some.
+    pub async fn score(&self, encoded: &Path, cancel: &CancellationToken) -> RsResult<Vec<f64>> {
+        let mut found = video_times(encoded, "packet", cancel).await?;
+        found.sort_by(f64::total_cmp);
+        if !same_times(&self.times, &found) {
+            return Err(RsError::Error(format!(
+                "vmaf: not the same frames encoded ({} of {})",
+                found.len(),
+                self.times.len()
+            )));
+        }
+        let samples = self.file.to_str().ok_or(RsError::Error(format!(
+            "vmaf: samples path {:?}",
+            self.file
+        )))?;
+        let log = vmaf_log(
+            samples,
+            0,
+            None,
+            encoded,
+            self.model,
+            3,
+            &self.work.0,
+            cancel,
+        )
+        .await?;
+        parse_vmaf_samples(&log, &self.frames)
+            .ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+    }
+
+    pub async fn remove(self) {
+        self.work.remove().await;
+    }
+}
+
+/// When each `entry` of the video of `file` is shown, in seconds, in the file's order: a
+/// `packet` (read without decoding) or a `frame` (decoded).
+async fn video_times(file: &Path, entry: &str, cancel: &CancellationToken) -> RsResult<Vec<f64>> {
+    let _lock = FFPROBE_LOCK.read().await;
+    let output = Command::new(VideoCommandBuilder::get_ffprobe_path())
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args([&format!("{entry}=pts_time"), "-of", "csv=p=0"])
+        .arg(file)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::select! {
+        output = output => output?,
+        _ = cancel.cancelled() => return Err(RsError::Error("Conversion canceled".into())),
+    };
+    let times: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split(',').next()?.trim().parse().ok())
+        .collect();
+    if times.is_empty() {
+        return Err(RsError::Error("vmaf: no frame read".into()));
+    }
+    Ok(times)
+}
+
+/// How many of the frames decoded (`times`, sorted) each sample has: `packets` are the
+/// joined file's, in its order, `counts` how many each sample brought. A sample starts
+/// with its first packet shown.
+fn frames_of_samples(packets: &[f64], counts: &[usize], times: &[f64]) -> Vec<usize> {
+    let mut rest = packets;
+    let mut starts: Vec<usize> = counts
+        .iter()
+        .map(|count| {
+            let (sample, after) = rest.split_at((*count).min(rest.len()));
+            rest = after;
+            let start = sample.iter().copied().fold(f64::INFINITY, f64::min);
+            times.partition_point(|time| *time < start)
+        })
+        .collect();
+    starts.push(times.len());
+    starts
+        .windows(2)
+        .map(|w| w[1].saturating_sub(w[0]))
+        .collect()
+}
+
+/// Whether two videos have the same frames, from when each is shown (sorted): as many,
+/// none of them off by a whole frame (a frame lost and another repeated would shift those
+/// between).
+fn same_times(source: &[f64], encoded: &[f64]) -> bool {
+    if source.len() != encoded.len() {
+        return false;
+    }
+    let mut gaps: Vec<f64> = source.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let Some(frame) = gaps.get(gaps.len() / 2) else {
+        return true;
+    };
+    source
+        .iter()
+        .zip(encoded)
+        .all(|(s, e)| ((e - encoded[0]) - (s - source[0])).abs() < frame * 0.9)
+}
+
+/// The mean VMAF of each sample in a libvmaf JSON log of samples one after the other, of
+/// `frames` frames each. `None` when one has no frame scored.
+pub fn parse_vmaf_samples(log: &str, frames: &[usize]) -> Option<Vec<f64>> {
     let json: serde_json::Value = serde_json::from_str(log).ok()?;
-    let pooled = json.get("pooled_metrics")?.as_object()?;
-    let metric = pooled.get("vmaf").or_else(|| {
-        pooled
+    let scored: Vec<(usize, f64)> = json
+        .get("frames")?
+        .as_array()?
+        .iter()
+        .filter_map(|frame| {
+            let number = frame.get("frameNum")?.as_u64()? as usize;
+            Some((number, vmaf_metric(frame.get("metrics")?)?.as_f64()?))
+        })
+        .collect();
+    let mut first = 0;
+    frames
+        .iter()
+        .map(|count| {
+            let sample = first..first + count;
+            first = sample.end;
+            let scores: Vec<f64> = scored
+                .iter()
+                .filter(|(number, _)| sample.contains(number))
+                .map(|(_, score)| *score)
+                .collect();
+            (!scores.is_empty()).then(|| scores.iter().sum::<f64>() / scores.len() as f64)
+        })
+        .collect()
+}
+
+/// The VMAF among libvmaf's `metrics`: may be named after its model, like `vmaf_4k`.
+fn vmaf_metric(metrics: &serde_json::Value) -> Option<&serde_json::Value> {
+    let metrics = metrics.as_object()?;
+    metrics.get("vmaf").or_else(|| {
+        metrics
             .iter()
             .find(|(name, _)| name.starts_with("vmaf") && !name.contains("motion"))
             .map(|(_, metric)| metric)
-    })?;
-    metric.get("mean")?.as_f64()
+    })
+}
+
+/// The pooled mean VMAF of a libvmaf JSON log (`pooled_metrics.vmaf.mean`).
+pub fn parse_vmaf_log(log: &str) -> Option<f64> {
+    let json: serde_json::Value = serde_json::from_str(log).ok()?;
+    vmaf_metric(json.get("pooled_metrics")?)?
+        .get("mean")?
+        .as_f64()
 }
 
 #[cfg(test)]
@@ -704,6 +1009,42 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_not_decoded_is_not_counted_in_its_sample() {
+        // Two samples of 4 frames, in decode order; the second starts at 0.4 and its first
+        // two frames need one before the cut.
+        let packets = [0.0, 0.3, 0.1, 0.2, 0.6, 0.4, 0.5, 0.7];
+        let decoded = [0.0, 0.1, 0.2, 0.3, 0.6, 0.7];
+        assert_eq!(frames_of_samples(&packets, &[4, 4], &decoded), vec![4, 2]);
+        assert_eq!(
+            frames_of_samples(&packets, &[4, 4], &decoded[..4]),
+            vec![4, 0]
+        );
+    }
+
+    #[test]
+    fn frames_are_the_same_only_at_the_same_times() {
+        let source: Vec<f64> = (0..10).map(|i| i as f64 / 25.0).collect();
+        let rounded: Vec<f64> = source.iter().map(|t| t + 0.08 + 0.004).collect();
+        assert!(same_times(&source, &rounded));
+        assert!(!same_times(&source, &rounded[1..]));
+        // One lost at the 3rd, one repeated at the 7th: as many, those between shifted.
+        let shifted: Vec<f64> = (0..10)
+            .map(|i| if (2..7).contains(&i) { i + 1 } else { i } as f64 / 25.0)
+            .collect();
+        assert!(!same_times(&source, &shifted));
+    }
+
+    #[test]
+    fn a_search_out_of_tries_without_a_pass_gives_the_lowest_crf() {
+        // Just below the target everywhere it looks, the bottom never reached.
+        let choice = block_on(search_crf(16..=63, 63, 95.0, |crf| async move {
+            Ok(vec![95.0 - (crf - 16) as f64 * 0.02 - 0.01])
+        }))
+        .unwrap();
+        assert_eq!((choice.crf, choice.passed), (16, false));
+    }
+
+    #[test]
     fn the_highest_crf_keeping_the_target_is_found() {
         let mut tried = vec![];
         let choice = block_on(search_crf(16..=40, 28, 70.0, |crf| {
@@ -721,6 +1062,49 @@ mod tests {
         unique.dedup();
         assert_eq!(unique.len(), tried.len());
         assert_eq!(choice.scores.len(), tried.len());
+    }
+
+    #[test]
+    fn a_search_within_limits_stops_close_to_the_target() {
+        let limits = SearchLimits {
+            candidates: 3,
+            close: 1.0,
+        };
+        let search = |start: u16, slope: f64| {
+            let mut tried = vec![];
+            let choice = block_on(search_crf_within(16..=63, start, 95.0, limits, |crf| {
+                tried.push(crf);
+                async move { Ok(vec![95.5 + slope * (40.0 - crf as f64)]) }
+            }))
+            .unwrap();
+            (choice.crf, choice.passed, tried)
+        };
+        // A good guess is tried once; a wrong one is corrected, either way.
+        assert_eq!(search(40, 1.0), (40, true, vec![40]));
+        assert_eq!(search(44, 1.0), (40, true, vec![44, 40]));
+        assert_eq!(search(36, 1.0), (40, true, vec![36, 40]));
+        // None kept the target yet: the next guess, not the lowest of the range.
+        let once = SearchLimits {
+            candidates: 1,
+            close: 1.0,
+        };
+        let choice = block_on(search_crf_within(16..=63, 44, 95.0, once, |_| async {
+            Ok(vec![92.0])
+        }))
+        .unwrap();
+        assert_eq!((choice.crf, choice.passed), (41, false));
+    }
+
+    #[test]
+    fn each_joined_sample_has_its_own_mean() {
+        let log = r#"{"frames": [
+            {"frameNum": 0, "metrics": {"integer_motion": 1.0, "vmaf": 90.0}},
+            {"frameNum": 3, "metrics": {"integer_motion": 1.0, "vmaf": 94.0}},
+            {"frameNum": 6, "metrics": {"integer_motion": 1.0, "vmaf": 80.0}}
+        ]}"#;
+        assert_eq!(parse_vmaf_samples(log, &[5, 3]), Some(vec![92.0, 80.0]));
+        // A sample without a frame scored tells nothing.
+        assert_eq!(parse_vmaf_samples(log, &[5, 3, 4]), None);
     }
 
     #[test]
@@ -1151,6 +1535,32 @@ mod tests {
             println!("  crf {crf}: {scores:?}");
         }
         assert!(!dir.join("work").exists(), "samples removed");
+
+        // The samples cut for another machine, encoded here in its place at that `crf`:
+        // about the same scores.
+        let cancel = CancellationToken::new();
+        let samples = CutSamples::cut(source.to_str().unwrap(), &dir.join("cut"), &cancel)
+            .await
+            .unwrap();
+        let encoded = samples.encode_path("encoded.mp4");
+        let mut builder =
+            VideoCommandBuilder::new(samples.file().to_str().unwrap().to_string()).await;
+        builder
+            .set_video_codec(Some(RsVideoCodec::H265), Some(choice.crf))
+            .await;
+        builder.run_file(encoded.to_str().unwrap()).await.unwrap();
+        let started = std::time::Instant::now();
+        let scores = samples.score(&encoded, &cancel).await.unwrap();
+        println!(
+            "cut samples at crf {}: {scores:?}, {:?} frames, scored in {:.1}s",
+            choice.crf,
+            samples.frames,
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(scores.len(), samples.frames.len());
+        assert!(scores.iter().all(|score| *score > target - 5.0));
+        samples.remove().await;
+        assert!(!dir.join("cut").exists(), "samples removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -11,6 +11,7 @@ pub mod users;
 
 pub mod books;
 pub mod channels;
+mod convert_quality;
 pub mod deleted;
 pub mod embeddings;
 pub mod entity_images;
@@ -124,6 +125,7 @@ pub struct RunningConvert {
 /// The quality measure of a plugin's job (its request's `vmaf`), before the plugin gets it.
 #[derive(Debug, Clone)]
 pub struct PluginConvertMeasure {
+    pub plugin: String,
     pub cancel: CancellationToken,
     /// Whether it ended, whatever came of it: the job can be given to its plugin.
     pub done: bool,
@@ -181,6 +183,12 @@ pub struct ModelController {
         Arc<RwLock<HashMap<String, (RsVideoCapabilities, std::time::Instant)>>>,
     /// Quality measures of queued plugin jobs, by job id, until their plugin gets them.
     pub plugin_convert_measures: Arc<RwLock<HashMap<String, PluginConvertMeasure>>>,
+    /// Small jobs of measures given up, by job id: their plugin. Each keeps its place there
+    /// until it ends.
+    pub plugin_convert_leftovers: Arc<RwLock<HashMap<String, String>>>,
+    /// Samples converter plugins may download (`/convert-samples/:id`), by an id only they
+    /// are told.
+    pub convert_samples: Arc<RwLock<HashMap<String, std::path::PathBuf>>>,
     /// Plugin jobs whose status could not be read: failures in a row, since when.
     pub plugin_convert_status_failures: Arc<RwLock<HashMap<String, (usize, std::time::Instant)>>>,
 
@@ -261,6 +269,8 @@ impl ModelController {
             plugin_convert_scheduler_running: Arc::new(RwLock::new(false)),
             plugin_convert_capabilities: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_measures: Arc::new(RwLock::new(HashMap::new())),
+            plugin_convert_leftovers: Arc::new(RwLock::new(HashMap::new())),
+            convert_samples: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_status_failures: Arc::new(RwLock::new(HashMap::new())),
 
             backup_processes: Arc::new(RwLock::new(vec![])),

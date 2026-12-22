@@ -72,6 +72,16 @@ impl FfprobeResult {
         let ivalue = self.format.duration.parse::<f64>().ok();
         ivalue
     }
+
+    /// How long `stream` lasts, in seconds: the file's length when it says none, or a
+    /// longer one (the sound may go on after the picture).
+    pub fn stream_duration(&self, stream: &FfprobeStream) -> Option<f64> {
+        let file = self.duration();
+        match (stream.duration().filter(|d| *d > 0.0), file) {
+            (Some(stream), Some(file)) => Some(stream.min(file)),
+            (stream, file) => stream.or(file),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -85,6 +95,8 @@ pub struct FfprobeStream {
     pub color_space: Option<String>,
     pub bit_rate: Option<String>,
     pub nb_frames: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
     pub tags: Option<StreamTags>,
     pub r_frame_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -109,6 +121,18 @@ impl FfprobeStream {
         } else {
             None
         }
+    }
+
+    /// Its own length in seconds, when the container says it (Matroska in a tag, as
+    /// `00:01:02.5`).
+    pub fn duration(&self) -> Option<f64> {
+        if let Some(duration) = &self.duration {
+            return duration.parse().ok();
+        }
+        let tag = self.tags.as_ref()?.duration.as_ref()?;
+        tag.split(':').try_fold(0.0, |total, part| {
+            Some(total * 60.0 + part.trim().parse::<f64>().ok()?)
+        })
     }
 
     pub fn fps(&self) -> Option<f64> {
@@ -154,6 +178,26 @@ pub struct StreamTags {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_video_shorter_than_its_file_has_its_own_length() {
+        let probe: FfprobeResult = serde_json::from_value(serde_json::json!({
+            "format": { "duration": "100.0" },
+            "streams": [
+                { "index": 0, "codec_type": "video", "duration": "80.5" },
+                { "index": 1, "codec_type": "video", "tags": { "DURATION": "00:01:02.500000000" } },
+                { "index": 2, "codec_type": "video" },
+                { "index": 3, "codec_type": "video", "duration": "120.0" }
+            ]
+        }))
+        .unwrap();
+        let durations: Vec<_> = probe
+            .streams
+            .iter()
+            .map(|stream| probe.stream_duration(stream).unwrap())
+            .collect();
+        assert_eq!(durations, vec![80.5, 62.5, 100.0, 100.0]);
+    }
 
     #[test]
     fn the_converted_stream_is_the_largest_picture_not_a_cover() {
