@@ -23,15 +23,53 @@ use crate::{
     tools::{array_tools::replace_add_remove_from_array, serialization::optional_serde_to_string},
 };
 
-/// What a person's merge into another moved: their faces, and the medias they were on.
+/// What a person's merge into another moved: their faces, the medias they were on, their
+/// tags.
 #[derive(Debug, Default)]
 pub struct TransferredPerson {
     pub faces: usize,
     pub medias: Vec<String>,
+    /// Whether the person merged into got tags of theirs.
+    pub tagged: bool,
 }
 
 impl SqliteLibraryStore {
-    pub(super) const PEOPLE_FIELDS: &str = "id, name, socials, type, alt, portrait, params, birthday, modified, added, posterv, generated, imdb, slug, tmdb, trakt, death, gender, country, bio, otherids";
+    const PEOPLE_COLUMNS: [&str; 21] = [
+        "id",
+        "name",
+        "socials",
+        "type",
+        "alt",
+        "portrait",
+        "params",
+        "birthday",
+        "modified",
+        "added",
+        "posterv",
+        "generated",
+        "imdb",
+        "slug",
+        "tmdb",
+        "trakt",
+        "death",
+        "gender",
+        "country",
+        "bio",
+        "otherids",
+    ];
+    /// How many columns [`Self::people_fields`] selects.
+    pub(super) const PEOPLE_FIELDS_COUNT: usize = Self::PEOPLE_COLUMNS.len() + 1;
+
+    /// What [`Self::row_to_person`] reads, of the table `people` under the name `table`:
+    /// its columns, then the person's tags.
+    pub(super) fn people_fields(table: &str) -> String {
+        let columns = Self::PEOPLE_COLUMNS
+            .map(|column| format!("{table}.{column}"))
+            .join(", ");
+        format!(
+            "{columns}, (SELECT GROUP_CONCAT(tag_ref) FROM people_tag_mapping WHERE people_ref = {table}.id)"
+        )
+    }
 
     pub(super) fn row_to_person(row: &Row) -> rusqlite::Result<Person> {
         Ok(Person {
@@ -58,7 +96,28 @@ impl SqliteLibraryStore {
             country: row.get(18)?,
             bio: row.get(19)?,
             otherids: row.get(20)?,
+            tags: row
+                .get::<_, Option<String>>(21)?
+                .map(|tags| tags.split(',').map(str::to_string).collect()),
         })
+    }
+
+    /// Puts tags on a person, in the caller's transaction: those the library has, while
+    /// it still has the person.
+    fn add_person_tags(
+        tx: &rusqlite::Transaction,
+        person_id: &str,
+        tags: &[String],
+    ) -> rusqlite::Result<()> {
+        let mut add = tx.prepare(
+            "INSERT OR IGNORE INTO people_tag_mapping (people_ref, tag_ref)
+             SELECT ?1, id FROM tags WHERE id = ?2
+             AND EXISTS (SELECT 1 FROM people WHERE id = ?1)",
+        )?;
+        for tag in tags {
+            add.execute([person_id, tag])?;
+        }
+        Ok(())
     }
 
     pub async fn get_people(&self, query: PeopleQuery) -> Result<Vec<Person>> {
@@ -94,7 +153,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 where_query.add_where(SqlWhereType::Or(name_queries));
             }
 
-            let mut query = conn.prepare(&format!("SELECT {}{}  FROM people {}{}{}", Self::PEOPLE_FIELDS, score, where_query.format(), where_query.format_order(), pagination))?;
+            let mut query = conn.prepare(&format!("SELECT {}{}  FROM people {}{}{}", Self::people_fields("people"), score, where_query.format(), where_query.format_order(), pagination))?;
 
             //println!("sql: {:?}", query.expanded_sql());
 
@@ -110,16 +169,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
         let credential_id = credential_id.to_string();
         let row = self
             .connection
-            .call(move |conn| {
-                let mut query = conn.prepare(&format!(
-                    "SELECT {} FROM people WHERE id = ?",
-                    Self::PEOPLE_FIELDS
-                ))?;
-                let row = query
-                    .query_row([credential_id], Self::row_to_person)
-                    .optional()?;
-                Ok(row)
-            })
+            .call(move |conn| Ok(Self::person_in(conn, &credential_id)?))
             .await?;
         Ok(row)
     }
@@ -133,26 +183,22 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
 
     pub async fn update_person(&self, person_id: &str, mut update: PersonForUpdate) -> Result<()> {
         let id = person_id.to_string();
-
-        let existing = self.get_person(&person_id).await?.ok_or_else(|| {
-            SourcesError::UnableToFindPerson(
-                "store".to_string(),
-                person_id.to_string(),
-                "update_person".to_string(),
-            )
-        })?;
-        // A person made from a group of faces is named: no longer generated.
-        if update.generated.is_none()
-            && update
-                .name
-                .as_ref()
-                .is_some_and(|name| *name != existing.name)
-        {
-            update.generated = Some(false);
-        }
-
-        self.connection
+        let found = self
+            .connection
             .call(move |conn| {
+                let tx = conn.transaction()?;
+                let Some(existing) = Self::person_in(&tx, &id)? else {
+                    return Ok(false);
+                };
+                // A person made from a group of faces is named: no longer generated.
+                if update.generated.is_none()
+                    && update
+                        .name
+                        .as_ref()
+                        .is_some_and(|name| *name != existing.name)
+                {
+                    update.generated = Some(false);
+                }
                 let mut where_query = QueryBuilder::new();
 
                 where_query.add_update(&update.name, "name");
@@ -188,7 +234,6 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 );
                 let v = to_pipe_separated_optional(alts);
                 where_query.add_update(&v, "alt");
-                println!("socialtsdd {:?}", v);
 
                 let socials = replace_add_remove_from_array(
                     existing.socials,
@@ -202,18 +247,51 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
 
                 where_query.add_where(QueryWhereType::Equal("id", &id));
 
-                let update_sql = format!(
-                    "UPDATE people SET {} {}",
-                    where_query.format_update(),
-                    where_query.format()
-                );
-
-                conn.execute(&update_sql, where_query.values())?;
-                Ok(())
+                // Nothing to set (a change of tags alone): no UPDATE.
+                if !where_query.format_update().is_empty() {
+                    let update_sql = format!(
+                        "UPDATE people SET {} {}",
+                        where_query.format_update(),
+                        where_query.format()
+                    );
+                    tx.execute(&update_sql, where_query.values())?;
+                }
+                Self::add_person_tags(&tx, &id, &update.add_tags.unwrap_or_default())?;
+                for tag in update.remove_tags.unwrap_or_default() {
+                    tx.execute(
+                        "DELETE FROM people_tag_mapping WHERE people_ref = ? AND tag_ref = ?",
+                        [&id, &tag],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(true)
             })
             .await?;
-
+        if !found {
+            return Err(Self::unknown_person(person_id, "update_person"));
+        }
         Ok(())
+    }
+
+    fn unknown_person(person_id: &str, action: &str) -> Error {
+        SourcesError::UnableToFindPerson(
+            "store".to_string(),
+            person_id.to_string(),
+            action.to_string(),
+        )
+        .into()
+    }
+
+    fn person_in(conn: &rusqlite::Connection, id: &str) -> rusqlite::Result<Option<Person>> {
+        conn.query_row(
+            &format!(
+                "SELECT {} FROM people WHERE id = ?",
+                Self::people_fields("people")
+            ),
+            [id],
+            Self::row_to_person,
+        )
+        .optional()
     }
 
     /// Changes a person's links as they are now, `None` when `change` leaves them as they
@@ -271,7 +349,8 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 None
             };
 
-            conn.execute("INSERT INTO people (id, name, socials, type, alt, portrait, params, birthday, generated, imdb, slug, tmdb, trakt, death, gender, country, bio, otherids)
+            let tx = conn.transaction()?;
+            tx.execute("INSERT INTO people (id, name, socials, type, alt, portrait, params, birthday, generated, imdb, slug, tmdb, trakt, death, gender, country, bio, otherids)
             VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
                 id,
                 person.name,
@@ -295,6 +374,8 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                 person.otherids
 
             ])?;
+            Self::add_person_tags(&tx, &id, &person.tags.unwrap_or_default())?;
+            tx.commit()?;
 
             Ok(())
         }).await?;
@@ -1133,7 +1214,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
     }
 
     /// Moves everything of a person to another, in one transaction: their faces, their
-    /// medias and their credits. The medias they were on have their `modified` moved
+    /// medias, their credits and their tags. The medias they were on have their `modified` moved
     /// forward (a client syncing on modified dates reads them again) and are answered, for
     /// the events, with the number of faces moved.
     pub async fn transfer_faces_between_people(
@@ -1150,6 +1231,10 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
             .connection
             .call(move |conn| {
                 let tx = conn.transaction()?;
+                // Nothing moves to a person who is gone.
+                if Self::person_in(&tx, &target_id)?.is_none() {
+                    return Ok(None);
+                }
 
                 let medias = {
                     let mut query = tx.prepare(
@@ -1225,14 +1310,25 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
                     )?;
                 }
 
+                let tags_added = tx.execute(
+                    "INSERT OR IGNORE INTO people_tag_mapping (people_ref, tag_ref)
+                     SELECT ?1, tag_ref FROM people_tag_mapping WHERE people_ref = ?2",
+                    [&target_id, &source_id],
+                )?;
+                tx.execute(
+                    "DELETE FROM people_tag_mapping WHERE people_ref = ?",
+                    [&source_id],
+                )?;
+
                 tx.commit()?;
-                Ok(TransferredPerson {
+                Ok(Some(TransferredPerson {
                     faces: faces_affected,
                     medias,
-                })
+                    tagged: tags_added > 0,
+                }))
             })
             .await?;
-        Ok(res)
+        res.ok_or_else(|| Self::unknown_person(target_person_id, "merge_people"))
     }
 
     pub async fn update_media_people_mapping(
@@ -1348,5 +1444,278 @@ mod tests {
         assert!(generated(&store, "unknown").await);
         assert!(!generated(&store, "renamed").await);
         assert!(!generated(&store, "added").await);
+    }
+
+    /// `alice` on `a1` and `a2`, `bob` on `b1` and `a2`; `mine` tagged `family` itself;
+    /// `kids` is under `family`.
+    async fn tagged_library() -> SqliteLibraryStore {
+        use crate::domain::media::{FileType, MediaForAdd, MediaForAddExt};
+        use crate::model::tags::TagForInsert;
+
+        let store = store_with(&[("alice", "Alice", false), ("bob", "Bob", false)]).await;
+        for id in ["a1", "a2", "b1", "mine", "none"] {
+            store
+                .add_media(
+                    MediaForAdd {
+                        name: format!("{id}.jpg"),
+                        kind: FileType::Photo,
+                        lat: Some(10.0),
+                        long: Some(10.0),
+                        ..Default::default()
+                    }
+                    .into_insert_with_id(id.to_string()),
+                )
+                .await
+                .unwrap();
+        }
+        for (id, parent) in [("family", None), ("kids", Some("family")), ("work", None)] {
+            store
+                .add_tag(TagForInsert {
+                    id: id.into(),
+                    name: id.into(),
+                    parent: parent.map(str::to_string),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .connection
+            .call(|conn| {
+                conn.execute_batch(
+                    "INSERT INTO media_people_mapping (media_ref, people_ref) VALUES
+                        ('a1', 'alice'), ('a2', 'alice'), ('a2', 'bob'), ('b1', 'bob');
+                     INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES
+                        ('mine', 'family', 60);",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        store
+    }
+
+    async fn change_tags(store: &SqliteLibraryStore, person: &str, add: &[&str], remove: &[&str]) {
+        let list = |tags: &[&str]| Some(tags.iter().map(|tag| tag.to_string()).collect());
+        let update = PersonForUpdate {
+            add_tags: list(add),
+            remove_tags: list(remove),
+            ..Default::default()
+        };
+        store.update_person(person, update).await.unwrap();
+    }
+
+    async fn tags_of(store: &SqliteLibraryStore, person: &str) -> Vec<String> {
+        let person = store.get_person(person).await.unwrap().unwrap();
+        person.tags.unwrap_or_default()
+    }
+
+    /// The medias a filter by `tags` finds, the same in the listing, its ids, its count
+    /// and the map.
+    async fn found(
+        store: &SqliteLibraryStore,
+        tags: &[&str],
+        confidence: Option<u16>,
+    ) -> Vec<String> {
+        use crate::{domain::library::LibraryLimits, model::medias::MediaQuery};
+
+        let query = MediaQuery {
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            tags_confidence: confidence,
+            ..Default::default()
+        };
+        let limits = LibraryLimits::default;
+        let mut ids = store.get_media_ids(query.clone(), limits()).await.unwrap();
+        let listed = store.get_medias(query.clone(), limits()).await.unwrap();
+        let listed: Vec<_> = listed.into_iter().map(|media| media.item.id).collect();
+        assert_eq!(listed, ids);
+        let count = store.count_medias(query.clone(), limits()).await.unwrap();
+        assert_eq!(count, ids.len() as u64);
+        let cells = store.get_medias_geo(query, 1.0, limits()).await.unwrap();
+        let on_map: u64 = cells.iter().map(|cell| cell.count as u64).sum();
+        assert_eq!(on_map, ids.len() as u64);
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn a_tag_filter_finds_the_medias_of_the_people_who_have_it() {
+        let store = tagged_library().await;
+        assert_eq!(found(&store, &["family"], None).await, ["mine"]);
+
+        // A media of two people who have it comes once; a tag under the one asked counts.
+        change_tags(&store, "alice", &["kids"], &[]).await;
+        change_tags(&store, "bob", &["kids"], &[]).await;
+        assert_eq!(
+            found(&store, &["family"], None).await,
+            ["a1", "a2", "b1", "mine"]
+        );
+        assert_eq!(found(&store, &["kids"], None).await, ["a1", "a2", "b1"]);
+        // The confidence asked is the medias' own tags' only.
+        assert_eq!(
+            found(&store, &["family"], Some(80)).await,
+            ["a1", "a2", "b1"]
+        );
+        // Every tag asked must match, whoever has it.
+        change_tags(&store, "bob", &["work"], &["kids"]).await;
+        assert_eq!(found(&store, &["family", "work"], None).await, ["a2"]);
+        // Off the person: off their medias at once.
+        change_tags(&store, "alice", &[], &["kids"]).await;
+        assert_eq!(found(&store, &["family"], None).await, ["mine"]);
+        // Nothing was written on the medias.
+        let media = store.get_media("a1", None).await.unwrap().unwrap();
+        assert!(
+            (media.relations.and_then(|relations| relations.tags))
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_persons_tags_change_the_person() {
+        use crate::model::entity_people::PeopleEntity;
+
+        let store = tagged_library().await;
+        // A date ahead of the clock: each change still moves it forward.
+        store
+            .connection
+            .call(|conn| Ok(conn.execute("UPDATE people SET modified = 9000000000000", [])?))
+            .await
+            .unwrap();
+        let mut last = 9_000_000_000_000;
+        let modified = async || store.get_person("alice").await.unwrap().unwrap().modified;
+        assert_eq!(store.get_person("alice").await.unwrap().unwrap().tags, None);
+        // A tag the library lacks is ignored.
+        change_tags(&store, "alice", &["family", "work", "unknown"], &[]).await;
+        assert_eq!(tags_of(&store, "alice").await, ["family", "work"]);
+        assert!(modified().await > last);
+        last = modified().await;
+        let birthday = PersonForUpdate {
+            birthday: Some(1),
+            ..Default::default()
+        };
+        store.update_person("alice", birthday).await.unwrap();
+        assert!(modified().await > last);
+        let listed = store.get_people(PeopleQuery::new_empty()).await.unwrap();
+        assert_eq!(listed[0].tags.as_ref().unwrap().len(), 2);
+        assert_eq!(listed[1].tags, None);
+
+        // A person read as a title's credit has them too, beside the credit's own fields.
+        store
+            .connection
+            .call(|conn| {
+                Ok(conn.execute("INSERT INTO movies(id, name) VALUES ('movie', 'Movie')", [])?)
+            })
+            .await
+            .unwrap();
+        store
+            .upsert_entity_person_ranked_credit(
+                PeopleEntity::Movie,
+                "movie",
+                "alice",
+                None,
+                None,
+                Some(3),
+            )
+            .await
+            .unwrap();
+        let credits = store
+            .get_entity_people(PeopleEntity::Movie, "movie")
+            .await
+            .unwrap();
+        assert_eq!(credits[0].rank, Some(3));
+        assert_eq!(credits[0].person.tags.as_ref().unwrap().len(), 2);
+
+        // A tag deleted leaves its people, with the tags under it.
+        change_tags(&store, "alice", &["kids"], &[]).await;
+        last = modified().await;
+        store.remove_tag("family".into()).await.unwrap();
+        assert_eq!(tags_of(&store, "alice").await, ["work"]);
+        assert!(modified().await > last);
+
+        // A person made with tags; deleted, nothing of them stays.
+        store
+            .add_person(PersonForInsert {
+                id: "carol".into(),
+                person: PersonForAdd {
+                    name: "Carol".into(),
+                    tags: Some(vec!["work".into(), "unknown".into()]),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(tags_of(&store, "carol").await, ["work"]);
+        store.remove_person("carol".into()).await.unwrap();
+        let left: Vec<String> = store
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare("SELECT people_ref FROM people_tag_mapping")?;
+                let rows = query.query_map([], |row| row.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(left, ["alice"]);
+
+        // Someone gone gets no tag, and nothing moves to them.
+        let tagged = PersonForUpdate {
+            add_tags: Some(vec!["work".into()]),
+            ..Default::default()
+        };
+        assert!(store.update_person("carol", tagged).await.is_err());
+        assert!(
+            store
+                .transfer_faces_between_people("alice", "carol")
+                .await
+                .is_err()
+        );
+        assert_eq!(tags_of(&store, "alice").await, ["work"]);
+        assert_eq!(found(&store, &["work"], None).await, ["a1", "a2"]);
+    }
+
+    #[tokio::test]
+    async fn a_tag_refused_on_a_media_does_not_find_it() {
+        let store = tagged_library().await;
+        store
+            .connection
+            .call(|conn| {
+                Ok(conn.execute(
+                    "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence)
+                     VALUES ('none', 'family', -1)",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(found(&store, &["family"], None).await, ["mine"]);
+        assert_eq!(found(&store, &["family"], Some(0)).await, ["mine"]);
+    }
+
+    #[tokio::test]
+    async fn merges_move_the_tags_of_people() {
+        let store = tagged_library().await;
+        // A tag merged into another: on its people too, once.
+        change_tags(&store, "alice", &["family", "work"], &[]).await;
+        change_tags(&store, "bob", &["family"], &[]).await;
+        let merged = store.merge_tag("family", "work").await.unwrap();
+        assert_eq!(merged.holders.people, ["alice", "bob"]);
+        assert_eq!(tags_of(&store, "alice").await, ["work"]);
+        assert_eq!(tags_of(&store, "bob").await, ["work"]);
+
+        // A person merged into another: their tags go to them, once.
+        change_tags(&store, "bob", &["kids"], &[]).await;
+        let moved = store
+            .transfer_faces_between_people("bob", "alice")
+            .await
+            .unwrap();
+        assert!(moved.tagged);
+        assert_eq!(tags_of(&store, "alice").await, ["kids", "work"]);
+        assert!(tags_of(&store, "bob").await.is_empty());
+        let again = store
+            .transfer_faces_between_people("bob", "alice")
+            .await
+            .unwrap();
+        assert!(!again.tagged);
     }
 }

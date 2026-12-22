@@ -589,16 +589,18 @@ impl SqliteLibraryStore {
 
         let tag_filter = query
             .tags_confidence
-            .map(|conf| format!(" and (IFNULL(confidence, 100) >= {conf})"));
+            .map(|conf| format!(" and (IFNULL(confidence, 100) >= {conf})"))
+            // A tag refused on a media (-1) is not on it.
+            .unwrap_or_else(|| " and (IFNULL(confidence, 100) != -1)".to_owned());
         for tag in query.tags {
-            where_query.add_recursive(
-                "tags".to_owned(),
-                "media_tag_mapping".to_owned(),
-                "media_ref".to_owned(),
-                "tag_ref".to_owned(),
-                Box::new(tag),
-                tag_filter.clone(),
-            );
+            // On the media, or on a person of it: a person's tags have no confidence.
+            let tags = where_query.add_subtree("tags", Box::new(tag));
+            where_query.add_where(SqlWhereType::Static(format!(
+                "m.id IN (SELECT media_ref FROM media_tag_mapping WHERE tag_ref IN {tags}{tag_filter}
+                 UNION ALL
+                 SELECT media_ref FROM media_people_mapping WHERE people_ref IN (
+                     SELECT people_ref FROM people_tag_mapping WHERE tag_ref IN {tags}))"
+            )));
         }
 
         where_query

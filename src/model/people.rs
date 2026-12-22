@@ -52,6 +52,7 @@ use tokio_util::io::StreamReader;
 
 use super::{
     ModelController,
+    embeddings::check_library_wide_access,
     entity_images::EntityImageConfig,
     error::{Error, Result},
     users::ConnectedUser,
@@ -207,6 +208,8 @@ impl ModelController {
         mut update: PersonForUpdate,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Person> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             if !key.people {
                 return Err(Error::ShareTokenInsufficient.into());
@@ -261,13 +264,17 @@ impl ModelController {
     pub async fn add_pesron(
         &self,
         library_id: &str,
-        new_person: PersonForAdd,
+        mut new_person: PersonForAdd,
         requesting_user: &ConnectedUser,
     ) -> Result<Person> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user).map_err(|_| Error::ShareTokenInsufficient)?;
         if let Ok(key) = requesting_user.check_upload_key(library_id) {
             if !key.people {
                 return Err(Error::ShareTokenInsufficient);
             }
+            // As for an update: an upload key puts no tag on people.
+            new_person.tags = None;
         } else {
             requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         }
@@ -280,14 +287,16 @@ impl ModelController {
         };
         let new_accounts = (backup.person.socials.as_ref()).is_some_and(|links| !links.is_empty());
         store.add_person(backup.clone()).await?;
-        let new_person = self
-            .get_person(library_id, backup.id.clone(), requesting_user)
-            .await?
-            .ok_or(SourcesError::UnableToFindPerson(
-                library_id.to_string(),
-                backup.id,
-                "add_pesron".to_string(),
-            ))?;
+        // From the store: an upload key adds people but reads none.
+        let new_person =
+            store
+                .get_person(&backup.id)
+                .await?
+                .ok_or(SourcesError::UnableToFindPerson(
+                    library_id.to_string(),
+                    backup.id,
+                    "add_pesron".to_string(),
+                ))?;
         self.send_people(PeopleMessage {
             library: library_id.to_string(),
             people: vec![PersonWithAction {
@@ -360,6 +369,8 @@ impl ModelController {
         tag_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Person> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
         let store = self.store.get_library_store_optional(library_id).ok_or(
             Error::LibraryStoreNotFoundFor(library_id.to_string(), "remove_person".to_string()),
@@ -827,6 +838,8 @@ impl ModelController {
         person_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Person> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let person = self
             .get_person(library_id, person_id.to_string(), requesting_user)
@@ -1078,6 +1091,8 @@ impl ModelController {
         library_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<ClusteringResult> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
         let unassigned = store.get_all_unassigned_faces(None, None).await?;
@@ -1241,6 +1256,8 @@ impl ModelController {
         face_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<()> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
 
@@ -1277,6 +1294,8 @@ impl ModelController {
         person_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<()> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
         // Get media IDs before assignment
@@ -1317,6 +1336,8 @@ impl ModelController {
         person_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<usize> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
         // Get media IDs before assignment
@@ -1342,6 +1363,8 @@ impl ModelController {
         face_ids: &[String],
         requesting_user: &ConnectedUser,
     ) -> RsResult<usize> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
 
         // Get media IDs before unassignment (faces are in people_faces)
@@ -1366,6 +1389,8 @@ impl ModelController {
         library_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<usize> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let store = self.store.get_library_store(library_id)?;
         let unassigned_faces = store.get_all_unassigned_faces(None, None).await?;
@@ -1660,6 +1685,36 @@ impl ModelController {
         }
     }
 
+    /// `people` events (`Updated`) with `person_ids`, up to 100 people each, each read
+    /// just before its event.
+    pub(crate) async fn send_people_update_events(&self, library_id: &str, person_ids: &[String]) {
+        let Ok(store) = self.store.get_library_store(library_id) else {
+            return;
+        };
+        for ids in person_ids.chunks(super::tagging::ITEMS_AN_EVENT) {
+            let mut people = Vec::new();
+            for id in ids {
+                match store.get_person(id).await {
+                    Ok(Some(person)) => people.push(PersonWithAction {
+                        action: ElementAction::Updated,
+                        person,
+                    }),
+                    Ok(None) => {}
+                    Err(error) => log_error(
+                        LogServiceType::Other,
+                        format!("Unable to read person {id} for their event: {error:#}"),
+                    ),
+                }
+            }
+            if !people.is_empty() {
+                self.send_people(PeopleMessage {
+                    library: library_id.to_string(),
+                    people,
+                });
+            }
+        }
+    }
+
     pub async fn merge_people(
         &self,
         library_id: &str,
@@ -1667,6 +1722,8 @@ impl ModelController {
         target_person_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<usize> {
+        // A share link to one file never changes the library's people.
+        check_library_wide_access(requesting_user)?;
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
 
         // Verify both people exist
@@ -1679,6 +1736,8 @@ impl ModelController {
             .await?
             .ok_or_else(|| RsError::NotFoundPerson(target_person_id.to_string()))?;
 
+        // Their own ids, when named by an external one.
+        let (source_person_id, target_person_id) = (&source_person.id, &target_person.id);
         if source_person_id == target_person_id {
             return Ok(0);
         }
@@ -1693,6 +1752,11 @@ impl ModelController {
         self.remove_person(library_id, source_person_id, requesting_user)
             .await?;
 
+        // The person merged into has their tags too.
+        if transferred.tagged {
+            self.send_people_update_events(library_id, &[target_person_id.to_string()])
+                .await;
+        }
         // Their medias now name the person merged into (a person can be on thousands).
         if !transferred.medias.is_empty() {
             let (mc, library) = (self.clone(), library_id.to_string());
