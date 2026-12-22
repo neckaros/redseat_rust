@@ -3,6 +3,7 @@
 //! short samples encoded by the plugin itself and scored here. See docs/MEDIA_FILES.md
 //! "Target quality (`vmaf`)".
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -73,27 +74,28 @@ impl ModelController {
             .count()
     }
 
-    /// Starts measuring the first of the `queued` plugin jobs that needs it, in its own
-    /// task, unless a measure (of any plugin's job) is under way. Its plugin has room for
-    /// it.
-    pub(super) async fn measure_next_plugin_convert_job(&self, queued: &[PluginConvertQueueItem]) {
-        let mut measures = self.plugin_convert_measures.write().await;
-        if measures.values().any(|measure| !measure.done) {
-            return;
-        }
-        let Some(item) = queued.iter().find(|item| {
-            Self::plugin_convert_needs_measure(&item.request) && !measures.contains_key(&item.id)
-        }) else {
-            return;
+    /// Starts measuring the queued plugin job `item`, in its own task, unless a measure (of
+    /// any plugin's job) is under way. Its plugin has room for it. Whether it started.
+    pub(super) async fn start_plugin_convert_measure(&self, item: &PluginConvertQueueItem) -> bool {
+        let under_way = |measures: &HashMap<String, PluginConvertMeasure>| {
+            measures.values().any(|measure| !measure.done)
         };
+        if under_way(&*self.plugin_convert_measures.read().await) {
+            return false;
+        }
         // The source is read through this server's own route: not listening yet at startup,
-        // it is tried again at the next tick.
+        // it is tried again at the next tick. Asked without the measures held: it can take
+        // seconds, and a job removed meanwhile needs them.
         let local = ("localhost", get_server_port().await);
         if tokio::net::TcpStream::connect(local).await.is_err() {
-            return;
+            return false;
         }
         let (id, plugin) = (item.id.clone(), item.plugin_id.clone());
         let cancel = CancellationToken::new();
+        let mut measures = self.plugin_convert_measures.write().await;
+        if under_way(&measures) {
+            return false;
+        }
         measures.insert(
             id.clone(),
             PluginConvertMeasure {
@@ -130,6 +132,7 @@ impl ModelController {
                 measure.done = true;
             }
         });
+        true
     }
 
     /// Finds the `crf` keeping the `vmaf` of the queued plugin job `id`, and writes it in
@@ -251,10 +254,15 @@ impl ModelController {
                 }
                 Err(error) if cancel.is_cancelled() => Err(error),
                 Err(error) => {
+                    let reason = if stop.is_cancelled() {
+                        "too long".to_string()
+                    } else {
+                        format!("{error:#}")
+                    };
                     log_warn(
                         LogServiceType::Source,
                         format!(
-                            "Plugin convert job {id}: not tried on the plugin ({error:#}), estimate used"
+                            "Plugin convert job {id}: not tried on the plugin ({reason}), estimate used"
                         ),
                     );
                     Ok(Some(estimate))
@@ -352,8 +360,8 @@ impl ModelController {
     }
 
     /// Has the plugin of `item` encode `samples` (served as `served`) at `crf` with the
-    /// job's own settings, into `to`. Its small job is cleaned from the plugin, cancelled
-    /// first when it fails, lasts too long or `cancel` is cancelled.
+    /// job's own settings, into `to`. Its small job is cancelled when it fails, lasts too
+    /// long or `cancel` is cancelled, and cleaned from the plugin once ended.
     async fn encode_samples_on_plugin(
         &self,
         item: &PluginConvertQueueItem,
@@ -381,6 +389,10 @@ impl ModelController {
             ..item.request.clone()
         };
         let plugin = item.plugin_id.as_str();
+        // Nothing is sent, and no machine woken, for a measure stopped since.
+        if cancel.is_cancelled() {
+            return Err(RsError::Error("Conversion canceled".to_string()));
+        }
         let job = self
             .convert_submit_source(source, request, plugin)
             .await?
@@ -398,7 +410,22 @@ impl ModelController {
                 .convert_cancel(RsRequest::default(), &job, plugin)
                 .await;
         }
-        let _ = self.convert_clean(&job, plugin).await;
+        // One still running (a plugin that can't cancel) would write its files after a
+        // clean, and nothing would remove them: left to the plugin's own cleaning.
+        let ended = match &result {
+            Ok(()) => true,
+            Err(_) => self.convert_status(&job, plugin).await.is_ok_and(|status| {
+                matches!(
+                    status.status,
+                    RsVideoTranscodeStatus::Completed
+                        | RsVideoTranscodeStatus::Failed
+                        | RsVideoTranscodeStatus::Canceled
+                )
+            }),
+        };
+        if ended {
+            let _ = self.convert_clean(&job, plugin).await;
+        }
         result
     }
 

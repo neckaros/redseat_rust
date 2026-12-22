@@ -4512,19 +4512,18 @@ impl ModelController {
         }
         let limit = self.plugin_convert_concurrency_limit(plugin_id).await?;
         // Read before the jobs: one measured has the `crf` found in its request.
-        let measured: std::collections::HashSet<String> = self
+        let measured: std::collections::HashMap<String, bool> = self
             .plugin_convert_measures
             .read()
             .await
             .iter()
-            .filter(|(_, measure)| measure.done)
-            .map(|(id, _)| id.clone())
+            .map(|(id, measure)| (id.clone(), measure.done))
             .collect();
         let queued = self
             .store
             .list_queued_plugin_convert_jobs(plugin_id)
             .await?;
-        let capacity = if let Some(limit) = limit {
+        let mut capacity = if let Some(limit) = limit {
             let active = self
                 .store
                 .count_active_plugin_convert_jobs(plugin_id)
@@ -4535,14 +4534,24 @@ impl ModelController {
             usize::MAX
         };
 
-        // One still to measure lets those after it go first.
-        let (ready, to_measure): (Vec<_>, Vec<_>) = queued.into_iter().partition(|item| {
-            !Self::plugin_convert_needs_measure(&item.request) || measured.contains(&item.id)
-        });
-        if ready.len() < capacity {
-            self.measure_next_plugin_convert_job(&to_measure).await;
-        }
-        for item in ready.into_iter().take(capacity) {
+        // In the queue's order, each taking a place: one to measure takes it for its
+        // measure, and lets the next go when it can't start (another is measured).
+        for item in queued {
+            if capacity == 0 {
+                break;
+            }
+            if Self::plugin_convert_needs_measure(&item.request) {
+                match measured.get(&item.id) {
+                    Some(true) => {}
+                    Some(false) => continue,
+                    None => {
+                        if self.start_plugin_convert_measure(&item).await {
+                            capacity -= 1;
+                        }
+                        continue;
+                    }
+                }
+            }
             // Removed since the list was read.
             let still_queued = self
                 .store
@@ -4552,6 +4561,7 @@ impl ModelController {
             if !still_queued {
                 continue;
             }
+            capacity -= 1;
             let submitted = self.submit_plugin_convert_queue_item(item.clone()).await;
             self.plugin_convert_measures.write().await.remove(&item.id);
             if let Err(e) = submitted {
