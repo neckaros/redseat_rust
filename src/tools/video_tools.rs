@@ -355,7 +355,8 @@ pub fn hevc_nvenc_args(
 /// The `av1_nvenc` options of a conversion at constant quality `cq` (0 to 63, the scale of
 /// SVT-AV1's `crf`), after `-c:v`: the HEVC ones ([`hevc_nvenc_args`]) for a GPU that encodes
 /// AV1, which does everything they ask (10 bits, temporal AQ, B-frames as references).
-/// AV1 level 5.1 has HEVC's limits ([`fits_hevc_level_51`]) and the same bitrate caps.
+/// `level_51` is whether the picture fits AV1 level 5.1 ([`fits_av1_level_51`]), whose
+/// bitrate caps are HEVC's.
 pub fn av1_nvenc_args(cq: u16, gpu_frames: bool, level_51: bool) -> Vec<String> {
     let mut args: Vec<&str> = vec![
         "av1_nvenc",
@@ -396,16 +397,28 @@ pub fn hqdn3d_params(denoise: VideoDenoise) -> &'static str {
     }
 }
 
-/// Luma samples of a picture, and per second, at HEVC level 5.1.
-const HEVC_LEVEL_51_PICTURE: f64 = 8_912_896.0;
-const HEVC_LEVEL_51_RATE: f64 = 534_773_760.0;
+/// Luma samples of a picture, and per second, at level 5.1 (the same in HEVC and AV1).
+const LEVEL_51_PICTURE: f64 = 8_912_896.0;
+const LEVEL_51_RATE: f64 = 534_773_760.0;
 
-/// Whether a `width` x `height` video at `fps` fits HEVC level 5.1 (up to 4K at 60 fps);
+/// Whether a `width` x `height` picture at `fps` is within level 5.1's sample counts;
 /// an unknown frame rate is taken as 30.
-pub fn fits_hevc_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
+fn fits_level_51_samples(width: u32, height: u32, fps: Option<f64>) -> bool {
     let picture = width as f64 * height as f64;
     let fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(30.0);
-    picture <= HEVC_LEVEL_51_PICTURE && picture * fps <= HEVC_LEVEL_51_RATE
+    picture <= LEVEL_51_PICTURE && picture * fps <= LEVEL_51_RATE
+}
+
+/// Whether a `width` x `height` video at `fps` fits HEVC level 5.1 (up to 4K at 60 fps):
+/// its sample counts, and no side above √(8 × picture samples), 8444.
+pub fn fits_hevc_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
+    fits_level_51_samples(width, height, fps) && width.max(height) <= 8444
+}
+
+/// Whether a `width` x `height` video at `fps` fits AV1 level 5.1: its sample counts, a
+/// width up to 8192 and a height up to 4352 (a portrait 4K fits, a 1440x5120 doesn't).
+pub fn fits_av1_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
+    fits_level_51_samples(width, height, fps) && width <= 8192 && height <= 4352
 }
 
 static NVENC_SUPPORT: OnceCell<NvencSupport> = OnceCell::const_new();
@@ -930,16 +943,16 @@ impl VideoCommandBuilder {
         self
     }
 
-    /// Whether the output is known to fit level 5.1 ([`fits_hevc_level_51`]): the source's
-    /// picture, unchanged, and fitting.
-    async fn output_fits_level_51(&mut self) -> bool {
+    /// Whether the output is known to fit level 5.1 by `fits` ([`fits_hevc_level_51`],
+    /// [`fits_av1_level_51`]): the source's picture, unchanged, and fitting.
+    async fn output_fits_level_51(&mut self, fits: fn(u32, u32, Option<f64>) -> bool) -> bool {
         if self.picture_changed {
             return false;
         }
         match self.get_probe_result().await {
             Ok(probe) => match probe.converted_video_stream() {
                 Some(stream) => match (stream.width, stream.height) {
-                    (Some(width), Some(height)) => fits_hevc_level_51(width, height, stream.fps()),
+                    (Some(width), Some(height)) => fits(width, height, stream.fps()),
                     _ => false,
                 },
                 None => false,
@@ -959,7 +972,7 @@ impl VideoCommandBuilder {
 
                 if self.nvenc.hevc {
                     let cq = crf.unwrap_or(HEVC_NVENC_DEFAULT_CQ);
-                    let level_51 = self.output_fits_level_51().await;
+                    let level_51 = self.output_fits_level_51(fits_hevc_level_51).await;
                     for arg in hevc_nvenc_args(cq, &self.nvenc, self.gpu_frames, level_51) {
                         self.add_out_option(arg);
                     }
@@ -1029,7 +1042,7 @@ impl VideoCommandBuilder {
                 let cq = crf.unwrap_or(default_crf(&RsVideoCodec::AV1, &self.nvenc));
                 self.add_out_option("-c:v");
                 if self.nvenc.av1 {
-                    let level_51 = self.output_fits_level_51().await;
+                    let level_51 = self.output_fits_level_51(fits_av1_level_51).await;
                     for arg in av1_nvenc_args(cq, self.gpu_frames, level_51) {
                         self.add_out_option(arg);
                     }
@@ -1889,6 +1902,14 @@ mod tests {
         assert!(!fits_hevc_level_51(3840, 2160, Some(120.0)));
         assert!(!fits_hevc_level_51(5312, 2988, Some(30.0)));
         assert!(!fits_hevc_level_51(7680, 4320, Some(24.0)));
+        // Few samples, a side too long.
+        assert!(!fits_hevc_level_51(9000, 900, Some(30.0)));
+        // AV1 also caps the width at 8192 and the height at 4352.
+        assert!(fits_av1_level_51(3840, 2160, Some(60.0)));
+        assert!(fits_av1_level_51(2160, 3840, None));
+        assert!(fits_hevc_level_51(1440, 5120, Some(30.0)));
+        assert!(!fits_av1_level_51(1440, 5120, Some(30.0)));
+        assert!(!fits_av1_level_51(8400, 1000, Some(30.0)));
     }
 
     #[test]
