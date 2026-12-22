@@ -6,23 +6,23 @@ Business logic hub. Central `ModelController` orchestrates stores, plugins, and 
 
 ```
 model/
-├── mod.rs              # ModelController: central state, Trakt client ID (line 153)
-├── medias.rs           # Media lifecycle (1609 lines) - uploads, processing, encryption
-├── people.rs           # Face recognition orchestration (1844 lines)
+├── mod.rs              # ModelController: central state
+├── medias.rs           # Media lifecycle: uploads, processing, encryption
+├── people.rs           # Face recognition orchestration
 ├── store.rs            # SqliteStore wrapper
 ├── store/sql/          # Query builders, migrations
 │   ├── mod.rs          # RsQueryBuilder, SqlWhereType abstractions
-│   └── library/        # Per-library schema (38 migrations)
+│   └── library/        # Per-library schema, numbered migrations
 └── plugins/            # WASM plugin model definitions
 ```
 
 ## KEY FILES
 
-| File | Lines | Purpose |
-|------|-------|---------|
-| `people.rs` | 1844 | Face detection pipeline, clustering (Chinese Whispers), person image fallback |
-| `medias.rs` | 1609 | `add_library_file`, `process_media`, encryption streams, deduplication |
-| `store/sql/library/people.rs` | 1018 | Face embedding storage, weighted search, cluster promotion |
+| File | Purpose |
+|------|---------|
+| `people.rs` | Face detection pipeline, clustering (Chinese Whispers), person image fallback |
+| `medias.rs` | `add_library_file`, `process_media`, encryption streams, deduplication |
+| `store/sql/library/people.rs` | Face embedding storage, weighted search, cluster promotion |
 
 ## FACE RECOGNITION FLOW
 
@@ -43,7 +43,7 @@ Media Upload → process_media_faces()
 ## MEDIA LIFECYCLE
 
 ```
-Upload → MD5 dedup check → AES encryption (if library.crypt) → Store
+Upload → written to the source → MD5 dedup check → Store
     ↓
 process_media() spawns:
     ├── Thumbnail generation
@@ -61,14 +61,14 @@ process_media() spawns:
 
 ## CONVENTIONS
 
-- `*WithAction` wrappers for Socket.IO sync events
+- `*WithAction` wrappers for SSE sync events
 - `*ForAdd`, `*ForUpdate`, `*ForInsert` variants for CRUD
 - Pipe-separated strings for lists (`alt` names)
 - `tokio::spawn` for background processing (watch for `.unwrap()`)
 
 ## GOTCHAS
 
-- `FaceRecognitionService` behind `Mutex` - potential contention during scans
+- `FaceRecognitionService` is shared; each of its three model sessions has its own mutex, so concurrent scans queue per model
 - `person_image` has recursive resolution (local → external → face crop)
-- Encryption integrated into I/O paths - increases complexity
+- Encryption sits in the I/O paths: the server encrypts (CTR) libraries that have a password; files of a `crypt` library arrive already encrypted by the client
 - 512-float embeddings stored in DB - can grow rapidly

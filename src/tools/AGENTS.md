@@ -10,13 +10,13 @@ applies; paths below are relative to this directory.
 - `video_tools/ytdl.rs`: YT-DLP integration.
 - `gallery_dl/`: gallery-dl binary, list of sites and runs (`docs/GALLERY_DL.md`).
 - `image_tools.rs`, `image_tools/`, `convert/`: image handling and format converters.
-- `encryption.rs`: streaming encryption/decryption and the stored file format.
+- `encryption.rs`: re-exports the shared `redseat-crypto` crate; change the format there.
 - `scheduler/mod.rs`: task lifecycle and cancellation; sibling modules implement jobs.
 
 ## Change constraints
 
 - Keep blocking inference off async executor threads using the existing async
-  wrappers. ONNX sessions use mutexes and one intra-op thread to limit CPU
+  wrappers. ONNX sessions use mutexes and few intra-op threads (one for faces) to limit CPU
   contention; account for both when changing scan concurrency.
 - Use existing external-tool wrappers and preserve platform handling, progress
   reporting, and error propagation. `FFMPEG_LOCK` coordinates binary use and

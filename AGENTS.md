@@ -20,7 +20,7 @@ declared by the binary entry points; there is no `lib.rs`.
 | Server, configuration, daemon | `src/main.rs`, `src/server.rs`, `src/daemon/main.rs` |
 | HTTP routes and authentication | `src/routes/`, `src/routes/mw_auth.rs` |
 | Business logic and persistence | `src/model/` — see `src/model/AGENTS.md` |
-| API data types | `src/domain/` |
+| API data types | Shared crate `rs-plugin-common-interfaces` (`src/domain`); `src/domain/` here re-exports it and adds server-only helpers |
 | Plugins and storage sources | `src/plugins/`, `src/plugins/sources/` |
 | Media utilities and scheduler | `src/tools/` — see `src/tools/AGENTS.md` |
 | Event contract | `docs/SSE.md` |

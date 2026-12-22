@@ -6,37 +6,36 @@ Low-level utilities: AI inference, video processing, encryption, scheduling.
 
 ```
 tools/
-├── recognition.rs      # ONNX face detection/embedding (1505 lines)
-├── video_tools.rs      # FFmpeg builder pattern (1276 lines)
-├── encryption.rs       # AES-256-CBC streaming (551 lines)
-├── image_tools.rs      # Native + ImageMagick hybrid (639 lines)
+├── recognition.rs      # ONNX face detection/embedding
+├── video_tools.rs      # FFmpeg builder pattern
+├── encryption.rs       # Re-exports the shared `redseat-crypto` crate
+├── image_tools.rs      # Native + ImageMagick hybrid
 ├── scheduler/          # Background task engine
 │   ├── mod.rs          # RsScheduler: 15s tick loop
 │   ├── backup.rs       # Full/incremental backups
-│   ├── face_recognition.rs  # Chunked processing (50/batch)
+│   ├── face_recognition.rs  # Chunked processing
 │   └── refresh.rs      # Trakt/IMDb metadata sync
 ├── convert/            # Format converters (HEIC, JXL, RAW)
 ├── gallery_dl/         # gallery-dl binary, site list, runs (docs/GALLERY_DL.md)
-├── tagging/            # AI image tagging models (docs/TAGGING.md)
-├── model_files.rs      # Pinned, SHA-256 checked model downloads (embedding, tagging)
+├── tagging/            # AI image tagging models (docs/TAGGING.md)
+├── model_files.rs      # Pinned, SHA-256 checked model downloads (embedding, tagging)
 └── video_tools/ytdl.rs # YT-DLP integration
 ```
 
 ## KEY FILES
 
-| File | Lines | Purpose |
-|------|-------|---------|
-| `recognition.rs` | 1505 | ONNX sessions (Detection/Alignment/Recognition), model auto-download |
-| `video_tools.rs` | 1276 | `VideoCommandBuilder`, NVENC/libx264, progress parsing |
-| `encryption.rs` | 551 | `AesTokioEncryptStream`, custom header with IV/thumbnail sizes |
+| File | Purpose |
+|------|---------|
+| `recognition.rs` | ONNX sessions (Detection/Alignment/Recognition), model auto-download |
+| `video_tools.rs` | `VideoCommandBuilder`, NVENC/libx264, progress parsing |
 
 ## FACE RECOGNITION ENGINE
 
 ```rust
 FaceRecognitionService {
-    detection: Session,    // SCRFD model
-    alignment: Session,    // Face alignment  
-    recognition: Session,  // ArcFace embedding
+    detection_session: Arc<Mutex<DeviceSession>>,    // SCRFD model
+    alignment_session: Arc<Mutex<DeviceSession>>,    // Face alignment
+    recognition_session: Arc<Mutex<DeviceSession>>,  // ArcFace embedding
 }
 ```
 
@@ -47,42 +46,41 @@ FaceRecognitionService {
 ## VIDEO TOOLS
 
 ```rust
-VideoCommandBuilder::new()
-    .input(path)
-    .set_video_codec(codec, quality)  // NVENC detection
-    .add_overlay(logo_path)
-    .output(dest)
-    .execute_with_progress(callback)
+let mut builder = VideoCommandBuilder::new(path).await;
+builder.set_progress(sender);
+builder.set_video_codec(codec, crf).await;  // NVENC when available
+builder.add_overlay(overlay);
+builder.run_file(dest).await?;
 ```
 
-- **Hardware Accel**: CUDA detection via `cuda_runtime_available`
+- **Hardware Accel**: `nvenc_support()` probes NVENC and CUDA once
 - **Progress**: Parses `frame=` from FFmpeg stdout
 - **Global Lock**: `FFMPEG_LOCK` protects binary path updates
 
-## ENCRYPTION FORMAT
+## ENCRYPTION FORMAT (code in the shared `redseat-crypto` crate; change it there)
 
 ```
 [16-byte IV][4-byte thumb_size][4-byte meta_size][32-byte mime][256-byte mime2][encrypted_data]
 ```
 
-- AES-256-CBC with PKCS7 padding
-- Streaming: `AesTokioEncryptStream` / `AesTokioDecryptStream`
+- Above: files of a `crypt` library, encrypted by the client, AES-256-CBC with PKCS7 padding
+- Password libraries, encrypted by the server: a CTR nonce, then the data (`CtrEncryptWriter` / `CtrDecryptReader`)
 
 ## SCHEDULER
 
 ```rust
 RsScheduler {
-    items: Vec<RsSchedulerItem>,
-    running: HashMap<String, CancellationToken>,
+    state: Arc<Mutex<RsSchedulerState>>,  // queue, running tasks and their tokens
+    token: Arc<RwLock<Option<CancellationToken>>>,
 }
 // Ticks every 15 seconds
 ```
 
-| Task | Batch | Notes |
-|------|-------|-------|
-| BackupTask | Full library | Handles `.db` files + media |
-| FaceRecognitionTask | 50 items | Detection + clustering |
-| RefreshTask | Incremental | Tracks last update in `.txt` files |
+| Task | Notes |
+|------|-------|
+| BackupTask | Handles `.db` files + media |
+| FaceRecognitionTask | Detection + clustering |
+| RefreshTask | Incremental: tracks last update in `.txt` files |
 
 ## EXTERNAL BINARIES
 
@@ -92,11 +90,11 @@ RsScheduler {
 | FFprobe | Yes | Same as FFmpeg |
 | YT-DLP | Yes | GitHub releases |
 | gallery-dl | Yes (weekly) | gdl-org/builds releases; site list from Codeberg |
-| ONNX models | Yes | Hugging Face (Buffalo_L) |
+| ONNX models | Yes | Hugging Face (Buffalo_L, embedding and tagging models) |
 
 ## GOTCHAS
 
-- `FFMPEG_LOCK` can stall parallel transcodes
+- `FFMPEG_LOCK` is held for writing only while the binaries download; transcodes do not block each other
 - Manual vision math in `recognition.rs` - error-prone vs OpenCV
 - First run requires internet for model downloads
 - `unsafe` blocks in `convert/heic.rs` for libheif bindings

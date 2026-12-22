@@ -1,9 +1,5 @@
 # REDSEAT-RUST KNOWLEDGE BASE
 
-**Generated:** 2026-01-07  
-**Commit:** 76e5e3c  
-**Branch:** master
-
 ## OVERVIEW
 
 Media server with face recognition, WASM plugins, and encrypted library support. Rust/Axum/SQLite/ONNX stack. Daemon-supervised architecture with auto-restart on crash.
@@ -17,8 +13,8 @@ redseat-rust/
 │   ├── daemon/main.rs    # Watchdog process (restarts on exit 101/201)
 │   ├── server.rs         # Config (JSON/env/CLI hierarchy)
 │   ├── model/            # Business logic, ModelController hub
-│   ├── routes/           # Axum handlers, REST + Socket.IO
-│   ├── domain/           # DTOs, camelCase serialization
+│   ├── routes/           # Axum handlers, REST + SSE
+│   ├── domain/           # Re-exports the shared DTOs, server-only `*Ext` helpers
 │   ├── plugins/          # WASM (Extism) + internal providers
 │   └── tools/            # Recognition, video, encryption, scheduler
 ├── test_data/            # Sample images for tests
@@ -31,7 +27,7 @@ redseat-rust/
 | Task | Location | Notes |
 |------|----------|-------|
 | Add API endpoint | `src/routes/` | Nest under existing entity router |
-| Modify media processing | `src/model/medias.rs` | 1609 lines, spawns background tasks |
+| Modify media processing | `src/model/medias.rs` | Spawns background tasks |
 | Face recognition logic | `src/model/people.rs` + `src/tools/recognition.rs` | ONNX inference (GPU in a `gpu` build, `DeviceSession` in `src/tools/onnx.rs`, see `docs/TAGGING.md` "CPU or GPU"), clustering |
 | Database schema | `src/model/store/sql/library/*.sql` | Numbered migrations, triggers |
 | Plugin development | `src/plugins/` | WASM via Extism, `Source` trait. See `docs/PLUGINS.md` (instances, `rs_cache_*` and `rs_http_request` host functions, provider errors), keep it updated |
@@ -109,19 +105,18 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 
 | Pattern | Why |
 |---------|-----|
-| `as any`, `@ts-ignore` | N/A (Rust) but avoid `.unwrap()` in spawned tasks |
-| Empty catch blocks | Use `?` operator, log errors via `log_error()` |
-| Suppress type errors | Never use turbofish to force wrong types |
-| Commit secrets | Trakt client ID hardcoded in `src/model/mod.rs:153` - externalize |
+| `.unwrap()` in spawned tasks | It fails silently; return or log the error |
+| Swallowed errors | Use `?` operator, log errors via `log_error()` |
+| Commit secrets | Keys come from the environment, as `REDSEAT_TRAKT_CLIENT_ID` does |
 | `std::sync::Mutex` across `.await` | Use `tokio::sync::Mutex` for async code |
 | Panic in background tasks | Always handle errors, don't crash silently |
 
 ## GOTCHAS
 
-1. **177 `.unwrap()` calls** - Many in background tasks, can cause silent failures
+1. **`.unwrap()` calls** - Many in background tasks, can cause silent failures
 2. **libheif unsafe code** - `src/tools/convert/heic.rs` has manual memory management
 3. **Runtime binary downloads** - FFmpeg/ONNX models downloaded on first run
-4. **Global locks** - `FFMPEG_LOCK` can stall parallel transcoding
+4. **Global locks** - `FFMPEG_LOCK` is an `RwLock`, held for writing only while the binaries download; transcodes do not block each other
 5. **No `lib.rs`** - Code sharing between binaries requires re-declaration
 6. **vcpkg required** - Run `cargo vcpkg build` before `cargo build` on dev machines
 
@@ -132,7 +127,7 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 | FFmpeg/FFprobe | Video processing | Yes (platform-specific) |
 | YT-DLP | Remote video streaming | Yes |
 | gallery-dl | Posts and files of social sites (`docs/GALLERY_DL.md`) | Yes (weekly) |
-| ONNX models | Face recognition (Buffalo_L) | Yes (Hugging Face) |
+| ONNX models | Face recognition (Buffalo_L), embeddings, AI tagging | Yes (Hugging Face) |
 | ImageMagick | Image conversion (optional) | No, manual install |
 
 ## COMMANDS
@@ -171,6 +166,7 @@ docker run -v redseat_config:/root/.config/redseat -p 8080:8080 neckaros/redseat
 | `REDSEAT_EMBEDDINGS_THREADS` | CPU threads of the embedding model (default: up to 4) |
 | `REDSEAT_TAGGING_CPU` | `true` keeps the AI tagging models on the CPU in a `gpu` build |
 | `REDSEAT_FACES_CPU` | `true` keeps the face recognition models on the CPU in a `gpu` build |
+| `REDSEAT_TRAKT_CLIENT_ID` | Trakt application client ID; metadata requests to Trakt fail without it |
 
 ## SUBDIRECTORY AGENTS
 
