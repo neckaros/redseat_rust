@@ -30,8 +30,8 @@ use rs_plugin_common_interfaces::{
     request::{RsGroupDownload, RsRequest, RsRequestStatus},
     url::{RsLink, RsLinkType},
     video::{
-        RsVideoTranscodeJob, RsVideoTranscodeJobPluginRequest, RsVideoTranscodeStatus,
-        VideoConvertRequest, VideoOverlayType,
+        RsVideoCapabilities, RsVideoTranscodeJob, RsVideoTranscodeJobPluginRequest,
+        RsVideoTranscodeStatus, VideoConvertRequest, VideoOverlayType,
     },
 };
 use rusqlite::{
@@ -117,7 +117,7 @@ use crate::{
 use rs_plugin_common_interfaces::domain::ItemWithRelations;
 
 use super::{
-    ModelController, RunningConvert, VideoConvertQueueElement,
+    ModelController, PluginConvertMeasure, RunningConvert, VideoConvertQueueElement,
     blockers::{BlockedJob, JobPrincipal, Joined, blocker_need, request_check, waiting_message},
     error::{Error, Result},
     plugins::{PluginQuery, taggers::TaggingModel},
@@ -129,7 +129,10 @@ use crate::routes::sse::SseEvent;
 pub const CRYPTO_HEADER_SIZE: u64 = 16 + 4 + 4 + 32 + 256;
 /// Smallest map cell of `get_medias_geo`, in degrees (about 11 m).
 pub const MEDIA_GEO_MIN_CELL: f64 = 0.0001;
-const PLUGIN_CONVERT_CONCURRENCY_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+const PLUGIN_CONVERT_CAPABILITIES_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the server measures the quality of a plugin's job at most (a source that
+/// stalls would hold the next ones): the job then keeps its own `crf`.
+const PLUGIN_CONVERT_MEASURE_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// A plugin job fails once its status could not be read this many times in a row...
 const PLUGIN_CONVERT_STATUS_MAX_FAILURES: usize = 3;
 /// ...over this long at least: a converter starting cold (a serverless one) answers
@@ -4449,6 +4452,13 @@ impl ModelController {
 
         self.store.remove_plugin_convert_queue_item(id).await?;
         self.clear_plugin_convert_status_failures(id).await;
+        // Once its row is gone: a measure starting now finds no job, one under way stops.
+        {
+            let mut measures = self.plugin_convert_measures.write().await;
+            if let Some(measure) = measures.remove(id) {
+                measure.cancel.cancel();
+            }
+        }
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
@@ -4504,6 +4514,20 @@ impl ModelController {
             return Ok(());
         }
         let limit = self.plugin_convert_concurrency_limit(plugin_id).await?;
+        // Read before the jobs: one measured has the `crf` found in its request.
+        let measured: std::collections::HashSet<String> = self
+            .plugin_convert_measures
+            .read()
+            .await
+            .iter()
+            .filter(|(_, measure)| measure.done)
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut queued = self
+            .store
+            .list_queued_plugin_convert_jobs(plugin_id)
+            .await?;
+        self.measure_next_plugin_convert_job(&queued).await;
         let capacity = if let Some(limit) = limit {
             let active = self
                 .store
@@ -4512,17 +4536,28 @@ impl ModelController {
             if active >= limit {
                 return Ok(());
             }
-            Some(limit - active)
+            limit - active
         } else {
-            None
+            usize::MAX
         };
 
-        let queued = self
-            .store
-            .list_queued_plugin_convert_jobs(plugin_id, capacity)
-            .await?;
-        for item in queued {
-            if let Err(e) = self.submit_plugin_convert_queue_item(item.clone()).await {
+        // One still to measure lets those after it go first.
+        queued.retain(|item| {
+            !Self::plugin_convert_needs_measure(&item.request) || measured.contains(&item.id)
+        });
+        for item in queued.into_iter().take(capacity) {
+            // Removed since the list was read.
+            let still_queued = self
+                .store
+                .get_plugin_convert_queue_item(&item.id)
+                .await?
+                .is_some_and(|item| item.status == PluginConvertQueueStatus::Queued);
+            if !still_queued {
+                continue;
+            }
+            let submitted = self.submit_plugin_convert_queue_item(item.clone()).await;
+            self.plugin_convert_measures.write().await.remove(&item.id);
+            if let Err(e) = submitted {
                 log_error(
                     LogServiceType::Source,
                     format!("Failed to submit plugin convert job {}: {:#}", item.id, e),
@@ -4540,35 +4575,226 @@ impl ModelController {
         Ok(())
     }
 
+    /// Whether the server measures the `crf` of a plugin's job first: a `vmaf` on a plain
+    /// re-encode, all its samples can measure.
+    fn plugin_convert_needs_measure(request: &VideoConvertRequest) -> bool {
+        request.vmaf.is_some() && vmaf::is_plain_reencode(request)
+    }
+
+    /// Starts measuring the first of the `queued` plugin jobs that needs it, in its own
+    /// task, unless a measure (of any plugin's job) is under way. Started even while the
+    /// plugin has no room: the job is ready once it has.
+    async fn measure_next_plugin_convert_job(&self, queued: &[PluginConvertQueueItem]) {
+        let mut measures = self.plugin_convert_measures.write().await;
+        if measures.values().any(|measure| !measure.done) {
+            return;
+        }
+        let Some(item) = queued.iter().find(|item| {
+            Self::plugin_convert_needs_measure(&item.request) && !measures.contains_key(&item.id)
+        }) else {
+            return;
+        };
+        // The source is read through this server's own route: not listening yet at startup,
+        // it is tried again at the next tick.
+        let local = ("localhost", get_server_port().await);
+        if tokio::net::TcpStream::connect(local).await.is_err() {
+            return;
+        }
+        let id = item.id.clone();
+        let cancel = CancellationToken::new();
+        measures.insert(
+            id.clone(),
+            PluginConvertMeasure {
+                cancel: cancel.clone(),
+                done: false,
+            },
+        );
+        drop(measures);
+        let mc = self.clone();
+        tokio::spawn(async move {
+            // In a task of its own: a panic in it still ends the measure here.
+            let measure = {
+                let (mc, id, cancel) = (mc.clone(), id.clone(), cancel.clone());
+                tokio::spawn(async move { mc.measure_plugin_convert_job(&id, &cancel).await })
+            };
+            let result = measure
+                .await
+                .unwrap_or_else(|error| Err(RsError::Error(error.to_string()).into()));
+            let mut measures = mc.plugin_convert_measures.write().await;
+            // Removed: an entry of that id would be another job's, added since.
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(error) = &result {
+                log_warn(
+                    LogServiceType::Source,
+                    format!("Plugin convert job {id}: quality not measured: {error:#}"),
+                );
+            }
+            if matches!(result, Ok(false)) {
+                measures.remove(&id);
+            } else if let Some(measure) = measures.get_mut(&id) {
+                measure.done = true;
+            }
+        });
+    }
+
+    /// Measures the `crf` keeping the `vmaf` of the queued plugin job `id` with this
+    /// server's encoder, and writes it in the job's request, moved to the plugin's encoder
+    /// (hardware or not, `video_codecs_hw`). Not measurable, the request keeps its own
+    /// `crf`. `false` when the job isn't queued anymore.
+    async fn measure_plugin_convert_job(
+        &self,
+        id: &str,
+        cancel: &CancellationToken,
+    ) -> crate::Result<bool> {
+        let Some(item) = self
+            .store
+            .get_plugin_convert_queue_item(id)
+            .await?
+            .filter(|item| item.status == PluginConvertQueueStatus::Queued)
+        else {
+            return Ok(false);
+        };
+        let (Some(target), Some(codec)) = (item.request.vmaf, item.request.codec.clone()) else {
+            return Ok(true);
+        };
+        let plugin_hw = self
+            .plugin_convert_capabilities(&item.plugin_id)
+            .await?
+            .video_codecs_hw
+            .contains(&codec);
+        // Read through the server: the file may be in a plugin's storage, or encrypted. No
+        // encryption guard held here, the route takes its own.
+        let source = self
+            .get_media_uri(
+                &item.library_id,
+                &item.media_id,
+                Some(PLUGIN_CONVERT_MEASURE_TIMEOUT.as_secs()),
+            )
+            .await?;
+        let work_dir = get_server_local_path()
+            .await?
+            .join(".cache")
+            .join(format!("vmaf-{}", nanoid!()));
+        let send = |request: &VideoConvertRequest, status, percent: f64, measuring: bool| {
+            if cancel.is_cancelled() {
+                return;
+            }
+            self.send_convert_progress(ConvertMessage {
+                library: item.library_id.clone(),
+                progress: ConvertProgress {
+                    percent,
+                    filename: item.filename.clone(),
+                    status,
+                    id: item.id.clone(),
+                    request: Some(request.clone()),
+                    measuring,
+                    ..Default::default()
+                },
+            })
+        };
+        let measuring = |percent: f64| {
+            send(
+                &item.request,
+                RsVideoTranscodeStatus::Processing,
+                percent,
+                true,
+            )
+        };
+        measuring(0.0);
+        // Stopped as by a cancel when it lasts too long, its processes ended and its files
+        // removed.
+        let stop = cancel.child_token();
+        let measured_codec =
+            video_tools::measuring_codec(&codec, &video_tools::nvenc_support().await, plugin_hw);
+        let measured_request = VideoConvertRequest {
+            codec: Some(measured_codec.clone()),
+            ..item.request.clone()
+        };
+        let found = {
+            let measure = Self::convert_target_crf(
+                &measured_request,
+                target,
+                &source,
+                &work_dir,
+                &stop,
+                &measuring,
+            );
+            tokio::pin!(measure);
+            tokio::select! {
+                found = &mut measure => found,
+                _ = sleep(PLUGIN_CONVERT_MEASURE_TIMEOUT) => {
+                    stop.cancel();
+                    measure.await
+                }
+            }
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error) if cancel.is_cancelled() => return Err(error),
+            Err(_) => {
+                log_warn(
+                    LogServiceType::Source,
+                    format!("Plugin convert job {id}: quality measure given up, too long"),
+                );
+                None
+            }
+        };
+        let mut request = item.request.clone();
+        if let Some(choice) = found {
+            let (found, server_hw) = (choice.crf, choice.hardware);
+            let crf = video_tools::crf_for_encoder(
+                found,
+                (&measured_codec, server_hw),
+                (&codec, plugin_hw),
+            );
+            log_info(
+                LogServiceType::Source,
+                format!(
+                    "Plugin convert job {id}: crf {crf} for VMAF {target} (server: {found} in {measured_codec:?}, hardware {server_hw}, plugin: {codec:?}, hardware {plugin_hw})"
+                ),
+            );
+            request.crf = Some(crf);
+            self.store
+                .update_plugin_convert_request(id, &request)
+                .await?;
+        }
+        // Waiting for its plugin again.
+        send(&request, RsVideoTranscodeStatus::Queued, 0.0, false);
+        Ok(true)
+    }
+
+    /// What a converter plugin can do, asked again once an hour.
+    async fn plugin_convert_capabilities(
+        &self,
+        plugin_id: &str,
+    ) -> crate::Result<RsVideoCapabilities> {
+        if let Some((capabilities, fetched_at)) =
+            self.plugin_convert_capabilities.read().await.get(plugin_id)
+            && fetched_at.elapsed() < PLUGIN_CONVERT_CAPABILITIES_CACHE_TTL
+        {
+            return Ok(capabilities.clone());
+        }
+
+        let capabilities = self.get_convert_capabilities(plugin_id).await?;
+        self.plugin_convert_capabilities.write().await.insert(
+            plugin_id.to_string(),
+            (capabilities.clone(), std::time::Instant::now()),
+        );
+        Ok(capabilities)
+    }
+
     async fn plugin_convert_concurrency_limit(
         &self,
         plugin_id: &str,
     ) -> crate::Result<Option<usize>> {
-        if let Some((limit, fetched_at)) = self
-            .plugin_convert_concurrency_limits
-            .read()
-            .await
-            .get(plugin_id)
-            .cloned()
-        {
-            if fetched_at.elapsed() < PLUGIN_CONVERT_CONCURRENCY_CACHE_TTL {
-                return Ok(limit);
-            }
-        }
-
-        let caps = self.get_convert_capabilities(plugin_id).await?;
-        let limit = match caps.max_concurrent_jobs {
+        let capabilities = self.plugin_convert_capabilities(plugin_id).await?;
+        Ok(match capabilities.max_concurrent_jobs {
             Some(0) => None,
             Some(limit) => Some(limit as usize),
             None => Some(1),
-        };
-
-        self.plugin_convert_concurrency_limits
-            .write()
-            .await
-            .insert(plugin_id.to_string(), (limit, std::time::Instant::now()));
-
-        Ok(limit)
+        })
     }
 
     async fn submit_plugin_convert_queue_item(
@@ -4987,7 +5213,7 @@ impl ModelController {
         }
     }
 
-    /// The `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"),
+    /// The choice of the `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"),
     /// found on samples of `source` written in `work_dir`; `None` when it can't be measured (no `libvmaf`, a failed measure): the
     /// conversion then uses the request's `crf`. Fails only once cancelled.
     async fn convert_target_crf(
@@ -4997,7 +5223,7 @@ impl ModelController {
         work_dir: &std::path::Path,
         cancel: &CancellationToken,
         on_progress: &(dyn Fn(f64) + Send + Sync),
-    ) -> crate::Result<Option<u16>> {
+    ) -> crate::Result<Option<vmaf::CrfChoice>> {
         let Some(codec) = request.codec.as_ref() else {
             return Ok(None);
         };
@@ -5020,7 +5246,7 @@ impl ModelController {
                         request.id, choice.crf, choice.passed, choice.scores
                     ),
                 );
-                Ok(Some(choice.crf))
+                Ok(Some(choice))
             }
             Err(_) if cancel.is_cancelled() => {
                 Err(RsError::Error("Conversion canceled".to_string()).into())
@@ -5144,7 +5370,7 @@ impl ModelController {
                 })
             };
             measuring(0.0);
-            if let Some(crf) = Self::convert_target_crf(
+            if let Some(choice) = Self::convert_target_crf(
                 &element.request,
                 target,
                 &path,
@@ -5154,7 +5380,7 @@ impl ModelController {
             )
             .await?
             {
-                element.request.crf = Some(crf);
+                element.request.crf = Some(choice.crf);
             }
         }
 

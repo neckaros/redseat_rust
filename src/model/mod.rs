@@ -67,7 +67,7 @@ use futures::lock::Mutex;
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
     ImageType, RsRequest,
-    video::{RsVideoTranscodeStatus, VideoConvertRequest},
+    video::{RsVideoCapabilities, RsVideoTranscodeStatus, VideoConvertRequest},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -121,6 +121,14 @@ pub struct RunningConvert {
     pub cancel: CancellationToken,
 }
 
+/// The quality measure of a plugin's job (its request's `vmaf`), before the plugin gets it.
+#[derive(Debug, Clone)]
+pub struct PluginConvertMeasure {
+    pub cancel: CancellationToken,
+    /// Whether it ended, whatever came of it: the job can be given to its plugin.
+    pub done: bool,
+}
+
 impl VideoConvertQueueElement {
     pub fn new(
         library: String,
@@ -168,8 +176,11 @@ pub struct ModelController {
     /// a conversion is always in one or the other for `cancel_convert`.
     pub convert_running: Arc<RwLock<Option<RunningConvert>>>,
     pub plugin_convert_scheduler_running: Arc<RwLock<bool>>,
-    pub plugin_convert_concurrency_limits:
-        Arc<RwLock<HashMap<String, (Option<usize>, std::time::Instant)>>>,
+    /// What each converter plugin can do, and when it said it.
+    pub plugin_convert_capabilities:
+        Arc<RwLock<HashMap<String, (RsVideoCapabilities, std::time::Instant)>>>,
+    /// Quality measures of queued plugin jobs, by job id, until their plugin gets them.
+    pub plugin_convert_measures: Arc<RwLock<HashMap<String, PluginConvertMeasure>>>,
     /// Plugin jobs whose status could not be read: failures in a row, since when.
     pub plugin_convert_status_failures: Arc<RwLock<HashMap<String, (usize, std::time::Instant)>>>,
 
@@ -248,7 +259,8 @@ impl ModelController {
             convert_current_process: Arc::new(RwLock::new(None)),
             convert_running: Arc::new(RwLock::new(None)),
             plugin_convert_scheduler_running: Arc::new(RwLock::new(false)),
-            plugin_convert_concurrency_limits: Arc::new(RwLock::new(HashMap::new())),
+            plugin_convert_capabilities: Arc::new(RwLock::new(HashMap::new())),
+            plugin_convert_measures: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_status_failures: Arc::new(RwLock::new(HashMap::new())),
 
             backup_processes: Arc::new(RwLock::new(vec![])),

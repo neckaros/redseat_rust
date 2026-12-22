@@ -202,8 +202,7 @@ impl ModelController {
             refused_reason: None,
         };
         self.store.add_crendential(credential.clone()).await?;
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         Ok(credential)
     }
 
@@ -235,8 +234,7 @@ impl ModelController {
         };
         let solved = self.blockers.credential_changed(credential_id, &plugins);
         self.restart_solved(solved);
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         let credential = self.store.get_credential(credential_id).await?.ok_or(
             SourcesError::UnableToFindCredentials(
                 "nolib".to_string(),
@@ -280,8 +278,7 @@ impl ModelController {
             }
             self.refresh_library_sign_ins_locked().await;
         }
-        self.clear_plugin_convert_concurrency_limit_cache(None)
-            .await;
+        self.clear_plugin_convert_capabilities_cache(None).await;
         Ok(credential)
     }
 
