@@ -4453,8 +4453,11 @@ impl ModelController {
         self.store.remove_plugin_convert_queue_item(id).await?;
         self.clear_plugin_convert_status_failures(id).await;
         // Once its row is gone: a measure starting now finds no job, one under way stops.
-        if let Some(measure) = self.plugin_convert_measures.write().await.remove(id) {
-            measure.cancel.cancel();
+        {
+            let mut measures = self.plugin_convert_measures.write().await;
+            if let Some(measure) = measures.remove(id) {
+                measure.cancel.cancel();
+            }
         }
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
@@ -4510,6 +4513,7 @@ impl ModelController {
         if crate::direct::public_url_pending(&crate::server::get_config().await) {
             return Ok(());
         }
+        let limit = self.plugin_convert_concurrency_limit(plugin_id).await?;
         // Read before the jobs: one measured has the `crf` found in its request.
         let measured: std::collections::HashSet<String> = self
             .plugin_convert_measures
@@ -4523,8 +4527,6 @@ impl ModelController {
             .store
             .list_queued_plugin_convert_jobs(plugin_id)
             .await?;
-        let limit = self.plugin_convert_concurrency_limit(plugin_id).await?;
-        // Once the plugin said what it can do: the measure needs it.
         self.measure_next_plugin_convert_job(&queued).await;
         let capacity = if let Some(limit) = limit {
             let active = self
@@ -4544,6 +4546,15 @@ impl ModelController {
             !Self::plugin_convert_needs_measure(&item.request) || measured.contains(&item.id)
         });
         for item in queued.into_iter().take(capacity) {
+            // Removed since the list was read.
+            let still_queued = self
+                .store
+                .get_plugin_convert_queue_item(&item.id)
+                .await?
+                .is_some_and(|item| item.status == PluginConvertQueueStatus::Queued);
+            if !still_queued {
+                continue;
+            }
             let submitted = self.submit_plugin_convert_queue_item(item.clone()).await;
             self.plugin_convert_measures.write().await.remove(&item.id);
             if let Err(e) = submitted {
@@ -4583,6 +4594,12 @@ impl ModelController {
         }) else {
             return;
         };
+        // The source is read through this server's own route: not listening yet at startup,
+        // it is tried again at the next tick.
+        let local = ("localhost", get_server_port().await);
+        if tokio::net::TcpStream::connect(local).await.is_err() {
+            return;
+        }
         let id = item.id.clone();
         let cancel = CancellationToken::new();
         measures.insert(
@@ -4595,21 +4612,25 @@ impl ModelController {
         drop(measures);
         let mc = self.clone();
         tokio::spawn(async move {
-            let result = tokio::time::timeout(
-                PLUGIN_CONVERT_MEASURE_TIMEOUT,
-                mc.measure_plugin_convert_job(&id, &cancel),
-            )
-            .await
-            .unwrap_or_else(|_| Err(RsError::Error("timed out".to_string()).into()));
-            if let Err(error) = &result
-                && !cancel.is_cancelled()
-            {
+            // In a task of its own: a panic in it still ends the measure here.
+            let measure = {
+                let (mc, id, cancel) = (mc.clone(), id.clone(), cancel.clone());
+                tokio::spawn(async move { mc.measure_plugin_convert_job(&id, &cancel).await })
+            };
+            let result = measure
+                .await
+                .unwrap_or_else(|error| Err(RsError::Error(error.to_string()).into()));
+            let mut measures = mc.plugin_convert_measures.write().await;
+            // Removed: an entry of that id would be another job's, added since.
+            if cancel.is_cancelled() {
+                return;
+            }
+            if let Err(error) = &result {
                 log_warn(
                     LogServiceType::Source,
                     format!("Plugin convert job {id}: quality not measured: {error:#}"),
                 );
             }
-            let mut measures = mc.plugin_convert_measures.write().await;
             if matches!(result, Ok(false)) {
                 measures.remove(&id);
             } else if let Some(measure) = measures.get_mut(&id) {
@@ -4682,18 +4703,41 @@ impl ModelController {
             )
         };
         measuring(0.0);
-        let found = Self::convert_target_crf(
-            &item.request,
-            target,
-            &source,
-            &work_dir,
-            cancel,
-            &measuring,
-        )
-        .await?;
+        // Stopped as by a cancel when it lasts too long, its processes ended and its files
+        // removed.
+        let stop = cancel.child_token();
+        let found = {
+            let measure = Self::convert_target_crf(
+                &item.request,
+                target,
+                &source,
+                &work_dir,
+                &stop,
+                &measuring,
+            );
+            tokio::pin!(measure);
+            tokio::select! {
+                found = &mut measure => found,
+                _ = sleep(PLUGIN_CONVERT_MEASURE_TIMEOUT) => {
+                    stop.cancel();
+                    measure.await
+                }
+            }
+        };
+        let found = match found {
+            Ok(found) => found,
+            Err(error) if cancel.is_cancelled() => return Err(error),
+            Err(_) => {
+                log_warn(
+                    LogServiceType::Source,
+                    format!("Plugin convert job {id}: quality measure given up, too long"),
+                );
+                None
+            }
+        };
         let mut request = item.request.clone();
-        if let Some(found) = found {
-            let server_hw = video_tools::nvenc_support().await.encodes(&codec);
+        if let Some(choice) = found {
+            let (found, server_hw) = (choice.crf, choice.hardware);
             let crf = video_tools::crf_for_encoder(&codec, found, server_hw, plugin_hw);
             log_info(
                 LogServiceType::Source,
@@ -5159,7 +5203,7 @@ impl ModelController {
         }
     }
 
-    /// The `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"),
+    /// The choice of the `crf` keeping the request's target VMAF (docs/MEDIA_FILES.md "Target quality"),
     /// found on samples of `source` written in `work_dir`; `None` when it can't be measured (no `libvmaf`, a failed measure): the
     /// conversion then uses the request's `crf`. Fails only once cancelled.
     async fn convert_target_crf(
@@ -5169,7 +5213,7 @@ impl ModelController {
         work_dir: &std::path::Path,
         cancel: &CancellationToken,
         on_progress: &(dyn Fn(f64) + Send + Sync),
-    ) -> crate::Result<Option<u16>> {
+    ) -> crate::Result<Option<vmaf::CrfChoice>> {
         let Some(codec) = request.codec.as_ref() else {
             return Ok(None);
         };
@@ -5192,7 +5236,7 @@ impl ModelController {
                         request.id, choice.crf, choice.passed, choice.scores
                     ),
                 );
-                Ok(Some(choice.crf))
+                Ok(Some(choice))
             }
             Err(_) if cancel.is_cancelled() => {
                 Err(RsError::Error("Conversion canceled".to_string()).into())
@@ -5316,7 +5360,7 @@ impl ModelController {
                 })
             };
             measuring(0.0);
-            if let Some(crf) = Self::convert_target_crf(
+            if let Some(choice) = Self::convert_target_crf(
                 &element.request,
                 target,
                 &path,
@@ -5326,7 +5370,7 @@ impl ModelController {
             )
             .await?
             {
-                element.request.crf = Some(crf);
+                element.request.crf = Some(choice.crf);
             }
         }
 

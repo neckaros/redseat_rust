@@ -1598,8 +1598,7 @@ pub async fn probe_video(uri: &str) -> Result<FfprobeResult, Error> {
     // FFprobe also writes decoder complaints on stderr, like "SPS 0 does not exist"
     // for an HEVC stream that does not start with its parameter sets, and still
     // gives a good result: only a failed run or an unreadable result is an error.
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let stderr = stderr.trim();
+    let stderr = without_query(String::from_utf8_lossy(&output.stderr).trim(), uri);
     let probe = if output.status.success() {
         str::from_utf8(&output.stdout)
             .ok()
@@ -1619,7 +1618,7 @@ pub async fn probe_video(uri: &str) -> Result<FfprobeResult, Error> {
             }
             Ok(probe)
         }
-        None if !stderr.is_empty() => Err(Error::Error(stderr.to_string())),
+        None if !stderr.is_empty() => Err(Error::Error(stderr)),
         None => Err(Error::Error("unable to probe video".to_owned())),
     }
 }

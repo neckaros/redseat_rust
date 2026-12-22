@@ -17,7 +17,8 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    FFMPEG_LOCK, VideoCommandBuilder, default_crf, nvenc_support, probe_video_until, without_query,
+    FFMPEG_LOCK, NvencSupport, VideoCommandBuilder, default_crf, nvenc_support, probe_video_until,
+    without_query,
 };
 use crate::error::{RsError, RsResult};
 use crate::tools::log::{LogServiceType, log_info, log_warn};
@@ -110,6 +111,9 @@ pub struct CrfChoice {
     /// the lowest of the range).
     pub passed: bool,
     pub scores: BTreeMap<u16, Vec<f64>>,
+    /// Whether the samples were encoded by the GPU ([`find_crf`]): `crf` is on that
+    /// encoder's scale.
+    pub hardware: bool,
 }
 
 /// Fall of the worst sample's VMAF per `crf` step assumed while a single `crf` is
@@ -238,6 +242,7 @@ where
         crf: passing.unwrap_or(*range.start()),
         passed: passing.is_some(),
         scores,
+        hardware: false,
     })
 }
 
@@ -352,6 +357,7 @@ pub async fn find_crf(
     let sampler = Sampler {
         source,
         codec,
+        nvenc,
         work_dir: &work.0,
         cancel,
         stream,
@@ -395,7 +401,8 @@ pub async fn find_crf(
     })
     .await;
     work.remove().await;
-    let choice = searched?;
+    let mut choice = searched?;
+    choice.hardware = nvenc.encodes(codec);
     log_info(
         LogServiceType::Other,
         format!(
@@ -475,6 +482,8 @@ fn search_fraction(scored: usize, candidate: usize, samples_per_crf: usize) -> f
 struct Sampler<'a> {
     source: &'a str,
     codec: &'a RsVideoCodec,
+    /// What the search found NVENC can do: every sample uses the same encoder.
+    nvenc: NvencSupport,
     work_dir: &'a Path,
     cancel: &'a CancellationToken,
     /// Index of the source's stream sampled (the one the conversion encodes).
@@ -536,6 +545,7 @@ async fn encode_sample(
     gpu_format: Option<&str>,
 ) -> RsResult<()> {
     let mut builder = VideoCommandBuilder::new(sampler.source.to_string()).await;
+    builder.nvenc = sampler.nvenc;
     builder.set_cancel(sampler.cancel.clone());
     builder
         .add_input_option("-noautorotate")
