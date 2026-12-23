@@ -4,8 +4,7 @@ use std::{error::Error, process::ExitStatus};
 
 pub mod log;
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
+fn main() -> Result<(), Box<dyn Error>> {
     //logln!("Checking for update...");
     //let exist = Path::new("./redseat-rust").exists();
     //if !exist {

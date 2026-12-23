@@ -1,0 +1,25 @@
+[package]
+name = "redseat-tagging"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+gpu = ["ort/webgpu", "redseat-onnx/gpu"]
+
+[dependencies]
+hex.workspace = true
+image.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+redseat-log = { path = "../redseat-log" }
+redseat-onnx = { path = "../redseat-onnx" }
+serde.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+nanoid.workspace = true
+rustls.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true

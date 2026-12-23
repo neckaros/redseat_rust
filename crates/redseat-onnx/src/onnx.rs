@@ -81,7 +81,6 @@ pub fn gpu_library_present() -> bool {
 /// library the GPU would end the process.
 #[cfg(feature = "gpu")]
 pub fn on_gpu(builder: SessionBuilder) -> Result<SessionBuilder, String> {
-    use ort::ep::ExecutionProvider;
     builder
         .with_execution_providers([ort::ep::WebGPU::default().build().error_on_failure()])
         .map_err(|error| error.to_string())
@@ -218,7 +217,7 @@ impl DeviceSession {
 
 /// CPU time the process has used so far, every thread counted (tests compare the CPU
 /// cost of the GPU and the CPU).
-#[cfg(all(test, windows))]
+#[cfg(windows)]
 pub fn process_cpu_time() -> std::time::Duration {
     use windows_sys::Win32::{
         Foundation::FILETIME,
@@ -244,7 +243,7 @@ pub fn process_cpu_time() -> std::time::Duration {
     std::time::Duration::from_nanos((ticks(kernel) + ticks(user)) * 100)
 }
 
-#[cfg(all(test, not(windows)))]
+#[cfg(not(windows))]
 pub fn process_cpu_time() -> std::time::Duration {
     std::time::Duration::ZERO
 }

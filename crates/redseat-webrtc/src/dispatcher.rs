@@ -16,7 +16,6 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, Uri, header},
 };
 use futures::{Stream, StreamExt, TryStreamExt};
-use http_body_util::BodyExt;
 use nanoid::nanoid;
 use serde::Deserialize;
 use serde_json::Value;
@@ -36,7 +35,7 @@ use webrtc::data_channel::{
     data_channel_state::RTCDataChannelState,
 };
 
-use crate::tools::log::{LogServiceType, log_error};
+use redseat_log::{LogServiceType, log_error};
 
 use super::{
     peer::{EstablishedPeer, EstablishedPeerSink, PeerRegistry},
@@ -2516,6 +2515,7 @@ mod tests {
         response::IntoResponse,
         routing::{get, post},
     };
+    use http_body_util::BodyExt;
     use serde_json::json;
     use webrtc::{
         data_channel::data_channel_init::RTCDataChannelInit,
@@ -2524,7 +2524,7 @@ mod tests {
         },
     };
 
-    use crate::webrtc::peer::{DATA_CHANNEL_LABEL, PeerSession, STREAM_CHANNEL_LABEL};
+    use crate::peer::{DATA_CHANNEL_LABEL, PeerSession, STREAM_CHANNEL_LABEL};
     use webrtc::peer_connection::RTCPeerConnection;
 
     fn test_spool_budgets() -> SpoolBudgets {
@@ -2959,7 +2959,7 @@ mod tests {
         .unwrap();
 
         let offerer = Arc::new(
-            crate::webrtc::peer::loopback_api()
+            crate::peer::loopback_api()
                 .new_peer_connection(RTCConfiguration::default())
                 .await
                 .unwrap(),
@@ -3138,7 +3138,7 @@ mod tests {
     fn new_offerer() -> impl std::future::Future<Output = Arc<RTCPeerConnection>> {
         async {
             Arc::new(
-                crate::webrtc::peer::loopback_api()
+                crate::peer::loopback_api()
                     .new_peer_connection(RTCConfiguration::default())
                     .await
                     .unwrap(),

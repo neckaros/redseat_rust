@@ -35,6 +35,12 @@ WORKDIR /usr/src/redseat-daemon
 # The placeholder build is cleaned with `cargo clean -p`, not by path: where Cargo
 # keeps its artifacts and fingerprints depends on its version (build-dir layout).
 COPY Cargo.toml Cargo.lock build.rs ./
+COPY crates/redseat-daemon/Cargo.toml crates/redseat-daemon/Cargo.toml
+COPY crates/redseat-log/Cargo.toml crates/redseat-log/Cargo.toml
+COPY crates/redseat-onnx/Cargo.toml crates/redseat-onnx/Cargo.toml
+COPY crates/redseat-webrtc/Cargo.toml crates/redseat-webrtc/Cargo.toml
+COPY crates/redseat-embedding/Cargo.toml crates/redseat-embedding/Cargo.toml
+COPY crates/redseat-tagging/Cargo.toml crates/redseat-tagging/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=secret,id=sccache_gha_token \
     --mount=type=secret,id=sccache_gha_url \
@@ -47,19 +53,50 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
       export SCCACHE_GHA_VERSION=redseat-rust-docker-v1; \
       export RUSTC_WRAPPER=sccache; \
     fi; \
-    mkdir -p src/daemon; \
+    mkdir -p src \
+      crates/redseat-daemon/src \
+      crates/redseat-log/src \
+      crates/redseat-onnx/src \
+      crates/redseat-webrtc/src \
+      crates/redseat-embedding/src \
+      crates/redseat-tagging/src; \
     echo 'fn main() {}' > src/main.rs; \
-    echo 'fn main() {}' > src/daemon/main.rs; \
+    echo 'fn main() {}' > crates/redseat-daemon/src/main.rs; \
+    for crate in redseat-log redseat-onnx redseat-webrtc redseat-embedding redseat-tagging; do \
+      : > "crates/${crate}/src/lib.rs"; \
+    done; \
     cargo build --release; \
     if [ "${SCCACHE_GHA_ENABLED:-}" = on ]; then \
       sccache --stop-server; \
     fi; \
-    cargo clean --release -p redseat-rust
+    cargo clean --release \
+      -p redseat-rust \
+      -p redseat-daemon \
+      -p redseat-log \
+      -p redseat-onnx \
+      -p redseat-webrtc \
+      -p redseat-embedding \
+      -p redseat-tagging
 
-# Copy real source and rebuild only the application binaries (binary crates are not cacheable by sccache)
+# Copy real source and rebuild the workspace crates (sccache caches the 5 library crates across builds)
 COPY src/ src/
+COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
-    cargo build --release
+    --mount=type=secret,id=sccache_gha_token \
+    --mount=type=secret,id=sccache_gha_url \
+    set -eu; \
+    if [ -s /run/secrets/sccache_gha_token ] && [ -s /run/secrets/sccache_gha_url ]; then \
+      export ACTIONS_RUNTIME_TOKEN="$(cat /run/secrets/sccache_gha_token)"; \
+      export ACTIONS_RESULTS_URL="$(cat /run/secrets/sccache_gha_url)"; \
+      export ACTIONS_CACHE_SERVICE_V2=true; \
+      export SCCACHE_GHA_ENABLED=on; \
+      export SCCACHE_GHA_VERSION=redseat-rust-docker-v1; \
+      export RUSTC_WRAPPER=sccache; \
+    fi; \
+    cargo build --release; \
+    if [ "${SCCACHE_GHA_ENABLED:-}" = on ]; then \
+      sccache --stop-server; \
+    fi
 
 
 # Run stage

@@ -29,7 +29,7 @@ use webrtc::{
     },
 };
 
-use crate::tools::log::{LogServiceType, log_error};
+use redseat_log::{LogServiceType, log_error};
 
 pub const DATA_CHANNEL_LABEL: &str = "redseat-api-v1";
 /// Reliable, ordered channel for bulk transfers (media streams, large uploads),
@@ -742,6 +742,7 @@ pub fn is_turn_url(url: &str) -> bool {
     lower.starts_with("turn:") || lower.starts_with("turns:")
 }
 
+#[allow(dead_code)]
 pub fn is_relay_candidate(candidate: &str) -> bool {
     candidate_type(candidate).is_some_and(|kind| kind.eq_ignore_ascii_case("relay"))
 }
@@ -879,7 +880,7 @@ mod tests {
         },
         util::vnet::{
             net::{Net, NetConfig},
-            router::{Nic, Router, RouterConfig},
+            router::{Router, RouterConfig},
         },
     };
 

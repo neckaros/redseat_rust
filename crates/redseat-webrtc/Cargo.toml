@@ -1,0 +1,32 @@
+[package]
+name = "redseat-webrtc"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async-stream.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+chrono.workspace = true
+futures.workspace = true
+mime.workspace = true
+nanoid.workspace = true
+rand.workspace = true
+redseat-log = { path = "../redseat-log" }
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+urlencoding.workspace = true
+webrtc.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+rustls.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true
