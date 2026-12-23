@@ -87,10 +87,9 @@ mod tests {
 
         let img_path = root.join("test_data").join("face1.jpg");
         let img = image::open(&img_path).expect("Failed to open face1.jpg");
-        let rotated = imageproc::geometric_transformations::rotate_about_center(
+        let rotated = rotate_about_center_bilinear(
             &img.to_rgba8(),
             35.0_f32.to_radians(),
-            imageproc::geometric_transformations::Interpolation::Bilinear,
             image::Rgba([0, 0, 0, 0]),
         );
 
@@ -100,6 +99,46 @@ mod tests {
             .expect("Rolled face extraction failed");
 
         assert!(!faces.is_empty(), "No face detected in a rolled image");
+    }
+
+    fn rotate_about_center_bilinear(
+        src: &image::RgbaImage,
+        theta: f32,
+        default: image::Rgba<u8>,
+    ) -> image::RgbaImage {
+        let (w, h) = src.dimensions();
+        let mut out = image::RgbaImage::from_pixel(w, h, default);
+        let (cx, cy) = (w as f32 / 2.0, h as f32 / 2.0);
+        let (cos_t, sin_t) = (theta.cos(), theta.sin());
+
+        for y in 0..h {
+            for x in 0..w {
+                let dx = x as f32 - cx;
+                let dy = y as f32 - cy;
+                let sx = dx * cos_t + dy * sin_t + cx;
+                let sy = -dx * sin_t + dy * cos_t + cy;
+                if sx >= 0.0 && sy >= 0.0 && sx < (w - 1) as f32 && sy < (h - 1) as f32 {
+                    let x0 = sx.floor() as u32;
+                    let y0 = sy.floor() as u32;
+                    let fx = sx - x0 as f32;
+                    let fy = sy - y0 as f32;
+                    let p00 = src.get_pixel(x0, y0);
+                    let p10 = src.get_pixel(x0 + 1, y0);
+                    let p01 = src.get_pixel(x0, y0 + 1);
+                    let p11 = src.get_pixel(x0 + 1, y0 + 1);
+                    let mut px = [0u8; 4];
+                    for c in 0..4 {
+                        let v = p00[c] as f32 * (1.0 - fx) * (1.0 - fy)
+                            + p10[c] as f32 * fx * (1.0 - fy)
+                            + p01[c] as f32 * (1.0 - fx) * fy
+                            + p11[c] as f32 * fx * fy;
+                        px[c] = v.round().clamp(0.0, 255.0) as u8;
+                    }
+                    out.put_pixel(x, y, image::Rgba(px));
+                }
+            }
+        }
+        out
     }
 
     #[tokio::test]
