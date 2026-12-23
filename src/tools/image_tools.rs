@@ -75,7 +75,7 @@ pub enum ImageError {
     Error,
     FfmpegError,
 
-    UnableToDecodeWebp(String),
+    UnableToEncodeWebp(String),
 
     #[from]
     Io(#[serde_as(as = "DisplayFromStr")] std::io::Error),
@@ -498,8 +498,15 @@ pub fn save_image_native(
         image.into_srgb()
     };
     let data = if format == ImageFormat::WebP {
-        webp::Encoder::from_image(&image.image)
-            .map_err(|e| ImageError::UnableToDecodeWebp(e.into()))?
+        // The encoder takes 8 bits RGB or RGBA only: a frame of a 10-bit video has 16 bits
+        // a channel, a gray picture one channel.
+        let pixels = match image.image {
+            DynamicImage::ImageRgb8(_) | DynamicImage::ImageRgba8(_) => image.image,
+            other if other.color().has_alpha() => DynamicImage::ImageRgba8(other.into_rgba8()),
+            other => DynamicImage::ImageRgb8(other.into_rgb8()),
+        };
+        webp::Encoder::from_image(&pixels)
+            .map_err(|e| ImageError::UnableToEncodeWebp(e.into()))?
             .encode_simple(false, quality.unwrap_or(80) as f32)?
             .to_vec()
     } else {
@@ -857,6 +864,43 @@ mod tests {
             "WebP: {mean:?} should be near {srgb:?}, not {p3:?}"
         );
         assert!(save_image_native(small, ImageFormat::Avif, Some(95), true).is_err());
+    }
+
+    #[test]
+    fn a_picture_of_any_depth_or_channels_is_encoded_as_webp() {
+        let color = DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            64,
+            64,
+            image::Rgba([200, 100, 50, 128]),
+        ));
+        // Rgb16 is a frame of a 10-bit video, as FFmpeg writes it in a PNG.
+        for (image, alpha) in [
+            (DynamicImage::ImageRgb8(color.to_rgb8()), false),
+            (DynamicImage::ImageRgba8(color.to_rgba8()), true),
+            (DynamicImage::ImageRgb16(color.to_rgb16()), false),
+            (DynamicImage::ImageRgba16(color.to_rgba16()), true),
+            (DynamicImage::ImageLuma8(color.to_luma8()), false),
+            (DynamicImage::ImageLumaA8(color.to_luma_alpha8()), true),
+            (DynamicImage::ImageLuma16(color.to_luma16()), false),
+            (DynamicImage::ImageLumaA16(color.to_luma_alpha16()), true),
+        ] {
+            let kind = image.color();
+            let expected = mean_rgb(&image);
+            let source = ImageAndProfile {
+                image,
+                profile: None,
+            };
+            let encoded = save_image_native(source, ImageFormat::WebP, Some(95), false)
+                .unwrap_or_else(|error| panic!("{kind:?}: {error:?}"));
+            let decoded = image::load_from_memory_with_format(&encoded, ImageFormat::WebP).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (64, 64), "{kind:?}");
+            assert_eq!(decoded.color().has_alpha(), alpha, "{kind:?}");
+            let mean = mean_rgb(&decoded);
+            assert!(
+                distance(mean, expected) < 12.0,
+                "{kind:?}: {mean:?} should be near {expected:?}"
+            );
+        }
     }
 
     #[tokio::test]

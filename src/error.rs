@@ -192,7 +192,7 @@ pub enum Error {
 
 impl From<WebPEncodingError> for RsError {
     fn from(error: WebPEncodingError) -> Self {
-        image_tools::ImageError::UnableToDecodeWebp((error as i32).to_string()).into()
+        image_tools::ImageError::UnableToEncodeWebp((error as i32).to_string()).into()
     }
 }
 
