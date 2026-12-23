@@ -184,13 +184,14 @@ fn cargo_profile_dir() -> Option<PathBuf> {
 }
 
 fn link_or_copy_if_needed(src: &Path, dst: &Path, copied: &mut bool) -> bool {
+    let abs_src = std::path::absolute(src).unwrap_or_else(|_| src.to_path_buf());
     if dst.is_symlink() {
-        if fs::read_link(dst).ok().as_deref() == Some(src) {
+        if fs::read_link(dst).ok().as_deref() == Some(abs_src.as_path()) && dst.exists() {
             return true;
         }
         let _ = fs::remove_file(dst);
     } else if dst.exists() {
-        let same_size = fs::metadata(src)
+        let same_size = fs::metadata(&abs_src)
             .ok()
             .zip(fs::metadata(dst).ok())
             .is_some_and(|(s, d)| s.len() == d.len());
@@ -202,18 +203,18 @@ fn link_or_copy_if_needed(src: &Path, dst: &Path, copied: &mut bool) -> bool {
 
     #[cfg(windows)]
     {
-        if std::os::windows::fs::symlink_file(src, dst).is_ok() {
+        if std::os::windows::fs::symlink_file(&abs_src, dst).is_ok() {
             return true;
         }
         *copied = true;
-        fs::copy(src, dst).is_ok()
+        fs::copy(&abs_src, dst).is_ok()
     }
     #[cfg(unix)]
     {
-        if std::os::unix::fs::symlink(src, dst).is_ok() {
+        if std::os::unix::fs::symlink(&abs_src, dst).is_ok() {
             return true;
         }
         *copied = true;
-        fs::copy(src, dst).is_ok()
+        fs::copy(&abs_src, dst).is_ok()
     }
 }
