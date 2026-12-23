@@ -1571,6 +1571,51 @@ mod tests {
         );
     }
 
+    /// Leaving tags out keeps exactly the medias a filter by any of them would not find.
+    #[tokio::test]
+    async fn excluded_tags_leave_out_what_the_same_tags_find() {
+        use crate::model::medias::MediaQuery;
+
+        let store = tagged_library().await;
+        change_tags(&store, "alice", &["kids"], &[]).await;
+        change_tags(&store, "bob", &["work"], &[]).await;
+        let ids = async |query: MediaQuery| {
+            let count = store.count_medias(query.clone(), Default::default());
+            let count = count.await.unwrap();
+            let mut ids = (store.get_media_ids(query, Default::default()).await).unwrap();
+            assert_eq!(count, ids.len() as u64);
+            ids.sort();
+            ids
+        };
+        let all = ids(MediaQuery::default()).await;
+        for confidence in [None, Some(80)] {
+            for excluded in [vec!["family"], vec!["kids"], vec!["kids", "work"]] {
+                let mut left = all.clone();
+                for tag in &excluded {
+                    let with_it = found(&store, &[tag], confidence).await;
+                    assert!(!with_it.is_empty());
+                    left.retain(|id| !with_it.contains(id));
+                }
+                let query = MediaQuery {
+                    excluded_tags: excluded.iter().map(|tag| tag.to_string()).collect(),
+                    tags_confidence: confidence,
+                    ..Default::default()
+                };
+                assert_eq!(ids(query).await, left, "{excluded:?} {confidence:?}");
+            }
+        }
+        // With a tag asked too: of the family, but not at work.
+        let query = MediaQuery {
+            tags: vec!["family".into()],
+            excluded_tags: vec!["work".into()],
+            ..Default::default()
+        };
+        let mut left = found(&store, &["family"], None).await;
+        let at_work = found(&store, &["work"], None).await;
+        left.retain(|id| !at_work.contains(id));
+        assert_eq!(ids(query).await, left);
+    }
+
     #[tokio::test]
     async fn a_persons_tags_change_the_person() {
         use crate::model::entity_people::PeopleEntity;
