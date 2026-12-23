@@ -1,10 +1,9 @@
 //! AI image tagging: runs an ONNX tagging model on an image and gives the tags it sees,
 //! with their probability.
 //!
-//! This module is deliberately self-contained: it must not import `crate::model`,
-//! the routes or the store, so another binary can re-declare it (there is no `lib.rs`).
-//! A [`ModelDescription`] says everything about a model (input, output, tag list,
-//! thresholds). See `docs/TAGGING.md`.
+//! This crate is deliberately self-contained: it imports nothing from the server's
+//! `model`, routes or store. A [`ModelDescription`] says everything about a model
+//! (input, output, tag list, thresholds). See `docs/TAGGING.md`.
 
 use std::{
     fmt,
@@ -15,7 +14,7 @@ use std::{
 use image::DynamicImage;
 use ort::value::{Tensor, ValueType};
 
-use crate::tools::onnx::DeviceSession;
+use redseat_onnx::onnx::DeviceSession;
 use serde::{Deserialize, Serialize};
 
 pub mod builtin;
@@ -208,7 +207,7 @@ impl Tagger {
             .inputs()
             .first()
             .ok_or_else(|| TaggingError::Model("the model has no input".into()))?;
-        let output = session
+        let _output = session
             .outputs()
             .first()
             .ok_or_else(|| TaggingError::Model("the model has no output".into()))?;

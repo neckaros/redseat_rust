@@ -14,10 +14,8 @@ use super::{
     ColorOrder, ModelDescription, Normalization, OutputActivation, PredictionTagKind, SquareMode,
     TagListFormat, TaggingError, TaggingFiles, TaggingResult, TensorLayout, Thresholds,
 };
-use crate::tools::{
-    log::{LogServiceType, log_error, log_info},
-    model_files::{self, ModelFile, ModelFileError},
-};
+use redseat_log::{LogServiceType, log_error, log_info};
+use redseat_onnx::model_files::{self, ModelFile, ModelFileError};
 
 /// The start of the path of a built-in tagger's plugin row: `tagger:<id>`.
 pub const PATH_PREFIX: &str = "tagger:";
@@ -734,9 +732,14 @@ mod tests {
         assert!(matches!(state(downloads), Some(Download::Failed(_))));
     }
 
+    fn init_tls() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
     /// The model folder of the smoke tests: `REDSEAT_TAGGING_TEST_MODELS`, else a
     /// folder of the temporary directory (kept, so a second run downloads nothing).
     fn smoke_models_dir() -> PathBuf {
+        init_tls();
         std::env::var("REDSEAT_TAGGING_TEST_MODELS")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("redseat-tagging-models"))
@@ -760,7 +763,9 @@ mod tests {
             model.on_gpu(),
             model.gpu_error()
         );
-        let image = std::fs::read("test_data/image.jpg").unwrap();
+        let image =
+            std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/image.jpg"))
+                .unwrap();
         let started = Instant::now();
         let tags = model.tag_image_async(image).await.unwrap();
         println!("tagged in {:?}", started.elapsed());
@@ -776,7 +781,7 @@ mod tests {
     }
 
     /// Downloads WD v3 (about 468 MB) and tags a sample image. Run with
-    /// `cargo test --bin redseat-rust builtin_wd_v3_smoke -- --ignored --nocapture`.
+    /// `cargo test -p redseat-tagging builtin_wd_v3_smoke -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "downloads the model"]
     async fn builtin_wd_v3_smoke() {
@@ -787,17 +792,18 @@ mod tests {
     /// then a video's worth of frames (22), at their size (512). The built-in models that
     /// run on the GPU, or every one with `REDSEAT_TAGGING_TEST_ALL` (to see if one should).
     /// Needs a `gpu` build. Run with
-    /// `cargo test --features gpu --bin redseat-rust builtin_gpu_matches_cpu -- --ignored --nocapture`.
+    /// `cargo test --features gpu -p redseat-tagging builtin_gpu_matches_cpu -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "downloads the models, needs a GPU"]
     async fn builtin_gpu_matches_cpu() {
         use super::super::{Tagger, TaggingDevice};
-        assert!(crate::tools::onnx::gpu_supported(), "no GPU in this build");
+        assert!(redseat_onnx::onnx::gpu_supported(), "no GPU in this build");
         let models = smoke_models_dir();
         // At the size of the frames and thumbnails a media is tagged from.
-        let image = image::open("test_data/image.jpg")
-            .unwrap()
-            .thumbnail(512, 512);
+        let image =
+            image::open(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test_data/image.jpg"))
+                .unwrap()
+                .thumbnail(512, 512);
         let all = std::env::var("REDSEAT_TAGGING_TEST_ALL").is_ok();
         for tagger in BuiltinTagger::ALL {
             if !all && tagger.device() == TaggingDevice::Cpu {
@@ -819,7 +825,7 @@ mod tests {
                     model.gpu_error()
                 );
                 let started = Instant::now();
-                let cpu = crate::tools::onnx::process_cpu_time();
+                let cpu = redseat_onnx::onnx::process_cpu_time();
                 let mut tags = Vec::new();
                 for _ in 0..22 {
                     tags = model.tag_decoded(&image).unwrap();
@@ -828,7 +834,7 @@ mod tests {
                     "{} {device:?}: loaded in {loaded:?}, 22 images in {:?}, CPU time {:?}",
                     tagger.name(),
                     started.elapsed(),
-                    crate::tools::onnx::process_cpu_time() - cpu
+                    redseat_onnx::onnx::process_cpu_time() - cpu
                 );
                 runs.push(tags);
             }
@@ -859,7 +865,7 @@ mod tests {
     }
 
     /// Downloads RAM++ (about 873 MB) and tags a sample image. Run with
-    /// `cargo test --bin redseat-rust builtin_ram_plus_smoke -- --ignored --nocapture`.
+    /// `cargo test -p redseat-tagging builtin_ram_plus_smoke -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "downloads the model"]
     async fn builtin_ram_plus_smoke() {

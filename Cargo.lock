@@ -4758,6 +4758,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "redseat-daemon"
+version = "0.1.0"
+
+[[package]]
+name = "redseat-embedding"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "image",
+ "ort",
+ "redseat-onnx",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokenizers",
+ "tokio",
+]
+
+[[package]]
+name = "redseat-log"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+]
+
+[[package]]
+name = "redseat-onnx"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "futures",
+ "ort",
+ "reqwest",
+ "rustls",
+ "sha2 0.10.9",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "redseat-rust"
 version = "0.1.0"
 dependencies = [
@@ -4811,6 +4853,11 @@ dependencies = [
  "rand 0.8.5",
  "rcgen",
  "redseat-crypto",
+ "redseat-embedding",
+ "redseat-log",
+ "redseat-onnx",
+ "redseat-tagging",
+ "redseat-webrtc",
  "regex",
  "reqwest",
  "rlimit",
@@ -4831,11 +4878,9 @@ dependencies = [
  "tar",
  "tempfile",
  "time",
- "tokenizers",
  "tokio",
  "tokio-rusqlite",
  "tokio-stream",
- "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http",
@@ -4845,7 +4890,6 @@ dependencies = [
  "unrar-ng",
  "urlencoding",
  "webp",
- "webrtc",
  "which",
  "windows-sys 0.61.2",
  "x509-parser",
@@ -4855,6 +4899,52 @@ dependencies = [
  "zeroize",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "redseat-tagging"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "hex",
+ "image",
+ "nanoid",
+ "ndarray",
+ "ort",
+ "redseat-log",
+ "redseat-onnx",
+ "rustls",
+ "serde",
+ "sha2 0.10.9",
+ "tokio",
+]
+
+[[package]]
+name = "redseat-webrtc"
+version = "0.1.0"
+dependencies = [
+ "async-stream",
+ "async-trait",
+ "aws-lc-rs",
+ "axum",
+ "chrono",
+ "futures",
+ "http-body-util",
+ "mime",
+ "nanoid",
+ "rand 0.8.5",
+ "redseat-log",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tokio-tungstenite",
+ "tokio-util",
+ "tower",
+ "urlencoding",
+ "webrtc",
 ]
 
 [[package]]

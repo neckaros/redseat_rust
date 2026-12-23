@@ -1,9 +1,8 @@
 //! Media embeddings: turns an image or a text query into a vector in a shared space.
 //!
-//! This module is deliberately self-contained: it must not import `crate::model`,
-//! the routes or the store, so another binary can re-declare it (there is no `lib.rs`).
-//! Everything downstream only sees vectors and an [`EmbedderSpec`], never model specifics.
-//! See `docs/EMBEDDINGS.md`.
+//! This crate is deliberately self-contained: it imports nothing from the server's
+//! `model`, routes or store. Everything downstream only sees vectors and an
+//! [`EmbedderSpec`], never model specifics. See `docs/EMBEDDINGS.md`.
 
 use std::{fmt, path::Path, sync::Arc};
 
@@ -45,11 +44,11 @@ impl From<std::io::Error> for EmbeddingError {
     }
 }
 
-impl From<crate::tools::model_files::ModelFileError> for EmbeddingError {
-    fn from(error: crate::tools::model_files::ModelFileError) -> Self {
+impl From<redseat_onnx::model_files::ModelFileError> for EmbeddingError {
+    fn from(error: redseat_onnx::model_files::ModelFileError) -> Self {
         match error {
-            crate::tools::model_files::ModelFileError::Io(error) => Self::Io(error),
-            crate::tools::model_files::ModelFileError::Download(message) => Self::Download(message),
+            redseat_onnx::model_files::ModelFileError::Io(error) => Self::Io(error),
+            redseat_onnx::model_files::ModelFileError::Download(message) => Self::Download(message),
         }
     }
 }

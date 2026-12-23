@@ -17,7 +17,8 @@ declared by the binary entry points; there is no `lib.rs`.
 
 | Area | Entry points |
 | --- | --- |
-| Server, configuration, daemon | `src/main.rs`, `src/server.rs`, `src/daemon/main.rs` |
+| Server, configuration, daemon | `src/main.rs`, `src/server.rs`, `crates/redseat-daemon/src/main.rs` |
+| Extracted workspace crates | `crates/` (`redseat-daemon`, `redseat-log`, `redseat-onnx`, `redseat-webrtc`, `redseat-embedding`, `redseat-tagging`) |
 | HTTP routes and authentication | `src/routes/`, `src/routes/mw_auth.rs` |
 | Business logic and persistence | `src/model/` — see `src/model/AGENTS.md` |
 | API data types | Shared crate `rs-plugin-common-interfaces` (`src/domain`); `src/domain/` here re-exports it and adds server-only helpers |

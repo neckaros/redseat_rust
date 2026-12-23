@@ -1,0 +1,23 @@
+[package]
+name = "redseat-embedding"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+gpu = ["ort/webgpu", "redseat-onnx/gpu"]
+
+[dependencies]
+image.workspace = true
+ort.workspace = true
+redseat-onnx = { path = "../redseat-onnx" }
+tokio.workspace = true
+tokenizers.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true

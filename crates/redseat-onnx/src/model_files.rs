@@ -245,7 +245,12 @@ mod tests {
         )
     }
 
+    fn init_tls() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
     fn test_dir(name: &str) -> std::path::PathBuf {
+        init_tls();
         let dir =
             std::env::temp_dir().join(format!("redseat-model-files-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

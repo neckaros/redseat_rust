@@ -1,13 +1,50 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/*"]
+default-members = [".", "crates/redseat-daemon"]
+
+[workspace.dependencies]
+async-stream = "0.3"
+async-trait = "0.1.77"
+aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
+axum = { version = "0.7", features = ["query", "macros", "multipart"] }
+bytes = "1.11.1"
+chrono = { version = "0.4.33", features = ["serde"] }
+futures = "0.3.30"
+hex = "0.4.3"
+http-body-util = "0.1.0"
+image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+mime = "0.3"
+nanoid = "0.4.0"
+ndarray = "0.17"
+# Disable `copy-dylibs` to work around an ort-sys 2.0.0-rc.15 bug on Cargo 1.100 where
+# `cargo:rerun-if-changed=target/<profile>/deps/...` forces a full rebuild on every run.
+# `build.rs` places WebGPU runtime libraries beside the binary when `--features gpu` is set.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "api-31"] }
+ort-sys = "=2.0.0-rc.15"
+rand = "0.8.5"
+reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3.27.0"
+tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1.14", features = ["io-util"] }
+tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
+tokio-util = { version = "0.7.12", features = ["compat", "io", "io-util", "rt"] }
+tower = { version = "0.5", features = ["util"] }
+urlencoding = "2.1.3"
+webrtc = "0.14.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [package]
 name = "redseat-rust"
 version = "0.1.0"
 edition = "2024"
 default-run = "redseat-rust"
 build = "build.rs"
-
-[[bin]]
-name = "redseat-daemon"
-path = "src/daemon/main.rs"
 
 [[bin]]
 name = "redseat-rust"
@@ -20,67 +57,67 @@ path = "src/main.rs"
 # Media embeddings, AI tagging and face models on the GPU, through the WebGPU provider
 # of ONNX Runtime. The libraries it needs must then ship beside the binary, or they run
 # on the CPU: see docs/EMBEDDINGS.md and docs/TAGGING.md.
-gpu = ["ort/webgpu"]
+gpu = ["ort/webgpu", "redseat-onnx/gpu", "redseat-embedding/gpu", "redseat-tagging/gpu"]
 
 [dependencies]
-axum = {version = "0.7", features = ["query", "macros", "multipart"]}
+redseat-log = { path = "crates/redseat-log" }
+redseat-onnx = { path = "crates/redseat-onnx" }
+redseat-webrtc = { path = "crates/redseat-webrtc" }
+redseat-embedding = { path = "crates/redseat-embedding" }
+redseat-tagging = { path = "crates/redseat-tagging" }
+
+axum.workspace = true
 axum-server = { version = "0.7", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
-tokio = { version = "1", features = ["full"] }
+rustls.workspace = true
+tokio.workspace = true
 tower-http = { version = "0.6", features = ["cors", "trace", "normalize-path", "fs", "compression-gzip", "compression-zstd"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 serde_with = "3"
 serde_path_to_error = "0.1"
-nanoid = "0.4.0"
-http-body-util = "0.1.0"
+nanoid.workspace = true
+http-body-util.workspace = true
 hyper = { version = "1.0.0", features = ["full"] }
-mime = "0.3"
+mime.workspace = true
 
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true
 dirs = "5.0.1"
 clap = { version = "4.4.18", features = ["derive"] }
 lazy_static = "1.4.0"
 zeroize = "1"
-rand = "0.8.5"
+rand.workspace = true
 rcgen = "0.13"
 x509-parser = "0.16.0"
-chrono = { version = "0.4.33", features = ["serde"]}
+chrono.workspace = true
 cron = "0.17.0"
-reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
+reqwest.workspace = true
 axum-server-dual-protocol = "0.7.0"
 
 rusqlite = { version = "0.31", features = ["bundled","serde_json"] }
 tokio-rusqlite = "0.5.1"
-bytes = "1.11.1"
+bytes.workspace = true
 derive_more = { version = "1", features = ["from"] }
 strum_macros = "0.26.1"
-tokio-util = { version = "0.7.12", features = ["compat", "io", "io-util", "rt"] }
+tokio-util.workspace = true
 time = "0.3.47"
-tokio-stream = { version = "0.1.14", features = ["io-util"] }
-async-stream = "0.3"
-async-trait = "0.1.77"
+tokio-stream.workspace = true
+async-stream.workspace = true
+async-trait.workspace = true
 mime_guess = "2.0.4"
 
-image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+image.workspace = true
 webp = "0.3.1"
 kamadak-exif = "0.6.1"
 
 which = "6.0.0"
 strum = "0.26.1"
-futures = "0.3.30"
-tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
-webrtc = "0.14.0"
+futures.workspace = true
 
-ndarray = "0.17"
-# Disable `copy-dylibs` to work around an ort-sys 2.0.0-rc.15 bug on Cargo 1.100 where
-# `cargo:rerun-if-changed=target/<profile>/deps/...` forces a full rebuild on every run.
-# `build.rs` places WebGPU runtime libraries beside the binary when `--features gpu` is set.
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "api-31"] }
-ort-sys = "=2.0.0-rc.15"
-tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
-sha2 = "0.10"
+ndarray.workspace = true
+ort.workspace = true
+ort-sys.workspace = true
+sha2.workspace = true
 axum-extra = { version = "0.9.2", features = ["query"] }
 http = "1.1.0"
 base64 = "0.22.1"
@@ -99,9 +136,9 @@ tracing = "0.1.40"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma", "xz", "ppmd", "zstd"] }
 async_zip = { version = "0.0.19", features = ["tokio", "deflate", "deflate64", "bzip2", "lzma", "xz", "zstd"] }
 unrar-ng = "0.7.7"
-tempfile = "3.27.0"
+tempfile.workspace = true
 trash = "5.0.0"
-hex = "0.4.3"
+hex.workspace = true
 rs_torrent_magnet = "0.3.0"
 # Use the 1.23 API bindings; build.rs enforces the patched system library (>= 1.23.3).
 libheif-sys = { version = "5.3.1", features = ["v1_23"] }
@@ -112,7 +149,7 @@ flate2 = "1.0.35"
 crc32fast = "1.5.0"
 tar = "0.4.43"
 xz2 = "0.1.7"
-urlencoding = "2.1.3"
+urlencoding.workspace = true
 xml-rs = "0.8"
 bytemuck = { version = "1.24.0", features = ["derive"] }
 rlimit = "0.11.0"
@@ -126,11 +163,11 @@ fs4 = "1"
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
-aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+aws-lc-rs.workspace = true
+windows-sys.workspace = true
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
+tower.workspace = true
 hyper-util = { version = "0.1", features = ["client", "http1", "client-legacy"] }
 zstd = { version = "0.13", default-features = false }
 

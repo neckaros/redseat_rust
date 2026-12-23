@@ -20,11 +20,14 @@ use ort::{
 };
 use tokenizers::Tokenizer;
 
-use crate::tools::onnx::{GPU_LIBRARY, gpu_built_in, gpu_library_present};
+use redseat_onnx::{
+    model_files,
+    onnx::{GPU_LIBRARY, gpu_built_in, gpu_library_present},
+};
 
 use super::{
-    super::model_files, Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError,
-    EmbeddingResult, Report, l2_normalize,
+    Embedder, EmbedderOptions, EmbedderSpec, EmbeddingDevice, EmbeddingError, EmbeddingResult,
+    Report, l2_normalize,
 };
 
 /// Vision tokens per image. Part of the embedder id: another budget is another space.
@@ -221,12 +224,12 @@ struct ImageSessions {
 }
 
 fn load_session(path: PathBuf, threads: usize, gpu: bool) -> EmbeddingResult<Session> {
-    let mut builder = crate::tools::onnx::session_builder()?
+    let mut builder = redseat_onnx::onnx::session_builder()?
         .with_optimization_level(GraphOptimizationLevel::Level3)?
         .with_intra_threads(threads)?;
     if gpu {
         // Fails instead of quietly leaving the graph on the CPU: the caller reports it.
-        builder = crate::tools::onnx::on_gpu(builder).map_err(EmbeddingError::Model)?;
+        builder = redseat_onnx::onnx::on_gpu(builder).map_err(EmbeddingError::Model)?;
     }
     Ok(builder.commit_from_file(path)?)
 }
@@ -527,7 +530,12 @@ mod tests {
         EmbeddingGemma::load(directory, options, report).unwrap()
     }
 
+    fn init_tls() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    }
+
     fn test_model_directory() -> PathBuf {
+        init_tls();
         std::env::var("REDSEAT_EMBEDDING_TEST_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir().join("redseat-embedding-test"))
@@ -759,7 +767,7 @@ mod tests {
 
     /// Downloads about 316 MB into `REDSEAT_EMBEDDING_TEST_DIR` (or the temp dir) and
     /// embeds the reference image against the three reference queries.
-    /// Run with `cargo test --bin redseat-rust embeddinggemma_reference -- --ignored --nocapture`.
+    /// Run with `cargo test -p redseat-embedding embeddinggemma_reference -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "downloads the EmbeddingGemma 2 model"]
     async fn embeddinggemma_reference() {
@@ -825,7 +833,7 @@ mod tests {
     /// The GPU and the CPU must give the same stored vectors: they share an embedder
     /// id. Embeds the images of `test_data` on both and compares what would be stored.
     /// Passes without comparing anything when this build has no GPU support.
-    /// Run with `cargo test --features gpu --bin redseat-rust embeddinggemma_gpu_matches_cpu -- --ignored --nocapture`.
+    /// Run with `cargo test --features gpu -p redseat-embedding embeddinggemma_gpu_matches_cpu -- --ignored --nocapture`.
     #[tokio::test]
     #[ignore = "downloads the EmbeddingGemma 2 model and needs a GPU"]
     async fn embeddinggemma_gpu_matches_cpu() {
@@ -833,7 +841,7 @@ mod tests {
         ensure_files(&directory, &|message| println!("{message}"))
             .await
             .unwrap();
-        if !crate::tools::onnx::gpu_supported() {
+        if !redseat_onnx::onnx::gpu_supported() {
             println!("this build has no GPU support, nothing to compare");
             return;
         }
@@ -848,7 +856,9 @@ mod tests {
         };
         assert!(on_gpu(&gpu), "the GPU could not be used");
 
-        let images = Path::new(env!("CARGO_MANIFEST_DIR")).join("test_data");
+        let images = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join("test_data");
         // Three shapes, so three numbers of patches.
         for name in ["face1.jpg", "face2.webp", "image-thumb.jpg", "image2.webp"] {
             let image = image::open(images.join(name)).unwrap();

@@ -1,0 +1,24 @@
+[package]
+name = "redseat-onnx"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+gpu = ["ort/webgpu"]
+
+[dependencies]
+bytes.workspace = true
+futures.workspace = true
+ort.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true

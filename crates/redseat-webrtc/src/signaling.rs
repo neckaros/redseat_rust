@@ -20,10 +20,7 @@ use tokio_tungstenite::{
 use tokio_util::sync::CancellationToken;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 
-use crate::{
-    server::ServerConfig,
-    tools::log::{LogServiceType, log_error, log_info},
-};
+use redseat_log::{LogServiceType, log_error, log_info};
 
 use super::{
     dispatcher::DispatcherSink,
@@ -63,10 +60,15 @@ impl Drop for SignalingHandle {
     }
 }
 
-pub fn start_from_config(config: &ServerConfig, router: Router) -> Option<SignalingHandle> {
-    let server_id = config.id.clone().filter(|value| !value.is_empty())?;
-    let token = config.token.clone().filter(|value| !value.is_empty())?;
-    let url = config.get_signaling_url();
+pub fn start_signaling(
+    server_id: String,
+    token: String,
+    url: String,
+    router: Router,
+) -> Option<SignalingHandle> {
+    if server_id.is_empty() || token.is_empty() {
+        return None;
+    }
     if !(url.starts_with("wss://") || url.starts_with("ws://")) {
         log_error(
             LogServiceType::Register,
@@ -767,7 +769,9 @@ enum CloudMessage {
     Error {
         v: u8,
         code: String,
+        #[allow(dead_code)]
         message: String,
+        #[allow(dead_code)]
         #[serde(rename = "requestId")]
         request_id: Option<String>,
         #[serde(rename = "sessionId")]
@@ -796,6 +800,7 @@ struct IceServerWire {
     urls: StringOrStrings,
     username: Option<String>,
     credential: Option<String>,
+    #[allow(dead_code)]
     #[serde(rename = "credentialType")]
     credential_type: Option<String>,
 }
@@ -832,16 +837,19 @@ enum PeerSignal {
     Close {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[allow(dead_code)]
         reason: Option<String>,
     },
     Answer {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[allow(dead_code)]
         description: InDescription,
     },
     Error {
         #[serde(rename = "sessionId")]
         session_id: String,
+        #[allow(dead_code)]
         message: String,
     },
 }
@@ -952,15 +960,33 @@ mod tests {
 
     #[test]
     fn authentication_uses_body_and_never_url() {
-        let config: ServerConfig = serde_json::from_value(json!({
-            "id": "server-1",
-            "token": "a-secret-token-value",
-            "redseat_home": "cloud.example",
-            "signaling_url": "ws://127.0.0.1:9999/signaling"
-        }))
-        .unwrap();
-        assert_eq!(config.get_signaling_url(), "ws://127.0.0.1:9999/signaling");
-        assert!(!config.get_signaling_url().contains("a-secret-token-value"));
+        assert!(
+            start_signaling(
+                String::new(),
+                "a-secret-token-value".to_owned(),
+                "ws://127.0.0.1:9999/signaling".to_owned(),
+                Router::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            start_signaling(
+                "server-1".to_owned(),
+                String::new(),
+                "ws://127.0.0.1:9999/signaling".to_owned(),
+                Router::new(),
+            )
+            .is_none()
+        );
+        assert!(
+            start_signaling(
+                "server-1".to_owned(),
+                "a-secret-token-value".to_owned(),
+                "https://127.0.0.1:9999/signaling".to_owned(),
+                Router::new(),
+            )
+            .is_none()
+        );
         let value = serde_json::to_value(ClientMessage::Authenticate {
             v: PROTOCOL_VERSION,
             role: "server",
