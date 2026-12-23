@@ -6,8 +6,6 @@ use image::ImageBuffer;
 use image::{
     DynamicImage, GenericImage, GenericImageView, Rgb, RgbImage, Rgba, imageops::FilterType,
 };
-use imageproc::geometric_transformations::{Interpolation, Projection, warp};
-use nalgebra::{Matrix2, Matrix3, Point2, SVD, Vector2};
 use ndarray::{Array, Array4, ArrayD, Axis};
 use ort::value::Tensor;
 use std::path::Path;
@@ -1385,71 +1383,81 @@ fn simple_align_matrix(src: &[[f32; 2]], dst: &[[f32; 2]]) -> [f32; 9] {
     [a, b, tx, d, e, ty, 0.0, 0.0, 1.0]
 }
 fn umeyama_dst_to_src(src: &[[f32; 2]], dst: &[[f32; 2]]) -> [f32; 9] {
-    let n = src.len() as f32;
+    let n = src.len().min(dst.len());
+    if n == 0 {
+        return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    }
+    let nf = n as f32;
 
     // 1. Compute centroids
-    let src_mean = src
-        .iter()
-        .fold(Vector2::zeros(), |acc, p| acc + Vector2::new(p[0], p[1]))
-        / n;
-    let dst_mean = dst
-        .iter()
-        .fold(Vector2::zeros(), |acc, p| acc + Vector2::new(p[0], p[1]))
-        / n;
-
-    // 2. Compute variance of DST (since we are transforming Dst -> Src)
-    let dst_var = dst.iter().fold(0.0, |acc, p| {
-        let diff = Vector2::new(p[0], p[1]) - dst_mean;
-        acc + diff.norm_squared()
-    }) / n;
-
-    // 3. Compute Covariance Matrix (Sigma)
-    // Sigma = (1/n) * sum( (Src - SrcMean) * (Dst - DstMean)^T )
-    // Note order: Src * Dst^T because we want R such that Src ~ R * Dst
-    let mut sigma = Matrix2::zeros();
-    for i in 0..src.len() {
-        let s = Vector2::new(src[i][0], src[i][1]) - src_mean;
-        let d = Vector2::new(dst[i][0], dst[i][1]) - dst_mean;
-        sigma += s * d.transpose();
+    let (mut src_mx, mut src_my) = (0.0f32, 0.0f32);
+    let (mut dst_mx, mut dst_my) = (0.0f32, 0.0f32);
+    for i in 0..n {
+        src_mx += src[i][0];
+        src_my += src[i][1];
+        dst_mx += dst[i][0];
+        dst_my += dst[i][1];
     }
-    sigma /= n;
+    src_mx /= nf;
+    src_my /= nf;
+    dst_mx /= nf;
+    dst_my /= nf;
 
-    // 4. Compute SVD
-    let svd = SVD::new(sigma, true, true);
-    let u = svd.u.unwrap();
-    let v_t = svd.v_t.unwrap();
-
-    // 5. Compute Rotation (R = U * S * V^T)
-    let mut s = Matrix2::identity();
-    if (u * v_t).determinant() < 0.0 {
-        s[(1, 1)] = -1.0;
+    // 2. Compute variance of DST and 2x2 covariance Sigma = (1/n) * sum((Src - SrcMean) * (Dst - DstMean)^T)
+    let mut dst_var = 0.0f32;
+    let (mut s00, mut s01, mut s10, mut s11) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for i in 0..n {
+        let sx = src[i][0] - src_mx;
+        let sy = src[i][1] - src_my;
+        let dx = dst[i][0] - dst_mx;
+        let dy = dst[i][1] - dst_my;
+        dst_var += dx * dx + dy * dy;
+        s00 += sx * dx;
+        s01 += sx * dy;
+        s10 += sy * dx;
+        s11 += sy * dy;
     }
-    let r = u * s * v_t;
+    dst_var /= nf;
+    s00 /= nf;
+    s01 /= nf;
+    s10 /= nf;
+    s11 /= nf;
 
-    // 6. Compute Scale
-    // scale = trace(Sigma * R^T) / Var(Dst)
-    // Because we map Dst -> Src, we divide by Dst variance.
-    let scale = (sigma * r.transpose()).trace() / dst_var;
+    if dst_var <= 0.0 {
+        return [
+            1.0,
+            0.0,
+            src_mx - dst_mx,
+            0.0,
+            1.0,
+            src_my - dst_my,
+            0.0,
+            0.0,
+            1.0,
+        ];
+    }
 
-    // 7. Compute Translation
-    // t = SrcMean - Scale * R * DstMean
-    let t = src_mean - scale * r * dst_mean;
+    // 3. Exact closed-form 2D Umeyama proper rotation R in SO(2) maximizing trace(Sigma * R^T).
+    // For R(theta) = [[c, -s], [s, c]], trace(Sigma * R^T) = (s00 + s11)*c + (s10 - s01)*s,
+    // maximized at (c, s) = (p, q) / hypot(p, q) with maximum trace = hypot(p, q).
+    let p = s00 + s11;
+    let q = s10 - s01;
+    let norm = p.hypot(q);
+    let (cos_t, sin_t, scale) = if norm > 0.0 {
+        (p / norm, q / norm, norm / dst_var)
+    } else {
+        (1.0, 0.0, 0.0)
+    };
 
-    //println!("Umeyama Dst->Src: Scale={:.3}, Tx={:.1}, Ty={:.1}", scale, t.x, t.y);
+    // 4. Scaled rotation and translation: t = SrcMean - Scale * R * DstMean
+    let a = scale * cos_t;
+    let b = -scale * sin_t;
+    let d = scale * sin_t;
+    let e = scale * cos_t;
+    let tx = src_mx - (a * dst_mx + b * dst_my);
+    let ty = src_my - (d * dst_mx + e * dst_my);
 
-    // 8. Return 3x3 Matrix [a, b, c, d, e, f, 0, 0, 1]
-    let scaled_r = r * scale;
-    [
-        scaled_r[(0, 0)],
-        scaled_r[(0, 1)],
-        t.x,
-        scaled_r[(1, 0)],
-        scaled_r[(1, 1)],
-        t.y,
-        0.0,
-        0.0,
-        1.0,
-    ]
+    [a, b, tx, d, e, ty, 0.0, 0.0, 1.0]
 }
 
 pub fn align_face_manual(image: &DynamicImage, landmarks: &[(f32, f32)]) -> DynamicImage {
@@ -1516,3 +1524,46 @@ pub fn align_face_manual(image: &DynamicImage, landmarks: &[(f32, f32)]) -> Dyna
 }
 
 // ============== FACE WARPING CODE END ==============
+
+#[cfg(test)]
+mod umeyama_tests {
+    use super::*;
+
+    #[test]
+    fn umeyama_recovers_exact_similarity_transform() {
+        let scale = 1.75_f32;
+        let theta = 35.0_f32.to_radians();
+        let (c, s) = (theta.cos(), theta.sin());
+        let (tx, ty) = (42.5_f32, -18.25_f32);
+
+        let src: Vec<[f32; 2]> = REFERENCE_POINTS_112
+            .iter()
+            .map(|&[x, y]| [scale * (c * x - s * y) + tx, scale * (s * x + c * y) + ty])
+            .collect();
+
+        let m = umeyama_dst_to_src(&src, &REFERENCE_POINTS_112);
+        assert!((m[0] - scale * c).abs() < 1e-4, "m0={}", m[0]);
+        assert!((m[1] - (-scale * s)).abs() < 1e-4, "m1={}", m[1]);
+        assert!((m[2] - tx).abs() < 1e-3, "m2={}", m[2]);
+        assert!((m[3] - scale * s).abs() < 1e-4, "m3={}", m[3]);
+        assert!((m[4] - scale * c).abs() < 1e-4, "m4={}", m[4]);
+        assert!((m[5] - ty).abs() < 1e-3, "m5={}", m[5]);
+        assert_eq!(&m[6..9], &[0.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn umeyama_keeps_proper_rotation_on_reflected_points() {
+        // Horizontal reflection with stronger x-stretch (sigma = diag(3, -1)):
+        // proper rotation closest to sigma is I with scale = (3 - 1) / dst_var.
+        let dst = [[-1.0_f32, 0.0], [1.0, 0.0], [0.0, -1.0], [0.0, 1.0]];
+        let src = [[-3.0_f32, 0.0], [3.0, 0.0], [0.0, 1.0], [0.0, -1.0]];
+        let m = umeyama_dst_to_src(&src, &dst);
+        let det = m[0] * m[4] - m[1] * m[3];
+        assert!(det >= 0.0, "expected proper rotation, got det={det}");
+        // dst_var = 1.0, sigma = diag(1.5, -0.5), trace(sigma * I) = 1.0 -> scale = 1.0
+        assert!((m[0] - 1.0).abs() < 1e-5);
+        assert!(m[1].abs() < 1e-5);
+        assert!(m[3].abs() < 1e-5);
+        assert!((m[4] - 1.0).abs() < 1e-5);
+    }
+}
