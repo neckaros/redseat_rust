@@ -9,9 +9,7 @@
 //!
 //! See `docs/DIRECT_HTTPS.md`.
 
-pub mod addresses;
-pub mod cloud;
-pub mod tls;
+pub use redseat_direct::{addresses, cloud, tls};
 
 use std::{
     net::IpAddr,

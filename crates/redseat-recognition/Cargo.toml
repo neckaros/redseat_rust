@@ -1,0 +1,23 @@
+[package]
+name = "redseat-recognition"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+gpu = ["ort/webgpu", "redseat-onnx/gpu"]
+
+[dependencies]
+futures.workspace = true
+image.workspace = true
+ndarray.workspace = true
+ort.workspace = true
+redseat-log = { path = "../redseat-log" }
+redseat-onnx = { path = "../redseat-onnx" }
+reqwest.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+rustls.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true

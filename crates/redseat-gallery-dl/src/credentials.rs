@@ -17,7 +17,10 @@
 //! cookies); a session removed removes at once the files holding cookies of its
 //! domain ([`remove_domain_cookies`]).
 
+use std::path::{Path, PathBuf};
+
 use nanoid::nanoid;
+use redseat_log::{LogServiceType, log_error};
 use rs_plugin_common_interfaces::{
     CredentialType, PluginCredential,
     domain::{blocker::SiteSession, gallery_dl::GalleryDlSite},
@@ -25,8 +28,7 @@ use rs_plugin_common_interfaces::{
 };
 use tokio::fs;
 
-use super::{GalleryDlResult, sites};
-use crate::server::{get_server_file_path_array, get_server_local_path};
+use super::{GalleryDlResult, local_file_path, sites};
 
 /// Expiry of the cookies made from a cookie header (2038-01-01): gallery-dl drops a
 /// cookie without one.
@@ -38,6 +40,7 @@ const COOKIE_EXPIRY: i64 = 2_145_916_800;
 /// of the credential's. `file_id` names the folder of its cookies files (the
 /// credential's id); the caller holds the site's turn, which guards the site's file.
 pub async fn credential_options(
+    local_dir: &Path,
     site: &GalleryDlSite,
     credential: Option<&PluginCredential>,
     file_id: &str,
@@ -54,7 +57,7 @@ pub async fn credential_options(
     }
     match cookies {
         Some(cookies) => {
-            let path = cookies_path(file_id, &site.category).await?;
+            let path = cookies_path(local_dir, file_id, &site.category).await?;
             write_if_changed(&path, &cookies).await?;
             options.insert(
                 0,
@@ -64,11 +67,9 @@ pub async fn credential_options(
         // No cookies: the file a former run left goes (a credential's cookies or a
         // session removed since). No folder is made for it.
         None => {
-            let path = get_server_local_path()
-                .await?
+            let path = local_dir
                 .join("gallery-dl")
-                .join("cookies");
-            let path = path
+                .join("cookies")
                 .join(file_name_part(file_id))
                 .join(cookies_file_name(&site.category));
             match fs::remove_file(&path).await {
@@ -188,13 +189,11 @@ pub fn with_session_cookies(cookies: Option<&str>, session: &[RsCookie]) -> Stri
 
 /// Deletes the cookies files of a credential removed (its folder): its session stays
 /// on no disk.
-pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
-    let folder = get_server_file_path_array(vec![
-        "gallery-dl",
-        "cookies",
-        &file_name_part(credential_id),
-    ])
-    .await?;
+pub async fn remove_cookies(local_dir: &Path, credential_id: &str) -> GalleryDlResult<()> {
+    let folder = local_dir
+        .join("gallery-dl")
+        .join("cookies")
+        .join(file_name_part(credential_id));
     match fs::remove_dir_all(&folder).await {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
@@ -205,15 +204,12 @@ pub async fn remove_cookies(credential_id: &str) -> GalleryDlResult<()> {
 /// (a site session removed): its cookies stay on no disk. The next run of their site
 /// writes its file again, from its credential (and a session it has then). A file
 /// that can't be read or deleted (a run reading it) is logged and left to that run.
-pub async fn remove_domain_cookies(domain: &str) -> GalleryDlResult<()> {
-    let root = get_server_local_path()
-        .await?
-        .join("gallery-dl")
-        .join("cookies");
+pub async fn remove_domain_cookies(local_dir: &Path, domain: &str) -> GalleryDlResult<()> {
+    let root = local_dir.join("gallery-dl").join("cookies");
     remove_domain_cookies_in(&root, domain).await
 }
 
-async fn remove_domain_cookies_in(root: &std::path::Path, domain: &str) -> GalleryDlResult<()> {
+async fn remove_domain_cookies_in(root: &Path, domain: &str) -> GalleryDlResult<()> {
     let mut folders = match fs::read_dir(root).await {
         Ok(folders) => folders,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -236,8 +232,8 @@ async fn remove_domain_cookies_in(root: &std::path::Path, domain: &str) -> Galle
             };
             match outcome {
                 Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                    crate::tools::log::log_error(
-                        crate::tools::log::LogServiceType::Plugin,
+                    log_error(
+                        LogServiceType::Plugin,
                         format!("Unable to remove the cookies of {domain} in {path:?}: {error}"),
                     );
                 }
@@ -263,13 +259,16 @@ fn has_domain_cookie(text: &str, domain: &str) -> bool {
 
 /// `cookies/<credential id>/<category>.txt` (the category is valid: see
 /// [`sites::valid_category`]).
-async fn cookies_path(file_id: &str, category: &str) -> GalleryDlResult<std::path::PathBuf> {
-    Ok(get_server_file_path_array(vec![
-        "gallery-dl",
-        "cookies",
-        &file_name_part(file_id),
-        &cookies_file_name(category),
-    ])
+async fn cookies_path(local_dir: &Path, file_id: &str, category: &str) -> GalleryDlResult<PathBuf> {
+    Ok(local_file_path(
+        local_dir,
+        &[
+            "gallery-dl",
+            "cookies",
+            &file_name_part(file_id),
+            &cookies_file_name(category),
+        ],
+    )
     .await?)
 }
 
@@ -294,7 +293,7 @@ fn file_name_part(name: &str) -> String {
 
 /// Writes the file when its content differs: a temporary file beside it, then moved in
 /// place (a run never reads half a file), readable by the server's user only on unix.
-async fn write_if_changed(path: &std::path::Path, content: &str) -> GalleryDlResult<()> {
+async fn write_if_changed(path: &Path, content: &str) -> GalleryDlResult<()> {
     if fs::read_to_string(path).await.ok().as_deref() == Some(content) {
         return Ok(());
     }
@@ -308,7 +307,7 @@ async fn write_if_changed(path: &std::path::Path, content: &str) -> GalleryDlRes
 }
 
 /// Creates (or replaces) a file only the server's user reads on unix (0600).
-pub async fn write_private(path: &std::path::Path, content: &[u8]) -> GalleryDlResult<()> {
+pub async fn write_private(path: &Path, content: &[u8]) -> GalleryDlResult<()> {
     use tokio::io::AsyncWriteExt;
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -393,13 +392,12 @@ mod tests {
 
     #[tokio::test]
     async fn a_changed_file_is_replaced_whole() {
-        let folder = std::env::temp_dir().join(format!("rs-gdl-cookies-{}", nanoid!()));
-        fs::create_dir_all(&folder).await.unwrap();
-        let path = folder.join("twitter.txt");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("twitter.txt");
         write_if_changed(&path, "one").await.unwrap();
         write_if_changed(&path, "two").await.unwrap();
         assert_eq!(fs::read_to_string(&path).await.unwrap(), "two");
-        let mut entries = fs::read_dir(&folder).await.unwrap();
+        let mut entries = fs::read_dir(dir.path()).await.unwrap();
         let mut names = vec![];
         while let Some(entry) = entries.next_entry().await.unwrap() {
             names.push(entry.file_name().to_string_lossy().to_string());
@@ -412,7 +410,6 @@ mod tests {
             let mode = fs::metadata(&path).await.unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
-        let _ = fs::remove_dir_all(&folder).await;
     }
 
     #[test]
@@ -493,7 +490,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_removed_domain_takes_the_cookies_files_holding_its_cookies() {
-        let root = std::env::temp_dir().join(format!("rs-gdl-domain-cookies-{}", nanoid!()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("gallery-dl").join("cookies");
         let write = |folder: &str, file: &str, text: &str| {
             let folder = root.join(folder);
             std::fs::create_dir_all(&folder).unwrap();
@@ -521,7 +519,9 @@ mod tests {
             &format!("{header}.xa.example\tTRUE\t/\tTRUE\t0\tsid\ts\n"),
         );
         write("site", "notes.md", ".a.example\tTRUE\t/\tTRUE\t0\tsid\ts\n");
-        remove_domain_cookies_in(&root, "a.example").await.unwrap();
+        remove_domain_cookies(dir.path(), "a.example")
+            .await
+            .unwrap();
         let exists = |folder: &str, file: &str| root.join(folder).join(file).exists();
         assert!(!exists("credential", "site.txt"));
         assert!(!exists("site", "site.txt"));
@@ -533,6 +533,5 @@ mod tests {
         remove_domain_cookies_in(&root.join("missing"), "a.example")
             .await
             .unwrap();
-        let _ = fs::remove_dir_all(&root).await;
     }
 }

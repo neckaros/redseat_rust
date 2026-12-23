@@ -34,7 +34,7 @@ pub mod credential;
 pub mod deleted;
 pub mod embedding;
 pub mod episode;
-pub mod ffmpeg;
+pub use redseat_video::ffmpeg;
 pub mod image;
 pub mod library;
 pub mod library_stats;

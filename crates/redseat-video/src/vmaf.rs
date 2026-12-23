@@ -9,19 +9,18 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use redseat_log::{LogServiceType, log_info, log_warn};
 use rs_plugin_common_interfaces::RsVideoCodec;
-use rs_plugin_common_interfaces::video::{VideoConvertInterval, VideoConvertRequest};
+use rs_plugin_common_interfaces::video::VideoConvertRequest;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    FFMPEG_LOCK, FFPROBE_LOCK, NvencSupport, VideoCommandBuilder, default_crf, nvenc_support,
-    probe_video_until, without_query,
+use crate::{
+    FFMPEG_LOCK, FFPROBE_LOCK, NvencSupport, VideoCommandBuilder, VideoToolsError,
+    VideoToolsResult, default_crf, nvenc_support, probe_video_until, without_query,
 };
-use crate::error::{RsError, RsResult};
-use crate::tools::log::{LogServiceType, log_info, log_warn};
 
 /// Samples of a video long enough to have several.
 pub const SAMPLE_COUNT: usize = 4;
@@ -41,20 +40,22 @@ const MODEL_4K_ABOVE_LINES: u32 = 1080;
 /// anything but a plain re-encode (H.264, H.265 or AV1, the picture unchanged), the only
 /// conversion its samples can measure. A plugin gets any other request as it is, not
 /// measured.
-pub fn check_request(request: &VideoConvertRequest, plugin: bool) -> RsResult<()> {
+pub fn check_request(request: &VideoConvertRequest, plugin: bool) -> VideoToolsResult<()> {
     if let Some(gain) = request.min_gain
         && !(0.0..=100.0).contains(&gain)
     {
-        return Err(RsError::InvalidParams(format!("minGain: {gain}")));
+        return Err(VideoToolsError::InvalidParams(format!("minGain: {gain}")));
     }
     let Some(target) = request.vmaf else {
         return Ok(());
     };
     if !(target > 0.0 && target <= 100.0) {
-        return Err(RsError::InvalidParams(format!("vmaf: {target}")));
+        return Err(VideoToolsError::InvalidParams(format!("vmaf: {target}")));
     }
     if !plugin && !is_plain_reencode(request) {
-        return Err(RsError::InvalidParams("vmaf: not a plain re-encode".into()));
+        return Err(VideoToolsError::InvalidParams(
+            "vmaf: not a plain re-encode".into(),
+        ));
     }
     Ok(())
 }
@@ -228,10 +229,10 @@ pub async fn search_crf<F, Fut>(
     start: u16,
     target: f64,
     score: F,
-) -> RsResult<CrfChoice>
+) -> VideoToolsResult<CrfChoice>
 where
     F: FnMut(u16) -> Fut,
-    Fut: Future<Output = RsResult<Vec<f64>>>,
+    Fut: Future<Output = VideoToolsResult<Vec<f64>>>,
 {
     let limits = SearchLimits {
         candidates: MAX_CANDIDATES,
@@ -247,16 +248,16 @@ where
 
 /// [`search_crf`] within `limits`. Stopped by them before one passes, it gives the next
 /// `crf` it would score: the best guess, not measured.
-pub async fn search_crf_within<F, Fut>(
+pub async fn search_crf_within<F, Fut, E>(
     range: RangeInclusive<u16>,
     start: u16,
     target: f64,
     limits: SearchLimits,
     mut score: F,
-) -> RsResult<CrfChoice>
+) -> Result<CrfChoice, E>
 where
     F: FnMut(u16) -> Fut,
-    Fut: Future<Output = RsResult<Vec<f64>>>,
+    Fut: Future<Output = Result<Vec<f64>, E>>,
 {
     let mut scores: BTreeMap<u16, Vec<f64>> = BTreeMap::new();
     let mut worst: BTreeMap<u16, f64> = BTreeMap::new();
@@ -348,14 +349,16 @@ impl Drop for WorkDir {
 
 /// `source` for an FFmpeg run in another folder: a path made absolute, an `http` URL as
 /// it is.
-fn absolute_source(source: &str) -> RsResult<String> {
+fn absolute_source(source: &str) -> VideoToolsResult<String> {
     if source.starts_with("http://") || source.starts_with("https://") {
         return Ok(source.to_string());
     }
     let path = std::path::absolute(source)?;
     Ok(path
         .to_str()
-        .ok_or(RsError::Error(format!("vmaf: source path {path:?}")))?
+        .ok_or(VideoToolsError::Message(format!(
+            "vmaf: source path {path:?}"
+        )))?
         .to_string())
 }
 
@@ -371,8 +374,9 @@ pub async fn find_crf(
     work_dir: &Path,
     cancel: &CancellationToken,
     on_progress: &(dyn Fn(f64) + Send + Sync),
-) -> RsResult<CrfChoice> {
-    let range = crf_range(codec).ok_or(RsError::InvalidParams(format!("vmaf: {codec:?}")))?;
+) -> VideoToolsResult<CrfChoice> {
+    let range =
+        crf_range(codec).ok_or(VideoToolsError::InvalidParams(format!("vmaf: {codec:?}")))?;
     let source = absolute_source(source)?;
     let source = source.as_str();
     let work_dir = std::path::absolute(work_dir)?;
@@ -380,11 +384,11 @@ pub async fn find_crf(
     // The stream the conversion encodes, sampled and scored.
     let video = probe
         .converted_video_stream()
-        .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+        .ok_or(VideoToolsError::Message("vmaf: no video stream".into()))?;
     let duration = probe
         .stream_duration(video)
         .filter(|d| *d > 0.0)
-        .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
+        .ok_or(VideoToolsError::Message("vmaf: unknown duration".into()))?;
     let stream = video.index;
     let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
     let windows = sample_windows(duration);
@@ -546,7 +550,12 @@ struct Sampler<'a> {
 impl Sampler<'_> {
     /// Encodes the sample `index`, (start, length) `window`, at `crf`: decoded by the GPU
     /// while that works, else by the CPU.
-    async fn encode(&self, crf: u16, index: usize, window: (f64, f64)) -> RsResult<PathBuf> {
+    async fn encode(
+        &self,
+        crf: u16,
+        index: usize,
+        window: (f64, f64),
+    ) -> VideoToolsResult<PathBuf> {
         let to = self.work_dir.join(format!("sample-{index}-{crf}.mp4"));
         if self.gpu_decode.load(Ordering::Relaxed) {
             let gpu = encode_sample(self, crf, window, &to, Some(self.gpu_format)).await;
@@ -566,7 +575,7 @@ impl Sampler<'_> {
         Ok(to)
     }
 
-    async fn score(&self, sample: &Path, window: (f64, f64), model: &str) -> RsResult<f64> {
+    async fn score(&self, sample: &Path, window: (f64, f64), model: &str) -> VideoToolsResult<f64> {
         score_sample(
             self.source,
             self.stream,
@@ -592,7 +601,7 @@ async fn encode_sample(
     (at, length): (f64, f64),
     to: &Path,
     gpu_format: Option<&str>,
-) -> RsResult<()> {
+) -> VideoToolsResult<()> {
     let mut builder = VideoCommandBuilder::new(sampler.source.to_string()).await;
     builder.nvenc = sampler.nvenc;
     builder.set_cancel(sampler.cancel.clone());
@@ -617,9 +626,9 @@ async fn encode_sample(
     builder
         .set_video_codec(Some(sampler.codec.clone()), Some(crf))
         .await;
-    let to = to
-        .to_str()
-        .ok_or(RsError::Error(format!("vmaf: sample path {to:?}")))?;
+    let to = to.to_str().ok_or(VideoToolsError::Message(format!(
+        "vmaf: sample path {to:?}"
+    )))?;
     builder.run_file(to).await
 }
 
@@ -636,10 +645,12 @@ async fn score_sample(
     model: &str,
     work_dir: &Path,
     cancel: &CancellationToken,
-) -> RsResult<f64> {
+) -> VideoToolsResult<f64> {
     let window = Some((at, length));
     let log = vmaf_log(source, stream, window, sample, model, 2, work_dir, cancel).await?;
-    parse_vmaf_log(&log).ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+    parse_vmaf_log(&log).ok_or(VideoToolsError::Message(
+        "vmaf: no score in libvmaf log".into(),
+    ))
 }
 
 /// libvmaf's JSON log of `sample` against `source`, whole or its part `window` (start,
@@ -653,7 +664,7 @@ async fn vmaf_log(
     subsample: u32,
     work_dir: &Path,
     cancel: &CancellationToken,
-) -> RsResult<String> {
+) -> VideoToolsResult<String> {
     let log_name = format!(
         "{}.json",
         sample
@@ -677,9 +688,9 @@ async fn vmaf_log(
          [1:{stream}]settb=AVTB,setpts=N,format=yuv420p10le[ref];\
          [dist][ref]libvmaf=model=version={model}:n_threads={threads}:n_subsample={subsample}:log_fmt=json:log_path={log_name}:shortest=1:repeatlast=0"
     );
-    let sample_name = sample
-        .file_name()
-        .ok_or(RsError::Error(format!("vmaf: sample path {sample:?}")))?;
+    let sample_name = sample.file_name().ok_or(VideoToolsError::Message(format!(
+        "vmaf: sample path {sample:?}"
+    )))?;
     let mut command = ffmpeg_in(work_dir)?;
     command
         .args(["-noautorotate", "-i"])
@@ -699,7 +710,7 @@ async fn vmaf_log(
 }
 
 /// An FFmpeg run in `work_dir`, saying only its errors.
-fn ffmpeg_in(work_dir: &Path) -> RsResult<Command> {
+fn ffmpeg_in(work_dir: &Path) -> VideoToolsResult<Command> {
     let ffmpeg = std::path::absolute(VideoCommandBuilder::get_ffmpeg_path())?;
     let mut command = Command::new(ffmpeg);
     command
@@ -713,7 +724,7 @@ async fn run_ffmpeg(
     mut command: Command,
     source: &str,
     cancel: &CancellationToken,
-) -> RsResult<()> {
+) -> VideoToolsResult<()> {
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -735,12 +746,12 @@ async fn run_ffmpeg(
             _ = cancel.cancelled() => {
                 // Waits for FFmpeg to end: its files can then be removed.
                 let _ = child.kill().await;
-                return Err(RsError::Error("Conversion canceled".into()));
+                return Err(VideoToolsError::Message("Conversion canceled".into()));
             }
         }
     };
     if !status.success() {
-        return Err(RsError::Error(format!(
+        return Err(VideoToolsError::Message(format!(
             "vmaf: ffmpeg failed: {}",
             without_query(String::from_utf8_lossy(&stderr).trim(), source)
         )));
@@ -770,17 +781,17 @@ impl CutSamples {
         source: &str,
         work_dir: &Path,
         cancel: &CancellationToken,
-    ) -> RsResult<CutSamples> {
+    ) -> VideoToolsResult<CutSamples> {
         let source = absolute_source(source)?;
         let work_dir = std::path::absolute(work_dir)?;
         let probe = probe_video_until(&source, cancel).await?;
         let video = probe
             .converted_video_stream()
-            .ok_or(RsError::Error("vmaf: no video stream".into()))?;
+            .ok_or(VideoToolsError::Message("vmaf: no video stream".into()))?;
         let duration = probe
             .stream_duration(video)
             .filter(|d| *d > 0.0)
-            .ok_or(RsError::Error("vmaf: unknown duration".into()))?;
+            .ok_or(VideoToolsError::Message("vmaf: unknown duration".into()))?;
         let model = vmaf_model(video.width.unwrap_or(0), video.height.unwrap_or(0));
         let map = format!("0:{}", video.index);
         tokio::fs::create_dir_all(&work_dir).await?;
@@ -800,7 +811,7 @@ impl CutSamples {
             let packets = video_times(&work.0.join(&name), "packet", cancel).await?;
             seconds += packets.iter().copied().fold(0.0, f64::max);
             if seconds > MAX_CUT_SECONDS {
-                return Err(RsError::Error(
+                return Err(VideoToolsError::Message(
                     "vmaf: samples too long, few keyframes".into(),
                 ));
             }
@@ -816,7 +827,9 @@ impl CutSamples {
         let file = work.0.join("samples.mkv");
         let packets = video_times(&file, "packet", cancel).await?;
         if packets.len() != counts.iter().sum::<usize>() {
-            return Err(RsError::Error("vmaf: samples not joined whole".into()));
+            return Err(VideoToolsError::Message(
+                "vmaf: samples not joined whole".into(),
+            ));
         }
         // Not every frame in the file is decoded: the first ones of a cut may need frames
         // before it (an open GOP).
@@ -845,17 +858,21 @@ impl CutSamples {
     /// Each sample's mean VMAF in `encoded` ([`Self::encode_path`]), an encode of
     /// [`Self::file`]: one frame scored out of 3. An error when it hasn't the same frames
     /// at the same times (they couldn't be paired): a variable frame rate loses some.
-    pub async fn score(&self, encoded: &Path, cancel: &CancellationToken) -> RsResult<Vec<f64>> {
+    pub async fn score(
+        &self,
+        encoded: &Path,
+        cancel: &CancellationToken,
+    ) -> VideoToolsResult<Vec<f64>> {
         let mut found = video_times(encoded, "packet", cancel).await?;
         found.sort_by(f64::total_cmp);
         if !same_times(&self.times, &found) {
-            return Err(RsError::Error(format!(
+            return Err(VideoToolsError::Message(format!(
                 "vmaf: not the same frames encoded ({} of {})",
                 found.len(),
                 self.times.len()
             )));
         }
-        let samples = self.file.to_str().ok_or(RsError::Error(format!(
+        let samples = self.file.to_str().ok_or(VideoToolsError::Message(format!(
             "vmaf: samples path {:?}",
             self.file
         )))?;
@@ -870,8 +887,9 @@ impl CutSamples {
             cancel,
         )
         .await?;
-        parse_vmaf_samples(&log, &self.frames)
-            .ok_or(RsError::Error("vmaf: no score in libvmaf log".into()))
+        parse_vmaf_samples(&log, &self.frames).ok_or(VideoToolsError::Message(
+            "vmaf: no score in libvmaf log".into(),
+        ))
     }
 
     pub async fn remove(self) {
@@ -881,7 +899,11 @@ impl CutSamples {
 
 /// When each `entry` of the video of `file` is shown, in seconds, in the file's order: a
 /// `packet` (read without decoding) or a `frame` (decoded).
-async fn video_times(file: &Path, entry: &str, cancel: &CancellationToken) -> RsResult<Vec<f64>> {
+async fn video_times(
+    file: &Path,
+    entry: &str,
+    cancel: &CancellationToken,
+) -> VideoToolsResult<Vec<f64>> {
     let _lock = FFPROBE_LOCK.read().await;
     let output = Command::new(VideoCommandBuilder::get_ffprobe_path())
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
@@ -892,14 +914,16 @@ async fn video_times(file: &Path, entry: &str, cancel: &CancellationToken) -> Rs
         .output();
     let output = tokio::select! {
         output = output => output?,
-        _ = cancel.cancelled() => return Err(RsError::Error("Conversion canceled".into())),
+        _ = cancel.cancelled() => {
+            return Err(VideoToolsError::Message("Conversion canceled".into()));
+        }
     };
     let times: Vec<f64> = String::from_utf8_lossy(&output.stdout)
         .lines()
         .filter_map(|line| line.split(',').next()?.trim().parse().ok())
         .collect();
     if times.is_empty() {
-        return Err(RsError::Error("vmaf: no frame read".into()));
+        return Err(VideoToolsError::Message("vmaf: no frame read".into()));
     }
     Ok(times)
 }
@@ -994,7 +1018,7 @@ pub fn parse_vmaf_log(log: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rs_plugin_common_interfaces::video::VideoTextOverlay;
+    use rs_plugin_common_interfaces::video::{VideoConvertInterval, VideoTextOverlay};
 
     fn block_on<F: std::future::Future>(future: F) -> F::Output {
         tokio::runtime::Builder::new_current_thread()
@@ -1074,7 +1098,7 @@ mod tests {
             let mut tried = vec![];
             let choice = block_on(search_crf_within(16..=63, start, 95.0, limits, |crf| {
                 tried.push(crf);
-                async move { Ok(vec![95.5 + slope * (40.0 - crf as f64)]) }
+                async move { Ok::<_, VideoToolsError>(vec![95.5 + slope * (40.0 - crf as f64)]) }
             }))
             .unwrap();
             (choice.crf, choice.passed, tried)
@@ -1089,7 +1113,7 @@ mod tests {
             close: 1.0,
         };
         let choice = block_on(search_crf_within(16..=63, 44, 95.0, once, |_| async {
-            Ok(vec![92.0])
+            Ok::<_, VideoToolsError>(vec![92.0])
         }))
         .unwrap();
         assert_eq!((choice.crf, choice.passed), (41, false));
@@ -1328,7 +1352,7 @@ mod tests {
     #[test]
     fn a_failed_measure_stops_the_search() {
         let result = block_on(search_crf(16..=40, 28, 70.0, |_| async {
-            Err(RsError::Error("ffmpeg".into()))
+            Err(VideoToolsError::Message("ffmpeg".into()))
         }));
         assert!(result.is_err());
     }
@@ -1384,7 +1408,7 @@ mod tests {
             let request = plain(RsVideoCodec::H265, vmaf);
             assert!(matches!(
                 check_request(&request, false),
-                Err(RsError::InvalidParams(_))
+                Err(VideoToolsError::InvalidParams(_))
             ));
             assert!(check_request(&request, true).is_err(), "plugin too: {vmaf}");
         }
@@ -1440,7 +1464,7 @@ mod tests {
             assert!(
                 matches!(
                     check_request(&request, false),
-                    Err(RsError::InvalidParams(_))
+                    Err(VideoToolsError::InvalidParams(_))
                 ),
                 "{request:?}"
             );
@@ -1467,7 +1491,7 @@ mod tests {
         assert_eq!(parse_vmaf_log(r#"{"pooled_metrics":{}}"#), None);
     }
 
-    /// A real search with the server's FFmpeg on a generated clip: `cargo test vmaf_real
+    /// A real search with the server's FFmpeg on a generated clip: `cargo test -p redseat-video vmaf_real
     /// -- --ignored --nocapture`, with FFmpeg (libvmaf) next to the test binary.
     /// `VMAF_TEST_SIZE` (1920x1080), `VMAF_TEST_SECONDS` (30), `VMAF_TEST_NOISE` (8: grain
     /// changing every frame; 20 keeps any encode under 95), `VMAF_TEST_TARGET` (95), or

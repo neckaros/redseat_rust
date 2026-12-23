@@ -36,11 +36,16 @@ WORKDIR /usr/src/redseat-daemon
 # keeps its artifacts and fingerprints depends on its version (build-dir layout).
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY crates/redseat-daemon/Cargo.toml crates/redseat-daemon/Cargo.toml
+COPY crates/redseat-direct/Cargo.toml crates/redseat-direct/Cargo.toml
+COPY crates/redseat-embedding/Cargo.toml crates/redseat-embedding/Cargo.toml
+COPY crates/redseat-gallery-dl/Cargo.toml crates/redseat-gallery-dl/Cargo.toml
 COPY crates/redseat-log/Cargo.toml crates/redseat-log/Cargo.toml
 COPY crates/redseat-onnx/Cargo.toml crates/redseat-onnx/Cargo.toml
-COPY crates/redseat-webrtc/Cargo.toml crates/redseat-webrtc/Cargo.toml
-COPY crates/redseat-embedding/Cargo.toml crates/redseat-embedding/Cargo.toml
+COPY crates/redseat-process/Cargo.toml crates/redseat-process/Cargo.toml
+COPY crates/redseat-recognition/Cargo.toml crates/redseat-recognition/Cargo.toml
 COPY crates/redseat-tagging/Cargo.toml crates/redseat-tagging/Cargo.toml
+COPY crates/redseat-video/Cargo.toml crates/redseat-video/Cargo.toml
+COPY crates/redseat-webrtc/Cargo.toml crates/redseat-webrtc/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=secret,id=sccache_gha_token \
     --mount=type=secret,id=sccache_gha_url \
@@ -55,14 +60,29 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     fi; \
     mkdir -p src \
       crates/redseat-daemon/src \
+      crates/redseat-direct/src \
+      crates/redseat-embedding/src \
+      crates/redseat-gallery-dl/src \
       crates/redseat-log/src \
       crates/redseat-onnx/src \
-      crates/redseat-webrtc/src \
-      crates/redseat-embedding/src \
-      crates/redseat-tagging/src; \
+      crates/redseat-process/src \
+      crates/redseat-recognition/src \
+      crates/redseat-tagging/src \
+      crates/redseat-video/src \
+      crates/redseat-webrtc/src; \
     echo 'fn main() {}' > src/main.rs; \
     echo 'fn main() {}' > crates/redseat-daemon/src/main.rs; \
-    for crate in redseat-log redseat-onnx redseat-webrtc redseat-embedding redseat-tagging; do \
+    for crate in \
+      redseat-direct \
+      redseat-embedding \
+      redseat-gallery-dl \
+      redseat-log \
+      redseat-onnx \
+      redseat-process \
+      redseat-recognition \
+      redseat-tagging \
+      redseat-video \
+      redseat-webrtc; do \
       : > "crates/${crate}/src/lib.rs"; \
     done; \
     cargo build --release; \
@@ -72,13 +92,18 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     cargo clean --release \
       -p redseat-rust \
       -p redseat-daemon \
+      -p redseat-direct \
+      -p redseat-embedding \
+      -p redseat-gallery-dl \
       -p redseat-log \
       -p redseat-onnx \
-      -p redseat-webrtc \
-      -p redseat-embedding \
-      -p redseat-tagging
+      -p redseat-process \
+      -p redseat-recognition \
+      -p redseat-tagging \
+      -p redseat-video \
+      -p redseat-webrtc
 
-# Copy real source and rebuild the workspace crates (sccache caches the 5 library crates across builds)
+# Copy real source and rebuild the workspace crates (sccache caches the 10 library crates across builds)
 COPY src/ src/
 COPY crates/ crates/
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
