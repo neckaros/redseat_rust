@@ -6,15 +6,22 @@ default-members = [".", "crates/redseat-daemon"]
 [workspace.dependencies]
 async-stream = "0.3"
 async-trait = "0.1.77"
+async_zip = { version = "0.0.19", features = ["tokio", "deflate", "deflate64", "bzip2", "lzma", "xz", "zstd"] }
 aws-lc-rs = { version = "1", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 axum = { version = "0.7", features = ["query", "macros", "multipart"] }
 bytes = "1.11.1"
 chrono = { version = "0.4.33", features = ["serde"] }
+flate2 = "1.0.35"
 futures = "0.3.30"
 hex = "0.4.3"
 http-body-util = "0.1.0"
+if-addrs = "0.15"
+igd-next = { version = "0.17", default-features = false, features = ["aio_tokio"] }
 image = { version = "0.25.5", default-features = false, features = ["rayon", "avif-native", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "tga", "tiff", "webp"] }
+lazy_static = "1.4.0"
+libc = "0.2"
 mime = "0.3"
+mime_guess = "2.0.4"
 nanoid = "0.4.0"
 ndarray = "0.17"
 # Disable `copy-dylibs` to work around an ort-sys 2.0.0-rc.15 bug on Cargo 1.100 where
@@ -23,12 +30,21 @@ ndarray = "0.17"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-rustls", "api-31"] }
 ort-sys = "=2.0.0-rc.15"
 rand = "0.8.5"
+rcgen = "0.13"
+regex = "1.10.4"
 reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
+rs-plugin-common-interfaces = "0.79.0"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+serde_with = "3"
+sevenz-rust = "0.6.1"
 sha2 = "0.10"
+socket2 = "0.6"
+strum_macros = "0.26.1"
+tar = "0.4.43"
 tempfile = "3.27.0"
+time = "0.3.47"
 tokenizers = { version = "0.23", default-features = false, features = ["fancy-regex"] }
 tokio = { version = "1", features = ["full"] }
 tokio-stream = { version = "0.1.14", features = ["io-util"] }
@@ -38,6 +54,8 @@ tower = { version = "0.5", features = ["util"] }
 urlencoding = "2.1.3"
 webrtc = "0.14.0"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+x509-parser = "0.16.0"
+xz2 = "0.1.7"
 
 [package]
 name = "redseat-rust"
@@ -57,14 +75,19 @@ path = "src/main.rs"
 # Media embeddings, AI tagging and face models on the GPU, through the WebGPU provider
 # of ONNX Runtime. The libraries it needs must then ship beside the binary, or they run
 # on the CPU: see docs/EMBEDDINGS.md and docs/TAGGING.md.
-gpu = ["ort/webgpu", "redseat-onnx/gpu", "redseat-embedding/gpu", "redseat-tagging/gpu"]
+gpu = ["ort/webgpu", "redseat-onnx/gpu", "redseat-embedding/gpu", "redseat-tagging/gpu", "redseat-recognition/gpu"]
 
 [dependencies]
+redseat-direct = { path = "crates/redseat-direct" }
+redseat-embedding = { path = "crates/redseat-embedding" }
+redseat-gallery-dl = { path = "crates/redseat-gallery-dl" }
 redseat-log = { path = "crates/redseat-log" }
 redseat-onnx = { path = "crates/redseat-onnx" }
-redseat-webrtc = { path = "crates/redseat-webrtc" }
-redseat-embedding = { path = "crates/redseat-embedding" }
+redseat-process = { path = "crates/redseat-process" }
+redseat-recognition = { path = "crates/redseat-recognition" }
 redseat-tagging = { path = "crates/redseat-tagging" }
+redseat-video = { path = "crates/redseat-video" }
+redseat-webrtc = { path = "crates/redseat-webrtc" }
 
 axum.workspace = true
 axum-server = { version = "0.7", features = ["tls-rustls"] }
@@ -73,7 +96,7 @@ tokio.workspace = true
 tower-http = { version = "0.6", features = ["cors", "trace", "normalize-path", "fs", "compression-gzip", "compression-zstd"] }
 serde.workspace = true
 serde_json.workspace = true
-serde_with = "3"
+serde_with.workspace = true
 serde_path_to_error = "0.1"
 nanoid.workspace = true
 http-body-util.workspace = true
@@ -84,11 +107,10 @@ jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
 tower.workspace = true
 dirs = "5.0.1"
 clap = { version = "4.4.18", features = ["derive"] }
-lazy_static = "1.4.0"
+lazy_static.workspace = true
 zeroize = "1"
 rand.workspace = true
-rcgen = "0.13"
-x509-parser = "0.16.0"
+rcgen.workspace = true
 chrono.workspace = true
 cron = "0.17.0"
 reqwest.workspace = true
@@ -98,13 +120,13 @@ rusqlite = { version = "0.31", features = ["bundled","serde_json"] }
 tokio-rusqlite = "0.5.1"
 bytes.workspace = true
 derive_more = { version = "1", features = ["from"] }
-strum_macros = "0.26.1"
+strum_macros.workspace = true
 tokio-util.workspace = true
-time = "0.3.47"
+time.workspace = true
 tokio-stream.workspace = true
 async-stream.workspace = true
 async-trait.workspace = true
-mime_guess = "2.0.4"
+mime_guess.workspace = true
 
 image.workspace = true
 webp = "0.3.1"
@@ -123,18 +145,18 @@ http = "1.1.0"
 base64 = "0.22.1"
 extism = "1.13.0"
 psl = "2"
-rs-plugin-common-interfaces = { version = "0.79.0", features = ["rusqlite"] }
+rs-plugin-common-interfaces = { workspace = true, features = ["rusqlite"] }
 redseat-crypto = { version = "0.2.1", features = ["tokio"] }
 async-recursion = "1.1.0"
 async-compression = { version = "0.4.6", features = ["tokio"] }
 youtube_dl = { version = "0.10.0", features = ["tokio", "downloader-rustls-tls"] }
 stream-map-any = "0.2.2"
 human_bytes = "0.4.3"
-regex = "1.10.4"
+regex.workspace = true
 unidecode = "0.3.0"
 tracing = "0.1.40"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "bzip2", "lzma", "xz", "ppmd", "zstd"] }
-async_zip = { version = "0.0.19", features = ["tokio", "deflate", "deflate64", "bzip2", "lzma", "xz", "zstd"] }
+async_zip.workspace = true
 unrar-ng = "0.7.7"
 tempfile.workspace = true
 trash = "5.0.0"
@@ -144,23 +166,14 @@ rs_torrent_magnet = "0.3.0"
 libheif-sys = { version = "5.3.1", features = ["v1_23"] }
 quickraw = { version = "0.1.6", features = ["rayon"] }
 jxl-oxide = { version = "0.11.1", features = ["image"] }
-sevenz-rust = "0.6.1"
-flate2 = "1.0.35"
+flate2.workspace = true
 crc32fast = "1.5.0"
-tar = "0.4.43"
-xz2 = "0.1.7"
 urlencoding.workspace = true
 xml-rs = "0.8"
 bytemuck = { version = "1.24.0", features = ["derive"] }
 rlimit = "0.11.0"
-if-addrs = "0.15"
-igd-next = { version = "0.17", default-features = false, features = ["aio_tokio"] }
-socket2 = "0.6"
+socket2.workspace = true
 fs4 = "1"
-
-# Killing a gallery-dl run's whole process tree (src/tools/gallery_dl/run.rs).
-[target.'cfg(unix)'.dependencies]
-libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 aws-lc-rs.workspace = true

@@ -6,7 +6,7 @@ use std::time::Duration;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{RsError, RsResult};
+use crate::{DirectError, DirectResult};
 
 pub struct CloudClient {
     client: Client,
@@ -109,7 +109,7 @@ struct OrderBody {
 }
 
 impl CloudClient {
-    pub fn new(home: &str, server_id: &str, token: &str) -> RsResult<Self> {
+    pub fn new(home: &str, server_id: &str, token: &str) -> DirectResult<Self> {
         let home = home
             .trim_end_matches('/')
             .trim_start_matches("https://")
@@ -125,7 +125,7 @@ impl CloudClient {
         request.header("Authorization", format!("Token {}", self.token))
     }
 
-    pub async fn label(&self) -> RsResult<LabelInfo> {
+    pub async fn label(&self) -> DirectResult<LabelInfo> {
         let response = self
             .authorized(self.client.get(format!("{}/label", self.base_url)))
             .send()
@@ -134,7 +134,7 @@ impl CloudClient {
     }
 
     /// Starts a label rotation; the new label is `pendingLabel` until its certificate is issued.
-    pub async fn rotate_label(&self) -> RsResult<LabelInfo> {
+    pub async fn rotate_label(&self) -> DirectResult<LabelInfo> {
         let response = self
             .authorized(self.client.post(format!("{}/label", self.base_url)))
             .send()
@@ -142,7 +142,7 @@ impl CloudClient {
         Ok(ok_or_error(response).await?.json().await?)
     }
 
-    pub async fn report_addresses(&self, report: &AddressReport) -> RsResult<()> {
+    pub async fn report_addresses(&self, report: &AddressReport) -> DirectResult<()> {
         let response = self
             .authorized(self.client.patch(&self.base_url))
             .json(report)
@@ -152,7 +152,7 @@ impl CloudClient {
         Ok(())
     }
 
-    pub async fn report_members(&self, users: &[String]) -> RsResult<()> {
+    pub async fn report_members(&self, users: &[String]) -> DirectResult<()> {
         let response = self
             .authorized(self.client.put(format!("{}/members", self.base_url)))
             .json(&serde_json::json!({ "users": users }))
@@ -162,7 +162,7 @@ impl CloudClient {
         Ok(())
     }
 
-    pub async fn certificate_status(&self) -> RsResult<CertificateStatus> {
+    pub async fn certificate_status(&self) -> DirectResult<CertificateStatus> {
         let response = self
             .authorized(self.client.get(format!("{}/certificate", self.base_url)))
             .send()
@@ -170,7 +170,7 @@ impl CloudClient {
         Ok(ok_or_error(response).await?.json().await?)
     }
 
-    pub async fn request_certificate(&self, csr_pem: &str) -> RsResult<CsrOutcome> {
+    pub async fn request_certificate(&self, csr_pem: &str) -> DirectResult<CsrOutcome> {
         let response = self
             .authorized(self.client.post(format!("{}/certificate", self.base_url)))
             .json(&serde_json::json!({ "csr": csr_pem }))
@@ -202,21 +202,21 @@ impl CloudClient {
                 message: error_message(&body),
             });
         }
-        Err(RsError::Error(format!(
+        Err(DirectError::Message(format!(
             "Certificate request failed ({status}): {}",
             error_message(&body)
         )))
     }
 }
 
-async fn ok_or_error(response: Response) -> RsResult<Response> {
+async fn ok_or_error(response: Response) -> DirectResult<Response> {
     let status = response.status();
     if status.is_success() {
         return Ok(response);
     }
     let url = response.url().path().to_string();
     let body = response.text().await.unwrap_or_default();
-    Err(RsError::Error(format!(
+    Err(DirectError::Message(format!(
         "{url} failed ({status}): {}",
         error_message(&body)
     )))

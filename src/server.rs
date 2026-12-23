@@ -526,25 +526,7 @@ pub async fn get_server_file_string(name: &str) -> Result<Option<String>> {
 }
 
 pub async fn get_ipv4() -> Result<String> {
-    let client = Client::builder()
-        .timeout(Duration::from_secs(1))
-        .build()
-        .unwrap();
-
-    let ip = client.get("https://v4.ident.me/").send().await;
-    if let Ok(ip) = ip {
-        if let Ok(ip) = ip.text().await {
-            return Ok(ip);
-        }
-    }
-    let ip = client.get("https://api.ipify.org/").send().await;
-    match ip {
-        Ok(ip) => match ip.text().await {
-            Ok(ip) => return Ok(ip),
-            _ => Err(Error::Error("Unable to get IPV4 no text found".to_string())),
-        },
-        Err(e) => Err(Error::Error(format!("Unable to get IPV4: {:?}", e))),
-    }
+    Ok(redseat_direct::addresses::fetch_public_ipv4().await?)
 }
 
 /// How clients reach a server with a custom domain, reported to the cloud (`PATCH

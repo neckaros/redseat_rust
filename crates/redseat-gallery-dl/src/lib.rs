@@ -11,10 +11,11 @@
 //! - [`run`]: one run of gallery-dl on a link, read into posts and their files.
 //! - [`credentials`]: a plugin credential as gallery-dl options (cookies file, login,
 //!   API key).
-//!
-//! This module must not import `crate::model`, the routes or the store.
 
-use std::fmt;
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+};
 
 pub mod binary;
 pub mod credentials;
@@ -25,9 +26,26 @@ pub mod sites;
 pub use binary::{initialize, load_saved_sites};
 
 /// The code plugins answer when the site wants an anti-bot check, the link where a
-/// person passes it as message (`model::blockers::CHECK_REQUIRED`, not imported: this
-/// module stays free of `crate::model`).
+/// person passes it as message (`model::blockers::CHECK_REQUIRED`).
 pub const CHECK_REQUIRED: i32 = 428;
+
+/// Joins `segments` onto `local_dir`, creating the parent directories as needed.
+pub(crate) async fn local_file_path(
+    local_dir: &Path,
+    segments: &[&str],
+) -> std::io::Result<PathBuf> {
+    let mut path = local_dir.to_path_buf();
+    if let Some((last, parents)) = segments.split_last() {
+        for segment in parents {
+            path.push(segment);
+        }
+        tokio::fs::create_dir_all(&path).await?;
+        path.push(last);
+    } else {
+        tokio::fs::create_dir_all(&path).await?;
+    }
+    Ok(path)
+}
 
 /// A failed gallery-dl run, with the code a plugin would answer: 401 the site refused
 /// the credential, 403 a private or forbidden resource, 404 nothing there (or a link
@@ -74,12 +92,6 @@ impl From<reqwest::Error> for GalleryDlError {
 
 impl From<serde_json::Error> for GalleryDlError {
     fn from(error: serde_json::Error) -> Self {
-        Self::internal(error)
-    }
-}
-
-impl From<crate::Error> for GalleryDlError {
-    fn from(error: crate::Error) -> Self {
         Self::internal(error)
     }
 }

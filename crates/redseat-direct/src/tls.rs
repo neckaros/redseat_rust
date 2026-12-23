@@ -11,7 +11,7 @@ use rustls::{
 };
 use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
-use crate::error::{RsError, RsResult};
+use crate::{DirectError, DirectResult};
 
 /// A certificate with the DNS names it answers for (taken from the leaf's subjectAltName).
 #[derive(Debug, Clone)]
@@ -22,22 +22,22 @@ pub struct SniCertificate {
 
 impl SniCertificate {
     /// Loads a PEM chain (leaf first) and the PEM private key that matches the leaf.
-    pub fn from_pem(chain_pem: &str, key_pem: &str) -> RsResult<Self> {
+    pub fn from_pem(chain_pem: &str, key_pem: &str) -> DirectResult<Self> {
         let chain = CertificateDer::pem_slice_iter(chain_pem.as_bytes())
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| RsError::Error(format!("Invalid certificate chain: {e}")))?;
+            .map_err(|e| DirectError::Message(format!("Invalid certificate chain: {e}")))?;
         let leaf = chain
             .first()
-            .ok_or_else(|| RsError::Error("Empty certificate chain".to_string()))?;
+            .ok_or_else(|| DirectError::Message("Empty certificate chain".to_string()))?;
         let names = dns_names(leaf)?;
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
-            .map_err(|e| RsError::Error(format!("Invalid private key: {e}")))?;
+            .map_err(|e| DirectError::Message(format!("Invalid private key: {e}")))?;
         let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key)
-            .map_err(|e| RsError::Error(format!("Unsupported private key: {e}")))?;
+            .map_err(|e| DirectError::Message(format!("Unsupported private key: {e}")))?;
         let certified = CertifiedKey::new(chain, signer);
         certified
             .keys_match()
-            .map_err(|e| RsError::Error(format!("Certificate and key don't match: {e}")))?;
+            .map_err(|e| DirectError::Message(format!("Certificate and key don't match: {e}")))?;
         Ok(Self {
             names,
             key: Arc::new(certified),
@@ -55,9 +55,9 @@ impl SniCertificate {
     }
 }
 
-fn dns_names(leaf: &CertificateDer<'_>) -> RsResult<Vec<String>> {
+fn dns_names(leaf: &CertificateDer<'_>) -> DirectResult<Vec<String>> {
     let (_, cert) = parse_x509_certificate(leaf.as_ref())
-        .map_err(|e| RsError::Error(format!("Unable to parse certificate: {e}")))?;
+        .map_err(|e| DirectError::Message(format!("Unable to parse certificate: {e}")))?;
     let names = cert
         .subject_alternative_name()
         .ok()
@@ -74,7 +74,7 @@ fn dns_names(leaf: &CertificateDer<'_>) -> RsResult<Vec<String>> {
         })
         .unwrap_or_default();
     if names.is_empty() {
-        return Err(RsError::Error(
+        return Err(DirectError::Message(
             "Certificate has no DNS subjectAltName".to_string(),
         ));
     }
@@ -200,16 +200,16 @@ pub struct CertificateRequest {
 
 /// A fresh ECDSA P-384 key and a CSR for exactly `name`: one DNS subjectAltName, empty subject.
 /// Certificates issued for older P-256 keys are replaced at their next renewal.
-pub fn create_csr(name: &str) -> RsResult<CertificateRequest> {
+pub fn create_csr(name: &str) -> DirectResult<CertificateRequest> {
     let mut params = CertificateParams::new(vec![name.to_string()])
-        .map_err(|e| RsError::Error(format!("Invalid certificate name: {e}")))?;
+        .map_err(|e| DirectError::Message(format!("Invalid certificate name: {e}")))?;
     params.distinguished_name = DistinguishedName::new();
     let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-        .map_err(|e| RsError::Error(format!("Unable to create key pair: {e}")))?;
+        .map_err(|e| DirectError::Message(format!("Unable to create key pair: {e}")))?;
     let csr_pem = params
         .serialize_request(&key_pair)
         .and_then(|csr| csr.pem())
-        .map_err(|e| RsError::Error(format!("Unable to create CSR: {e}")))?;
+        .map_err(|e| DirectError::Message(format!("Unable to create CSR: {e}")))?;
     Ok(CertificateRequest {
         csr_pem,
         key_pem: key_pair.serialize_pem(),
@@ -332,6 +332,7 @@ mod tests {
         let (_, other_key) = self_signed(vec![NAME.to_string()]);
         assert!(SniCertificate::from_pem(&chain, &other_key).is_err());
     }
+
     #[test]
     fn handshake_uses_post_quantum_key_exchange() {
         let host = "1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud";

@@ -12,12 +12,15 @@
 use std::{
     collections::HashMap,
     io::{BufRead, BufReader},
+    path::Path,
     process::Stdio,
     sync::LazyLock,
     time::{Duration, Instant},
 };
 
 use nanoid::nanoid;
+use redseat_log::{LogServiceType, log_error};
+use redseat_process::ProcessTree;
 use regex::Regex;
 use rs_plugin_common_interfaces::{domain::gallery_dl::GalleryDlSite, url::RsLink};
 use tokio::{
@@ -28,10 +31,6 @@ use tokio::{
 };
 
 use super::{GalleryDlError, GalleryDlResult, binary, sites};
-use crate::tools::{
-    log::{LogServiceType, log_error},
-    process_tree::ProcessTree,
-};
 
 /// gallery-dl stops by itself after this long without a link.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -63,20 +62,21 @@ static PROGRESS: LazyLock<Regex> =
 /// The site of the list a link is on: one of its domains, else the site gallery-dl
 /// reads it as. `None` when neither, or when gallery-dl reads it as a page of no site
 /// of the list (`directlink`, any link to a file).
-pub async fn site_of(url: &str) -> Option<GalleryDlSite> {
+pub async fn site_of(local_dir: &Path, url: &str) -> Option<GalleryDlSite> {
     if let Some(site) = sites::site_for_url(url) {
         return Some(site);
     }
-    sites::site(&category(url).await?)
+    sites::site(&category(local_dir, url).await?)
 }
 
 /// Whether the site reads the link: one of its domains, else (on no domain of another
 /// site of the list) gallery-dl reads it as this site.
-pub async fn site_reads(site: &GalleryDlSite, url: &str) -> bool {
+pub async fn site_reads(local_dir: &Path, site: &GalleryDlSite, url: &str) -> bool {
     if sites::site_has_url(site, url) {
         return true;
     }
-    sites::site_for_url(url).is_none() && category(url).await.as_deref() == Some(&site.category)
+    sites::site_for_url(url).is_none()
+        && category(local_dir, url).await.as_deref() == Some(&site.category)
 }
 
 /// The account a link is the profile of: on one of a site's domains
@@ -84,11 +84,11 @@ pub async fn site_reads(site: &GalleryDlSite, url: &str) -> bool {
 /// extractor of the site's profiles (the subcategory gallery-dl gives the site's
 /// profile example: another page of the site, a file or a short link, is no account).
 /// An error when gallery-dl couldn't be asked: the link may be an account all the same.
-pub async fn account_link(url: &str) -> GalleryDlResult<Option<RsLink>> {
+pub async fn account_link(local_dir: &Path, url: &str) -> GalleryDlResult<Option<RsLink>> {
     if sites::site_for_url(url).is_some() {
         return Ok(sites::account_link(url));
     }
-    let Some(found) = try_extractor(url).await? else {
+    let Some(found) = try_extractor(local_dir, url).await? else {
         return Ok(None);
     };
     let Some(site) = sites::site(&found.category) else {
@@ -97,7 +97,7 @@ pub async fn account_link(url: &str) -> GalleryDlResult<Option<RsLink>> {
     let Some(example) = sites::profile_example(&site) else {
         return Ok(None);
     };
-    if try_extractor(&example).await? != Some(found) {
+    if try_extractor(local_dir, &example).await? != Some(found) {
         return Ok(None);
     }
     Ok(sites::account_link_on(&site, url))
@@ -105,8 +105,8 @@ pub async fn account_link(url: &str) -> GalleryDlResult<Option<RsLink>> {
 
 /// The category of gallery-dl's extractor for the link, `None` for a link it doesn't
 /// read, not http, or when gallery-dl couldn't be asked (see [`try_extractor`]).
-pub async fn category(url: &str) -> Option<String> {
-    try_extractor(url)
+pub async fn category(local_dir: &Path, url: &str) -> Option<String> {
+    try_extractor(local_dir, url)
         .await
         .ok()
         .flatten()
@@ -126,13 +126,13 @@ pub struct Extractor {
 /// be asked: logged, then it isn't asked for [`PAUSE_AFTER_FAILURE`] (an error too, not
 /// logged); not downloaded yet: its download starts, an error at once. Answers are kept
 /// until the executable changes.
-pub async fn try_extractor(url: &str) -> GalleryDlResult<Option<Extractor>> {
+pub async fn try_extractor(local_dir: &Path, url: &str) -> GalleryDlResult<Option<Extractor>> {
     let url = url.trim();
     if !is_web_link(url) || !binary::supported() {
         return Ok(None);
     }
     let mut matcher = MATCHER.lock().await;
-    let answer = matcher.extractor(url).await;
+    let answer = matcher.extractor(local_dir, url).await;
     if let Err(error) = &answer
         && error.code != UNAVAILABLE
     {
@@ -185,7 +185,11 @@ struct Matcher {
 }
 
 impl Matcher {
-    async fn extractor(&mut self, url: &str) -> GalleryDlResult<Option<Extractor>> {
+    async fn extractor(
+        &mut self,
+        local_dir: &Path,
+        url: &str,
+    ) -> GalleryDlResult<Option<Extractor>> {
         let generation = binary::generation();
         if generation != self.generation {
             self.answers.clear();
@@ -208,14 +212,14 @@ impl Matcher {
                 "gallery-dl failed a moment ago: not asked for a minute",
             ));
         }
-        let answer = self.ask(url).await;
+        let answer = self.ask(local_dir, url).await;
         if answer.is_err() {
             self.paused_until = Some(Instant::now() + PAUSE_AFTER_FAILURE);
         }
         answer
     }
 
-    async fn ask(&mut self, url: &str) -> GalleryDlResult<Option<Extractor>> {
+    async fn ask(&mut self, local_dir: &Path, url: &str) -> GalleryDlResult<Option<Extractor>> {
         // A process that stopped (idle, killed) or is about to is started again, and
         // so is one that didn't answer: once. One that doesn't start isn't tried again.
         let mut last_error = None;
@@ -226,7 +230,7 @@ impl Matcher {
                 .is_none_or(|process| !process.usable())
             {
                 self.process = None;
-                self.process = Some(MatcherProcess::start().await?);
+                self.process = Some(MatcherProcess::start(local_dir).await?);
             }
             let Some(process) = self.process.as_mut() else {
                 continue;
@@ -264,9 +268,9 @@ struct MatcherProcess {
 }
 
 impl MatcherProcess {
-    async fn start() -> GalleryDlResult<Self> {
+    async fn start(local_dir: &Path) -> GalleryDlResult<Self> {
         // Not waiting for a download: a link would wait minutes, and every link after it.
-        let binary = binary::ready_now().await?;
+        let binary = binary::ready_now(local_dir).await?;
         // The executable isn't replaced while it starts.
         let _execution = binary::execution_guard().await;
         let port = std::net::TcpListener::bind(("127.0.0.1", 0))?
@@ -573,25 +577,37 @@ Directory format (default):
     }
 
     /// Asks the gallery-dl the server downloaded (run by hand:
-    /// `cargo test matcher -- --ignored`).
+    /// `cargo test -p redseat-gallery-dl matcher -- --ignored`).
     #[tokio::test]
     #[ignore]
     async fn asks_the_downloaded_gallery_dl() {
-        binary::load_saved_sites().await;
-        let twitter = category("https://mobile.twitter.com/someone/status/1").await;
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let local_dir = std::env::var("REDSEAT_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| dir.path().to_path_buf());
+        binary::load_saved_sites(&local_dir).await;
+        let twitter = category(&local_dir, "https://mobile.twitter.com/someone/status/1").await;
         assert_eq!(twitter.as_deref(), Some("twitter"));
-        assert_eq!(category("https://video.example/watch?v=x").await, None);
+        assert_eq!(
+            category(&local_dir, "https://video.example/watch?v=x").await,
+            None
+        );
         let started = Instant::now();
         assert_eq!(
-            category("https://x.com/someone").await.as_deref(),
+            category(&local_dir, "https://x.com/someone")
+                .await
+                .as_deref(),
             Some("twitter")
         );
         assert!(started.elapsed() < Duration::from_secs(1));
         // A profile on another domain of a site is its account; a post there is none.
-        let account = account_link("https://fxtwitter.com/someone").await.unwrap();
+        let account = account_link(&local_dir, "https://fxtwitter.com/someone")
+            .await
+            .unwrap();
         let account = account.map(|link| (link.platform, link.id));
         assert_eq!(account, Some(("twitter".into(), "someone".into())));
-        let post = account_link("https://fxtwitter.com/someone/status/1").await;
+        let post = account_link(&local_dir, "https://fxtwitter.com/someone/status/1").await;
         assert_eq!(post.unwrap(), None);
         // A link of a site on another domain than its list's, and its site's category
         // (`GALLERY_DL_LINK=<link> GALLERY_DL_SITE=<category>`).
@@ -603,7 +619,7 @@ Directory format (default):
                 sites::site_for_url(&link).is_none(),
                 "on the list's domains"
             );
-            let site = site_of(&link).await.map(|site| site.category);
+            let site = site_of(&local_dir, &link).await.map(|site| site.category);
             assert_eq!(site.as_deref(), Some(expected.as_str()));
         }
     }

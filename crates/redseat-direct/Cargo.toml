@@ -1,0 +1,21 @@
+[package]
+name = "redseat-direct"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+futures.workspace = true
+if-addrs.workspace = true
+igd-next.workspace = true
+rcgen.workspace = true
+redseat-log = { path = "../redseat-log" }
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2.workspace = true
+tokio.workspace = true
+x509-parser.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+aws-lc-rs.workspace = true

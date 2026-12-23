@@ -1,0 +1,34 @@
+[package]
+name = "redseat-video"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+async_zip.workspace = true
+flate2.workspace = true
+futures.workspace = true
+lazy_static.workspace = true
+nanoid.workspace = true
+redseat-log = { path = "../redseat-log" }
+regex.workspace = true
+reqwest.workspace = true
+rs-plugin-common-interfaces.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_with.workspace = true
+sevenz-rust.workspace = true
+strum_macros.workspace = true
+tar.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+xz2.workspace = true
+
+[dev-dependencies]
+image.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+aws-lc-rs.workspace = true

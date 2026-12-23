@@ -20,12 +20,14 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
     process::Stdio,
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use nanoid::nanoid;
+use redseat_process::ProcessTree;
 use rs_plugin_common_interfaces::request::{RsCookie, RsManifestKind, RsRequestManifest};
 use serde_json::Value;
 use tokio::{
@@ -34,11 +36,7 @@ use tokio::{
     sync::{Mutex as AsyncMutex, OwnedMutexGuard},
 };
 
-use super::{CHECK_REQUIRED, GalleryDlError, GalleryDlResult, binary};
-use crate::{
-    server::get_server_file_path_array,
-    tools::{file_tools::get_mime_from_filename, process_tree::ProcessTree},
-};
+use super::{CHECK_REQUIRED, GalleryDlError, GalleryDlResult, binary, local_file_path};
 
 /// The longest a run lasts, and a call waits for its site's turn.
 pub const RUN_TIMEOUT: Duration = Duration::from_secs(2 * 60);
@@ -51,6 +49,17 @@ const MAX_QUEUED: usize = 4;
 
 static TURNS: LazyLock<std::sync::Mutex<HashMap<String, Arc<AsyncMutex<()>>>>> =
     LazyLock::new(Default::default);
+
+fn get_mime_from_filename(path: &str) -> Option<String> {
+    let mime = mime_guess::from_path(path);
+    if let Some(mime) = mime.first() {
+        Some(mime.to_string())
+    } else if path.ends_with(".heic") {
+        Some("image/heic".to_string())
+    } else {
+        None
+    }
+}
 
 /// The turn of a site: while it is held, no other run of the site starts.
 pub struct SiteTurn {
@@ -586,7 +595,7 @@ fn arguments(
     run: &GalleryDlRun,
     cache_file: &str,
     config_file: Option<&str>,
-    run_dir: Option<&std::path::Path>,
+    run_dir: Option<&Path>,
 ) -> Vec<String> {
     // Default config files are not read; the run's own is (`--config-json`).
     let mut args: Vec<String> = vec!["--config-ignore".into(), "--no-input".into()];
@@ -678,13 +687,19 @@ fn config_json(category: &str, options: &[(String, String)]) -> Value {
 
 /// The config file of a run, in the server's gallery-dl folder (it may hold the
 /// credential): readable by the server's user only on unix, deleted when dropped.
-struct RunConfig(std::path::PathBuf);
+struct RunConfig(PathBuf);
 
 impl RunConfig {
-    async fn write(category: &str, options: &[(String, String)]) -> GalleryDlResult<Self> {
-        let path =
-            get_server_file_path_array(vec!["gallery-dl", "runs", &format!("{}.json", nanoid!())])
-                .await?;
+    async fn write(
+        local_dir: &Path,
+        category: &str,
+        options: &[(String, String)],
+    ) -> GalleryDlResult<Self> {
+        let path = local_file_path(
+            local_dir,
+            &["gallery-dl", "runs", &format!("{}.json", nanoid!())],
+        )
+        .await?;
         let config = Self(path);
         let content = serde_json::to_vec(&config_json(category, options))?;
         super::credentials::write_private(&config.0, &content).await?;
@@ -708,17 +723,17 @@ const COOKIES_FILE: &str = "cookies.txt";
 /// cookies, read before the run starts (the file may be removed while it runs, a site
 /// session removed); `None` when that file can't be read (the run then has none).
 struct RunDir {
-    path: std::path::PathBuf,
+    path: PathBuf,
     given: Option<String>,
 }
 
 impl RunDir {
-    async fn create(run: &GalleryDlRun) -> GalleryDlResult<Self> {
+    async fn create(local_dir: &Path, run: &GalleryDlRun) -> GalleryDlResult<Self> {
         let given = match run.options.iter().find(|(name, _)| name == "cookies") {
             Some((_, file)) => tokio::fs::read_to_string(file).await.ok(),
             None => Some(String::new()),
         };
-        let path = get_server_file_path_array(vec!["gallery-dl", "runs", &nanoid!()]).await?;
+        let path = local_file_path(local_dir, &["gallery-dl", "runs", &nanoid!()]).await?;
         tokio::fs::create_dir_all(&path).await?;
         let dir = Self { path, given };
         #[cfg(unix)]
@@ -794,13 +809,20 @@ fn netscape_cookies(text: &str) -> Vec<RsCookie> {
 
 /// Runs gallery-dl on the link, in the site's turn, following the links it answers
 /// instead of posts.
-pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<GalleryDlOutput> {
-    let binary = binary::ensure_ready().await?;
-    let cache_file = get_server_file_path_array(vec![
-        "gallery-dl",
-        "cache",
-        &format!("{}.sqlite3", turn.category()),
-    ])
+pub async fn run(
+    local_dir: &Path,
+    turn: &SiteTurn,
+    run: &GalleryDlRun,
+) -> GalleryDlResult<GalleryDlOutput> {
+    let binary = binary::ensure_ready(local_dir).await?;
+    let cache_file = local_file_path(
+        local_dir,
+        &[
+            "gallery-dl",
+            "cache",
+            &format!("{}.sqlite3", turn.category()),
+        ],
+    )
     .await?;
     let cache_file = cache_file.to_string_lossy().to_string();
     // A run keeping its cookies reads a copy of its cookies file (`RunDir`), not it.
@@ -810,7 +832,7 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
         .collect();
     let config = match options.is_empty() {
         true => None,
-        false => Some(RunConfig::write(turn.category(), &options).await?),
+        false => Some(RunConfig::write(local_dir, turn.category(), &options).await?),
     };
     let config_file = config
         .as_ref()
@@ -822,6 +844,7 @@ pub async fn run(turn: &SiteTurn, run: &GalleryDlRun) -> GalleryDlResult<Gallery
         let (binary, cache_file, config_file) = (&binary, &cache_file, config_file.as_deref());
         async move {
             let result = run_once(
+                local_dir,
                 binary,
                 turn.category(),
                 &run,
@@ -899,7 +922,8 @@ async fn read_line<R: AsyncBufRead + Unpin>(
 
 /// One gallery-dl process, stopped (its whole tree) at `deadline`.
 async fn run_once(
-    binary: &std::path::Path,
+    local_dir: &Path,
+    binary: &Path,
     category: &str,
     run: &GalleryDlRun,
     cache_file: &str,
@@ -907,7 +931,7 @@ async fn run_once(
     deadline: tokio::time::Instant,
 ) -> GalleryDlResult<GalleryDlOutput> {
     let run_dir = match run.keep_cookies {
-        true => Some(RunDir::create(run).await?),
+        true => Some(RunDir::create(local_dir, run).await?),
         false => None,
     };
     let mut command = Command::new(binary);
@@ -1313,7 +1337,8 @@ broken line
 
     #[tokio::test]
     async fn no_cookie_is_kept_when_those_given_could_not_be_read() {
-        let path = std::env::temp_dir().join(format!("redseat-run-{}", nanoid!()));
+        let local = tempfile::tempdir().unwrap();
+        let path = local.path().join("unread");
         std::fs::create_dir_all(&path).unwrap();
         std::fs::write(
             path.join(COOKIES_FILE),
@@ -1336,7 +1361,7 @@ broken line
             )],
             ..Default::default()
         };
-        let dir = RunDir::create(&run).await.unwrap();
+        let dir = RunDir::create(local.path(), &run).await.unwrap();
         assert_eq!(dir.given, None);
         // The run has none then.
         assert_eq!(
@@ -1345,14 +1370,14 @@ broken line
         );
 
         // Its copy of the cookies given, where gallery-dl writes them back.
-        let given = std::env::temp_dir().join(format!("redseat-given-{}.txt", nanoid!()));
+        let given = local.path().join("given.txt");
         let text = ".site.example\tTRUE\t/\tTRUE\t0\tsession\tmine\n";
         std::fs::write(&given, text).unwrap();
         let run = GalleryDlRun {
             options: vec![("cookies".into(), given.to_string_lossy().into())],
             ..Default::default()
         };
-        let dir = RunDir::create(&run).await.unwrap();
+        let dir = RunDir::create(local.path(), &run).await.unwrap();
         std::fs::remove_file(&given).unwrap();
         let copy = dir.path.join(COOKIES_FILE);
         assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
@@ -1374,7 +1399,7 @@ broken line
             keep_cookies: true,
             ..Default::default()
         };
-        let dir = std::path::Path::new("runs").join("one");
+        let dir = Path::new("runs").join("one");
         let args = arguments("filehost", &run, "cache.sqlite3", None, Some(&dir));
         let joined = args.join(" ");
         assert!(!args.contains(&"-j".to_string()));

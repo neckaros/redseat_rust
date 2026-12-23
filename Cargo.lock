@@ -4762,6 +4762,25 @@ name = "redseat-daemon"
 version = "0.1.0"
 
 [[package]]
+name = "redseat-direct"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "futures",
+ "if-addrs",
+ "igd-next",
+ "rcgen",
+ "redseat-log",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "socket2 0.6.3",
+ "tokio",
+ "x509-parser",
+]
+
+[[package]]
 name = "redseat-embedding"
 version = "0.1.0"
 dependencies = [
@@ -4774,6 +4793,26 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "tokio",
+]
+
+[[package]]
+name = "redseat-gallery-dl"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "bytes",
+ "chrono",
+ "mime_guess",
+ "nanoid",
+ "redseat-log",
+ "redseat-process",
+ "regex",
+ "reqwest",
+ "rs-plugin-common-interfaces",
+ "rustls",
+ "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -4797,6 +4836,31 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "redseat-process"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "tokio",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "redseat-recognition"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "futures",
+ "image",
+ "ndarray",
+ "ort",
+ "redseat-log",
+ "redseat-onnx",
+ "reqwest",
+ "rustls",
+ "tokio",
 ]
 
 [[package]]
@@ -4832,14 +4896,11 @@ dependencies = [
  "human_bytes",
  "hyper",
  "hyper-util",
- "if-addrs",
- "igd-next",
  "image",
  "jsonwebtoken",
  "jxl-oxide",
  "kamadak-exif",
  "lazy_static",
- "libc",
  "libheif-sys",
  "mime",
  "mime_guess",
@@ -4853,10 +4914,15 @@ dependencies = [
  "rand 0.8.5",
  "rcgen",
  "redseat-crypto",
+ "redseat-direct",
  "redseat-embedding",
+ "redseat-gallery-dl",
  "redseat-log",
  "redseat-onnx",
+ "redseat-process",
+ "redseat-recognition",
  "redseat-tagging",
+ "redseat-video",
  "redseat-webrtc",
  "regex",
  "reqwest",
@@ -4869,13 +4935,11 @@ dependencies = [
  "serde_json",
  "serde_path_to_error",
  "serde_with",
- "sevenz-rust",
  "sha2 0.10.9",
  "socket2 0.6.3",
  "stream-map-any",
  "strum",
  "strum_macros",
- "tar",
  "tempfile",
  "time",
  "tokio",
@@ -4892,9 +4956,7 @@ dependencies = [
  "webp",
  "which",
  "windows-sys 0.61.2",
- "x509-parser",
  "xml-rs",
- "xz2",
  "youtube_dl",
  "zeroize",
  "zip",
@@ -4917,6 +4979,36 @@ dependencies = [
  "serde",
  "sha2 0.10.9",
  "tokio",
+]
+
+[[package]]
+name = "redseat-video"
+version = "0.1.0"
+dependencies = [
+ "async_zip",
+ "aws-lc-rs",
+ "flate2",
+ "futures",
+ "image",
+ "lazy_static",
+ "nanoid",
+ "redseat-log",
+ "regex",
+ "reqwest",
+ "rs-plugin-common-interfaces",
+ "rustls",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "sevenz-rust",
+ "strum_macros",
+ "tar",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "xz2",
 ]
 
 [[package]]

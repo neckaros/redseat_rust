@@ -14,6 +14,8 @@ use igd_next::{
     },
 };
 
+use crate::{DirectError, DirectResult};
+
 use super::cloud::AddressReport;
 
 /// The cloud accepts at most 16 addresses per list.
@@ -82,6 +84,30 @@ fn classify_v6(ip: Ipv6Addr) -> Option<AddressKind> {
     None
 }
 
+/// Fetches the server's public IPv4 address using `v4.ident.me` with `api.ipify.org` as fallback.
+pub async fn fetch_public_ipv4() -> DirectResult<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(1))
+        .build()?;
+
+    let ip = client.get("https://v4.ident.me/").send().await;
+    if let Ok(ip) = ip {
+        if let Ok(ip) = ip.text().await {
+            return Ok(ip);
+        }
+    }
+    let ip = client.get("https://api.ipify.org/").send().await;
+    match ip {
+        Ok(ip) => match ip.text().await {
+            Ok(ip) => Ok(ip),
+            _ => Err(DirectError::Message(
+                "Unable to get IPV4 no text found".to_string(),
+            )),
+        },
+        Err(e) => Err(DirectError::Message(format!("Unable to get IPV4: {:?}", e))),
+    }
+}
+
 #[derive(Debug, Clone)]
 struct LocalV4 {
     ip: Ipv4Addr,
@@ -101,8 +127,8 @@ fn local_addresses() -> LocalAddresses {
     let interfaces = match if_addrs::get_if_addrs() {
         Ok(interfaces) => interfaces,
         Err(error) => {
-            crate::tools::log::log_error(
-                crate::tools::log::LogServiceType::Register,
+            redseat_log::log_error(
+                redseat_log::LogServiceType::Register,
                 format!("Direct HTTPS: unable to list network interfaces: {error}"),
             );
             return addresses;
@@ -183,8 +209,8 @@ pub async fn discover(options: &DiscoveryOptions) -> AddressReport {
         ipv4 = match upnp_map_port(options, target).await {
             Ok(external) => Some(external),
             Err(reason) => {
-                crate::tools::log::log_info(
-                    crate::tools::log::LogServiceType::Register,
+                redseat_log::log_info(
+                    redseat_log::LogServiceType::Register,
                     format!("Direct HTTPS: no UPnP port mapping ({reason})"),
                 );
                 None
@@ -192,7 +218,7 @@ pub async fn discover(options: &DiscoveryOptions) -> AddressReport {
         };
     }
     if ipv4.is_none() && options.port_forwarded {
-        ipv4 = crate::server::get_ipv4()
+        ipv4 = fetch_public_ipv4()
             .await
             .ok()
             .and_then(|ip| ip.trim().parse::<Ipv4Addr>().ok())

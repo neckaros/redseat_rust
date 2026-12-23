@@ -119,7 +119,12 @@ async fn main() -> Result<()> {
     } else {
         log_info(tools::log::LogServiceType::Register, "No FFMPEG found, downloading latest version in background. Video operations won't be available in the meantime".to_string());
         tokio::spawn(async {
-            let downloading = VideoCommandBuilder::download().await;
+            let downloading = match server::get_server_folder_path_array(vec![".cache"]).await {
+                Ok(cache_dir) => VideoCommandBuilder::download_in(&cache_dir)
+                    .await
+                    .map_err(RsError::from),
+                Err(error) => Err(error),
+            };
 
             if let Err(e) = downloading {
                 log_error(

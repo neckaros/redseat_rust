@@ -168,9 +168,6 @@ pub enum Error {
     Zip(#[serde_as(as = "DisplayFromStr")] zip::result::ZipError),
 
     #[from]
-    SevenZip(#[serde_as(as = "DisplayFromStr")] sevenz_rust::Error),
-
-    #[from]
     Trash(#[serde_as(as = "DisplayFromStr")] trash::Error),
 
     #[from]
@@ -281,6 +278,36 @@ impl From<crate::tools::tagging::TaggingError> for Error {
     fn from(error: crate::tools::tagging::TaggingError) -> Self {
         match error {
             crate::tools::tagging::TaggingError::TagListNotFound(_) => Self::ModelMappingNotFound,
+            error => Self::Error(error.to_string()),
+        }
+    }
+}
+
+impl From<redseat_recognition::RecognitionError> for Error {
+    fn from(error: redseat_recognition::RecognitionError) -> Self {
+        match error {
+            redseat_recognition::RecognitionError::Io(error) => Self::Io(error),
+            redseat_recognition::RecognitionError::Reqwest(error) => Self::Reqwest(error),
+            redseat_recognition::RecognitionError::Shape(error) => Self::NdShapeError(error),
+            error => Self::Error(error.to_string()),
+        }
+    }
+}
+
+impl From<redseat_direct::DirectError> for Error {
+    fn from(error: redseat_direct::DirectError) -> Self {
+        Self::Error(error.to_string())
+    }
+}
+
+impl From<redseat_video::VideoToolsError> for Error {
+    fn from(error: redseat_video::VideoToolsError) -> Self {
+        match error {
+            redseat_video::VideoToolsError::InvalidParams(message) => Self::InvalidParams(message),
+            redseat_video::VideoToolsError::Io(error) => Self::Io(error),
+            redseat_video::VideoToolsError::Reqwest(error) => Self::Reqwest(error),
+            redseat_video::VideoToolsError::SerdeJson(error) => Self::Serde(error),
+            redseat_video::VideoToolsError::Join(error) => Self::TaskJoinError(error),
             error => Self::Error(error.to_string()),
         }
     }

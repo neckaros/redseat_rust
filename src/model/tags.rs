@@ -7,7 +7,6 @@ use nanoid::nanoid;
 use rs_plugin_common_interfaces::domain::{media::MediaItemReference, other_ids::OtherIds};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use x509_parser::nom::branch::alt;
 
 use crate::{
     domain::{

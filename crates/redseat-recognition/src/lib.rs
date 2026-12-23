@@ -1,17 +1,74 @@
-use crate::error::{RsError, RsResult};
-use crate::tools::log::{LogServiceType, log_info};
-use crate::tools::onnx::{DeviceSession, OwnedOutput};
 use futures::StreamExt;
 use image::ImageBuffer;
 use image::{
     DynamicImage, GenericImage, GenericImageView, Rgb, RgbImage, Rgba, imageops::FilterType,
 };
-use ndarray::{Array, Array4, ArrayD, Axis};
+use ndarray::{Array4, ArrayD, Axis};
 use ort::value::Tensor;
+use redseat_log::{LogServiceType, log_info};
+use redseat_onnx::onnx::{DeviceSession, OwnedOutput};
+use std::fmt;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
+
+pub type RecognitionResult<T> = Result<T, RecognitionError>;
+
+#[derive(Debug)]
+pub enum RecognitionError {
+    Io(std::io::Error),
+    Reqwest(reqwest::Error),
+    Ort(String),
+    Image(String),
+    Shape(ndarray::ShapeError),
+    Message(String),
+}
+
+impl fmt::Display for RecognitionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "recognition io error: {error}"),
+            Self::Reqwest(error) => write!(f, "recognition http error: {error}"),
+            Self::Ort(message) => write!(f, "recognition model error: {message}"),
+            Self::Image(message) => write!(f, "recognition image error: {message}"),
+            Self::Shape(error) => write!(f, "recognition shape error: {error}"),
+            Self::Message(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for RecognitionError {}
+
+impl From<std::io::Error> for RecognitionError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<reqwest::Error> for RecognitionError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Reqwest(error)
+    }
+}
+
+impl<R> From<ort::Error<R>> for RecognitionError {
+    fn from(error: ort::Error<R>) -> Self {
+        Self::Ort(error.to_string())
+    }
+}
+
+impl From<image::ImageError> for RecognitionError {
+    fn from(error: image::ImageError) -> Self {
+        Self::Image(error.to_string())
+    }
+}
+
+impl From<ndarray::ShapeError> for RecognitionError {
+    fn from(error: ndarray::ShapeError) -> Self {
+        Self::Shape(error)
+    }
+}
 
 const MODELS: &[(&str, &str)] = &[
     (
@@ -28,7 +85,7 @@ const MODELS: &[(&str, &str)] = &[
     ),
 ];
 
-pub async fn ensure_models_exist(models_path: &str) -> RsResult<()> {
+pub async fn ensure_models_exist(models_path: &str) -> RecognitionResult<()> {
     fs::create_dir_all(models_path).await?;
 
     for (filename, url) in MODELS {
@@ -60,12 +117,12 @@ pub async fn ensure_models_exist(models_path: &str) -> RsResult<()> {
     Ok(())
 }
 
-async fn download_file(url: &str, dest: &str) -> RsResult<()> {
+async fn download_file(url: &str, dest: &str) -> RecognitionResult<()> {
     let client = reqwest::Client::new();
     let response = client.get(url).send().await?;
 
     if !response.status().is_success() {
-        return Err(RsError::Error(format!(
+        return Err(RecognitionError::Message(format!(
             "Failed to download model: HTTP {}",
             response.status()
         )));
@@ -98,6 +155,7 @@ async fn download_file(url: &str, dest: &str) -> RsResult<()> {
     Ok(())
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 struct Config {
     name: String,
@@ -107,6 +165,7 @@ struct Config {
     clip: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 struct Anchor {
     cx: f32,
@@ -137,6 +196,7 @@ pub struct DetectedFace {
 #[derive(Clone)]
 pub struct FaceRecognitionService {
     detection_session: Arc<Mutex<DeviceSession>>, // det_10g
+    #[allow(dead_code)]
     alignment_session: Arc<Mutex<DeviceSession>>, // 2d106det
     recognition_session: Arc<Mutex<DeviceSession>>, // w600k_r50
 }
@@ -144,7 +204,7 @@ pub struct FaceRecognitionService {
 impl FaceRecognitionService {
     /// The models of `models_path`, on the GPU when `gpu` and it works (see
     /// `DeviceSession`), else on the CPU.
-    pub async fn new_async(models_path: &str, gpu: bool) -> RsResult<Self> {
+    pub async fn new_async(models_path: &str, gpu: bool) -> RecognitionResult<Self> {
         // Download missing models first
         ensure_models_exist(models_path).await?;
 
@@ -152,12 +212,12 @@ impl FaceRecognitionService {
         let path = models_path.to_string();
         tokio::task::spawn_blocking(move || Self::new(&path, gpu))
             .await
-            .map_err(|e| RsError::Error(format!("Join error: {}", e)))?
+            .map_err(|e| RecognitionError::Message(format!("Join error: {}", e)))?
     }
 
-    pub fn new(models_path: &str, gpu: bool) -> RsResult<Self> {
+    pub fn new(models_path: &str, gpu: bool) -> RecognitionResult<Self> {
         // On the CPU, one thread each: several medias are scanned side by side.
-        let load = |file: &str| -> RsResult<DeviceSession> {
+        let load = |file: &str| -> RecognitionResult<DeviceSession> {
             let path = Path::new(models_path).join(file);
             let session = DeviceSession::load(&path, 1, gpu)?;
             let place = if session.on_gpu() {
@@ -190,14 +250,16 @@ impl FaceRecognitionService {
         session: &Mutex<DeviceSession>,
         input: Tensor<f32>,
         count: usize,
-    ) -> RsResult<Vec<OwnedOutput>> {
+    ) -> RecognitionResult<Vec<OwnedOutput>> {
         let mut session = session
             .lock()
-            .map_err(|e| RsError::Error(format!("Failed to lock session: {:?}", e)))?;
+            .map_err(|e| RecognitionError::Message(format!("Failed to lock session: {:?}", e)))?;
         let name = session
             .inputs()
             .first()
-            .ok_or(RsError::Error("Unable to get input name".to_string()))?
+            .ok_or(RecognitionError::Message(
+                "Unable to get input name".to_string(),
+            ))?
             .name()
             .to_string();
         let on_gpu = session.on_gpu();
@@ -218,7 +280,7 @@ impl FaceRecognitionService {
     pub async fn detect_and_extract_faces_async(
         &self,
         image: DynamicImage,
-    ) -> RsResult<Vec<DetectedFace>> {
+    ) -> RecognitionResult<Vec<DetectedFace>> {
         let service = self.clone();
         // We need to clone the image data because DynamicImage is not Send/Sync efficiently if it shares underlying buffers,
         // but normally it owns data. However, passing it to a closure requires move.
@@ -227,19 +289,19 @@ impl FaceRecognitionService {
 
         tokio::task::spawn_blocking(move || service.detect_and_extract_faces_blocking(&image))
             .await
-            .map_err(|e| RsError::Error(format!("Join error: {}", e)))?
+            .map_err(|e| RecognitionError::Message(format!("Join error: {}", e)))?
     }
 
     fn detect_and_extract_faces_blocking(
         &self,
         image: &DynamicImage,
-    ) -> RsResult<Vec<DetectedFace>> {
+    ) -> RecognitionResult<Vec<DetectedFace>> {
         let detections = self.detect_faces_retinaface(image)?;
 
         let mut faces = Vec::new();
-        for (face_idx, det) in detections.iter().enumerate() {
+        for det in &detections {
             // Use 30% padding for face crop
-            let (mut face_crop, offset_x, offset_y) =
+            let (face_crop, offset_x, offset_y) =
                 FaceRecognitionService::crop_face_with_padding(image, &det.bbox, 0.3)?;
 
             let cropped_landmarks: Vec<(f32, f32)> = det
@@ -254,9 +316,7 @@ impl FaceRecognitionService {
                 .collect();
 
             let mut face_crop_rgb = face_crop.to_rgb8();
-            for (i, (lx, ly)) in cropped_landmarks.iter().enumerate() {
-                let gx = cropped_landmarks[i].0;
-                let gy = cropped_landmarks[i].1;
+            for &(gx, gy) in &cropped_landmarks {
                 //println!("Landmark {}: {}, {}", i, gx, gy);
                 Self::draw_circle(
                     &mut face_crop_rgb,
@@ -484,7 +544,7 @@ impl FaceRecognitionService {
 
     //==============================================================================================================
 
-    pub fn detect_faces_retinaface(&self, img: &DynamicImage) -> RsResult<Vec<Detection>> {
+    pub fn detect_faces_retinaface(&self, img: &DynamicImage) -> RecognitionResult<Vec<Detection>> {
         let detections = self.detect_faces_retinaface_with_padding(img, 0.0)?;
         if detections.is_empty() {
             self.detect_faces_retinaface_with_padding(img, 0.5)
@@ -497,15 +557,7 @@ impl FaceRecognitionService {
         &self,
         img: &DynamicImage,
         content_padding_ratio: f32,
-    ) -> RsResult<Vec<Detection>> {
-        let cfg = Config {
-            name: "mobilenet0.25".to_string(),
-            min_sizes: vec![vec![16.0, 32.0], vec![64.0, 128.0], vec![256.0, 512.0]],
-            steps: vec![8.0, 16.0, 32.0],
-            variance: (0.1, 0.2),
-            clip: false,
-        };
-
+    ) -> RecognitionResult<Vec<Detection>> {
         let target_size = 640;
         let (orig_w, orig_h) = img.dimensions();
         let content_padding_ratio = content_padding_ratio.max(0.0);
@@ -578,7 +630,7 @@ impl FaceRecognitionService {
             let bbox_reshaped = if bbox_arr.shape().len() == 2 && bbox_arr.shape()[1] == 4 {
                 bbox_arr
             } else {
-                return Err(RsError::Error(format!(
+                return Err(RecognitionError::Message(format!(
                     "Unexpected bbox shape for level {}: {:?}, expected [N, 4]",
                     level_idx,
                     bbox_arr.shape()
@@ -595,7 +647,7 @@ impl FaceRecognitionService {
             let scores_reshaped = if scores_arr.shape().len() == 2 && scores_arr.shape()[1] == 1 {
                 scores_arr
             } else {
-                return Err(RsError::Error(format!(
+                return Err(RecognitionError::Message(format!(
                     "Unexpected scores shape for level {}: {:?}, expected [N, 1]",
                     level_idx,
                     scores_arr.shape()
@@ -712,7 +764,7 @@ impl FaceRecognitionService {
         image: &DynamicImage,
         bbox: &BBox,
         padding: f32,
-    ) -> RsResult<(DynamicImage, f32, f32)> {
+    ) -> RecognitionResult<(DynamicImage, f32, f32)> {
         let (width, height) = image.dimensions();
         let w = bbox.x2 - bbox.x1;
         let h = bbox.y2 - bbox.y1;
@@ -746,6 +798,7 @@ impl FaceRecognitionService {
         Ok((crop, x1 as f32, y1 as f32))
     }
 
+    #[allow(dead_code)]
     fn resize_with_padding(img: &DynamicImage, target_size: u32) -> DynamicImage {
         let (w, h) = img.dimensions();
         let max_dim = w.max(h);
@@ -769,7 +822,11 @@ impl FaceRecognitionService {
         square_img.resize_exact(target_size, target_size, FilterType::Triangle)
     }
 
-    fn extract_106_landmarks(&self, face_crop: &DynamicImage) -> RsResult<Vec<(f32, f32)>> {
+    #[allow(dead_code)]
+    fn extract_106_landmarks(
+        &self,
+        face_crop: &DynamicImage,
+    ) -> RecognitionResult<Vec<(f32, f32)>> {
         // 1. Preprocess (Resize to 192x192 if not already, convert to RGB, normalize 0..1)
         // Ensure input is 192x192. If caller already did it, this is cheap.
         let face_crop_192 = if face_crop.width() != 192 || face_crop.height() != 192 {
@@ -787,7 +844,7 @@ impl FaceRecognitionService {
         let outputs = Self::run_model(&self.alignment_session, tensor, 1)?;
         let data = &outputs
             .first()
-            .ok_or(RsError::Error(
+            .ok_or(RecognitionError::Message(
                 "The alignment model gave no output".to_string(),
             ))?
             .data;
@@ -809,7 +866,7 @@ impl FaceRecognitionService {
         }
 
         if landmarks.len() != 106 {
-            return Err(RsError::Error(format!(
+            return Err(RecognitionError::Message(format!(
                 "Expected 106 landmarks, got {}",
                 landmarks.len()
             )));
@@ -818,7 +875,7 @@ impl FaceRecognitionService {
         Ok(landmarks)
     }
 
-    fn extract_embedding(&self, aligned_face: &DynamicImage) -> RsResult<Vec<f32>> {
+    fn extract_embedding(&self, aligned_face: &DynamicImage) -> RecognitionResult<Vec<f32>> {
         // Validate input image dimensions
         let (w, h) = aligned_face.dimensions();
         if w != 112 || h != 112 {
@@ -840,7 +897,7 @@ impl FaceRecognitionService {
         let output = Self::run_model(&self.recognition_session, tensor, 1)?
             .into_iter()
             .next()
-            .ok_or(RsError::Error(
+            .ok_or(RecognitionError::Message(
                 "The recognition model gave no output".to_string(),
             ))?;
         let embedding = ArrayD::from_shape_vec(output.shape.as_slice(), output.data)?;
@@ -848,7 +905,9 @@ impl FaceRecognitionService {
         // Validate embedding shape
         let embedding_size = embedding.len();
         if embedding_size == 0 {
-            return Err(RsError::Error("Embedding tensor is empty".to_string()));
+            return Err(RecognitionError::Message(
+                "Embedding tensor is empty".to_string(),
+            ));
         }
         if embedding_size != 512 {
             log_info(
@@ -870,6 +929,7 @@ impl FaceRecognitionService {
 
 // Helpers
 
+#[allow(dead_code)]
 fn compute_feature_maps(image_size: (f32, f32), steps: &[f32]) -> Vec<(usize, usize)> {
     let (img_h, img_w) = image_size;
     steps
@@ -883,6 +943,7 @@ fn compute_feature_maps(image_size: (f32, f32), steps: &[f32]) -> Vec<(usize, us
         .collect()
 }
 
+#[allow(dead_code)]
 fn prior_box(cfg: &Config, image_size: (f32, f32)) -> Vec<Anchor> {
     let feature_maps = compute_feature_maps(image_size, &cfg.steps);
     let (img_h, img_w) = image_size;
@@ -986,6 +1047,7 @@ fn generate_anchor_centers(height: usize, width: usize, stride: usize) -> Vec<[f
     centers
 }
 
+#[allow(dead_code)]
 fn decode_retinaface_box(
     delta: [f32; 4],
     anchor: Anchor,
@@ -1027,13 +1089,17 @@ pub struct Detection {
     pub landmarks: Vec<(f32, f32)>,
 }
 
-fn extract_bbox(bbox_tensor: ndarray::ArrayViewD<f32>) -> RsResult<[f32; 4]> {
-    let slice = bbox_tensor.as_slice().ok_or("Could not get slice")?;
+#[allow(dead_code)]
+fn extract_bbox(bbox_tensor: ndarray::ArrayViewD<f32>) -> RecognitionResult<[f32; 4]> {
+    let slice = bbox_tensor
+        .as_slice()
+        .ok_or_else(|| RecognitionError::Message("Could not get slice".to_string()))?;
     slice
         .try_into()
-        .map_err(|_| RsError::Error("Slice length is not 4".to_string()))
+        .map_err(|_| RecognitionError::Message("Slice length is not 4".to_string()))
 }
 
+#[allow(dead_code)]
 fn softmax_last_dim(x: &ArrayD<f32>) -> ArrayD<f32> {
     let last_axis = Axis(x.ndim() - 1);
     let mut result = x.clone();
@@ -1080,6 +1146,7 @@ fn non_max_suppression(detections: Vec<Detection>, iou_threshold: f32) -> Vec<De
     picked
 }
 
+#[allow(dead_code)]
 fn preprocess_for_landmark(img: &DynamicImage) -> Array4<f32> {
     let rgb = img.to_rgb8();
     let (w, h) = rgb.dimensions();
@@ -1133,6 +1200,7 @@ fn l2_normalize(v: &[f32]) -> Vec<f32> {
     }
 }
 
+#[allow(dead_code)]
 fn get_5_points_from_106(landmarks: &[(f32, f32)]) -> Vec<(f32, f32)> {
     // Safety: ensure we have enough landmarks
     if landmarks.len() < 106 {
@@ -1231,6 +1299,7 @@ fn estimate_head_pose(landmarks: &[(f32, f32)]) -> (f32, f32, f32) {
     (pitch, yaw, roll)
 }
 
+#[allow(dead_code)]
 fn average_points(points: &[(f32, f32)]) -> (f32, f32) {
     let sum = points
         .iter()
@@ -1238,6 +1307,7 @@ fn average_points(points: &[(f32, f32)]) -> (f32, f32) {
     (sum.0 / points.len() as f32, sum.1 / points.len() as f32)
 }
 
+#[allow(dead_code)]
 fn estimate_similarity_transform(src: &[(f32, f32)], dst: &[(f32, f32)]) -> [f32; 6] {
     let n = src.len().min(dst.len());
     if n == 0 {
@@ -1298,6 +1368,7 @@ fn estimate_similarity_transform(src: &[(f32, f32)], dst: &[(f32, f32)]) -> [f32
     [a, -b, tx, b, a, ty]
 }
 
+#[allow(dead_code)]
 fn invert_transform(t: &[f32; 6]) -> [f32; 6] {
     let a = t[0];
     let b = t[3];
@@ -1329,6 +1400,7 @@ const REFERENCE_POINTS_112: [[f32; 2]; 5] = [
     [70.7299, 92.2041], // Right Mouth Corner
 ];
 
+#[allow(dead_code)]
 fn simple_align_matrix(src: &[[f32; 2]], dst: &[[f32; 2]]) -> [f32; 9] {
     // 1. Centroids
     let src_mean_x: f32 = src.iter().map(|p| p[0]).sum::<f32>() / 5.0;
@@ -1382,6 +1454,7 @@ fn simple_align_matrix(src: &[[f32; 2]], dst: &[[f32; 2]]) -> [f32; 9] {
     // Return 3x3 Matrix for Projection [a, b, c, d, e, f, 0, 0, 1]
     [a, b, tx, d, e, ty, 0.0, 0.0, 1.0]
 }
+
 fn umeyama_dst_to_src(src: &[[f32; 2]], dst: &[[f32; 2]]) -> [f32; 9] {
     let n = src.len().min(dst.len());
     if n == 0 {

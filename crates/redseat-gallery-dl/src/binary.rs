@@ -12,17 +12,14 @@ use std::{
 };
 
 use nanoid::nanoid;
+use redseat_log::{LogServiceType, log_error, log_info};
 use rs_plugin_common_interfaces::domain::gallery_dl::GalleryDlSite;
 use tokio::{
     fs,
     sync::{Mutex, RwLock, RwLockReadGuard},
 };
 
-use super::{GalleryDlError, GalleryDlResult, matcher, sites};
-use crate::{
-    server::get_server_file_path_array,
-    tools::log::{LogServiceType, log_error, log_info},
-};
+use super::{GalleryDlError, GalleryDlResult, local_file_path, matcher, sites};
 
 const FILE_NAME: &str = if cfg!(target_os = "windows") {
     "gallery-dl.exe"
@@ -63,14 +60,14 @@ struct UpdateState {
 
 /// Loads the saved list of sites, then downloads what is missing or a week old. Run
 /// in the background at start.
-pub async fn initialize() -> GalleryDlResult<()> {
-    load_saved_sites().await;
-    update().await
+pub async fn initialize(local_dir: &Path) -> GalleryDlResult<()> {
+    load_saved_sites(local_dir).await;
+    update(local_dir).await
 }
 
 /// Loads the list of sites saved by the last download, if any.
-pub async fn load_saved_sites() {
-    let Ok(path) = sites_path().await else {
+pub async fn load_saved_sites(local_dir: &Path) {
+    let Ok(path) = sites_path(local_dir).await else {
         return;
     };
     let Ok(saved) = fs::read(&path).await else {
@@ -87,21 +84,22 @@ pub async fn load_saved_sites() {
 
 /// The executable, with the list of sites. When both are there, a week-old one is
 /// refreshed in the background (runs go on meanwhile); else the download is waited for.
-pub async fn ensure_ready() -> GalleryDlResult<PathBuf> {
-    let binary = binary_path().await?;
-    let sites_file = sites_path().await?;
+pub async fn ensure_ready(local_dir: &Path) -> GalleryDlResult<PathBuf> {
+    let binary = binary_path(local_dir).await?;
+    let sites_file = sites_path(local_dir).await?;
     if sites::sites().is_none() {
-        load_saved_sites().await;
+        load_saved_sites(local_dir).await;
     }
     if fs::metadata(&binary).await.is_ok() && sites::sites().is_some() {
         if needs_update(&binary).await || needs_update(&sites_file).await {
-            tokio::spawn(async {
-                let _ = update().await;
+            let local_dir = local_dir.to_path_buf();
+            tokio::spawn(async move {
+                let _ = update(&local_dir).await;
             });
         }
         return Ok(binary);
     }
-    let result = update().await;
+    let result = update(local_dir).await;
     if fs::metadata(&binary).await.is_ok() {
         return Ok(binary);
     }
@@ -111,12 +109,17 @@ pub async fn ensure_ready() -> GalleryDlResult<PathBuf> {
     })
 }
 
+/// Alias for [`ensure_ready`].
+pub async fn ensure_binary(local_dir: &Path) -> GalleryDlResult<PathBuf> {
+    ensure_ready(local_dir).await
+}
+
 /// Downloads what is missing or a week old, one update at a time (runs don't wait for
 /// it, only for the swap of the executable). A failed attempt is tried again after 15
 /// minutes: until then, its error.
-async fn update() -> GalleryDlResult<()> {
-    let binary = binary_path().await?;
-    let sites_file = sites_path().await?;
+async fn update(local_dir: &Path) -> GalleryDlResult<()> {
+    let binary = binary_path(local_dir).await?;
+    let sites_file = sites_path(local_dir).await?;
     let mut state = UPDATE_STATE.lock().await;
     let binary_old = needs_update(&binary).await;
     let sites_old = needs_update(&sites_file).await || sites::sites().is_none();
@@ -172,16 +175,17 @@ pub fn supported() -> bool {
 /// The executable when it is there with the list of sites (a week-old one refreshed in
 /// the background), else their download started in the background and an error at once
 /// (503): for what can't wait minutes.
-pub async fn ready_now() -> GalleryDlResult<PathBuf> {
-    let binary = binary_path().await?;
+pub async fn ready_now(local_dir: &Path) -> GalleryDlResult<PathBuf> {
+    let binary = binary_path(local_dir).await?;
     if sites::sites().is_none() {
-        load_saved_sites().await;
+        load_saved_sites(local_dir).await;
     }
     if fs::metadata(&binary).await.is_ok() && sites::sites().is_some() {
-        return ensure_ready().await;
+        return ensure_ready(local_dir).await;
     }
-    tokio::spawn(async {
-        let _ = update().await;
+    let local_dir = local_dir.to_path_buf();
+    tokio::spawn(async move {
+        let _ = update(&local_dir).await;
     });
     Err(GalleryDlError::new(503, "gallery-dl is not downloaded yet"))
 }
@@ -196,12 +200,12 @@ pub async fn execution_guard() -> RwLockReadGuard<'static, ()> {
     EXECUTION_LOCK.read().await
 }
 
-async fn binary_path() -> GalleryDlResult<PathBuf> {
-    Ok(get_server_file_path_array(vec!["tools", FILE_NAME]).await?)
+async fn binary_path(local_dir: &Path) -> GalleryDlResult<PathBuf> {
+    Ok(local_file_path(local_dir, &["tools", FILE_NAME]).await?)
 }
 
-async fn sites_path() -> GalleryDlResult<PathBuf> {
-    Ok(get_server_file_path_array(vec!["tools", SITES_FILE_NAME]).await?)
+async fn sites_path(local_dir: &Path) -> GalleryDlResult<PathBuf> {
+    Ok(local_file_path(local_dir, &["tools", SITES_FILE_NAME]).await?)
 }
 
 /// Missing or a week old. A date in the future (a clock corrected) counts as fresh.
