@@ -83,6 +83,8 @@ impl RsSortExt for RsSort {
     fn to_media_query(&self) -> String {
         match self {
             RsSort::Rating => "rating".to_owned(),
+            // One without a duration is as the shortest: a page key can go past it.
+            RsSort::Duration => "IFNULL(m.duration, 0)".to_owned(),
             _ => format!("m.{}", self),
         }
     }
@@ -592,11 +594,13 @@ impl SqliteLibraryStore {
             .map(|conf| format!(" and (IFNULL(confidence, 100) >= {conf})"))
             // A tag refused on a media (-1) is not on it.
             .unwrap_or_else(|| " and (IFNULL(confidence, 100) != -1)".to_owned());
-        for tag in query.tags {
+        let wanted = query.tags.into_iter().map(|tag| (tag, "IN"));
+        let excluded = query.excluded_tags.into_iter().map(|tag| (tag, "NOT IN"));
+        for (tag, is_in) in wanted.chain(excluded) {
             // On the media, or on a person of it: a person's tags have no confidence.
             let tags = where_query.add_subtree("tags", Box::new(tag));
             where_query.add_where(SqlWhereType::Static(format!(
-                "m.id IN (SELECT media_ref FROM media_tag_mapping WHERE tag_ref IN {tags}{tag_filter}
+                "m.id {is_in} (SELECT media_ref FROM media_tag_mapping WHERE tag_ref IN {tags}{tag_filter}
                  UNION ALL
                  SELECT media_ref FROM media_people_mapping WHERE people_ref IN (
                      SELECT people_ref FROM people_tag_mapping WHERE tag_ref IN {tags}))"
@@ -2549,6 +2553,53 @@ mod tests {
         assert_eq!(cells.len(), 4, "{cells:?}");
     }
 
+    /// Page after page, each media once: also those without a duration, the shortest.
+    #[tokio::test]
+    async fn medias_are_paged_by_duration() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        for (id, duration) in [
+            ("a", None),
+            ("b", Some(90)),
+            ("c", Some(5)),
+            ("d", None),
+            ("e", Some(90)),
+        ] {
+            let media = MediaForAdd {
+                name: id.to_owned(),
+                kind: FileType::Video,
+                duration,
+                ..Default::default()
+            };
+            let media = media.into_insert_with_id(id.to_owned());
+            store.add_media(media).await.unwrap();
+        }
+        for (order, expected) in [
+            (SqlOrder::DESC, ["e", "b", "c", "d", "a"]),
+            (SqlOrder::ASC, ["a", "d", "c", "b", "e"]),
+        ] {
+            let mut page_key = None;
+            let mut ids = Vec::new();
+            loop {
+                let query = MediaQuery {
+                    sort: RsSort::Duration,
+                    order: order.clone(),
+                    limit: Some(1),
+                    page_key: page_key.take(),
+                    ..Default::default()
+                };
+                let page = store.get_medias(query, Default::default()).await.unwrap();
+                let Some(media) = page.into_iter().next() else {
+                    break;
+                };
+                let media = media.item;
+                page_key = Some(format!("{}|{}", media.duration.unwrap_or(0), media.id));
+                ids.push(media.id);
+            }
+            assert_eq!(ids, expected);
+        }
+    }
+
     #[tokio::test]
     async fn a_tag_of_the_query_is_never_part_of_the_sql() {
         let store = store_with_positions().await;
@@ -2556,7 +2607,7 @@ mod tests {
         let ids = store
             .get_media_ids(
                 MediaQuery {
-                    tags: vec![tag.clone(), tag],
+                    tags: vec![tag.clone(), tag.clone()],
                     ..Default::default()
                 },
                 Default::default(),
@@ -2564,6 +2615,12 @@ mod tests {
             .await
             .unwrap();
         assert!(ids.is_empty());
+        let query = MediaQuery {
+            excluded_tags: vec![tag],
+            ..Default::default()
+        };
+        let ids = store.get_media_ids(query, Default::default()).await;
+        assert_eq!(ids.unwrap().len(), 6);
     }
 
     #[tokio::test]

@@ -165,6 +165,8 @@ one; an id the library lacks is ignored, an upload key changes none), stored in
   and tagging a person of thousands of medias writes one row and sends one `people`
   event. A media's own tags (`relations.tags`) stay what is on the media itself.
 - With several tags, each must be found, on the media or on any of its people.
+- `excludedTags` leaves out the medias any of its tags would find in `tags`, by the same
+  rules (a tag under it, the people, the confidence asked).
 - `tagsConfidence` applies to the medias' own tags: a person's have no confidence. A tag
   refused on a media (confidence -1) never counts as on it, asked with a confidence or not.
 - A change of a person's tags moves the person's `modified`, not their medias'.
