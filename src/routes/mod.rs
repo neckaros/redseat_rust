@@ -20,6 +20,7 @@ pub mod backups;
 pub mod blockers;
 pub mod convert_samples;
 pub mod credentials;
+pub mod file_etag;
 pub mod image_cache;
 pub mod infos;
 pub mod libraries;
