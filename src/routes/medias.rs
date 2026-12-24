@@ -1,7 +1,7 @@
 use std::{io::Cursor, path::PathBuf, str::FromStr};
 
 use super::{
-    ImageRequestOptions, ImageUploadOptions,
+    ImageRequestOptions, ImageUploadOptions, file_etag,
     image_cache::{ImageCache, VersionedImage},
     mw_range::RangeDefinition,
 };
@@ -37,6 +37,7 @@ use axum::{
     body::Body,
     debug_handler,
     extract::{Multipart, Path, State},
+    http::HeaderMap,
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
@@ -670,6 +671,7 @@ async fn handler_get_file(
     State(mc): State<ModelController>,
     user: ConnectedUser,
     range: Option<RangeDefinition>,
+    headers: HeaderMap,
     Query(query): Query<MediaFileQuery>,
 ) -> Result<Response> {
     // Being prepared: a 409 with the progress, before any file work (an archive's page
@@ -684,12 +686,18 @@ async fn handler_get_file(
             crate::model::error::Error::NotReady(MediaReadiness::Preparing { processing }).into(),
         );
     }
-    let reader = mc
-        .library_file(&library_id, &media_id, range.clone(), query, &user)
+    let version = mc
+        .media_file_version(&library_id, &media_id, &query)
         .await?;
-    reader
-        .into_response(&library_id, range, None, Some((mc.clone(), &user)))
-        .await
+    file_etag::respond(version.as_deref(), &headers, range, async |range| {
+        let reader = mc
+            .library_file(&library_id, &media_id, range.clone(), query.clone(), &user)
+            .await?;
+        reader
+            .into_response(&library_id, range, None, Some((mc.clone(), &user)))
+            .await
+    })
+    .await
 }
 
 /// Whether a media can be read now: the app asks before playing a virtual media.

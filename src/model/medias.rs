@@ -1513,6 +1513,38 @@ impl ModelController {
         Ok(())
     }
 
+    /// Names the content `library_file` serves for `query`, but for its size: another once
+    /// the file is replaced, moved, or (on this machine) written again. None in a virtual
+    /// library: its links are to files of others, which may change under the same link.
+    pub async fn media_file_version(
+        &self,
+        library_id: &str,
+        media_id: &str,
+        query: &MediaFileQuery,
+    ) -> RsResult<Option<String>> {
+        if (self.cache_get_library(library_id).await).is_some_and(|library| library.is_virtual()) {
+            return Ok(None);
+        }
+        let store = self.store.get_library_store(library_id)?;
+        let source = (store.get_media_source(media_id).await?)
+            .ok_or(SourcesError::UnableToFindMedia(
+                library_id.to_string(),
+                media_id.to_string(),
+                "media_file_version".to_string(),
+            ))?
+            .source;
+        let local = (self.source_for_library(library_id).await?).local_path(&source);
+        let written = match local {
+            Some(path) => (tokio::fs::metadata(path).await)
+                .and_then(|file| file.modified())
+                .ok(),
+            None => None,
+        };
+        Ok(Some(format!(
+            "{library_id}\n{media_id}\n{source}\n{written:?}\n{query:?}"
+        )))
+    }
+
     pub async fn library_file(
         &self,
         library_id: &str,
