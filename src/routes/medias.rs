@@ -689,7 +689,7 @@ async fn handler_get_file(
     let version = mc
         .media_file_version(&library_id, &media_id, &query)
         .await?;
-    file_etag::respond(&version, &headers, range, async |range| {
+    file_etag::respond(version.as_deref(), &headers, range, async |range| {
         let reader = mc
             .library_file(&library_id, &media_id, range.clone(), query.clone(), &user)
             .await?;

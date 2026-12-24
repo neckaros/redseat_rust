@@ -12,7 +12,7 @@ Files and ranges are never compressed: the server compresses only `application/j
 
 ### Resuming a download
 
-A file whose size is known is served with an `ETag`, the same for the whole file and its ranges (`routes/file_etag.rs`): a hash of the media, its source, the query, its size and, for a file on the server's machine, when it was last written. A download cut short asks for the rest with `Range` and `If-Range: <etag>`: the rest (`206`) while the file is the same, the whole file (`200`) otherwise, also when the range is past the end of a shorter one. iOS downloads need it: without an `ETag` they start again from the beginning after a pause or a lost connection. A redirect to the file's host has none.
+A file whose size is known is served with an `ETag`, the same for the whole file and its ranges (`routes/file_etag.rs`): a hash of the media, its source, the query, its size and, for a file on the server's machine, when it was last written. A download cut short asks for the rest with `Range` and `If-Range: <etag>`: the rest (`206`) while the file is the same, the whole file (`200`) otherwise, also when the range is past the end of a shorter one. iOS downloads need it: without an `ETag` they start again from the beginning after a pause or a lost connection. A redirect to the file's host has none, nor a file of a virtual library: what a link of another site gives may change under the same link. A file in a library's own storage never does: the server writes each file once.
 
 ## Client-encrypted libraries (`crypt`)
 

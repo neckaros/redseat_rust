@@ -31,10 +31,11 @@ fn file_etag(version: &str, response: &Response) -> Option<HeaderValue> {
     HeaderValue::from_str(&image_etag(format!("{version}\n{size}").as_bytes())).ok()
 }
 
-/// Answers a file read by `read`, with its `ETag`. The range is left out, so the whole
-/// file is sent, when `If-Range` names another file than the one there now.
+/// Answers a file read by `read`, with its `ETag` when `version` names its content. The
+/// range is left out, so the whole file is sent, when `If-Range` names another file than
+/// the one there now.
 pub async fn respond<F>(
-    version: &str,
+    version: Option<&str>,
     headers: &HeaderMap,
     range: Option<RangeDefinition>,
     read: impl Fn(Option<RangeDefinition>) -> F,
@@ -44,7 +45,7 @@ where
 {
     let tagged = async |range| {
         let mut response = read(range).await?;
-        if let Some(etag) = file_etag(version, &response) {
+        if let Some(etag) = version.and_then(|version| file_etag(version, &response)) {
             response.headers_mut().insert(ETAG, etag);
         }
         Ok(response)
@@ -52,10 +53,18 @@ where
     let Some(asked) = headers.get(IF_RANGE).filter(|_| range.is_some()) else {
         return tagged(range).await;
     };
-    match tagged(range).await {
-        Ok(response) if response.headers().get(ETAG) == Some(asked) => Ok(response),
-        // Also when the range is past the end of a shorter file.
-        _ => tagged(None).await,
+    let is_asked = |response: &Response| response.headers().get(ETAG) == Some(asked);
+    let part = tagged(range).await;
+    if part.as_ref().is_ok_and(is_asked) {
+        return part;
+    }
+    // Closed before the file is opened again: it holds the library's lock.
+    let refused = part.err();
+    let whole = tagged(None).await?;
+    match refused {
+        // The same file, and a range past its end.
+        Some(error) if is_asked(&whole) => Err(error),
+        _ => Ok(whole),
     }
 }
 
@@ -150,9 +159,12 @@ mod tests {
                 assert_eq!((status, &body), (StatusCode::OK, &bytes));
                 assert_eq!(same.as_ref(), Some(&etag));
             }
-            // Without If-Range, a range past the end stays refused.
-            let (status, ..) = get(&mc, &id, &[("range", "bytes=4000-")]).await;
-            assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+            // The same file, or no If-Range: a range past the end is refused.
+            let past = ("range", "bytes=4000-");
+            for headers in [vec![past], vec![past, ("if-range", etag.as_str())]] {
+                let (status, ..) = get(&mc, &id, &headers).await;
+                assert_eq!(status, StatusCode::RANGE_NOT_SATISFIABLE);
+            }
         }
     }
 
@@ -176,6 +188,36 @@ mod tests {
         let (_, after, _) = get(&mc, &id, &[]).await;
         assert!(before.is_some() && after.is_some());
         assert_ne!(before, after);
+    }
+
+    #[tokio::test]
+    async fn the_part_of_another_file_is_closed_before_the_whole_is_opened() {
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let read = async |range: Option<RangeDefinition>| {
+            let guard = (lock.clone().try_lock_owned()).expect("the part is closed");
+            let body = Body::from_stream(futures::stream::once(async move {
+                drop(guard);
+                Ok::<_, std::convert::Infallible>("file")
+            }));
+            let response = match range {
+                Some(_) => (Response::builder().status(206)).header(CONTENT_RANGE, "bytes 0-3/4"),
+                None => Response::builder().header(CONTENT_LENGTH, "4"),
+            };
+            Ok(response.body(body).unwrap())
+        };
+        let range = mw_range_of("bytes=0-");
+        for version in [Some("v"), None] {
+            let headers = HeaderMap::from_iter([(IF_RANGE, HeaderValue::from_static("\"other\""))]);
+            let response = respond(version, &headers, range.clone(), read)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers().contains_key(ETAG), version.is_some());
+        }
+    }
+
+    fn mw_range_of(range: &str) -> Option<RangeDefinition> {
+        crate::routes::mw_range::parse_range(range.to_owned()).ok()
     }
 
     #[test]
