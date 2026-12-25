@@ -33,7 +33,7 @@ rand = "0.8.5"
 rcgen = "0.13"
 regex = "1.10.4"
 reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
-rs-plugin-common-interfaces = "0.79.0"
+rs-plugin-common-interfaces = "0.79.1"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
