@@ -14,6 +14,18 @@ Files and ranges are never compressed: the server compresses only `application/j
 
 A file whose size is known is served with an `ETag`, the same for the whole file and its ranges (`routes/file_etag.rs`): a hash of the media, its source, the query, its size and, for a file on the server's machine, when it was last written. A download cut short asks for the rest with `Range` and `If-Range: <etag>`: the rest (`206`) while the file is the same, the whole file (`200`) otherwise, also when the range is past the end of a shorter one. iOS downloads need it: without an `ETag` they start again from the beginning after a pause or a lost connection. A redirect to the file's host has none, nor a file of a virtual library: what a link of another site gives may change under the same link. A file in a library's own storage never does: the server writes each file once.
 
+## Share link of a file
+
+A player can't send the user's token: `GET /libraries/:id/medias/:id/sharetoken` (Read role)
+gives a token for `?sharetoken=`, usable by anyone for 6 hours (`ClaimsLocalType::File`,
+its library and media). The server makes itself one for FFmpeg and the conversion plugins.
+
+It only reads that file: its bytes, thumbnail, readiness and HLS stream (not its metadata,
+which has its faces and backups). It has no role on its library nor on the server: `check_role` and `check_library_role` refuse it,
+`check_file_role` accepts it for Read on its own file. What a media stored as a link takes
+to be read runs with it (`exec_file_request`), a link it is given never does.
+What one file's link must open is checked with `check_file_role`.
+
 ## Client-encrypted libraries (`crypt`)
 
 Files are stored as `[312-byte header][encrypted thumbnail][encrypted data]` (redseat-crypto, AES-256-CBC with the media's IV). `media.size` is the size of the encrypted data.

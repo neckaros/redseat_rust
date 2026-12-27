@@ -906,7 +906,7 @@ impl ModelController {
         media_id: String,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Option<ItemWithRelations<Media>>> {
-        requesting_user.check_library_role(library_id, LibraryRole::Read)?;
+        requesting_user.check_file_role(library_id, &media_id, LibraryRole::Read)?;
         let store = self.store.get_library_store(library_id)?;
         let mut media = store
             .get_media(&media_id, requesting_user.user_id().ok())
@@ -1174,8 +1174,11 @@ impl ModelController {
         size: Option<ImageSize>,
         requesting_user: &ConnectedUser,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
+        requesting_user.check_file_role(library_id, media_id, LibraryRole::Read)?;
+        // Checked above: a share link of the file has no role on the library, which the
+        // images are read with.
+        let reader = &ConnectedUser::ServerAdmin;
         if self.cache_get_library_crypt(library_id).await {
-            requesting_user.check_library_role(library_id, LibraryRole::Read)?;
             if let Some(uploaded) = self.uploaded_crypt_thumb(library_id, media_id).await? {
                 return Ok(uploaded);
             }
@@ -1219,18 +1222,18 @@ impl ModelController {
         let size = size.filter(|s| !(s == &ImageSize::Large || s == &ImageSize::Small));
 
         let result = self
-            .library_image(library_id, ".thumbs", media_id, None, None, requesting_user)
+            .library_image(library_id, ".thumbs", media_id, None, None, reader)
             .await;
         if let Err(error) = result {
             if let crate::Error::Source(SourcesError::NotFound(_)) = &error {
                 self.generate_thumb(library_id, media_id, requesting_user)
                     .await?;
-                self.library_image(library_id, ".thumbs", media_id, None, None, requesting_user)
+                self.library_image(library_id, ".thumbs", media_id, None, None, reader)
                     .await
             } else if let crate::Error::CorruptedImage = &error {
                 self.generate_thumb(library_id, media_id, requesting_user)
                     .await?;
-                self.library_image(library_id, ".thumbs", media_id, None, None, requesting_user)
+                self.library_image(library_id, ".thumbs", media_id, None, None, reader)
                     .await
             } else {
                 Err(error)
@@ -2813,14 +2816,7 @@ impl ModelController {
             return Ok(MediaReadiness::Ready);
         };
         let processed = self
-            .exec_request(
-                request,
-                Some(library_id.to_string()),
-                false,
-                None,
-                requesting_user,
-                None,
-            )
+            .exec_file_request(request, library_id, None, requesting_user)
             .await?;
         let Some(request) = processed.request().cloned() else {
             return Ok(MediaReadiness::Ready);

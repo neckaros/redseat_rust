@@ -154,9 +154,9 @@ impl MediaEmbeddingSearchQuery {
 }
 
 /// Search, status and progress cover the whole library, which a token scoped to a
-/// single file must not reach: `check_library_role` accepts such a token for its
-/// library. The other share claims are admin credentials, or are refused by the
-/// role checks themselves.
+/// single file must not reach (`check_library_role` refuses it too: this one is for what
+/// has no other check, or names why). The other share claims are admin credentials, or
+/// are refused by the role checks themselves.
 pub(crate) fn check_library_wide_access(requesting_user: &ConnectedUser) -> RsResult<()> {
     if let ConnectedUser::Share(claims) = requesting_user {
         if matches!(claims.kind, ClaimsLocalType::File(..)) {

@@ -807,14 +807,7 @@ impl SourceRead {
                             return Err(Error::RequestNeedsLibraryIdForResolution(request).into());
                         };
                         let processed = mc
-                            .exec_request(
-                                request,
-                                Some(library_id.to_string()),
-                                false,
-                                progress.clone(),
-                                user,
-                                None,
-                            )
+                            .exec_file_request(request, library_id, progress.clone(), user)
                             .await?;
                         still_needs_file(&processed)?;
                         processed
@@ -968,14 +961,7 @@ impl SourceRead {
                         return Err(Error::RequestNeedsModelControllerForResolution(request).into());
                     };
                     let processed = mc
-                        .exec_request(
-                            request,
-                            Some(library_id.to_string()),
-                            false,
-                            progress,
-                            user,
-                            None,
-                        )
+                        .exec_file_request(request, library_id, progress, user)
                         .await?;
                     still_needs_file(&processed)?;
                     processed

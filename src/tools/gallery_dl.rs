@@ -22,7 +22,9 @@ pub async fn load_saved_sites() {
 pub mod binary {
     use std::path::PathBuf;
 
-    pub use redseat_gallery_dl::binary::{execution_guard, generation, supported};
+    pub use redseat_gallery_dl::binary::{
+        execution_guard, generation, supported, try_execution_guard,
+    };
     use rs_plugin_common_interfaces::domain::server_tool::ServerToolError;
 
     use super::{GalleryDlResult, local_dir};

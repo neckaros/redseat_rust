@@ -110,8 +110,7 @@ impl ConnectedUser {
             Ok(())
         } else if let ConnectedUser::Share(claims) = &self {
             match &claims.kind {
-                // The link of one file reads, it never writes nor administers the server.
-                ClaimsLocalType::File(_, _) if *role <= UserRole::Read => Ok(()),
+                // The link of one file has no role: `check_file_role`.
                 ClaimsLocalType::File(_, _) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::RequestUrl(_) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::SharedRequest(..) => Err(Error::ShareTokenInsufficient),
@@ -147,17 +146,9 @@ impl ConnectedUser {
                     role: role.clone(),
                 })
             }
-        } else if let ConnectedUser::Share(claims) = &self {
-            match &claims.kind {
-                ClaimsLocalType::File(library, _) => {
-                    if library == library_id {
-                        Ok(LibraryLimits::default())
-                    } else {
-                        Err(Error::ShareTokenInsufficient)
-                    }
-                }
-                _ => Err(Error::ShareTokenInsufficient),
-            }
+        } else if let ConnectedUser::Share(_) = &self {
+            // The link of one file has no role on its library: `check_file_role`.
+            Err(Error::ShareTokenInsufficient)
         } else if let ConnectedUser::UploadKey(key) = &self {
             if key.library == library_id && role == LibraryRole::Write {
                 Ok(LibraryLimits::default())
@@ -169,6 +160,8 @@ impl ConnectedUser {
         }
     }
 
+    /// The role on one file: also what a share link of that file is checked with, which
+    /// only reads it.
     pub fn check_file_role(
         &self,
         library_id: &str,
@@ -189,8 +182,8 @@ impl ConnectedUser {
             }
         } else if let ConnectedUser::Share(claims) = &self {
             match &claims.kind {
-                ClaimsLocalType::File(_, id) => {
-                    if id == file_id {
+                ClaimsLocalType::File(library, id) => {
+                    if library == library_id && id == file_id && role <= LibraryRole::Read {
                         Ok(())
                     } else {
                         Err(Error::ShareTokenInsufficient)
@@ -202,6 +195,20 @@ impl ConnectedUser {
             Err(Error::NotServerConnected)
         }
     }
+
+    /// [`Self::check_request_role`] for the request a file is stored as (a virtual
+    /// library, a plugin's source), the file itself checked before: a share link of a file
+    /// reads it too.
+    pub fn check_file_request_role(&self, library_id: &str, request: &RsRequest) -> Result<()> {
+        match self {
+            ConnectedUser::Share(ClaimsLocal {
+                kind: ClaimsLocalType::File(library, _),
+                ..
+            }) if library == library_id => Ok(()),
+            _ => self.check_request_role(library_id, request),
+        }
+    }
+
     pub fn check_request_role(&self, library_id: &str, request: &RsRequest) -> Result<()> {
         if self.is_admin() {
             Ok(())
@@ -220,13 +227,6 @@ impl ConnectedUser {
             }
         } else if let ConnectedUser::Share(claims) = &self {
             match &claims.kind {
-                ClaimsLocalType::File(library, _) => {
-                    if library == library_id {
-                        Ok(())
-                    } else {
-                        Err(Error::ShareTokenInsufficient)
-                    }
-                }
                 ClaimsLocalType::RequestUrl(url) => {
                     if *url == request.url {
                         Ok(())
@@ -834,7 +834,7 @@ mod tests {
     }
 
     #[test]
-    fn the_share_link_of_a_file_only_reads() {
+    fn the_share_link_of_a_file_only_reads_that_file() {
         let share = |kind| {
             ConnectedUser::Share(ClaimsLocal {
                 cr: "test".to_string(),
@@ -843,9 +843,23 @@ mod tests {
             })
         };
         let file = share(ClaimsLocalType::File("library".into(), "media".into()));
-        assert!(file.check_role(&UserRole::Read).is_ok());
-        assert!(file.check_role(&UserRole::Write).is_err());
-        assert!(file.check_role(&UserRole::Admin).is_err());
+        for role in [UserRole::Read, UserRole::Write, UserRole::Admin] {
+            assert!(file.check_role(&role).is_err());
+        }
+        for role in [LibraryRole::Read, LibraryRole::Write, LibraryRole::Admin] {
+            assert!(file.check_library_role("library", role.clone()).is_err());
+            let own = file.check_file_role("library", "media", role.clone());
+            assert_eq!(own.is_ok(), role == LibraryRole::Read);
+        }
+        for (library, media) in [("library", "another"), ("another", "media")] {
+            let other = file.check_file_role(library, media, LibraryRole::Read);
+            assert!(other.is_err());
+        }
+        // The request its file is stored as, never one it is given.
+        let request = RsRequest::from_url("https://files.example/1.mp4");
+        assert!(file.check_request_role("library", &request).is_err());
+        assert!(file.check_file_request_role("library", &request).is_ok());
+        assert!(file.check_file_request_role("another", &request).is_err());
         let admin = share(ClaimsLocalType::Admin);
         assert!(admin.check_role(&UserRole::Admin).is_ok());
     }

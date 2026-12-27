@@ -4,12 +4,13 @@
 
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use rs_plugin_common_interfaces::domain::server_tool::{ServerTool, ServerToolError, ServerToolId};
+use tokio::sync::RwLockReadGuard;
 
 use super::{
     ModelController,
@@ -141,26 +142,54 @@ fn version_in(id: ServerToolId, line: &str) -> String {
     version.unwrap_or(line).to_string()
 }
 
+/// The date and size of a program's file, when it is there.
+async fn file_of(path: &Path) -> Option<(SystemTime, u64)> {
+    let file = tokio::fs::metadata(path).await.ok()?;
+    Some((file.modified().ok()?, file.len()))
+}
+
+/// The version the program told, while its file is the same.
+fn known_version(id: ServerToolId, file: (SystemTime, u64)) -> Option<String> {
+    locked(&VERSIONS)
+        .get(&id)
+        .filter(|(date, size, _)| (*date, *size) == file)
+        .map(|(_, _, version)| version.clone())
+}
+
+/// The right to run a program now. yt-dlp and gallery-dl are never run while they are
+/// replaced, nor replaced while they run: `None` then, not waited for (a first download).
+/// FFmpeg may be: nothing to hold.
+fn try_running(id: ServerToolId) -> Option<Option<RwLockReadGuard<'static, ()>>> {
+    match id {
+        ServerToolId::YtDlp => YydlContext::try_running().map(Some),
+        ServerToolId::GalleryDl => gallery_dl::binary::try_execution_guard().map(Some),
+        _ => Some(None),
+    }
+}
+
 async fn status(id: ServerToolId) -> RsResult<ServerTool> {
     // Before the file is read: an update ending meanwhile is told at the next read, never
     // as ended with the version before it.
     let Update { updating, error } = UPDATES.of(id);
     let path = path_of(id).await?;
-    let file = tokio::fs::metadata(&path).await.ok();
-    let modified = file.as_ref().and_then(|file| file.modified().ok());
+    let mut file = file_of(&path).await;
     let mut version = None;
-    if let (Some(file), Some(modified)) = (&file, modified) {
-        version = locked(&VERSIONS)
-            .get(&id)
-            .filter(|(date, size, _)| (*date, *size) == (modified, file.len()))
-            .map(|(_, _, version)| version.clone());
-        if version.is_none() {
-            match version_line(&path, asks_version(id), VERSION_TIMEOUT).await {
-                Ok(line) => {
+    if let Some(asked) = file {
+        version = known_version(id, asked);
+        if version.is_none()
+            && let Some(_running) = try_running(id)
+        {
+            let told = version_line(&path, asks_version(id), VERSION_TIMEOUT).await;
+            // FFmpeg is replaced also while it runs: a version is kept only with the file
+            // that told it, another one is asked at the next read.
+            file = file_of(&path).await;
+            match told {
+                Ok(line) if file == Some(asked) => {
                     let told = version_in(id, &line);
-                    locked(&VERSIONS).insert(id, (modified, file.len(), told.clone()));
+                    locked(&VERSIONS).insert(id, (asked.0, asked.1, told.clone()));
                     version = Some(told);
                 }
+                Ok(_) => {}
                 Err(error) => log_error(
                     LogServiceType::Other,
                     format!("Unable to read the version of {path:?}: {error}"),
@@ -171,8 +200,8 @@ async fn status(id: ServerToolId) -> RsResult<ServerTool> {
     Ok(ServerTool {
         id,
         version,
-        installed: modified
-            .and_then(|date| date.duration_since(UNIX_EPOCH).ok())
+        installed: file
+            .and_then(|(date, _)| date.duration_since(UNIX_EPOCH).ok())
             .and_then(|since| i64::try_from(since.as_millis()).ok()),
         updating,
         error,

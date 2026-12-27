@@ -169,6 +169,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_share_link_reads_its_file_and_nothing_else() {
+        use crate::tools::auth::{ClaimsLocal, ClaimsLocalType};
+        let root = tempfile::tempdir().unwrap();
+        let (mc, id) = library(root.path(), None, b"shared").await;
+        let other = mc
+            .add_library_file(
+                LIBRARY,
+                "other.bin",
+                None,
+                std::io::Cursor::new(b"not shared".to_vec()),
+                &ConnectedUser::ServerAdmin,
+            )
+            .await
+            .unwrap()
+            .id;
+        let share = ConnectedUser::Share(ClaimsLocal {
+            cr: "test".into(),
+            kind: ClaimsLocalType::File(LIBRARY.into(), id.clone()),
+            exp: u64::MAX,
+        });
+        let send = async |method: &str, path: String, body: &'static str| {
+            let request = Request::builder()
+                .method(method)
+                .uri(format!("/libraries/{LIBRARY}{path}"))
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap();
+            let response = Router::new()
+                .nest("/libraries/:libraryid/medias", medias::routes(mc.clone()))
+                .nest(
+                    "/libraries/:libraryid/plugins",
+                    crate::routes::library_plugins::routes(mc.clone()),
+                )
+                .layer(axum::Extension(share.clone()))
+                .layer(middleware::from_fn(mw_range))
+                .oneshot(request)
+                .await
+                .unwrap();
+            let status = response.status();
+            (
+                status,
+                response.into_body().collect().await.unwrap().to_bytes(),
+            )
+        };
+        let (status, body) = send("GET", format!("/medias/{id}"), "").await;
+        assert_eq!((status, &body[..]), (StatusCode::OK, &b"shared"[..]));
+        let (status, _) = send("GET", format!("/medias/{id}/readiness"), "").await;
+        assert_eq!(status, StatusCode::OK);
+        // The rights pass: it has no picture.
+        let (status, _) = send("GET", format!("/medias/{id}/image"), "").await;
+        assert_ne!(status, StatusCode::FORBIDDEN);
+
+        let url = "url=https%3A%2F%2Ffiles.example%2F1";
+        for (method, path, body) in [
+            ("GET", format!("/medias/{other}"), ""),
+            ("GET", format!("/medias/{id}/metadata"), ""),
+            ("GET", format!("/medias/{other}/metadata"), ""),
+            ("GET", format!("/medias/{other}/image"), ""),
+            ("GET", format!("/medias/{other}/sharetoken"), ""),
+            ("GET", format!("/medias/{id}/sharetoken"), ""),
+            ("PATCH", format!("/medias/{id}"), "{}"),
+            ("DELETE", format!("/medias/{id}"), ""),
+            ("DELETE", format!("/medias/{other}"), ""),
+            ("GET", format!("/plugins/requests/url?{url}"), ""),
+            ("GET", format!("/plugins/requests/url/stream?{url}"), ""),
+        ] {
+            let (status, _) = send(method, path.clone(), body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+        }
+        for id in [&id, &other] {
+            assert_eq!(get(&mc, id, &[]).await.0, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
     async fn a_file_written_again_has_another_etag() {
         let root = tempfile::tempdir().unwrap();
         let (mc, id) = library(root.path(), None, b"before").await;

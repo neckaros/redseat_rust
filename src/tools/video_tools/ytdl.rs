@@ -23,7 +23,7 @@ use tokio::{
     fs::{self, File, remove_file},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
-    sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard},
+    sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
     time::timeout,
 };
 use tokio_stream::StreamExt;
@@ -130,6 +130,11 @@ impl YydlContext {
     /// Where the managed yt-dlp is, downloaded or not.
     pub async fn managed_binary_path() -> RsResult<PathBuf> {
         get_server_file_path_array(vec!["tools", FILE_NAME]).await
+    }
+
+    /// The right to run yt-dlp now, `None` while it is replaced or about to be.
+    pub fn try_running() -> Option<RwLockReadGuard<'static, ()>> {
+        YTDL_EXECUTION_LOCK.try_read().ok()
     }
 
     fn should_update(modified: Option<SystemTime>, now: SystemTime) -> bool {
@@ -289,6 +294,11 @@ impl YydlContext {
             let error = Error::Error("still running".to_string());
             return Err(Self::update_failed(ServerToolError::Busy, error));
         };
+        // One a stopped update left aside is put back first: installing removes it.
+        #[cfg(windows)]
+        Self::restore_windows_backup(target)
+            .await
+            .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;
         Self::install_downloaded_binary(&downloaded, target)
             .await
             .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;

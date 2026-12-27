@@ -16,7 +16,8 @@ background work. Root guidance applies; paths below are relative to this directo
 ## Change constraints
 
 - Keep library/user permission checks in model operations; callers include more
-  than HTTP handlers.
+  than HTTP handlers. A share link of one file only passes `check_file_role` for Read on
+  that file, never a role check (`docs/MEDIA_FILES.md` "Share link of a file").
 - For schema changes, add the next numbered SQL migration in the appropriate
   database directory and register it in that directory's `mod.rs`, following
   `include_bytes!` and `user_version` handling. Preserve upgrades from existing DBs.

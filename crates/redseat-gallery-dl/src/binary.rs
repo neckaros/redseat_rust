@@ -19,7 +19,7 @@ use rs_plugin_common_interfaces::domain::{
 };
 use tokio::{
     fs,
-    sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use super::{GalleryDlError, GalleryDlResult, local_file_path, matcher, sites};
@@ -191,11 +191,6 @@ pub async fn update_now(local_dir: &Path) -> Result<(), ServerToolError> {
     let (binary, sites_file) = paths
         .await
         .map_err(|error| failed(ServerToolError::Install, error))?;
-    // A weekly update keeps the state while it waits for the runs, however long they are.
-    let Ok(mut state) = tokio::time::timeout(IDLE_TIMEOUT, UPDATE_STATE.lock()).await else {
-        let error = GalleryDlError::internal("another update waits for what runs");
-        return Err(failed(ServerToolError::Busy, error));
-    };
     let content = fetch_binary(&binary)
         .await
         .map_err(|error| failed(ServerToolError::Download, error))?;
@@ -206,13 +201,17 @@ pub async fn update_now(local_dir: &Path) -> Result<(), ServerToolError> {
         redseat_process::version_line(&staged, "--version", CHECK_TIMEOUT)
             .await
             .map_err(|error| failed(ServerToolError::Run, error.into()))?;
-        let Some(execution) = idle(&EXECUTION_LOCK, IDLE_TIMEOUT).await else {
+        let Some((mut state, execution)) = idle(&UPDATE_STATE, &EXECUTION_LOCK, IDLE_TIMEOUT).await
+        else {
             let error = GalleryDlError::internal("still running");
             return Err(failed(ServerToolError::Busy, error));
         };
         swap_executable(&staged, &binary, &execution)
             .await
-            .map_err(|error| failed(ServerToolError::Install, error))
+            .map_err(|error| failed(ServerToolError::Install, error))?;
+        // A failed attempt before it no longer counts: the list of sites is tried again.
+        *state = UpdateState::default();
+        Ok(())
     }
     .await;
     if result.is_err() {
@@ -229,17 +228,24 @@ pub async fn update_now(local_dir: &Path) -> Result<(), ServerToolError> {
             format!("Unable to update the list of gallery-dl sites: {error}"),
         );
     }
-    state.last_error = None;
     Ok(())
 }
 
-/// The execution `lock` once nothing runs, asked again every second for `limit` at most:
-/// never waited for, as the runs to come would then wait too.
-async fn idle(lock: &RwLock<()>, limit: Duration) -> Option<RwLockWriteGuard<'_, ()>> {
+/// The update state and the execution lock once nothing runs, asked again every second for
+/// `limit` at most. Neither is waited for: the runs to come would wait behind the lock, and
+/// a weekly update keeps the state while it waits for the runs, however long they are.
+async fn idle<'a>(
+    state: &'a Mutex<UpdateState>,
+    execution: &'a RwLock<()>,
+    limit: Duration,
+) -> Option<(MutexGuard<'a, UpdateState>, RwLockWriteGuard<'a, ()>)> {
     let start = Instant::now();
     loop {
-        if let Ok(execution) = lock.try_write() {
-            return Some(execution);
+        // In the order the weekly update takes them.
+        if let Ok(state) = state.try_lock()
+            && let Ok(execution) = execution.try_write()
+        {
+            return Some((state, execution));
         }
         if start.elapsed() >= limit {
             return None;
@@ -281,6 +287,11 @@ pub async fn execution_guard() -> RwLockReadGuard<'static, ()> {
     EXECUTION_LOCK.read().await
 }
 
+/// [`execution_guard`] now, `None` while the executable is replaced or about to be.
+pub fn try_execution_guard() -> Option<RwLockReadGuard<'static, ()>> {
+    EXECUTION_LOCK.try_read().ok()
+}
+
 /// Where the executable is, downloaded or not.
 pub async fn binary_path(local_dir: &Path) -> GalleryDlResult<PathBuf> {
     Ok(local_file_path(local_dir, &["tools", FILE_NAME]).await?)
@@ -320,14 +331,22 @@ async fn download(url: &str) -> GalleryDlResult<bytes::Bytes> {
 /// Writes `content` beside `target`: the file written.
 async fn stage(target: &Path, content: &[u8], executable: bool) -> GalleryDlResult<PathBuf> {
     let temporary = target.with_file_name(format!(".{}.{}", nanoid!(), FILE_NAME));
-    fs::write(&temporary, content).await?;
-    #[cfg(unix)]
-    if executable {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).await?;
+    let written = async {
+        fs::write(&temporary, content).await?;
+        #[cfg(unix)]
+        if executable {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&temporary, std::fs::Permissions::from_mode(0o755)).await?;
+        }
+        #[cfg(not(unix))]
+        let _ = executable;
+        Ok(())
     }
-    #[cfg(not(unix))]
-    let _ = executable;
+    .await;
+    if let Err(error) = written {
+        let _ = fs::remove_file(&temporary).await;
+        return Err(error);
+    }
     Ok(temporary)
 }
 
@@ -363,22 +382,48 @@ async fn install(target: &Path, content: &[u8], executable: bool) -> GalleryDlRe
 
 /// Moves `source` onto `target`. On Windows a file still mapped by a process can't be
 /// replaced, but it can be renamed: the old one is moved aside first (put back if the
-/// move fails), then deleted when it can be.
+/// move fails), under a name of its own, then deleted when it can be: now, else at the
+/// next replacement ([`remove_replaced`]).
 async fn replace(source: &Path, target: &Path) -> GalleryDlResult<()> {
     #[cfg(windows)]
     if fs::metadata(target).await.is_ok() {
-        let backup = target.with_extension("old");
-        let _ = fs::remove_file(&backup).await;
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let backup = target.with_file_name(format!("{name}.{}{REPLACED_SUFFIX}", nanoid!()));
         fs::rename(target, &backup).await?;
         if let Err(error) = fs::rename(source, target).await {
             let _ = fs::rename(&backup, target).await;
             return Err(error.into());
         }
-        let _ = fs::remove_file(&backup).await;
+        remove_replaced(target).await;
         return Ok(());
     }
     fs::rename(source, target).await?;
     Ok(())
+}
+
+/// The end of the name of a file moved aside for a newer one.
+#[cfg(windows)]
+const REPLACED_SUFFIX: &str = ".replaced";
+
+/// Deletes the files moved aside for newer `target`s, but those still running (and the
+/// `.old` an older server left).
+#[cfg(windows)]
+async fn remove_replaced(target: &Path) {
+    let _ = fs::remove_file(target.with_extension("old")).await;
+    let (Some(folder), Some(name)) = (target.parent(), target.file_name()) else {
+        return;
+    };
+    let Ok(mut files) = fs::read_dir(folder).await else {
+        return;
+    };
+    let start = format!("{}.", name.to_string_lossy());
+    while let Ok(Some(file)) = files.next_entry().await {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(&start) && name.ends_with(REPLACED_SUFFIX) {
+            let _ = fs::remove_file(file.path()).await;
+        }
+    }
 }
 
 async fn download_binary(target: &Path) -> GalleryDlResult<()> {
@@ -452,15 +497,44 @@ mod tests {
 
     #[tokio::test]
     async fn a_run_under_way_is_not_replaced_and_lets_others_start() {
-        // A lock of its own: the other tests run gallery-dl.
+        // Locks of their own: the other tests run gallery-dl.
+        let state: &'static Mutex<UpdateState> = Box::leak(Box::default());
         let lock: &'static RwLock<()> = Box::leak(Box::default());
         let run = lock.read().await;
-        let waiting = tokio::spawn(idle(lock, Duration::from_secs(1)));
+        let waiting = tokio::spawn(idle(state, lock, Duration::from_secs(1)));
         tokio::time::sleep(Duration::from_millis(100)).await;
         let other = lock.try_read();
         assert!(other.is_ok(), "another run starts meanwhile");
         assert!(waiting.await.unwrap().is_none());
         drop((run, other));
-        assert!(idle(lock, Duration::ZERO).await.is_some());
+        // A weekly update keeps the state while it waits for a run.
+        let weekly = state.lock().await;
+        assert!(idle(state, lock, Duration::ZERO).await.is_none());
+        drop(weekly);
+        assert!(idle(state, lock, Duration::ZERO).await.is_some());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_executable_still_running_is_replaced_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(FILE_NAME);
+        let ping = PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32/ping.exe");
+        std::fs::copy(ping, &target).unwrap();
+        let mut run = tokio::process::Command::new(&target)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        for content in [b"first", b"again"] {
+            let staged = stage(&target, content, true).await.unwrap();
+            replace(&staged, &target).await.unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), content);
+        }
+        assert!(run.try_wait().unwrap().is_none(), "its run goes on");
+        run.kill().await.unwrap();
+        remove_replaced(&target).await;
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }

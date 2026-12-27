@@ -261,7 +261,7 @@ fn ffmpeg_download_client() -> VideoToolsResult<reqwest::Client> {
         .build()?)
 }
 
-/// A file or folder of an FFmpeg download in the temp folder, removed when
+/// A file or folder of an FFmpeg download (in the temp folder, or staged), removed when
 /// dropped: a failed download leaves nothing either.
 struct DownloadTemp(PathBuf);
 
@@ -296,21 +296,38 @@ async fn first_folder(extracted: &Path) -> VideoToolsResult<PathBuf> {
         .path())
 }
 
-/// Installs the downloaded `ffmpeg` and `ffprobe` beside the server. Only once both are
-/// in place are the copies an older server kept in its working folder removed: a failed
-/// download keeps whatever FFmpeg there was.
-async fn install_binaries(downloaded: &DownloadedFfmpeg) -> VideoToolsResult<()> {
-    // FFmpeg last: its version is the one shown, the old one until both are in place.
-    for (binary, target) in [
-        (&downloaded.ffprobe, VideoCommandBuilder::get_ffprobe_path()),
-        (&downloaded.ffmpeg, VideoCommandBuilder::get_ffmpeg_path()),
-    ] {
-        install_binary(binary, &target).await?;
-        remove_legacy_copy(&target).await;
+/// The downloaded `ffmpeg` and `ffprobe` copied beside those of the server, ready to take
+/// their place: a copy that fails (a full disk) changes neither.
+struct StagedFfmpeg([StagedBinary; 2]);
+
+impl StagedFfmpeg {
+    async fn of(downloaded: &DownloadedFfmpeg) -> VideoToolsResult<Self> {
+        // FFmpeg last: its version is the one shown, the old one until both are in place.
+        let probe = VideoCommandBuilder::get_ffprobe_path();
+        let ffmpeg = VideoCommandBuilder::get_ffmpeg_path();
+        Ok(Self([
+            StagedBinary::of(&downloaded.ffprobe, probe).await?,
+            StagedBinary::of(&downloaded.ffmpeg, ffmpeg).await?,
+        ]))
     }
-    FFMPEG_GENERATION.fetch_add(1, Ordering::SeqCst);
-    remove_replaced_binaries().await;
-    Ok(())
+
+    /// Puts both in place: renames only, the locks are held meanwhile.
+    async fn swap(&self) -> VideoToolsResult<()> {
+        for binary in &self.0 {
+            binary.swap().await?;
+        }
+        FFMPEG_GENERATION.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Once both are in place, removes the copies an older server kept in its working
+    /// folder: a failed download keeps whatever FFmpeg there was.
+    async fn clean(&self) {
+        for binary in &self.0 {
+            remove_legacy_copy(&binary.target).await;
+        }
+        remove_replaced_binaries().await;
+    }
 }
 
 /// A downloaded `ffmpeg` and `ffprobe`, in a temp folder removed when dropped.
@@ -363,30 +380,39 @@ async fn replace_binary(staged: &Path, target: &Path) -> std::io::Result<()> {
     tokio::fs::rename(staged, target).await
 }
 
-/// Copies `binary` beside `target` first, then puts it in its place ([`replace_binary`]):
-/// a failure never leaves a partial binary. Executable on unix.
-async fn install_binary(binary: &Path, target: &Path) -> VideoToolsResult<()> {
-    let name = target
-        .file_name()
-        .ok_or::<VideoToolsError>("FFmpeg target has no file name".into())?
-        .to_string_lossy();
-    let staged = target.with_file_name(format!("{name}.new"));
-    tokio::fs::copy(binary, &staged).await?;
-    make_executable(&staged).await?;
-    // The copy may keep the date of the archive's file: this one tells when it was installed.
-    let dated = staged.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        std::fs::File::options()
-            .write(true)
-            .open(dated)?
-            .set_modified(SystemTime::now())
-    })
-    .await;
-    if let Err(error) = replace_binary(&staged, target).await {
-        let _ = tokio::fs::remove_file(&staged).await;
-        return Err(error.into());
+/// A binary copied beside `target`, to be put in its place ([`replace_binary`]): a
+/// failure never leaves a partial binary, and a copy that is not used is removed.
+struct StagedBinary {
+    staged: DownloadTemp,
+    target: PathBuf,
+}
+
+impl StagedBinary {
+    /// Copies `binary`, executable on unix.
+    async fn of(binary: &Path, target: PathBuf) -> VideoToolsResult<Self> {
+        let name = target
+            .file_name()
+            .ok_or::<VideoToolsError>("FFmpeg target has no file name".into())?
+            .to_string_lossy();
+        let staged = DownloadTemp(target.with_file_name(format!("{name}.new")));
+        tokio::fs::copy(binary, &staged.0).await?;
+        make_executable(&staged.0).await?;
+        // The copy may keep the date of the archive's file: this one tells when it was
+        // installed.
+        let dated = staged.0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::File::options()
+                .write(true)
+                .open(dated)?
+                .set_modified(SystemTime::now())
+        })
+        .await;
+        Ok(Self { staged, target })
     }
-    Ok(())
+
+    async fn swap(&self) -> std::io::Result<()> {
+        replace_binary(&self.staged.0, &self.target).await
+    }
 }
 
 /// Lets `binary` run (on unix; Windows needs nothing).
@@ -1027,7 +1053,10 @@ impl VideoCommandBuilder {
         let _lock = FFMPEG_LOCK.write().await;
         let _probe_lock = FFPROBE_LOCK.write().await;
         let downloaded = Self::fetch_in(temp_dir).await?;
-        install_binaries(&downloaded).await
+        let staged = StagedFfmpeg::of(&downloaded).await?;
+        staged.swap().await?;
+        staged.clean().await;
+        Ok(())
     }
 
     /// Replaces FFmpeg by the newest release, whatever the one installed. Videos go on
@@ -1055,14 +1084,19 @@ impl VideoCommandBuilder {
                 .await
                 .map_err(|error| failed(ServerToolError::Run)(&error))?;
         }
-        // Nothing starts during the swap when nothing runs. Else it isn't waited for (a
-        // conversion lasts hours, and what comes after would wait too): on Windows the
-        // binary is missing for the instant between two renames, never on unix.
-        let _lock = FFMPEG_LOCK.try_write();
-        let _probe_lock = FFPROBE_LOCK.try_write();
-        install_binaries(&downloaded)
+        let staged = StagedFfmpeg::of(&downloaded)
             .await
             .map_err(|error| failed(ServerToolError::Install)(&error))?;
+        let swapped = {
+            // Nothing starts during the swap when nothing runs. Else it isn't waited for
+            // (a conversion lasts hours, and what comes after would wait too): on Windows
+            // the binary is missing for the instant between two renames, never on unix.
+            let _lock = FFMPEG_LOCK.try_write();
+            let _probe_lock = FFPROBE_LOCK.try_write();
+            staged.swap().await
+        };
+        swapped.map_err(|error| failed(ServerToolError::Install)(&error))?;
+        staged.clean().await;
         log_info(LogServiceType::Other, "Updated FFmpeg".to_string());
         Ok(())
     }
@@ -2173,14 +2207,17 @@ mod tests {
         std::fs::write(&downloaded, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
 
-        super::install_binary(&downloaded, &target).await.unwrap();
+        let staged = StagedBinary::of(&downloaded, target.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        staged.swap().await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+        // A failed copy keeps the FFmpeg there was, and one not used is removed.
+        let missing = root.path().join("missing");
+        assert!(StagedBinary::of(&missing, target.clone()).await.is_err());
+        drop(StagedBinary::of(&downloaded, target.clone()).await.unwrap());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!root.path().join("ffmpeg.new").exists());
-
-        // A failed copy keeps the FFmpeg there was.
-        let missing = root.path().join("missing");
-        assert!(super::install_binary(&missing, &target).await.is_err());
-        assert_eq!(std::fs::read(&target).unwrap(), b"new");
     }
 
     #[tokio::test]
@@ -2212,7 +2249,8 @@ mod tests {
         let downloaded = root.path().join("downloaded");
         std::fs::write(&downloaded, b"new").unwrap();
 
-        super::install_binary(&downloaded, &target).await.unwrap();
+        let staged = StagedBinary::of(&downloaded, target.clone()).await.unwrap();
+        staged.swap().await.unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(run.try_wait().unwrap().is_none(), "its run goes on");
 

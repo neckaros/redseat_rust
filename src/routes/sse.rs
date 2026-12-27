@@ -199,7 +199,7 @@ impl SseEvent {
             }
 
             // Whole-library activity: read access, but not for a token scoped to a
-            // single file, which the role check accepts for its library.
+            // single file (the role check refuses it too).
             SseEvent::EmbeddingProgress(EmbeddingProgressMessage { library, .. })
             | SseEvent::TaggingProgress(TaggingProgressMessage { library, .. }) => {
                 check_library_wide_access(user).is_ok()
