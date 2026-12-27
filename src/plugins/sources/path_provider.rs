@@ -62,6 +62,51 @@ impl PathProvider {
         &self.root
     }
 
+    /// Creates a file for `name`, named `name-2`, `name-3`... when it is taken: its source,
+    /// and the file. The name is taken as the file is created: two writes of the same name
+    /// at once never share a file.
+    async fn create_unused(&self, name: &str) -> SourcesResult<(String, File)> {
+        let mut folder = PathBuf::new();
+        if !self.for_local {
+            folder.push(Utc::now().year().to_string());
+            folder.push(Utc::now().month().to_string());
+        }
+        let mut sourcepath = folder.join(name);
+        if let Some(parent) = self.root.join(&sourcepath).parent() {
+            create_dir_all(parent).await?;
+        }
+        let mut i = 1;
+        let file = loop {
+            let file_path = self.root.join(&sourcepath);
+            if !file_path.exists() {
+                let created = File::options()
+                    .write(true)
+                    .create_new(true)
+                    .open(&file_path)
+                    .await;
+                match created {
+                    Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    created => break created?,
+                }
+            }
+            i += 1;
+            let extension = file_path.extension().and_then(|r| r.to_str());
+            let new_name = if let Some(extension) = extension {
+                name.replace(&format!(".{}", extension), &format!("-{}.{}", i, extension))
+            } else {
+                format!("{}-{}", name, i)
+            };
+            sourcepath = folder.join(new_name);
+        };
+        let source = sourcepath
+            .to_str()
+            .ok_or(SourcesError::Other(
+                "Unable to convert path to string".into(),
+            ))?
+            .to_string();
+        Ok((source, file))
+    }
+
     pub fn get_full_path(&self, source: &str) -> PathBuf {
         let mut path = self.root.clone();
         path.push(&source);
@@ -184,51 +229,9 @@ impl PathProvider {
         &self,
         name: &str,
     ) -> SourcesResult<(String, Pin<Box<dyn AsyncWrite + Send>>)> {
-        let path = self.root.clone();
-        let mut sourcepath = PathBuf::new();
-
-        if !self.for_local {
-            let year = Utc::now().year().to_string();
-            sourcepath.push(year);
-            let month = Utc::now().month().to_string();
-            sourcepath.push(month);
-        }
-        let mut folder = path.clone();
-        folder.push(&sourcepath);
-
-        let mut file_path = path.clone();
-        let original_source = sourcepath.clone();
-        sourcepath.push(&name);
-        file_path.push(&sourcepath);
-
-        if let Some(p) = file_path.parent() {
-            create_dir_all(&p).await?;
-        }
-
-        let original_name = name;
-        let mut i = 1;
-        while file_path.exists() {
-            i = i + 1;
-            let extension = file_path.extension().and_then(|r| r.to_str());
-            let new_name = if let Some(extension) = extension {
-                original_name.replace(&format!(".{}", extension), &format!("-{}.{}", i, extension))
-            } else {
-                format!("{}-{}", original_name, i)
-            };
-            file_path = path.clone();
-            sourcepath = original_source.clone();
-            sourcepath.push(new_name);
-            file_path.push(&sourcepath);
-        }
-
-        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, File::create(&file_path).await?);
-        let source = sourcepath
-            .to_str()
-            .ok_or(SourcesError::Other(
-                "Unable to convert path to string".into(),
-            ))?
-            .to_string();
-        Ok((source.to_string(), Box::pin(file)))
+        let (source, file) = self.create_unused(name).await?;
+        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, file);
+        Ok((source, Box::pin(file)))
     }
 }
 
@@ -444,51 +447,8 @@ impl Source for PathProvider {
         length: Option<u64>,
         mime: Option<String>,
     ) -> RsResult<(BoxedStringFuture, Pin<Box<dyn AsyncWrite + Send>>)> {
-        let path = self.root.clone();
-        let mut sourcepath = PathBuf::new();
-
-        if !self.for_local {
-            let year = Utc::now().year().to_string();
-            sourcepath.push(year);
-            let month = Utc::now().month().to_string();
-            sourcepath.push(month);
-        }
-        let mut folder = path.clone();
-        folder.push(&sourcepath);
-
-        let mut file_path = path.clone();
-        let original_source = sourcepath.clone();
-        let storage_name = Self::storage_filename(name);
-        sourcepath.push(&storage_name);
-        file_path.push(&sourcepath);
-
-        if let Some(p) = file_path.parent() {
-            create_dir_all(&p).await?;
-        }
-
-        let original_name = storage_name;
-        let mut i = 1;
-        while file_path.exists() {
-            i += 1;
-            let extension = file_path.extension().and_then(|r| r.to_str());
-            let new_name = if let Some(extension) = extension {
-                original_name.replace(&format!(".{}", extension), &format!("-{}.{}", i, extension))
-            } else {
-                format!("{}-{}", original_name, i)
-            };
-            file_path = path.clone();
-            sourcepath = original_source.clone();
-            sourcepath.push(new_name);
-            file_path.push(&sourcepath);
-        }
-
-        let source = sourcepath
-            .to_str()
-            .ok_or(SourcesError::Other(
-                "Unable to convert path to string".into(),
-            ))?
-            .to_string();
-        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, File::create(&file_path).await?);
+        let (source, file) = self.create_unused(&Self::storage_filename(name)).await?;
+        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, file);
 
         let source =
             Box::pin(async { Ok::<RsResult<String>, RsError>(Ok::<String, RsError>(source)) });
@@ -499,51 +459,8 @@ impl Source for PathProvider {
         &self,
         name: &str,
     ) -> RsResult<(String, Pin<Box<dyn AsyncSeekableWrite + Send>>)> {
-        let path = self.root.clone();
-        let mut sourcepath = PathBuf::new();
-
-        if !self.for_local {
-            let year = Utc::now().year().to_string();
-            sourcepath.push(year);
-            let month = Utc::now().month().to_string();
-            sourcepath.push(month);
-        }
-        let mut folder = path.clone();
-        folder.push(&sourcepath);
-
-        let mut file_path = path.clone();
-        let original_source = sourcepath.clone();
-        let storage_name = Self::storage_filename(name);
-        sourcepath.push(&storage_name);
-        file_path.push(&sourcepath);
-
-        if let Some(p) = file_path.parent() {
-            create_dir_all(&p).await?;
-        }
-
-        let original_name = storage_name;
-        let mut i = 1;
-        while file_path.exists() {
-            i += 1;
-            let extension = file_path.extension().and_then(|r| r.to_str());
-            let new_name = if let Some(extension) = extension {
-                original_name.replace(&format!(".{}", extension), &format!("-{}.{}", i, extension))
-            } else {
-                format!("{}-{}", original_name, i)
-            };
-            file_path = path.clone();
-            sourcepath = original_source.clone();
-            sourcepath.push(new_name);
-            file_path.push(&sourcepath);
-        }
-
-        let source = sourcepath
-            .to_str()
-            .ok_or(SourcesError::Other(
-                "Unable to convert path to string".into(),
-            ))?
-            .to_string();
-        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, File::create(&file_path).await?);
+        let (source, file) = self.create_unused(&Self::storage_filename(name)).await?;
+        let file = BufWriter::with_capacity(FILE_IO_BUFFER_SIZE, file);
 
         Ok((source, Box::pin(file)))
     }
@@ -681,6 +598,24 @@ mod tests {
     // for `collect`
     use serde_json::{Value, json};
     use tower::ServiceExt; // for `call`, `oneshot`, and `ready`
+
+    #[tokio::test]
+    async fn writes_of_the_same_name_at_once_get_their_own_files() {
+        let root = tempfile::tempdir().unwrap();
+        let provider = PathProvider::new_for_local(root.path().to_path_buf());
+        std::fs::write(root.path().join("a.mp4"), "kept").unwrap();
+        let writes = (0..20).map(|_| provider.create_unused("a.mp4"));
+        let mut sources: Vec<String> = futures::future::join_all(writes)
+            .await
+            .into_iter()
+            .map(|created| created.unwrap().0)
+            .collect();
+        sources.sort();
+        sources.dedup();
+        assert_eq!(sources.len(), 20);
+        assert!(!sources.contains(&"a.mp4".to_string()));
+        assert_eq!(std::fs::read(root.path().join("a.mp4")).unwrap(), b"kept");
+    }
 
     #[test]
     fn storage_filename_flattens_remote_path_segments() {

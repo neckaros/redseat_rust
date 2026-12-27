@@ -9,7 +9,7 @@ use std::process::Stdio;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use redseat_log::{LogServiceType, log_info, log_warn};
+use redseat_log::{LogServiceType, log_debug, log_info, log_warn};
 use rs_plugin_common_interfaces::RsVideoCodec;
 use rs_plugin_common_interfaces::video::VideoConvertRequest;
 use tokio::io::AsyncReadExt;
@@ -439,7 +439,7 @@ pub async fn find_crf(
                 None => break,
             }
         }
-        log_info(
+        log_debug(
             LogServiceType::Other,
             format!(
                 "VMAF of crf {crf}: {scores:?} in {:.1}s",

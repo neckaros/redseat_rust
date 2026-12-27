@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 
 use lazy_static::lazy_static;
 use nanoid::nanoid;
-use redseat_log::{LogServiceType, log_error, log_info, log_warn};
+use redseat_log::{LogServiceType, log_debug, log_error, log_info, log_warn};
 use regex::Regex;
 use rs_plugin_common_interfaces::domain::server_tool::ServerToolError;
 use rs_plugin_common_interfaces::video::{
@@ -1556,7 +1556,10 @@ impl VideoCommandBuilder {
                     "[#input#]crop='if(gte(iw,ih),ih*({num}/{denum}),iw):if(gte(iw,ih),ih,iw*({denum}/{num})):if(gte(iw,ih),iw - ih*({num}/{denum}),0):0'"
                 ),
             };
-            println!("align {:?}, crop: {}", alignment, crop_expr);
+            log_debug(
+                LogServiceType::Other,
+                format!("align {:?}, crop: {}", alignment, crop_expr),
+            );
             self.add_video_effect(crop_expr);
         }
         Ok(self)
@@ -1670,7 +1673,7 @@ impl VideoCommandBuilder {
             0 => self,
             1 => {
                 let first = intervals.first().unwrap();
-                println!("set interval {:?}", first);
+                log_debug(LogServiceType::Other, format!("set interval {:?}", first));
                 self.add_input_option("-ss")
                     .add_input_option(first.start.to_string());
                 self.expected_start = Some(first.start);
@@ -1752,9 +1755,12 @@ impl VideoCommandBuilder {
         let mut frames = probe.as_ref().and_then(|p| p.number_of_video_frames());
         let duration = probe.and_then(|p: FfprobeResult| p.duration());
 
-        println!(
-            "{:?} / {:?} / {:?}",
-            duration, frames, self.expected_duration
+        log_debug(
+            LogServiceType::Other,
+            format!(
+                "{:?} / {:?} / {:?}",
+                duration, frames, self.expected_duration
+            ),
         );
         if let (Some(duration), Some(all_frames), Some(expected_duration)) =
             (duration, frames, self.expected_duration)
@@ -1767,7 +1773,7 @@ impl VideoCommandBuilder {
             frames = Some((all_frames as f64 * (expected_duration / duration)) as isize);
         }
 
-        println!("=> {:?}", frames);
+        log_debug(LogServiceType::Other, format!("=> {:?}", frames));
         self.apply_common_args();
 
         if let Some(format) = &self.format {
@@ -1787,10 +1793,11 @@ impl VideoCommandBuilder {
             // A dropped run stops ffmpeg.
             .kill_on_drop(true);
 
-        println!(
+        let command = format!(
             "Video command: {}",
             without_query(&self.cmd.printable().to_string(), &path)
         );
+        log_debug(LogServiceType::Other, command.clone());
 
         // Run the child command
         let mut child = self.cmd.spawn()?;
@@ -1832,7 +1839,10 @@ impl VideoCommandBuilder {
                         if let Some(sender) = &self.progress {
                             let _ = sender.send(percent).await;
                         } else {
-                            println!("\rProgress: {}%", round(percent * 100_f64, 1));
+                            log_debug(
+                                LogServiceType::Other,
+                                format!("Progress: {}%", round(percent * 100_f64, 1)),
+                            );
                         }
                     } else {
                         log_error(
@@ -1852,6 +1862,7 @@ impl VideoCommandBuilder {
         let status = child.wait().await?;
         self.clean().await?;
         if !status.success() {
+            log_error(LogServiceType::Other, command);
             for line in lines {
                 log_error(LogServiceType::Other, line);
             }
@@ -1895,9 +1906,15 @@ impl VideoCommandBuilder {
                 if let Some(frames) = frames {
                     let frame_number = line_spit[1].parse::<isize>().unwrap();
                     let percent = frame_number as f64 / frames as f64 * 100 as f64;
-                    println!("\rProgress: {}%", round(percent, 1));
+                    log_debug(
+                        LogServiceType::Other,
+                        format!("Progress: {}%", round(percent, 1)),
+                    );
                 } else {
-                    println!("\rProgress: {} frames", line_spit[1]);
+                    log_debug(
+                        LogServiceType::Other,
+                        format!("Progress: {} frames", line_spit[1]),
+                    );
                 }
             }
         }
@@ -2116,9 +2133,15 @@ pub async fn convert(uri: &str, to: &str, args: Option<Vec<String>>) {
             if let Some(frames) = frames {
                 let frame_number = line_spit[1].parse::<isize>().unwrap();
                 let percent = frame_number as f64 / frames as f64 * 100 as f64;
-                println!("\rProgress: {}%", round(percent, 1));
+                log_debug(
+                    LogServiceType::Other,
+                    format!("Progress: {}%", round(percent, 1)),
+                );
             } else {
-                println!("\rProgress: {} frames", line_spit[1]);
+                log_debug(
+                    LogServiceType::Other,
+                    format!("Progress: {} frames", line_spit[1]),
+                );
             }
         }
     }
@@ -2166,7 +2189,7 @@ pub async fn concat_videos_in(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    println!("Concat command: {:?}", cmd);
+    log_debug(LogServiceType::Other, format!("Concat command: {:?}", cmd));
 
     let mut child = cmd
         .spawn()
@@ -2175,14 +2198,18 @@ pub async fn concat_videos_in(
     let stderr = child.stderr.take().unwrap();
     let reader = BufReader::new(stderr);
     let mut lines = reader.lines();
+    let mut messages = vec![];
     while let Some(line) = lines.next_line().await.unwrap_or(None) {
-        println!("ffmpeg concat: {}", line);
+        messages.push(line);
     }
 
     let status = child.wait().await?;
     let _ = tokio::fs::remove_file(&list_path).await;
 
     if !status.success() {
+        for message in messages {
+            log_error(LogServiceType::Other, format!("ffmpeg concat: {message}"));
+        }
         Err(VideoToolsError::Message("FFmpeg concat failed".to_string()))
     } else {
         Ok(())
