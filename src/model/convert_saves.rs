@@ -15,9 +15,10 @@ use tokio::{
 };
 use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
-use super::{ModelController, medias::public_message, users::ConnectedUser};
+use super::{ModelController, error::Error, medias::public_message, users::ConnectedUser};
 use crate::{
     domain::{
+        MediaElement,
         media::{ConvertMessage, ConvertProgress, Media, MediaForUpdate},
         plugin_convert_queue::{
             PluginConvertQueueForUpdate, PluginConvertQueueItem, PluginConvertQueueStatus,
@@ -282,7 +283,7 @@ impl ModelController {
     }
 
     /// Downloads `link`, what the job `item` made, as a new media of its library, with the
-    /// source's infos. Stopped by `cancel` until the file is read.
+    /// source's infos, or gives the media that is this file already. Stopped by `cancel` until the file is read.
     async fn add_converted_file(
         &self,
         item: &PluginConvertQueueItem,
@@ -343,6 +344,11 @@ impl ModelController {
                 Err(error) => Err(error),
             };
             match added {
+                // There already, as when the server stopped once it was added: its
+                // transfer ended with `Duplicate`.
+                Err(RsError::Model(Error::Duplicate(_, MediaElement::Media(existing)))) => {
+                    return Ok(existing);
+                }
                 Err(error) if attempt < SAVE_ATTEMPTS && !cancel.is_cancelled() => log_warn(
                     LogServiceType::Source,
                     format!(
@@ -506,6 +512,37 @@ mod tests {
             .unwrap();
         assert_eq!(media.name, "video.mp4");
         assert_eq!(converted_files(root.path()), 1);
+    }
+
+    #[tokio::test]
+    async fn a_file_already_added_gives_its_media() {
+        let root = tempfile::tempdir().unwrap();
+        let (mc, item) = controller(root.path()).await;
+        let link = link("whole").await;
+        let cancel = CancellationToken::new();
+        let added = mc.add_converted_file(&item, link.clone(), &cancel).await;
+        let mut events = mc.sse_tx.subscribe();
+        let again = mc.add_converted_file(&item, link, &cancel).await;
+        let id = added.unwrap().id;
+        assert_ne!(id, "source");
+        assert_eq!(again.unwrap().id, id);
+        converted_files_are(root.path(), 1).await;
+        // One transfer, ended once, by the media it is.
+        let ended = async {
+            loop {
+                if let SseEvent::UploadProgress(message) = events.recv().await.unwrap()
+                    && message.progress.kind != RsProgressType::Transfert
+                {
+                    break message.progress.kind;
+                }
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        assert_eq!(ended.unwrap(), RsProgressType::Duplicate(id));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok(event) = events.try_recv() {
+            assert!(!matches!(event, SseEvent::UploadProgress(_)));
+        }
     }
 
     #[tokio::test]

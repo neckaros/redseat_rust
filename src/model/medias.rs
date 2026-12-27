@@ -2257,18 +2257,6 @@ impl ModelController {
             ..Default::default()
         };
 
-        // After the transfer's own progress, never before.
-        let _ = tx_progress
-            .send(RsProgress {
-                media: None,
-                id: upload_id,
-                total: infos.size,
-                current: infos.size,
-                kind: RsProgressType::Finished,
-                filename: Some(new_file.name.clone()),
-            })
-            .await;
-
         new_file.kind = file_type_from_mime_or_filename(&new_file.mimetype, &new_file.name);
 
         let store = self.store.get_library_store(library_id)?;
@@ -2279,8 +2267,20 @@ impl ModelController {
         let inserting = self.store.get_library_store(library_id)?;
         m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
+        let size = infos.size;
         self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
+        // The transfer's last event: after its progress, once nothing can fail it.
+        let _ = tx_progress
+            .send(RsProgress {
+                media: None,
+                id: upload_id,
+                total: size,
+                current: size,
+                kind: RsProgressType::Finished,
+                filename: Some(filename.to_owned()),
+            })
+            .await;
         let library: crate::model::libraries::ServerLibraryForRead = self
             .get_library(library_id, &ConnectedUser::ServerAdmin)
             .await?
