@@ -2123,19 +2123,40 @@ impl ModelController {
         reader: T,
         requesting_user: &ConnectedUser,
     ) -> RsResult<Media> {
+        let mut infos = infos.unwrap_or_default();
+        let upload_id = infos.upload_id.get_or_insert_with(|| nanoid!()).clone();
+        let tx_progress = self.create_progress_sender(library_id.to_owned(), Some(upload_id), None);
+        self.add_library_file_telling(
+            library_id,
+            filename,
+            infos,
+            reader,
+            tx_progress,
+            requesting_user,
+        )
+        .await
+    }
+
+    /// As [`Self::add_library_file`], its progress told to `tx_progress`: the caller can
+    /// tell there how it ended, after all of it.
+    pub(super) async fn add_library_file_telling<T: Sized + AsyncRead + Send + Unpin>(
+        &self,
+        library_id: &str,
+        filename: &str,
+        mut infos: MediaForUpdate,
+        reader: T,
+        tx_progress: mpsc::Sender<RsProgress>,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
         if requesting_user.check_upload_key(library_id).is_ok() {
             // UploadKey: allowed to write medias
         } else {
             requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         }
         let store = self.store.get_library_store(library_id)?;
-        let mut infos = infos.unwrap_or_default();
         let upload_id = infos.upload_id.clone().unwrap_or_else(|| nanoid!());
         let crypted = self.cache_get_library_crypt(library_id).await;
         let m = self.source_for_library(&library_id).await?;
-
-        let tx_progress =
-            self.create_progress_sender(library_id.to_owned(), Some(upload_id.clone()), None);
 
         let mut progress_reader = ProgressReader::new(
             reader,
@@ -2236,19 +2257,17 @@ impl ModelController {
             ..Default::default()
         };
 
-        let message = UploadProgressMessage {
-            library: library_id.to_owned(),
-            progress: RsProgress {
+        // After the transfer's own progress, never before.
+        let _ = tx_progress
+            .send(RsProgress {
                 media: None,
                 id: upload_id,
                 total: infos.size,
                 current: infos.size,
                 kind: RsProgressType::Finished,
                 filename: Some(new_file.name.clone()),
-            },
-            ..Default::default()
-        };
-        self.send_upload_progress(message);
+            })
+            .await;
 
         new_file.kind = file_type_from_mime_or_filename(&new_file.mimetype, &new_file.name);
 

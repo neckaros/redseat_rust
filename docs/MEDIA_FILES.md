@@ -113,6 +113,10 @@ gone, a duplicate, a database error) removes the file from the storage, tried ag
 a few seconds while Windows still holds it. Nothing is renamed after the write, which a
 plugin's storage would do slowly.
 
+On a disk, a name already taken gets a number (`video-2.mp4`). The name is taken by
+creating the file (`PathProvider::create_unused`), so two writes of the same name at once
+never share a file.
+
 A plugin's storage gets only a finished file: its upload is sent when the writer is shut
 down. A write stopped before (which ends the upload's stream as a shutdown does) fails
 the upload instead of storing what came so far as the whole file. A writer of a library

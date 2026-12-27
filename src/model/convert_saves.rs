@@ -18,7 +18,7 @@ use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 use super::{ModelController, medias::public_message, users::ConnectedUser};
 use crate::{
     domain::{
-        media::{ConvertMessage, ConvertProgress, Media, MediaForUpdate, UploadProgressMessage},
+        media::{ConvertMessage, ConvertProgress, Media, MediaForUpdate},
         plugin_convert_queue::{
             PluginConvertQueueForUpdate, PluginConvertQueueItem, PluginConvertQueueStatus,
         },
@@ -302,6 +302,8 @@ impl ModelController {
         // One transfer for the apps, whatever the attempts.
         let upload_id = nanoid!();
         infos.upload_id = Some(upload_id.clone());
+        let progress =
+            self.create_progress_sender(item.library_id.clone(), Some(upload_id.clone()), None);
 
         let mut transferring = false;
         let mut attempt = 0;
@@ -326,11 +328,12 @@ impl ModelController {
                     if reader.mime.is_some() {
                         infos.mimetype = reader.mime.clone();
                     }
-                    self.add_library_file(
+                    self.add_library_file_telling(
                         &item.library_id,
                         &item.filename,
-                        Some(infos),
+                        infos,
                         UntilCancelled::new(reader.stream, cancel),
+                        progress.clone(),
                         &ConnectedUser::ServerAdmin,
                     )
                     .await
@@ -349,21 +352,19 @@ impl ModelController {
             }
         };
         if let (Err(error), true) = (&added, transferring) {
-            // The apps show its transfer: it ends too.
+            // The apps show its transfer: it ends too, after all its progress.
             let reason = match cancel.is_cancelled() {
                 true => "canceled".to_string(),
                 false => public_message(error),
             };
-            self.send_upload_progress(UploadProgressMessage {
-                library: item.library_id.clone(),
-                progress: RsProgress {
+            let _ = progress
+                .send(RsProgress {
                     id: upload_id,
                     filename: Some(item.filename.clone()),
                     kind: RsProgressType::Failed(reason),
                     ..Default::default()
-                },
-                ..Default::default()
-            });
+                })
+                .await;
         }
         added
     }
@@ -508,15 +509,17 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(5), saving).await;
         assert!(ended.expect("stopped at once").unwrap().is_err());
         assert_eq!(converted_files(root.path()), 0);
-        let mut failed = vec![];
-        while let Ok(event) = events.try_recv() {
-            if let SseEvent::UploadProgress(message) = event
-                && let RsProgressType::Failed(reason) = message.progress.kind
-            {
-                failed.push(reason);
+        let failed = async {
+            loop {
+                if let SseEvent::UploadProgress(message) = events.recv().await.unwrap()
+                    && let RsProgressType::Failed(reason) = message.progress.kind
+                {
+                    break reason;
+                }
             }
-        }
-        assert_eq!(failed, ["canceled"]);
+        };
+        let failed = tokio::time::timeout(Duration::from_secs(5), failed).await;
+        assert_eq!(failed.unwrap(), "canceled");
     }
 
     #[tokio::test]
