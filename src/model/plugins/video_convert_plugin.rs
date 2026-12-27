@@ -21,7 +21,7 @@ use crate::{
         users::{ConnectedUser, UserRole},
     },
     plugins::{PluginManager, plugin_call_error},
-    tools::log::log_error,
+    tools::log::{LogServiceType, log_debug, log_error},
 };
 use tokio::sync::mpsc::Sender;
 
@@ -96,7 +96,13 @@ impl PluginManager {
         let mut results = vec![];
         for plugin_with_cred in plugins {
             if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-                println!("PLUGIN {}", plugin_with_cred.plugin.name);
+                log_debug(
+                    LogServiceType::Plugin,
+                    format!(
+                        "Plugin {}: get_all_convert_capabilities",
+                        plugin_with_cred.plugin.name
+                    ),
+                );
                 if plugin
                     .infos
                     .capabilities
@@ -133,7 +139,13 @@ impl PluginManager {
         plugin_with_cred: PluginWithCredential,
     ) -> RsResult<RsVideoCapabilities> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {}", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!(
+                    "Plugin {}: get_convert_capabilities",
+                    plugin_with_cred.plugin.name
+                ),
+            );
             if plugin
                 .infos
                 .capabilities
@@ -233,7 +245,10 @@ impl PluginManager {
         job: RsVideoTranscodeJobPluginRequest,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {} - convert submit", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!("Plugin {}: convert_submit", plugin_with_cred.plugin.name),
+            );
             if plugin
                 .infos
                 .capabilities
@@ -273,7 +288,10 @@ impl PluginManager {
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {} - convert_status", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!("Plugin {}: convert_status", plugin_with_cred.plugin.name),
+            );
             let action = RsVideoTranscodeJobPluginAction {
                 job_id: job_id.to_string(),
                 credentials: plugin_with_cred
@@ -321,7 +339,10 @@ impl PluginManager {
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeCancelResponse> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {}", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!("Plugin {}: convert_cancel", plugin_with_cred.plugin.name),
+            );
             if plugin
                 .infos
                 .capabilities
@@ -365,7 +386,10 @@ impl PluginManager {
         job_id: &str,
     ) -> RsResult<RsRequest> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {} - convert_link", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!("Plugin {}: convert_link", plugin_with_cred.plugin.name),
+            );
             if plugin
                 .infos
                 .capabilities
@@ -420,7 +444,10 @@ impl PluginManager {
         job_id: &str,
     ) -> RsResult<RsVideoTranscodeJobStatus> {
         if let Some(plugin) = self.plugin_for_call(&plugin_with_cred).await {
-            println!("PLUGIN {} - convert_clean", plugin_with_cred.plugin.name);
+            log_debug(
+                LogServiceType::Plugin,
+                format!("Plugin {}: convert_clean", plugin_with_cred.plugin.name),
+            );
             let action = RsVideoTranscodeJobPluginAction {
                 job_id: job_id.to_string(),
                 credentials: plugin_with_cred

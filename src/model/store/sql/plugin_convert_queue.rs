@@ -162,28 +162,6 @@ impl SqliteStore {
         Ok(row)
     }
 
-    pub async fn count_active_plugin_convert_jobs(&self, plugin_id: &str) -> Result<usize> {
-        let plugin_id = plugin_id.to_string();
-        let row = self
-            .server_store
-            .call(move |conn| {
-                let count: usize = conn.query_row(
-                    "SELECT COUNT(*) FROM plugin_convert_queue
-                     WHERE plugin_id = ? AND status IN (?, ?, ?)",
-                    params![
-                        plugin_id,
-                        PluginConvertQueueStatus::Submitted.to_string(),
-                        PluginConvertQueueStatus::Downloading.to_string(),
-                        PluginConvertQueueStatus::Processing.to_string(),
-                    ],
-                    |row| row.get(0),
-                )?;
-                Ok(count)
-            })
-            .await?;
-        Ok(row)
-    }
-
     pub async fn list_queued_plugin_convert_jobs(
         &self,
         plugin_id: &str,
@@ -379,13 +357,8 @@ mod tests {
             .unwrap();
         assert_eq!(queued[0].request.crf, Some(29));
 
-        assert_eq!(
-            store
-                .count_active_plugin_convert_jobs("plugin-1")
-                .await
-                .unwrap(),
-            0
-        );
+        let active = store.list_active_plugin_convert_jobs().await.unwrap();
+        assert!(active.is_empty());
 
         store
             .update_plugin_convert_queue_item(
@@ -399,14 +372,6 @@ mod tests {
             )
             .await
             .unwrap();
-
-        assert_eq!(
-            store
-                .count_active_plugin_convert_jobs("plugin-1")
-                .await
-                .unwrap(),
-            1
-        );
 
         let active = store.list_active_plugin_convert_jobs().await.unwrap();
         assert_eq!(active.len(), 1);

@@ -14,6 +14,7 @@ pub mod books;
 pub mod channels;
 mod convert_progress;
 mod convert_quality;
+mod convert_saves;
 pub mod deleted;
 pub mod embeddings;
 pub mod entity_images;
@@ -193,6 +194,8 @@ pub struct ModelController {
     pub convert_samples: Arc<RwLock<HashMap<String, std::path::PathBuf>>>,
     /// Plugin jobs whose status could not be read: failures in a row, since when.
     pub plugin_convert_status_failures: Arc<RwLock<HashMap<String, (usize, std::time::Instant)>>>,
+    /// The files of plugin jobs being saved in their library.
+    plugin_convert_saves: Arc<convert_saves::PluginConvertSaves>,
     /// The time left of the conversions running, sent with their progress.
     convert_times_left: Arc<convert_progress::ConvertTimesLeft>,
 
@@ -276,6 +279,7 @@ impl ModelController {
             plugin_convert_leftovers: Arc::new(RwLock::new(HashMap::new())),
             convert_samples: Arc::new(RwLock::new(HashMap::new())),
             plugin_convert_status_failures: Arc::new(RwLock::new(HashMap::new())),
+            plugin_convert_saves: Default::default(),
             convert_times_left: Default::default(),
 
             backup_processes: Arc::new(RwLock::new(vec![])),

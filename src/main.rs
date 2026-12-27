@@ -107,7 +107,12 @@ async fn main() -> Result<()> {
         |line| {
             println!("Extism Log: {}", line);
         },
-        "info",
+        // Plugins tell each call at `info`: a conversion's status, every 2 seconds.
+        if tools::log::debug_enabled() {
+            "info"
+        } else {
+            "warn"
+        },
     )?;
 
     tools::video_tools::remove_replaced_binaries().await;

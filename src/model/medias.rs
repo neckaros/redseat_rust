@@ -137,7 +137,6 @@ pub(super) const PLUGIN_CONVERT_STATUS_MAX_FAILURES: usize = 3;
 /// errors, or nothing, for a while.
 pub(super) const PLUGIN_CONVERT_STATUS_FAILURE_GRACE: Duration = Duration::from_secs(3 * 60);
 const PLUGIN_CONVERT_STATUS_ERROR: &str = "Unable to retrieve conversion status";
-const PLUGIN_CONVERT_FINALIZATION_ERROR: &str = "Unable to save converted video";
 const PLUGIN_CONVERT_SUBMISSION_ERROR: &str = "Unable to start conversion";
 
 /// Side of the square a video frame fits in (`get_video_thumb`): the frames thumbnails,
@@ -4459,7 +4458,8 @@ impl ModelController {
         requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
 
         if let Some(job_id) = &item.plugin_job_id {
-            if item.status.is_active() {
+            // Done there while its file is saved: the save stops, and cleans it.
+            if item.status.is_active() && !self.plugin_convert_saves.cancel(id) {
                 // A plugin that cannot cancel (no `convert_cancel`, or its service has no
                 // cancel) still has its job removed here: its remote job runs to its end,
                 // unread.
@@ -4478,7 +4478,9 @@ impl ModelController {
             }
         }
 
-        self.store.remove_plugin_convert_queue_item(id).await?;
+        let removed = self.store.remove_plugin_convert_queue_item(id).await;
+        self.plugin_convert_saves.remove(id);
+        removed?;
         self.clear_plugin_convert_status_failures(id).await;
         // Once its row is gone: a measure starting now finds no job, one under way stops.
         {
@@ -4505,9 +4507,13 @@ impl ModelController {
         Ok(())
     }
 
-    async fn tick_plugin_convert_queue(&self) -> crate::Result<()> {
+    pub(super) async fn tick_plugin_convert_queue(&self) -> crate::Result<()> {
+        let saving = self.plugin_convert_saves.ids();
         let active = self.store.list_active_plugin_convert_jobs().await?;
         for item in active {
+            if saving.contains(&item.id) {
+                continue;
+            }
             if let Err(error) = self.poll_plugin_convert_queue_item(item.clone()).await {
                 log_error(
                     LogServiceType::Source,
@@ -4555,10 +4561,13 @@ impl ModelController {
             .list_queued_plugin_convert_jobs(plugin_id)
             .await?;
         let mut capacity = if let Some(limit) = limit {
-            let active = self
-                .store
-                .count_active_plugin_convert_jobs(plugin_id)
-                .await?;
+            // A job being saved is done there: its place is free.
+            let saving = self.plugin_convert_saves.ids();
+            let active = self.store.list_active_plugin_convert_jobs().await?;
+            let active = active
+                .iter()
+                .filter(|item| item.plugin_id == plugin_id && !saving.contains(&item.id))
+                .count();
             // A measure encodes its samples on the plugin: it takes a place too.
             limit.saturating_sub(active + self.plugin_convert_jobs_measuring(plugin_id).await)
         } else {
@@ -4760,23 +4769,17 @@ impl ModelController {
 
         match current_status.status {
             RsVideoTranscodeStatus::Completed => {
-                if let Err(error) = self
-                    .finish_plugin_convert_queue_item(item.clone(), &job_id)
-                    .await
-                {
-                    log_error(
-                        LogServiceType::Source,
-                        format!(
-                            "Failed to finalize plugin convert job {}: {:#}",
-                            item.id, error
-                        ),
-                    );
-                    self.fail_plugin_convert_queue_item(
-                        &item,
-                        PLUGIN_CONVERT_FINALIZATION_ERROR.to_string(),
+                self.store
+                    .update_plugin_convert_queue_item(
+                        &item.id,
+                        PluginConvertQueueForUpdate {
+                            status: Some(PluginConvertQueueStatus::Processing),
+                            progress: Some(1.0),
+                            ..Default::default()
+                        },
                     )
                     .await?;
-                }
+                self.start_plugin_convert_save(item, &job_id);
             }
             RsVideoTranscodeStatus::Failed => {
                 self.fail_plugin_convert_queue_item(&item, "Plugin conversion failed".to_string())
@@ -4858,154 +4861,7 @@ impl ModelController {
             .remove(item_id);
     }
 
-    async fn finish_plugin_convert_queue_item(
-        &self,
-        item: PluginConvertQueueItem,
-        job_id: &str,
-    ) -> crate::Result<()> {
-        let link = self.convert_link(job_id, &item.plugin_id).await?;
-        log_info(
-            LogServiceType::Source,
-            format!("Got convert link result for {}: {:?}", item.id, link),
-        );
-
-        let store = self.store.get_library_store(&item.library_id)?;
-        let media = store
-            .get_media(&item.media_id, None)
-            .await?
-            .ok_or(SourcesError::UnableToFindMedia(
-                item.library_id.clone(),
-                item.media_id.clone(),
-                "finish_plugin_convert_queue_item".to_string(),
-            ))?
-            .item;
-        let media_progress: MediaForUpdate = media.into();
-
-        let mut attempts = 0;
-        let max_attempts = 3;
-        let media_result = loop {
-            attempts += 1;
-            let source = SourceRead::Request(link.clone());
-            match source
-                .into_reader(
-                    Some(&item.library_id),
-                    None,
-                    None,
-                    Some((self.clone(), &ConnectedUser::ServerAdmin)),
-                    None,
-                )
-                .await
-            {
-                Ok(reader) => {
-                    let mut converted_infos = media_progress.clone();
-                    converted_infos.size = reader.size;
-                    if reader.mime.is_some() {
-                        converted_infos.mimetype = reader.mime.clone();
-                    }
-                    match self
-                        .add_library_file(
-                            &item.library_id,
-                            &item.filename,
-                            Some(converted_infos),
-                            reader.stream,
-                            &ConnectedUser::ServerAdmin,
-                        )
-                        .await
-                    {
-                        Ok(media) => break Ok(media),
-                        Err(e) if attempts >= max_attempts => break Err(e),
-                        Err(e) => {
-                            log_warn(
-                                LogServiceType::Source,
-                                format!(
-                                    "Attempt {}/{} failed for plugin convert {}: {:?}",
-                                    attempts, max_attempts, item.id, e
-                                ),
-                            );
-                        }
-                    }
-                }
-                Err(e) if attempts >= max_attempts => break Err(e),
-                Err(e) => {
-                    log_warn(
-                        LogServiceType::Source,
-                        format!(
-                            "Attempt {}/{} failed to create reader for plugin convert {}: {:?}",
-                            attempts, max_attempts, item.id, e
-                        ),
-                    );
-                }
-            }
-        }?;
-
-        if let Err(e) = store
-            .copy_media_relations(item.media_id.clone(), media_result.id.clone())
-            .await
-        {
-            tracing::warn!("Failed to copy relations to converted media: {:?}", e);
-        }
-
-        if let Ok(existing_thumb) = self
-            .media_image(
-                &item.library_id,
-                &item.media_id,
-                None,
-                &ConnectedUser::ServerAdmin,
-            )
-            .await
-        {
-            if let Err(e) = self
-                .update_media_image(
-                    &item.library_id,
-                    &media_result.id,
-                    existing_thumb.stream,
-                    &ConnectedUser::ServerAdmin,
-                )
-                .await
-            {
-                tracing::warn!("Failed to copy thumbnail to converted media: {:?}", e);
-            }
-        }
-
-        if let Err(e) = self.convert_clean(job_id, &item.plugin_id).await {
-            log_error(
-                LogServiceType::Source,
-                format!("Failed to clean plugin convert job {}: {:?}", item.id, e),
-            );
-        }
-
-        self.store
-            .update_plugin_convert_queue_item(
-                &item.id,
-                PluginConvertQueueForUpdate {
-                    status: Some(PluginConvertQueueStatus::Completed),
-                    progress: Some(1.0),
-                    converted_id: Some(media_result.id.clone()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-
-        self.send_convert_progress(ConvertMessage {
-            library: item.library_id.clone(),
-            progress: ConvertProgress {
-                measuring: false,
-                gain: None,
-                id: item.id.clone(),
-                filename: item.filename.clone(),
-                converted_id: Some(media_result.id),
-                done: true,
-                percent: 1.0,
-                status: RsVideoTranscodeStatus::Completed,
-                remaining_secondes: None,
-                request: Some(item.request.clone()),
-            },
-        });
-
-        Ok(())
-    }
-
-    async fn fail_plugin_convert_queue_item(
+    pub(super) async fn fail_plugin_convert_queue_item(
         &self,
         item: &PluginConvertQueueItem,
         error: String,
@@ -5969,7 +5825,7 @@ impl ModelController {
 /// What a failure event says of `error`: every reader of the library gets the event, so
 /// an error holding a request says only what its HTTP answer says
 /// ([`Error::public_message`]).
-fn public_message(error: &RsError) -> String {
+pub(super) fn public_message(error: &RsError) -> String {
     match error {
         RsError::Model(error) => error.public_message(),
         other => format!("{:#}", other),
