@@ -165,6 +165,15 @@ impl std::error::Error for Error {}
 
 // endregion: --- Error Boilerplate
 
+/// What a failed request says, without its link: it can hold a token.
+pub(super) fn request_message(error: &reqwest::Error) -> String {
+    let message = error.to_string();
+    match error.url() {
+        Some(url) => message.replace(url.as_str(), "its link"),
+        None => message,
+    }
+}
+
 impl Error {
     /// What the error says to everyone who may see it (an event every reader of a
     /// library gets): an error holding a request says what its HTTP answer says, so the
@@ -182,6 +191,7 @@ impl Error {
                 }
             }
             Error::Blocked(need) => super::blockers::waiting_message(need),
+            Error::Reqwest(error) => request_message(error),
             other => format!("{other:#}"),
         }
     }

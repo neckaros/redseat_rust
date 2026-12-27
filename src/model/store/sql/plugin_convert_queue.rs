@@ -205,13 +205,15 @@ impl SqliteStore {
         Ok(row)
     }
 
+    /// Whether the job is still there: `false` once removed.
     pub async fn update_plugin_convert_queue_item(
         &self,
         id: &str,
         update: PluginConvertQueueForUpdate,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let id = id.to_string();
-        self.server_store
+        let there = self
+            .server_store
             .call(move |conn| {
                 let mut updates = Vec::new();
                 let mut values: Vec<Box<dyn rusqlite::ToSql + Send>> = Vec::new();
@@ -237,19 +239,22 @@ impl SqliteStore {
                     values.push(Box::new(error));
                 }
 
+                let mut there = true;
                 if !updates.is_empty() {
                     values.push(Box::new(id));
                     let sql = format!(
                         "UPDATE plugin_convert_queue SET {} WHERE id = ?",
                         updates.join(", ")
                     );
-                    conn.execute(&sql, params_from_iter(values.iter().map(|v| v.as_ref())))?;
+                    let changed =
+                        conn.execute(&sql, params_from_iter(values.iter().map(|v| v.as_ref())))?;
+                    there = changed > 0;
                 }
 
-                Ok(())
+                Ok(there)
             })
             .await?;
-        Ok(())
+        Ok(there)
     }
 
     /// Replaces the request of a job its plugin doesn't have yet.

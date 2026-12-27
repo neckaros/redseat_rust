@@ -26,7 +26,7 @@ use crate::{
     },
     error::{RsError, RsResult},
     plugins::sources::{SourceRead, error::SourcesError},
-    tools::log::{LogServiceType, log_debug, log_error, log_warn},
+    tools::log::{LogServiceType, log_error, log_warn},
 };
 
 const PLUGIN_CONVERT_FINALIZATION_ERROR: &str = "Unable to save converted video";
@@ -74,17 +74,11 @@ impl PluginConvertSaves {
         Some(cancel)
     }
 
-    /// Stops the save of `id`, kept in the list until [`Self::remove`]. Whether it had one.
-    pub fn cancel(&self, id: &str) -> bool {
-        let running = self.running();
-        let save = running.get(id);
-        if let Some(cancel) = save {
-            cancel.cancel();
-        }
-        save.is_some()
+    pub fn contains(&self, id: &str) -> bool {
+        self.running().contains_key(id)
     }
 
-    /// Forgets the job `id`, its row gone, and stops a save that started meanwhile.
+    /// Forgets the job `id`, its row ended or gone, and stops its save if it is under way.
     pub fn remove(&self, id: &str) {
         if let Some(cancel) = self.running().remove(id) {
             cancel.cancel();
@@ -134,18 +128,6 @@ impl ModelController {
             return;
         };
         item.progress = 1.0;
-        // Encoded: 100%, not where the last read left it.
-        self.send_convert_progress(ConvertMessage {
-            library: item.library_id.clone(),
-            progress: ConvertProgress {
-                id: item.id.clone(),
-                filename: item.filename.clone(),
-                percent: 1.0,
-                status: RsVideoTranscodeStatus::Processing,
-                request: Some(item.request.clone()),
-                ..Default::default()
-            },
-        });
         let (mc, job_id) = (self.clone(), job_id.to_string());
         tokio::spawn(async move {
             // In a task of its own: a panic in it still ends the save here.
@@ -157,17 +139,13 @@ impl ModelController {
             let saved = save
                 .await
                 .unwrap_or_else(|error| Err(RsError::Error(error.to_string())));
-            if let Err(error) = saved {
-                if cancel.is_cancelled() {
-                    // Removed: only the plugin's copy is left.
-                    mc.clean_plugin_convert(&item, &job_id).await;
-                    return;
-                }
+            if let (Err(error), false) = (&saved, cancel.is_cancelled()) {
                 log_error(
                     LogServiceType::Source,
                     format!(
-                        "Failed to finalize plugin convert job {}: {error:#}",
-                        item.id
+                        "Failed to finalize plugin convert job {}: {}",
+                        item.id,
+                        public_message(error)
                     ),
                 );
                 let failed = mc
@@ -183,9 +161,11 @@ impl ModelController {
                     );
                 }
             }
-            // One removed is forgotten by its removal, once its row is gone.
             if !cancel.is_cancelled() {
                 mc.plugin_convert_saves.remove(&item.id);
+            } else if saved.is_err() {
+                // Removed: only the plugin's copy is left.
+                mc.clean_plugin_convert(&item, &job_id).await;
             }
         });
     }
@@ -196,27 +176,43 @@ impl ModelController {
         job_id: &str,
         cancel: &CancellationToken,
     ) -> RsResult<()> {
-        let _slot = tokio::select! {
-            slot = self.plugin_convert_saves.slots.acquire() => {
-                slot.map_err(|error| RsError::Error(error.to_string()))?
-            }
-            _ = cancel.cancelled() => return Err(canceled()),
-        };
-        // Removed while its status was read, before its save was known.
-        let active = (self.store)
+        // Removed before its save was known.
+        let there = (self.store)
             .get_plugin_convert_queue_item(&item.id)
             .await?
             .is_some_and(|item| item.status.is_active());
-        if !active {
-            self.clean_plugin_convert(item, job_id).await;
-            return Ok(());
+        if !there {
+            cancel.cancel();
+            self.plugin_convert_saves.remove(&item.id);
         }
+        if cancel.is_cancelled() {
+            return Err(canceled());
+        }
+        // Encoded: 100%, not where the last read left it.
+        self.send_convert_progress(ConvertMessage {
+            library: item.library_id.clone(),
+            progress: ConvertProgress {
+                id: item.id.clone(),
+                filename: item.filename.clone(),
+                percent: 1.0,
+                status: RsVideoTranscodeStatus::Processing,
+                request: Some(item.request.clone()),
+                ..Default::default()
+            },
+        });
 
-        let link = self.convert_link(job_id, &item.plugin_id).await?;
-        log_debug(
-            LogServiceType::Source,
-            format!("Got convert link result for {}: {:?}", item.id, link),
-        );
+        let _slot = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(canceled()),
+            slot = self.plugin_convert_saves.slots.acquire() => {
+                slot.map_err(|error| RsError::Error(error.to_string()))?
+            }
+        };
+        let link = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(canceled()),
+            link = self.convert_link(job_id, &item.plugin_id) => link?,
+        };
         let media = self.add_converted_file(item, link, cancel).await?;
 
         let store = self.store.get_library_store(&item.library_id)?;
@@ -253,7 +249,8 @@ impl ModelController {
         }
         self.clean_plugin_convert(item, job_id).await;
 
-        self.store
+        let there = self
+            .store
             .update_plugin_convert_queue_item(
                 &item.id,
                 PluginConvertQueueForUpdate {
@@ -264,6 +261,10 @@ impl ModelController {
                 },
             )
             .await?;
+        // Removed meanwhile, too late to stop it: its last event was sent.
+        if !there {
+            return Ok(());
+        }
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
@@ -317,8 +318,9 @@ impl ModelController {
                 None,
             );
             let reader = tokio::select! {
-                reader = reading => reader,
+                biased;
                 _ = cancel.cancelled() => Err(canceled()),
+                reader = reading => reader,
             };
             let added = match reader {
                 Ok(reader) => {
@@ -344,8 +346,9 @@ impl ModelController {
                 Err(error) if attempt < SAVE_ATTEMPTS && !cancel.is_cancelled() => log_warn(
                     LogServiceType::Source,
                     format!(
-                        "Attempt {attempt}/{SAVE_ATTEMPTS} failed for plugin convert {}: {error:?}",
-                        item.id
+                        "Attempt {attempt}/{SAVE_ATTEMPTS} failed for plugin convert {}: {}",
+                        item.id,
+                        public_message(&error)
                     ),
                 ),
                 added => break added,
@@ -386,7 +389,7 @@ mod tests {
     use std::time::Duration;
 
     use axum::{Router, body::Body, routing::get};
-    use rs_plugin_common_interfaces::video::VideoConvertRequest;
+    use rs_plugin_common_interfaces::{RsRequestStatus, video::VideoConvertRequest};
     use tokio::io::AsyncReadExt;
     use tokio_stream::StreamExt;
 
@@ -462,6 +465,14 @@ mod tests {
         url
     }
 
+    /// What a plugin gives for its file `path`: a link read as it is.
+    async fn link(path: &str) -> RsRequest {
+        RsRequest {
+            status: RsRequestStatus::FinalPublic,
+            ..RsRequest::from_url(&format!("{}/{path}", converter().await))
+        }
+    }
+
     /// The files of a library's folder named as the converted one.
     fn converted_files(root: &Path) -> usize {
         std::fs::read_dir(root)
@@ -474,11 +485,21 @@ mod tests {
             .sum()
     }
 
+    async fn converted_files_are(root: &Path, count: usize) {
+        let reached = async {
+            while converted_files(root) != count {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let reached = tokio::time::timeout(Duration::from_secs(10), reached).await;
+        reached.unwrap_or_else(|_| panic!("never {count} converted files"));
+    }
+
     #[tokio::test]
     async fn a_converted_file_is_added_to_the_library() {
         let root = tempfile::tempdir().unwrap();
         let (mc, item) = controller(root.path()).await;
-        let link = RsRequest::from_url(&format!("{}/whole", converter().await));
+        let link = link("whole").await;
         let media = mc
             .add_converted_file(&item, link, &CancellationToken::new())
             .await
@@ -492,23 +513,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (mc, item) = controller(root.path()).await;
         let mut events = mc.sse_tx.subscribe();
-        let link = RsRequest::from_url(&format!("{}/stalled", converter().await));
+        let link = link("stalled").await;
         let cancel = CancellationToken::new();
         let saving = {
             let (mc, cancel) = (mc.clone(), cancel.clone());
             tokio::spawn(async move { mc.add_converted_file(&item, link, &cancel).await })
         };
         // Once some of the file is written.
-        let mut waited = 0;
-        while converted_files(root.path()) == 0 {
-            waited += 1;
-            assert!(waited < 500, "the download never started");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        converted_files_are(root.path(), 1).await;
         cancel.cancel();
         let ended = tokio::time::timeout(Duration::from_secs(5), saving).await;
         assert!(ended.expect("stopped at once").unwrap().is_err());
-        assert_eq!(converted_files(root.path()), 0);
+        // Removed in the background, once Windows lets go of it.
+        converted_files_are(root.path(), 0).await;
         let failed = async {
             loop {
                 if let SseEvent::UploadProgress(message) = events.recv().await.unwrap()
@@ -534,6 +551,73 @@ mod tests {
         assert!(reader.read_to_string(&mut read).await.is_err());
     }
 
+    /// The statuses told by the events of conversions.
+    fn told(
+        events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+    ) -> Vec<RsVideoTranscodeStatus> {
+        let mut told = vec![];
+        while let Ok(event) = events.try_recv() {
+            if let SseEvent::ConvertProgress(message) = event {
+                told.push(message.progress.status);
+            }
+        }
+        told
+    }
+
+    async fn save_ended(mc: &ModelController) {
+        let ended = async {
+            while !mc.plugin_convert_saves.ids().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        let ended = tokio::time::timeout(Duration::from_secs(5), ended).await;
+        ended.expect("the save ends");
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_never_tells_its_link() {
+        let failed = reqwest::get("http://127.0.0.1:1/file?token=secret").await;
+        let message = public_message(&RsError::Reqwest(failed.unwrap_err()));
+        assert!(message.contains("its link"), "{message}");
+        assert!(!message.contains("secret"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_failed_save_fails_its_job_and_frees_its_place() {
+        let root = tempfile::tempdir().unwrap();
+        let (mc, item) = controller(root.path()).await;
+        let mut events = mc.sse_tx.subscribe();
+        // No link: its plugin doesn't exist.
+        mc.start_plugin_convert_save(item, "remote");
+        save_ended(&mc).await;
+        let item = mc.store.get_plugin_convert_queue_item("job").await.unwrap();
+        assert_eq!(item.unwrap().status, PluginConvertQueueStatus::Failed);
+        assert_eq!(
+            told(&mut events),
+            [
+                RsVideoTranscodeStatus::Processing,
+                RsVideoTranscodeStatus::Failed
+            ]
+        );
+        assert_eq!(mc.plugin_convert_saves.slots.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_job_removed_as_its_save_starts_tells_nothing_more() {
+        let root = tempfile::tempdir().unwrap();
+        let (mc, item) = controller(root.path()).await;
+        mc.remove_plugin_convert_job("library", "job", &ConnectedUser::ServerAdmin)
+            .await
+            .unwrap();
+        let mut events = mc.sse_tx.subscribe();
+        mc.start_plugin_convert_save(item.clone(), "remote");
+        save_ended(&mc).await;
+        mc.fail_plugin_convert_queue_item(&item, "late".into())
+            .await
+            .unwrap();
+        assert!(told(&mut events).is_empty());
+    }
+
     #[tokio::test]
     async fn a_job_being_saved_is_not_asked_for_again() {
         let root = tempfile::tempdir().unwrap();
@@ -549,6 +633,7 @@ mod tests {
             .await
             .unwrap();
         assert!(save.is_cancelled());
+        assert!(!mc.plugin_convert_saves.contains("job"));
         assert!(mc.plugin_convert_saves.ids().is_empty());
 
         let (mc, _) = controller(root.path()).await;

@@ -4477,8 +4477,8 @@ impl ModelController {
         requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
 
         if let Some(job_id) = &item.plugin_job_id {
-            // Done there while its file is saved: the save stops, and cleans it.
-            if item.status.is_active() && !self.plugin_convert_saves.cancel(id) {
+            // Done there while its file is saved: the save, stopped below, cleans it.
+            if item.status.is_active() && !self.plugin_convert_saves.contains(id) {
                 // A plugin that cannot cancel (no `convert_cancel`, or its service has no
                 // cancel) still has its job removed here: its remote job runs to its end,
                 // unread.
@@ -4497,9 +4497,9 @@ impl ModelController {
             }
         }
 
-        let removed = self.store.remove_plugin_convert_queue_item(id).await;
+        self.store.remove_plugin_convert_queue_item(id).await?;
+        // Once its row is gone: it can't be read as done again, and saved again.
         self.plugin_convert_saves.remove(id);
-        removed?;
         self.clear_plugin_convert_status_failures(id).await;
         // Once its row is gone: a measure starting now finds no job, one under way stops.
         {
@@ -4788,7 +4788,8 @@ impl ModelController {
 
         match current_status.status {
             RsVideoTranscodeStatus::Completed => {
-                self.store
+                let there = self
+                    .store
                     .update_plugin_convert_queue_item(
                         &item.id,
                         PluginConvertQueueForUpdate {
@@ -4798,7 +4799,9 @@ impl ModelController {
                         },
                     )
                     .await?;
-                self.start_plugin_convert_save(item, &job_id);
+                if there {
+                    self.start_plugin_convert_save(item, &job_id);
+                }
             }
             RsVideoTranscodeStatus::Failed => {
                 self.fail_plugin_convert_queue_item(&item, "Plugin conversion failed".to_string())
@@ -4832,7 +4835,8 @@ impl ModelController {
                 });
             }
             _ => {
-                self.store
+                let there = self
+                    .store
                     .update_plugin_convert_queue_item(
                         &item.id,
                         PluginConvertQueueForUpdate {
@@ -4842,6 +4846,10 @@ impl ModelController {
                         },
                     )
                     .await?;
+                // Removed meanwhile: its last event was sent.
+                if !there {
+                    return Ok(());
+                }
                 self.send_convert_progress(ConvertMessage {
                     library: item.library_id.clone(),
                     progress: ConvertProgress {
@@ -4886,7 +4894,8 @@ impl ModelController {
         error: String,
     ) -> crate::Result<()> {
         self.clear_plugin_convert_status_failures(&item.id).await;
-        self.store
+        let there = self
+            .store
             .update_plugin_convert_queue_item(
                 &item.id,
                 PluginConvertQueueForUpdate {
@@ -4897,6 +4906,10 @@ impl ModelController {
                 },
             )
             .await?;
+        // Removed meanwhile: its last event was sent.
+        if !there {
+            return Ok(());
+        }
         self.send_convert_progress(ConvertMessage {
             library: item.library_id.clone(),
             progress: ConvertProgress {
@@ -5847,6 +5860,7 @@ impl ModelController {
 pub(super) fn public_message(error: &RsError) -> String {
     match error {
         RsError::Model(error) => error.public_message(),
+        RsError::Reqwest(error) => super::error::request_message(error),
         other => format!("{:#}", other),
     }
 }
