@@ -680,6 +680,8 @@ interface ConvertProgress {
   done: boolean;
   percent: number;
   status: string; // queued | pending | downloading | processing | completed | failed | canceled
+  // Seconds left of the current step (downloading, measuring or converting), once known:
+  // told by the plugin, else estimated by the server from how fast `percent` moves.
   remainingSecondes?: number | null;
   request?: VideoConvertRequest | null;
   // True while the server measures the quality to keep for a request's `vmaf`, before
