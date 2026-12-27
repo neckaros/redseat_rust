@@ -110,6 +110,7 @@ async fn main() -> Result<()> {
         "info",
     )?;
 
+    tools::video_tools::remove_replaced_binaries().await;
     let ffmpeg_version = VideoCommandBuilder::version().await?;
     if let Some(ffmpeg_version) = ffmpeg_version {
         log_info(
@@ -374,6 +375,7 @@ async fn app() -> Result<(Router, ModelController)> {
         .nest("/uploadkeys", routes::upload_keys::routes(mc.clone()))
         .nest("/backups", routes::backups::routes(mc.clone()))
         .nest("/plugins", routes::plugins::routes(mc.clone()))
+        .nest("/tools", routes::server_tools::routes(mc.clone()))
         .nest(
             "/convert-samples",
             routes::convert_samples::routes(mc.clone()),

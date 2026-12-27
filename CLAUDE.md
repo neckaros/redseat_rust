@@ -56,6 +56,7 @@ redseat-rust/
 | Photo positions: the EXIF read (signed by its references) and the one-time repair of positions read before their hemisphere was kept | `exif_gps` + `read_exif_gps` in `src/tools/image_tools.rs` + `src/model/gps_repair.rs` + `src/tools/scheduler/gps_repair.rs` | See `docs/MAP.md` "Where positions come from", keep it updated; the repair reads only the EXIF, never decodes a picture |
 | SSE and events | `docs/SSE.md` | don't forget to update the SSE.md file if you do modification or add events |
 | Library stats (counts, storage, backlog) | `src/model/library_stats.rs` + `src/model/store/sql/library/stats.rs` | See `docs/LIBRARY_STATS.md`, keep it updated |
+| Versions and updates of FFmpeg, yt-dlp and gallery-dl (`/tools`, admins) | `src/model/server_tools.rs` + `update_in` in `crates/redseat-video/src/lib.rs` + `update_now` in `src/tools/video_tools/ytdl.rs` and `crates/redseat-gallery-dl/src/binary.rs` | See `docs/SERVER_TOOLS.md`, keep it updated; an update never waits for or stops a conversion |
 | gallery-dl sites (plugins run by the server, the fallback for their links) | `src/tools/gallery_dl/` + `src/plugins/gallery_dl.rs` | See `docs/GALLERY_DL.md`, keep it updated; `src/tools/gallery_dl/` must stay free of `crate::model`, routes and store imports |
 | Media embeddings and semantic search | `src/tools/embedding/` + `src/model/embeddings.rs` | See `docs/EMBEDDINGS.md`; `src/tools/embedding/` must stay free of `crate::model`, routes and store imports |
 | AI image tagging (models, built-in models and their downloads, preprocessing, tag lists, thresholds), the tagging pass (what each model did, versions, start dates, status, re-tagging, removing a model's tags), the model of each score (`media_tag_mapping.model`) and managing a model's tags (list, move an id, copy another model's choices) | `src/tools/tagging/` + `src/plugins/taggers.rs` + `src/model/tagging.rs` + `src/model/model_tags.rs` + `src/tools/scheduler/tagging.rs` + `prediction_with_video_images` in `src/model/medias.rs` | See `docs/TAGGING.md`, keep it updated; a score with a `model` is that model's, everything else a person's; a downloaded model file is pinned to a commit and its SHA-256 (`src/tools/model_files.rs`); a model writes a done row only for a media it really tagged; `src/tools/tagging/` must stay free of `crate::model`, routes and store imports |
@@ -119,7 +120,7 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 1. **`.unwrap()` calls** - Many in background tasks, can cause silent failures
 2. **libheif unsafe code** - `src/tools/convert/heic.rs` has manual memory management
 3. **Runtime binary downloads** - FFmpeg/ONNX models downloaded on first run
-4. **Global locks** - `FFMPEG_LOCK` is an `RwLock`, held for writing only while the binaries download; transcodes do not block each other
+4. **Global locks** - `FFMPEG_LOCK` is an `RwLock`, held for writing only while the first binaries download (an update only tries it, `docs/SERVER_TOOLS.md`); transcodes do not block each other
 5. **No `lib.rs`** - Code sharing between binaries requires re-declaration
 6. **vcpkg required** - Run `cargo vcpkg build` before `cargo build` on dev machines
 
@@ -127,7 +128,7 @@ Request → mw_auth (token resolution) → Handler → ModelController → Sqlit
 
 | Tool | Purpose | Auto-download |
 |------|---------|---------------|
-| FFmpeg/FFprobe | Video processing | Yes (platform-specific) |
+| FFmpeg/FFprobe | Video processing | Yes (platform-specific), then updated by an admin (`docs/SERVER_TOOLS.md`) |
 | YT-DLP | Remote video streaming | Yes |
 | gallery-dl | Posts and files of social sites (`docs/GALLERY_DL.md`) | Yes (weekly) |
 | ONNX models | Face recognition (Buffalo_L), embeddings, AI tagging | Yes (Hugging Face) |

@@ -4,12 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 use lazy_static::lazy_static;
 use nanoid::nanoid;
 use redseat_log::{LogServiceType, log_error, log_info, log_warn};
 use regex::Regex;
+use rs_plugin_common_interfaces::domain::server_tool::ServerToolError;
 use rs_plugin_common_interfaces::video::{
     VideoAlignment, VideoConvertInterval, VideoConvertRequest, VideoDenoise, VideoOverlay,
     VideoTextOverlay,
@@ -21,7 +23,7 @@ use tokio::fs::{File, remove_file};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc::Sender;
-use tokio::sync::{OnceCell, RwLock};
+use tokio::sync::{Mutex, RwLock};
 use tokio::time::timeout;
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::LinesStream;
@@ -207,6 +209,43 @@ lazy_static! {
     pub static ref FFPROBE_LOCK: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
 }
 
+/// Held while an FFmpeg is downloaded and installed: one at a time.
+static FFMPEG_INSTALL: Mutex<()> = Mutex::const_new(());
+
+/// Raised each time FFmpeg is installed: what the one before could do is forgotten
+/// ([`KnownOfFfmpeg`]).
+static FFMPEG_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// How long a downloaded FFmpeg has to tell its version (an antivirus reads it first).
+const FFMPEG_CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What the installed FFmpeg can do: looked once, and again once another is installed.
+pub(crate) struct KnownOfFfmpeg<T>(Mutex<Option<(u64, T)>>);
+
+impl<T: Copy> KnownOfFfmpeg<T> {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::const_new(None))
+    }
+
+    /// What is known, else what `look` finds; a failed look is not kept.
+    pub(crate) async fn get_or_look<F>(&self, look: impl FnOnce() -> F) -> std::io::Result<T>
+    where
+        F: Future<Output = std::io::Result<T>>,
+    {
+        let mut known = self.0.lock().await;
+        // Read before looking: an FFmpeg installed meanwhile is looked at next time.
+        let generation = FFMPEG_GENERATION.load(Ordering::SeqCst);
+        if let Some((of, found)) = *known
+            && of == generation
+        {
+            return Ok(found);
+        }
+        let found = look().await?;
+        *known = Some((generation, found));
+        Ok(found)
+    }
+}
+
 /// Limits of the FFmpeg downloads: a server that stops answering fails the download
 /// instead of keeping the server without FFmpeg until a restart; a slow one that keeps
 /// sending is fine.
@@ -222,7 +261,7 @@ fn ffmpeg_download_client() -> VideoToolsResult<reqwest::Client> {
         .build()?)
 }
 
-/// A file or folder of an FFmpeg download in the temp folder, removed when
+/// A file or folder of an FFmpeg download (in the temp folder, or staged), removed when
 /// dropped: a failed download leaves nothing either.
 struct DownloadTemp(PathBuf);
 
@@ -257,38 +296,134 @@ async fn first_folder(extracted: &Path) -> VideoToolsResult<PathBuf> {
         .path())
 }
 
-/// Installs the downloaded `ffmpeg` and `ffprobe` beside the server. Only once both are
-/// in place are the copies an older server kept in its working folder removed: a failed
-/// download keeps whatever FFmpeg there was.
-async fn install_binaries(ffmpeg: &Path, ffprobe: &Path) -> VideoToolsResult<()> {
-    for (binary, target) in [
-        (ffmpeg, VideoCommandBuilder::get_ffmpeg_path()),
-        (ffprobe, VideoCommandBuilder::get_ffprobe_path()),
-    ] {
-        install_binary(binary, &target).await?;
-        remove_legacy_copy(&target).await;
+/// The downloaded `ffmpeg` and `ffprobe` copied beside those of the server, ready to take
+/// their place: a copy that fails (a full disk) changes neither.
+struct StagedFfmpeg([StagedBinary; 2]);
+
+impl StagedFfmpeg {
+    async fn of(downloaded: &DownloadedFfmpeg) -> VideoToolsResult<Self> {
+        // FFmpeg last: its version is the one shown, the old one until both are in place.
+        let probe = VideoCommandBuilder::get_ffprobe_path();
+        let ffmpeg = VideoCommandBuilder::get_ffmpeg_path();
+        Ok(Self([
+            StagedBinary::of(&downloaded.ffprobe, probe).await?,
+            StagedBinary::of(&downloaded.ffmpeg, ffmpeg).await?,
+        ]))
     }
-    Ok(())
+
+    /// Puts both in place: renames only, the locks are held meanwhile.
+    async fn swap(&self) -> VideoToolsResult<()> {
+        for binary in &self.0 {
+            binary.swap().await?;
+        }
+        FFMPEG_GENERATION.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Once both are in place, removes the copies an older server kept in its working
+    /// folder: a failed download keeps whatever FFmpeg there was.
+    async fn clean(&self) {
+        for binary in &self.0 {
+            remove_legacy_copy(&binary.target).await;
+        }
+        remove_replaced_binaries().await;
+    }
 }
 
-/// Copies `binary` beside `target` first, then renames it over: a failure never leaves a
-/// partial binary. Executable on unix.
-async fn install_binary(binary: &Path, target: &Path) -> VideoToolsResult<()> {
-    let name = target
-        .file_name()
-        .ok_or::<VideoToolsError>("FFmpeg target has no file name".into())?
-        .to_string_lossy();
-    let staged = target.with_file_name(format!("{name}.new"));
-    tokio::fs::copy(binary, &staged).await?;
+/// A downloaded `ffmpeg` and `ffprobe`, in a temp folder removed when dropped.
+struct DownloadedFfmpeg {
+    ffmpeg: PathBuf,
+    ffprobe: PathBuf,
+    _folder: DownloadTemp,
+}
+
+/// The end of the name of a binary moved aside for a newer one.
+const REPLACED_SUFFIX: &str = ".replaced";
+
+/// Removes the binaries moved aside by an update ([`replace_binary`]), but those still
+/// running: called again at each update and at the server's start.
+pub async fn remove_replaced_binaries() {
+    if let Ok(folder) = executable_dir() {
+        remove_replaced_in(&folder).await;
+    }
+}
+
+async fn remove_replaced_in(folder: &Path) {
+    let Ok(mut files) = tokio::fs::read_dir(folder).await else {
+        return;
+    };
+    while let Ok(Some(file)) = files.next_entry().await {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if (name.starts_with("ffmpeg") || name.starts_with("ffprobe"))
+            && name.ends_with(REPLACED_SUFFIX)
+        {
+            let _ = tokio::fs::remove_file(file.path()).await;
+        }
+    }
+}
+
+/// Moves `staged` onto `target`. On Windows a running binary can't be replaced, but it
+/// can be renamed: the old one is moved aside first (put back if the move fails), its
+/// runs going on, and removed once none is left ([`remove_replaced_binaries`]).
+async fn replace_binary(staged: &Path, target: &Path) -> std::io::Result<()> {
+    if cfg!(windows) && tokio::fs::metadata(target).await.is_ok() {
+        let name = target.file_name().unwrap_or_default().to_string_lossy();
+        let aside = target.with_file_name(format!("{name}.{}{REPLACED_SUFFIX}", nanoid!()));
+        tokio::fs::rename(target, &aside).await?;
+        if let Err(error) = tokio::fs::rename(staged, target).await {
+            let _ = tokio::fs::rename(&aside, target).await;
+            return Err(error);
+        }
+        return Ok(());
+    }
+    tokio::fs::rename(staged, target).await
+}
+
+/// A binary copied beside `target`, to be put in its place ([`replace_binary`]): a
+/// failure never leaves a partial binary, and a copy that is not used is removed.
+struct StagedBinary {
+    staged: DownloadTemp,
+    target: PathBuf,
+}
+
+impl StagedBinary {
+    /// Copies `binary`, executable on unix.
+    async fn of(binary: &Path, target: PathBuf) -> VideoToolsResult<Self> {
+        let name = target
+            .file_name()
+            .ok_or::<VideoToolsError>("FFmpeg target has no file name".into())?
+            .to_string_lossy();
+        let staged = DownloadTemp(target.with_file_name(format!("{name}.new")));
+        tokio::fs::copy(binary, &staged.0).await?;
+        make_executable(&staged.0).await?;
+        // The copy may keep the date of the archive's file: this one tells when it was
+        // installed.
+        let dated = staged.0.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            std::fs::File::options()
+                .write(true)
+                .open(dated)?
+                .set_modified(SystemTime::now())
+        })
+        .await;
+        Ok(Self { staged, target })
+    }
+
+    async fn swap(&self) -> std::io::Result<()> {
+        replace_binary(&self.staged.0, &self.target).await
+    }
+}
+
+/// Lets `binary` run (on unix; Windows needs nothing).
+async fn make_executable(binary: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        tokio::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755)).await?;
+        tokio::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755)).await?;
     }
-    if let Err(error) = tokio::fs::rename(&staged, target).await {
-        let _ = tokio::fs::remove_file(&staged).await;
-        return Err(error.into());
-    }
+    #[cfg(not(unix))]
+    let _ = binary;
     Ok(())
 }
 
@@ -652,24 +787,25 @@ pub fn fits_av1_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
     fits_level_51_samples(width, height, fps) && width.max(height) <= 4352
 }
 
-static NVENC_SUPPORT: OnceCell<NvencSupport> = OnceCell::const_new();
+static NVENC_SUPPORT: KnownOfFfmpeg<NvencSupport> = KnownOfFfmpeg::new();
 
-/// What NVENC can do here, found once (and kept) by tiny test encodes; not kept while
+/// What NVENC can do here, found once per FFmpeg installed (a newer one may ask a newer
+/// driver) by tiny test encodes; not kept while
 /// FFmpeg can't run (being downloaded, failing) or a test encode can't tell (timed out,
 /// NVENC sessions all taken), so a later call looks again.
 pub async fn nvenc_support() -> NvencSupport {
-    let found = NVENC_SUPPORT
-        .get_or_try_init(|| async {
+    NVENC_SUPPORT
+        .get_or_look(|| async {
             let _lock = FFMPEG_LOCK.read().await;
             let support = probe_nvenc_support(&VideoCommandBuilder::get_ffmpeg_path()).await?;
             log_info(
                 LogServiceType::Other,
                 format!("NVENC support: {:?}", support),
             );
-            Ok::<_, std::io::Error>(support)
+            Ok(support)
         })
-        .await;
-    found.copied().unwrap_or_default()
+        .await
+        .unwrap_or_default()
 }
 
 async fn probe_nvenc_support(ffmpeg: &Path) -> std::io::Result<NvencSupport> {
@@ -911,11 +1047,62 @@ impl VideoCommandBuilder {
         }
     }
 
-    #[cfg(target_os = "windows")]
+    /// Downloads the first FFmpeg and installs it: what needs it waits meanwhile.
     pub async fn download_in(temp_dir: &Path) -> VideoToolsResult<()> {
+        let _install = FFMPEG_INSTALL.lock().await;
         let _lock = FFMPEG_LOCK.write().await;
         let _probe_lock = FFPROBE_LOCK.write().await;
+        let downloaded = Self::fetch_in(temp_dir).await?;
+        let staged = StagedFfmpeg::of(&downloaded).await?;
+        staged.swap().await?;
+        staged.clean().await;
+        Ok(())
+    }
 
+    /// Replaces FFmpeg by the newest release, whatever the one installed. Videos go on
+    /// being read and converted: the new one is downloaded and run first, then put in
+    /// place, and what runs ends with the old one. A failure keeps the old one.
+    pub async fn update_in(temp_dir: &Path) -> Result<(), ServerToolError> {
+        fn failed(step: ServerToolError) -> impl FnOnce(&dyn fmt::Display) -> ServerToolError {
+            move |error| {
+                log_error(
+                    LogServiceType::Other,
+                    format!("Unable to update FFmpeg ({step:?}): {error}"),
+                );
+                step
+            }
+        }
+        let _install = FFMPEG_INSTALL.lock().await;
+        let downloaded = Self::fetch_in(temp_dir)
+            .await
+            .map_err(|error| failed(ServerToolError::Download)(&error))?;
+        for binary in [&downloaded.ffmpeg, &downloaded.ffprobe] {
+            make_executable(binary)
+                .await
+                .map_err(|error| failed(ServerToolError::Install)(&error))?;
+            redseat_process::version_line(binary, "-version", FFMPEG_CHECK_TIMEOUT)
+                .await
+                .map_err(|error| failed(ServerToolError::Run)(&error))?;
+        }
+        let staged = StagedFfmpeg::of(&downloaded)
+            .await
+            .map_err(|error| failed(ServerToolError::Install)(&error))?;
+        let swapped = {
+            // Nothing starts during the swap when nothing runs. Else it isn't waited for
+            // (a conversion lasts hours, and what comes after would wait too): on Windows
+            // the binary is missing for the instant between two renames, never on unix.
+            let _lock = FFMPEG_LOCK.try_write();
+            let _probe_lock = FFPROBE_LOCK.try_write();
+            staged.swap().await
+        };
+        swapped.map_err(|error| failed(ServerToolError::Install)(&error))?;
+        staged.clean().await;
+        log_info(LogServiceType::Other, "Updated FFmpeg".to_string());
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    async fn fetch_in(temp_dir: &Path) -> VideoToolsResult<DownloadedFfmpeg> {
         #[cfg(target_arch = "x86_64")]
         const PLATFORM: &str = "win64";
         #[cfg(target_arch = "aarch64")]
@@ -929,14 +1116,15 @@ impl VideoCommandBuilder {
         tokio::fs::create_dir_all(&extracted.0).await?;
         compression::unpack_zip(archive.0.clone(), extracted.0.clone()).await?;
         let bin = first_folder(&extracted.0).await?.join("bin");
-        install_binaries(&bin.join("ffmpeg.exe"), &bin.join("ffprobe.exe")).await
+        Ok(DownloadedFfmpeg {
+            ffmpeg: bin.join("ffmpeg.exe"),
+            ffprobe: bin.join("ffprobe.exe"),
+            _folder: extracted,
+        })
     }
 
     #[cfg(target_os = "macos")]
-    pub async fn download_in(temp_dir: &Path) -> VideoToolsResult<()> {
-        let _lock = FFMPEG_LOCK.write().await;
-        let _probe_lock = FFPROBE_LOCK.write().await;
-
+    async fn fetch_in(temp_dir: &Path) -> VideoToolsResult<DownloadedFfmpeg> {
         let client = ffmpeg_download_client()?;
         let ffmpeg_url = latest_evermeet_url(&client, "ffmpeg").await?;
         let ffprobe_url = latest_evermeet_url(&client, "ffprobe").await?;
@@ -948,14 +1136,15 @@ impl VideoCommandBuilder {
             download_to(&client, &url, &archive.0).await?;
             compression::unpack_7z(archive.0.clone(), extracted.0.clone()).await?;
         }
-        install_binaries(&extracted.0.join("ffmpeg"), &extracted.0.join("ffprobe")).await
+        Ok(DownloadedFfmpeg {
+            ffmpeg: extracted.0.join("ffmpeg"),
+            ffprobe: extracted.0.join("ffprobe"),
+            _folder: extracted,
+        })
     }
 
     #[cfg(target_os = "linux")]
-    pub async fn download_in(temp_dir: &Path) -> VideoToolsResult<()> {
-        let _lock = FFMPEG_LOCK.write().await;
-        let _probe_lock = FFPROBE_LOCK.write().await;
-
+    async fn fetch_in(temp_dir: &Path) -> VideoToolsResult<DownloadedFfmpeg> {
         #[cfg(target_arch = "x86_64")]
         const PLATFORM: &str = "linux64";
         #[cfg(target_arch = "aarch64")]
@@ -969,7 +1158,11 @@ impl VideoCommandBuilder {
         tokio::fs::create_dir_all(&extracted.0).await?;
         compression::unpack_tar_xz(&archive.0, extracted.0.clone()).await?;
         let bin = first_folder(&extracted.0).await?.join("bin");
-        install_binaries(&bin.join("ffmpeg"), &bin.join("ffprobe")).await
+        Ok(DownloadedFfmpeg {
+            ffmpeg: bin.join("ffmpeg"),
+            ffprobe: bin.join("ffprobe"),
+            _folder: extracted,
+        })
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos", target_os = "linux"))]
@@ -2014,14 +2207,90 @@ mod tests {
         std::fs::write(&downloaded, b"new").unwrap();
         std::fs::write(&target, b"old").unwrap();
 
-        super::install_binary(&downloaded, &target).await.unwrap();
+        let staged = StagedBinary::of(&downloaded, target.clone()).await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        staged.swap().await.unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+
+        // A failed copy keeps the FFmpeg there was, and one not used is removed.
+        let missing = root.path().join("missing");
+        assert!(StagedBinary::of(&missing, target.clone()).await.is_err());
+        drop(StagedBinary::of(&downloaded, target.clone()).await.unwrap());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         assert!(!root.path().join("ffmpeg.new").exists());
+    }
 
-        // A failed copy keeps the FFmpeg there was.
-        let missing = root.path().join("missing");
-        assert!(super::install_binary(&missing, &target).await.is_err());
+    #[tokio::test]
+    async fn a_binary_that_runs_is_replaced_and_removed_once_it_ends() {
+        let root = tempfile::tempdir().unwrap();
+        let name = if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        };
+        let target = root.path().join(name);
+        let program = if cfg!(windows) {
+            PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32/ping.exe")
+        } else {
+            PathBuf::from("/bin/sleep")
+        };
+        std::fs::copy(program, &target).unwrap();
+        let mut command = Command::new(&target);
+        if cfg!(windows) {
+            command.args(["-n", "60", "127.0.0.1"]);
+        } else {
+            command.arg("60");
+        }
+        let mut run = command
+            .stdout(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let downloaded = root.path().join("downloaded");
+        std::fs::write(&downloaded, b"new").unwrap();
+
+        let staged = StagedBinary::of(&downloaded, target.clone()).await.unwrap();
+        staged.swap().await.unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert!(run.try_wait().unwrap().is_none(), "its run goes on");
+
+        run.kill().await.unwrap();
+        super::remove_replaced_in(root.path()).await;
+        let mut left: Vec<_> = std::fs::read_dir(root.path())
+            .unwrap()
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["downloaded", name]);
+    }
+
+    #[tokio::test]
+    async fn what_ffmpeg_can_do_is_looked_again_once_another_is_installed() {
+        let known = KnownOfFfmpeg::new();
+        let failed = known
+            .get_or_look(|| async { Err::<u32, _>(std::io::Error::other("busy")) })
+            .await;
+        assert!(failed.is_err(), "a failed look is not kept");
+        assert_eq!(known.get_or_look(|| async { Ok(1) }).await.unwrap(), 1);
+        FFMPEG_GENERATION.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(known.get_or_look(|| async { Ok(2) }).await.unwrap(), 2);
+        assert_eq!(known.get_or_look(|| async { Ok(3) }).await.unwrap(), 2);
+    }
+
+    /// Run with `cargo test -p redseat-video ffmpeg_is_updated -- --ignored --nocapture`:
+    /// installs FFmpeg beside the test binary.
+    #[tokio::test]
+    #[ignore = "downloads FFmpeg"]
+    async fn ffmpeg_is_updated() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let temp = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            VideoCommandBuilder::update_in(temp.path()).await.unwrap();
+            println!("{:?}", VideoCommandBuilder::version().await.unwrap());
+        }
+        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
+        let installed = std::fs::metadata(VideoCommandBuilder::get_ffmpeg_path()).unwrap();
+        assert!(installed.modified().unwrap().elapsed().unwrap() < Duration::from_secs(60));
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Process trees: a tool and every process it starts, stopped together.
 
-use tokio::process::Command;
+use std::{path::Path, process::Stdio, time::Duration};
+
+use tokio::{io::AsyncReadExt, process::Command};
 
 /// The process tree of a run. gallery-dl's and yt-dlp's builds are one-file executables
 /// whose bootloader starts the tool as a child process (and yt-dlp starts ffmpeg):
@@ -76,6 +78,49 @@ impl ProcessTree {
         #[cfg(windows)]
         self.kill();
     }
+}
+
+/// The first line `program` prints when asked its version with `arg`. An error when it
+/// doesn't start, fails, prints nothing or has not answered within `limit` (stopped, and
+/// ended when this returns: its file can be deleted).
+pub async fn version_line(program: &Path, arg: &str, limit: Duration) -> std::io::Result<String> {
+    let mut command = Command::new(program);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let (mut child, mut tree) = ProcessTree::spawn(&mut command)?;
+    let mut printed = Vec::new();
+    let answer = tokio::time::timeout(limit, async {
+        if let Some(mut stdout) = child.stdout.take() {
+            stdout.read_to_end(&mut printed).await?;
+        }
+        child.wait().await
+    })
+    .await
+    .unwrap_or_else(|_| Err(std::io::Error::other("no answer when asked its version")));
+    let status = match answer {
+        Ok(status) => status,
+        Err(error) => {
+            tree.kill();
+            let _ = child.kill().await;
+            return Err(error);
+        }
+    };
+    tree.finished();
+    if !status.success() {
+        return Err(std::io::Error::other(format!(
+            "failed when asked its version: {status}"
+        )));
+    }
+    String::from_utf8_lossy(&printed)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::other("no version"))
 }
 
 impl Drop for ProcessTree {

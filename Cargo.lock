@@ -4993,6 +4993,7 @@ dependencies = [
  "lazy_static",
  "nanoid",
  "redseat-log",
+ "redseat-process",
  "regex",
  "reqwest",
  "rs-plugin-common-interfaces",
@@ -5207,9 +5208,9 @@ dependencies = [
 
 [[package]]
 name = "rs-plugin-common-interfaces"
-version = "0.79.1"
+version = "0.80.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d3b08dbc18de8048ffc7f816ec8e76ed9d01511c0394b9565b2955b7188434e"
+checksum = "4bd518cd6a196abb27bf19c8947b0e11c0d4e910b3a0e6426310e021d2fdf5ce"
 dependencies = [
  "base64 0.22.1",
  "regex",

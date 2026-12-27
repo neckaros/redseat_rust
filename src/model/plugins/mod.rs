@@ -676,6 +676,32 @@ impl ModelController {
         } else {
             requesting_user.check_role(&UserRole::Admin)?;
         }
+        self.process_request(request, library_id, savable, progress, target)
+            .await
+    }
+
+    /// [`Self::exec_request`] for the request a file of `library_id` is stored as, once
+    /// the right to read that file is checked.
+    pub async fn exec_file_request(
+        &self,
+        request: RsRequest,
+        library_id: &str,
+        progress: Option<Sender<RsProgress>>,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<SourceRead> {
+        requesting_user.check_file_request_role(library_id, &request)?;
+        self.process_request(request, Some(library_id.to_string()), false, progress, None)
+            .await
+    }
+
+    async fn process_request(
+        &self,
+        request: RsRequest,
+        library_id: Option<String>,
+        savable: bool,
+        progress: Option<Sender<RsProgress>>,
+        target: Option<PluginTarget>,
+    ) -> RsResult<SourceRead> {
         let plugins = self
             .get_plugins_with_credential(PluginQuery {
                 kind: Some(PluginType::Request),

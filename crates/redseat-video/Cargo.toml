@@ -10,6 +10,7 @@ futures.workspace = true
 lazy_static.workspace = true
 nanoid.workspace = true
 redseat-log = { path = "../redseat-log" }
+redseat-process = { path = "../redseat-process" }
 regex.workspace = true
 reqwest.workspace = true
 rs-plugin-common-interfaces.workspace = true
