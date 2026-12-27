@@ -119,6 +119,7 @@ use rs_plugin_common_interfaces::domain::ItemWithRelations;
 use super::{
     ModelController, RunningConvert, VideoConvertQueueElement,
     blockers::{BlockedJob, JobPrincipal, Joined, blocker_need, request_check, waiting_message},
+    convert_progress::plugin_job_progress,
     error::{Error, Result},
     plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
@@ -1019,7 +1020,9 @@ impl ModelController {
         self.broadcast_sse(SseEvent::UploadProgress(message));
     }
 
-    pub fn send_convert_progress(&self, message: ConvertMessage) {
+    /// Sends how far a conversion is, with its time left once known.
+    pub fn send_convert_progress(&self, mut message: ConvertMessage) {
+        self.convert_times_left.fill(&mut message.progress);
         self.broadcast_sse(SseEvent::ConvertProgress(message));
     }
 
@@ -4655,7 +4658,7 @@ impl ModelController {
             )
             .await?;
         let queue_status = Self::queue_status_from_video_status(&status.status);
-        let progress = Self::normalize_plugin_progress(status.progress);
+        let progress = plugin_job_progress(&status, 0.0);
         self.store
             .update_plugin_convert_queue_item(
                 &item.id,
@@ -4746,8 +4749,13 @@ impl ModelController {
         };
         self.clear_plugin_convert_status_failures(&item.id).await;
 
-        let progress = Self::normalize_plugin_progress(current_status.progress);
         let queue_status = Self::queue_status_from_video_status(&current_status.status);
+        let previous = if item.status == queue_status {
+            item.progress
+        } else {
+            0.0
+        };
+        let progress = plugin_job_progress(&current_status, previous);
         item.progress = progress;
 
         match current_status.status {
@@ -5036,15 +5044,6 @@ impl ModelController {
         Ok(())
     }
 
-    fn normalize_plugin_progress(progress: f32) -> f64 {
-        let progress = progress as f64;
-        if progress > 1.0 {
-            (progress / 100.0).clamp(0.0, 1.0)
-        } else {
-            progress.clamp(0.0, 1.0)
-        }
-    }
-
     fn queue_status_from_video_status(status: &RsVideoTranscodeStatus) -> PluginConvertQueueStatus {
         match status {
             RsVideoTranscodeStatus::Pending | RsVideoTranscodeStatus::Queued => {
@@ -5235,18 +5234,7 @@ impl ModelController {
         let name_progress = filename.clone();
         let (tx_progress, mut rx_progress) = mpsc::channel::<f64>(100);
         tokio::spawn(async move {
-            let start_time = std::time::Instant::now();
-
-            let mut remaining = None;
             while let Some(percent) = rx_progress.recv().await {
-                if percent > 0.01f64 {
-                    let duration_from_start = start_time.elapsed().as_secs_f64();
-                    let remaining_time = duration_from_start / percent * (1f64 - percent);
-                    //println!("FFMPEG remaining time: {}", remaining_time);
-
-                    remaining = Some(remaining_time as u64);
-                }
-
                 let message = ConvertMessage {
                     library: lib_progress.clone(),
                     progress: ConvertProgress {
@@ -5259,7 +5247,7 @@ impl ModelController {
                         status: RsVideoTranscodeStatus::Processing,
                         id: request_progress.id.clone(),
                         request: Some(request_progress.clone()),
-                        remaining_secondes: remaining,
+                        remaining_secondes: None,
                     },
                 };
                 mc_progress.send_convert_progress(message);
