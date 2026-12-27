@@ -6,6 +6,7 @@ pub mod libraries;
 pub mod library_stats;
 pub mod plugins;
 pub mod server;
+pub mod server_tools;
 pub mod store;
 pub mod users;
 

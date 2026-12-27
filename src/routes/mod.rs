@@ -42,6 +42,7 @@ pub mod movies;
 pub mod people;
 pub mod search;
 pub mod series;
+pub mod server_tools;
 pub mod tags;
 
 /// Options shared by book, movie, and series deletion endpoints.

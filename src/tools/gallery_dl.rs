@@ -23,12 +23,24 @@ pub mod binary {
     use std::path::PathBuf;
 
     pub use redseat_gallery_dl::binary::{execution_guard, generation, supported};
+    use rs_plugin_common_interfaces::domain::server_tool::ServerToolError;
 
     use super::{GalleryDlResult, local_dir};
 
     pub async fn initialize() -> GalleryDlResult<()> {
         let dir = local_dir().await?;
         redseat_gallery_dl::binary::initialize(&dir).await
+    }
+
+    /// Updates gallery-dl whatever its age, as an admin asked.
+    pub async fn update_now() -> Result<(), ServerToolError> {
+        let dir = local_dir().await.map_err(|_| ServerToolError::Install)?;
+        redseat_gallery_dl::binary::update_now(&dir).await
+    }
+
+    pub async fn path() -> GalleryDlResult<PathBuf> {
+        let dir = local_dir().await?;
+        redseat_gallery_dl::binary::binary_path(&dir).await
     }
 
     pub async fn load_saved_sites() {

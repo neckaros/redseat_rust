@@ -1,5 +1,7 @@
 //! Process trees: a tool and every process it starts, stopped together.
 
+use std::{path::Path, process::Stdio, time::Duration};
+
 use tokio::process::Command;
 
 /// The process tree of a run. gallery-dl's and yt-dlp's builds are one-file executables
@@ -76,6 +78,35 @@ impl ProcessTree {
         #[cfg(windows)]
         self.kill();
     }
+}
+
+/// The first line `program` prints when asked its version with `arg`. An error when it
+/// doesn't start, fails, prints nothing or has not answered within `limit` (stopped).
+pub async fn version_line(program: &Path, arg: &str, limit: Duration) -> std::io::Result<String> {
+    let mut command = Command::new(program);
+    command
+        .arg(arg)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let (child, mut tree) = ProcessTree::spawn(&mut command)?;
+    // Past the limit, the tree dropped stops it.
+    let output = tokio::time::timeout(limit, child.wait_with_output())
+        .await
+        .map_err(|_| std::io::Error::other("no answer when asked its version"))??;
+    tree.finished();
+    if !output.status.success() {
+        return Err(std::io::Error::other(format!(
+            "failed when asked its version: {}",
+            output.status
+        )));
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| std::io::Error::other("no version"))
 }
 
 impl Drop for ProcessTree {

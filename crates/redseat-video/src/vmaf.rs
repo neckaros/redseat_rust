@@ -14,11 +14,10 @@ use rs_plugin_common_interfaces::RsVideoCodec;
 use rs_plugin_common_interfaces::video::VideoConvertRequest;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    FFMPEG_LOCK, FFPROBE_LOCK, NvencSupport, VideoCommandBuilder, VideoToolsError,
+    FFMPEG_LOCK, FFPROBE_LOCK, KnownOfFfmpeg, NvencSupport, VideoCommandBuilder, VideoToolsError,
     VideoToolsResult, default_crf, nvenc_support, probe_video_until, without_query,
 };
 
@@ -291,13 +290,13 @@ where
     })
 }
 
-static LIBVMAF: OnceCell<bool> = OnceCell::const_new();
+static LIBVMAF: KnownOfFfmpeg<bool> = KnownOfFfmpeg::new();
 
-/// Whether FFmpeg has the `libvmaf` filter, looked once (not kept while FFmpeg can't run
+/// Whether FFmpeg has the `libvmaf` filter, looked once per FFmpeg installed (not kept while FFmpeg can't run
 /// or fails).
 pub async fn libvmaf_available() -> bool {
     LIBVMAF
-        .get_or_try_init(|| async {
+        .get_or_look(|| async {
             let _lock = FFMPEG_LOCK.read().await;
             let out = Command::new(VideoCommandBuilder::get_ffmpeg_path())
                 .args(["-hide_banner", "-filters"])
@@ -308,14 +307,11 @@ pub async fn libvmaf_available() -> bool {
                 return Err(std::io::Error::other("ffmpeg -filters failed"));
             }
             let filters = String::from_utf8_lossy(&out.stdout);
-            Ok::<_, std::io::Error>(
-                filters
-                    .lines()
-                    .any(|line| line.split_whitespace().nth(1) == Some("libvmaf")),
-            )
+            Ok(filters
+                .lines()
+                .any(|line| line.split_whitespace().nth(1) == Some("libvmaf")))
         })
         .await
-        .copied()
         .unwrap_or(false)
 }
 

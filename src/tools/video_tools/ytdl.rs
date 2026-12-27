@@ -15,6 +15,7 @@ use stream_map_any::StreamMapAny;
 
 use lazy_static::lazy_static;
 use nanoid::nanoid;
+use rs_plugin_common_interfaces::domain::server_tool::ServerToolError;
 use rs_plugin_common_interfaces::request::{
     RsCookie, RsManifestKind, RsRequest, RsRequestManifest,
 };
@@ -44,7 +45,7 @@ use crate::{
     tools::{
         file_tools::get_mime_from_filename,
         log::{log_error, log_info},
-        process_tree::ProcessTree,
+        process_tree::{self, ProcessTree},
         shared_runs::{SharedRuns, key_of},
         video_tools::ytdl::ytdl_model::{Playlist, SingleVideo},
     },
@@ -61,6 +62,10 @@ const FILE_NAME: &str = if cfg!(target_os = "windows") {
 const UPDATE_INTERVAL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const UPDATE_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(2 * 60);
+/// How long a downloaded yt-dlp has to tell its version (an antivirus reads it first).
+const CHECK_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long an update an admin asked for waits for the runs to end.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 lazy_static! {
     static ref YTDL_EXECUTION_LOCK: Arc<RwLock<()>> = Arc::new(RwLock::new(()));
@@ -99,7 +104,8 @@ impl YydlContext {
         })
     }
 
-    async fn managed_binary_path() -> RsResult<PathBuf> {
+    /// Where the managed yt-dlp is, downloaded or not.
+    pub async fn managed_binary_path() -> RsResult<PathBuf> {
         get_server_file_path_array(vec!["tools", FILE_NAME]).await
     }
 
@@ -185,38 +191,98 @@ impl YydlContext {
     }
 
     async fn download_binary(target: &Path) -> RsResult<()> {
-        let temporary_name = format!(".{}.{}.download", FILE_NAME, nanoid!());
-        let temporary_directory = target.with_file_name(temporary_name);
-        fs::create_dir(&temporary_directory).await?;
-
+        let temporary_directory = Self::download_folder(target);
         let result: RsResult<()> = async {
-            let downloaded_path =
-                match timeout(DOWNLOAD_TIMEOUT, download_yt_dlp(&temporary_directory)).await {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        return Err(Error::Error(format!(
-                            "YT-DLP download timed out after {} seconds",
-                            DOWNLOAD_TIMEOUT.as_secs()
-                        )));
-                    }
-                };
-
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-
-                let mut permissions = fs::metadata(&downloaded_path).await?.permissions();
-                permissions.set_mode(0o755);
-                fs::set_permissions(&downloaded_path, permissions).await?;
-            }
-
-            Self::install_downloaded_binary(&downloaded_path, target).await?;
-            Ok(())
+            let downloaded_path = Self::fetch_binary(&temporary_directory).await?;
+            Self::install_downloaded_binary(&downloaded_path, target).await
         }
         .await;
 
         let _ = fs::remove_dir_all(&temporary_directory).await;
         result
+    }
+
+    /// A folder of its own beside `target`, on the same disk.
+    fn download_folder(target: &Path) -> PathBuf {
+        target.with_file_name(format!(".{}.{}.download", FILE_NAME, nanoid!()))
+    }
+
+    /// Downloads the newest yt-dlp into `folder`, created: its path.
+    async fn fetch_binary(folder: &Path) -> RsResult<PathBuf> {
+        fs::create_dir(folder).await?;
+        let downloaded_path = match timeout(DOWNLOAD_TIMEOUT, download_yt_dlp(folder)).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(Error::Error(format!(
+                    "YT-DLP download timed out after {} seconds",
+                    DOWNLOAD_TIMEOUT.as_secs()
+                )));
+            }
+        };
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut permissions = fs::metadata(&downloaded_path).await?.permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&downloaded_path, permissions).await?;
+        }
+        Ok(downloaded_path)
+    }
+
+    /// Updates yt-dlp whatever its age, as an admin asked. The new one is downloaded and
+    /// must tell its version before it replaces the old one, once nothing runs: runs
+    /// start as usual meanwhile, and after [`IDLE_TIMEOUT`] the update gives up. A
+    /// failure keeps the old one.
+    pub async fn update_now() -> Result<(), ServerToolError> {
+        let target = Self::managed_binary_path()
+            .await
+            .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;
+        let folder = Self::download_folder(&target);
+        let result = Self::update_through(&folder, &target).await;
+        let _ = fs::remove_dir_all(&folder).await;
+        result
+    }
+
+    fn update_failed(step: ServerToolError, error: Error) -> ServerToolError {
+        log_error(
+            crate::tools::log::LogServiceType::Other,
+            format!("Unable to update YT-DLP ({step:?}): {error}"),
+        );
+        step
+    }
+
+    async fn update_through(folder: &Path, target: &Path) -> Result<(), ServerToolError> {
+        let downloaded = Self::fetch_binary(folder)
+            .await
+            .map_err(|error| Self::update_failed(ServerToolError::Download, error))?;
+        process_tree::version_line(&downloaded, "--version", CHECK_TIMEOUT)
+            .await
+            .map_err(|error| Self::update_failed(ServerToolError::Run, error.into()))?;
+        let start = Instant::now();
+        loop {
+            // Both only for the swap: requests take the state first, then the lock.
+            let mut update_state = YTDL_UPDATE_STATE.lock().await;
+            // Never waited for: the runs to come would then wait too.
+            if let Ok(_execution_lock) = YTDL_EXECUTION_LOCK.try_write() {
+                Self::install_downloaded_binary(&downloaded, target)
+                    .await
+                    .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;
+                update_state.last_error = None;
+                log_info(
+                    crate::tools::log::LogServiceType::Other,
+                    format!("Updated YT-DLP at {target:?}"),
+                );
+                return Ok(());
+            }
+            drop(update_state);
+            if start.elapsed() >= IDLE_TIMEOUT {
+                let error = Error::Error("still running".to_string());
+                return Err(Self::update_failed(ServerToolError::Busy, error));
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
     }
 
     #[cfg(not(windows))]
@@ -1034,6 +1100,28 @@ mod tests {
         assert!(
             super::check_not_blocked(&RsRequest::from_url("https://ytdl-free.example/v")).is_ok()
         );
+    }
+
+    /// Run with `cargo test --bin redseat-rust yt_dlp_is_updated -- --ignored --nocapture`:
+    /// in a folder of its own, never the server's.
+    #[tokio::test]
+    #[ignore = "downloads yt-dlp"]
+    async fn yt_dlp_is_updated_once_nothing_runs() {
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join(FILE_NAME);
+        std::fs::write(&target, b"old").unwrap();
+        let run = YTDL_EXECUTION_LOCK.clone().read_owned().await;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(15)).await;
+            drop(run);
+        });
+        let folder = YydlContext::download_folder(&target);
+        YydlContext::update_through(&folder, &target).await.unwrap();
+        let version = process_tree::version_line(&target, "--version", CHECK_TIMEOUT).await;
+        println!("{version:?}");
+        assert!(version.is_ok());
+        assert!(!YydlContext::binary_needs_update(&target).await);
     }
 
     use std::io;

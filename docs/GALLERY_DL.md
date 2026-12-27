@@ -29,6 +29,8 @@ runs, and new runs wait for the swap. On Windows the old executable is moved asi
 before (a file still mapped by a process can't be replaced, but it can be renamed),
 then deleted.
 
+An admin can also update both at once (`docs/SERVER_TOOLS.md`).
+
 The list skips the link shorteners (the `urlshortener` group: bit.ly, t.co) and any
 row whose category isn't ASCII letters, digits, `-`, `_` and `.` (never `..`): a
 category goes into file names and option keys.
