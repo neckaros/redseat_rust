@@ -48,7 +48,10 @@ mod tests {
     use tower::ServiceExt;
 
     use super::routes;
-    use crate::model::{ModelController, users::ConnectedUser};
+    use crate::{
+        model::{ModelController, users::ConnectedUser},
+        tools::auth::{ClaimsLocal, ClaimsLocalType},
+    };
 
     async fn send(
         mc: &ModelController,
@@ -72,9 +75,17 @@ mod tests {
     async fn only_admins_see_and_update_the_tools() {
         let mc = ModelController::for_tests("server-tools").await;
         let (get, post) = (Method::GET, Method::POST);
-        for (method, path) in [(&get, "/tools"), (&post, "/tools/ytDlp/update")] {
-            let (status, _) = send(&mc, ConnectedUser::Anonymous, method.clone(), path).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{path}");
+        let file_share = ConnectedUser::Share(ClaimsLocal {
+            cr: "test".to_string(),
+            kind: ClaimsLocalType::File("library".into(), "media".into()),
+            exp: 0,
+        });
+        // An id that is no program: were the check to fail, nothing would be downloaded.
+        for (method, path) in [(&get, "/tools"), (&post, "/tools/other/update")] {
+            for user in [ConnectedUser::Anonymous, file_share.clone()] {
+                let (status, _) = send(&mc, user.clone(), method.clone(), path).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{path} {user:?}");
+            }
         }
         let (status, body) = send(&mc, ConnectedUser::ServerAdmin, get, "/tools").await;
         assert_eq!(status, StatusCode::OK);

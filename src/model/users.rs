@@ -110,7 +110,9 @@ impl ConnectedUser {
             Ok(())
         } else if let ConnectedUser::Share(claims) = &self {
             match &claims.kind {
-                ClaimsLocalType::File(_, _) => Ok(()),
+                // The link of one file reads, it never writes nor administers the server.
+                ClaimsLocalType::File(_, _) if *role <= UserRole::Read => Ok(()),
+                ClaimsLocalType::File(_, _) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::RequestUrl(_) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::SharedRequest(..) => Err(Error::ShareTokenInsufficient),
                 ClaimsLocalType::UserRole(_) => Err(Error::ShareTokenInsufficient),
@@ -829,5 +831,22 @@ mod tests {
         assert_eq!(UserRole::Admin > UserRole::Write, true);
         assert_eq!(UserRole::Write > UserRole::Read, true);
         assert_eq!(UserRole::Read > UserRole::None, true);
+    }
+
+    #[test]
+    fn the_share_link_of_a_file_only_reads() {
+        let share = |kind| {
+            ConnectedUser::Share(ClaimsLocal {
+                cr: "test".to_string(),
+                kind,
+                exp: 0,
+            })
+        };
+        let file = share(ClaimsLocalType::File("library".into(), "media".into()));
+        assert!(file.check_role(&UserRole::Read).is_ok());
+        assert!(file.check_role(&UserRole::Write).is_err());
+        assert!(file.check_role(&UserRole::Admin).is_err());
+        let admin = share(ClaimsLocalType::Admin);
+        assert!(admin.check_role(&UserRole::Admin).is_ok());
     }
 }

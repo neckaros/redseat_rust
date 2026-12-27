@@ -28,7 +28,8 @@ build. A Docker container made again starts without FFmpeg, and downloads the ne
 
 ## Routes
 
-Both need the Admin role on the server.
+Both need the Admin role on the server: the share link of a file is refused, as on every
+route that asks for more than reading (`ConnectedUser::check_role`).
 
 - `GET /tools`: the programs, in the order above, each a `ServerTool`: `id` (`ffmpeg`,
   `ytDlp`, `galleryDl`), `version` (as the program says it; absent when it is not
@@ -61,6 +62,7 @@ failure keeps the old one.
   `libvmaf`) is looked at again (`KnownOfFfmpeg`): a newer one may ask a newer driver.
 - **yt-dlp and gallery-dl** are one-file executables that read their own file while they
   run: they are swapped once none runs. The lock is tried every second for 5 minutes, so
-  new runs start meanwhile, then the update gives up (`busy`).
+  new runs start meanwhile, then the update gives up (`busy`). It gives up the same way
+  when a weekly update is itself waiting for a long run.
 - gallery-dl's list of sites is downloaded again after the executable. A failure of the
   list alone is only logged: the one there is still used, and refreshed weekly.

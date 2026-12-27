@@ -191,7 +191,11 @@ pub async fn update_now(local_dir: &Path) -> Result<(), ServerToolError> {
     let (binary, sites_file) = paths
         .await
         .map_err(|error| failed(ServerToolError::Install, error))?;
-    let mut state = UPDATE_STATE.lock().await;
+    // A weekly update keeps the state while it waits for the runs, however long they are.
+    let Ok(mut state) = tokio::time::timeout(IDLE_TIMEOUT, UPDATE_STATE.lock()).await else {
+        let error = GalleryDlError::internal("another update waits for what runs");
+        return Err(failed(ServerToolError::Busy, error));
+    };
     let content = fetch_binary(&binary)
         .await
         .map_err(|error| failed(ServerToolError::Download, error))?;

@@ -23,7 +23,7 @@ use tokio::{
     fs::{self, File, remove_file},
     io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, BufReader},
     process::{Child, ChildStderr, ChildStdout, Command},
-    sync::{Mutex, RwLock},
+    sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard},
     time::timeout,
 };
 use tokio_stream::StreamExt;
@@ -83,6 +83,29 @@ impl YtdlUpdateState {
         self.last_attempt
             .and_then(|attempt| now.checked_duration_since(attempt))
             .is_some_and(|elapsed| elapsed < UPDATE_RETRY_INTERVAL)
+    }
+}
+
+/// The update state and the execution lock once nothing runs, asked again every second for
+/// `limit` at most. Neither is waited for: the runs to come would wait behind the lock, and
+/// a weekly update keeps the state while it waits for the runs, however long they are.
+async fn idle<'a>(
+    state: &'a Mutex<YtdlUpdateState>,
+    execution: &'a RwLock<()>,
+    limit: Duration,
+) -> Option<(MutexGuard<'a, YtdlUpdateState>, RwLockWriteGuard<'a, ()>)> {
+    let start = Instant::now();
+    loop {
+        // In the order requests take them.
+        if let Ok(state) = state.try_lock()
+            && let Ok(execution) = execution.try_write()
+        {
+            return Some((state, execution));
+        }
+        if start.elapsed() >= limit {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
     }
 }
 
@@ -260,29 +283,21 @@ impl YydlContext {
         process_tree::version_line(&downloaded, "--version", CHECK_TIMEOUT)
             .await
             .map_err(|error| Self::update_failed(ServerToolError::Run, error.into()))?;
-        let start = Instant::now();
-        loop {
-            // Both only for the swap: requests take the state first, then the lock.
-            let mut update_state = YTDL_UPDATE_STATE.lock().await;
-            // Never waited for: the runs to come would then wait too.
-            if let Ok(_execution_lock) = YTDL_EXECUTION_LOCK.try_write() {
-                Self::install_downloaded_binary(&downloaded, target)
-                    .await
-                    .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;
-                update_state.last_error = None;
-                log_info(
-                    crate::tools::log::LogServiceType::Other,
-                    format!("Updated YT-DLP at {target:?}"),
-                );
-                return Ok(());
-            }
-            drop(update_state);
-            if start.elapsed() >= IDLE_TIMEOUT {
-                let error = Error::Error("still running".to_string());
-                return Err(Self::update_failed(ServerToolError::Busy, error));
-            }
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
+        let Some((mut update_state, _execution_lock)) =
+            idle(&YTDL_UPDATE_STATE, &YTDL_EXECUTION_LOCK, IDLE_TIMEOUT).await
+        else {
+            let error = Error::Error("still running".to_string());
+            return Err(Self::update_failed(ServerToolError::Busy, error));
+        };
+        Self::install_downloaded_binary(&downloaded, target)
+            .await
+            .map_err(|error| Self::update_failed(ServerToolError::Install, error))?;
+        update_state.last_error = None;
+        log_info(
+            crate::tools::log::LogServiceType::Other,
+            format!("Updated YT-DLP at {target:?}"),
+        );
+        Ok(())
     }
 
     #[cfg(not(windows))]
@@ -1100,6 +1115,29 @@ mod tests {
         assert!(
             super::check_not_blocked(&RsRequest::from_url("https://ytdl-free.example/v")).is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn an_update_gives_up_when_a_weekly_one_waits_for_a_run() {
+        // Locks of their own: other tests run yt-dlp.
+        let state: &'static Mutex<YtdlUpdateState> = Box::leak(Box::default());
+        let execution: &'static RwLock<()> = Box::leak(Box::default());
+        let run = execution.read().await;
+        let weekly = tokio::spawn(async move {
+            let _state = state.lock().await;
+            let _execution = execution.write().await;
+        });
+        while state.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let asked = timeout(
+            Duration::from_secs(30),
+            idle(state, execution, Duration::from_secs(1)),
+        );
+        assert!(asked.await.expect("never waits for the state").is_none());
+        drop(run);
+        weekly.await.unwrap();
+        assert!(idle(state, execution, Duration::ZERO).await.is_some());
     }
 
     /// Run with `cargo test --bin redseat-rust yt_dlp_is_updated -- --ignored --nocapture`:
