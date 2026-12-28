@@ -2406,46 +2406,28 @@ impl ModelController {
         join: Option<&DownloadWait>,
     ) -> RsResult<Vec<Media>> {
         let people = asked_people(&files);
-        let album = files.group.then(|| files.clone());
-        // When the album starts: a blocker closed since makes what it meets stale.
-        let seen = self.blockers.seen();
         match self
             .download_library_url_new(library_id, files, requesting_user, join)
             .await
         {
-            Err(error) => {
-                if let (Some(album), Some(need)) = (album, blocker_need(&error)) {
-                    if let Some(wait) = join {
-                        let work = BlockedWork {
-                            kind: BlockedWorkKind::Download,
-                            library: Some(library_id.to_string()),
-                            name: album.group_filename.clone(),
-                        };
-                        self.wait_on(seen, need, work, wait.job(library_id, album));
-                    }
-                    return Err(error);
-                }
-                Ok(vec![
-                    self.already_added(library_id, error, &people, requesting_user)
-                        .await?,
-                ])
-            }
+            Err(error) => Ok(vec![
+                self.already_added(library_id, error, &people, requesting_user)
+                    .await?,
+            ]),
             added => added,
         }
     }
 
-    /// Tells the requests of a download whose blocker was dismissed that they failed
-    /// (an album's failure is told by no event).
+    /// Tells the requests of a download whose blocker was dismissed that they failed (an
+    /// album is told once, under its first request's ids).
     pub(super) fn fail_download(
         &self,
         library_id: &str,
         download: &RsGroupDownload,
         message: &str,
     ) {
-        if download.group {
-            return;
-        }
-        for request in &download.requests {
+        let told = if download.group { 1 } else { usize::MAX };
+        for request in download.requests.iter().take(told) {
             let Some(id) = request.upload_id.clone().or(request.media_id.clone()) else {
                 continue;
             };
@@ -2455,7 +2437,8 @@ impl ModelController {
                     id,
                     total: None,
                     current: None,
-                    filename: Self::request_progress_filename(request),
+                    filename: (download.group_filename.clone().filter(|_| download.group))
+                        .or_else(|| Self::request_progress_filename(request)),
                     kind: RsProgressType::Failed(message.to_string()),
                     media: request.media_id.clone(),
                 },
@@ -2548,13 +2531,14 @@ impl ModelController {
         };
 
         if files.group {
-            self.download_grouped(
+            self.download_album(
                 library_id,
                 files,
                 origin,
                 origin_url,
                 &store,
                 requesting_user,
+                join,
             )
             .await
         } else {
@@ -2864,7 +2848,93 @@ impl ModelController {
             .find(|processing| processing.media_ref.as_deref() == Some(media_id)))
     }
 
-    /// Handle grouped downloads - creates a zip file from multiple requests
+    /// Adds an album and tells its end, under the ids of its first request: its failure,
+    /// or that it waits on a blocker, as a whole ([`Self::download_grouped`] tells the rest).
+    async fn download_album(
+        &self,
+        library_id: &str,
+        mut files: RsGroupDownload,
+        origin: Option<RsLink>,
+        origin_url: Option<String>,
+        store: &crate::model::store::sql::library::SqliteLibraryStore,
+        requesting_user: &ConnectedUser,
+        join: Option<&DownloadWait>,
+    ) -> RsResult<Vec<Media>> {
+        // When it starts: a blocker closed since makes what it meets stale.
+        let seen = self.blockers.seen();
+        let media_id = (files.requests.first())
+            .and_then(|r| r.media_id.clone())
+            .unwrap_or_else(|| nanoid!());
+        let upload_id = (files.requests.first())
+            .and_then(|r| r.upload_id.clone())
+            .unwrap_or_else(|| media_id.clone());
+        if let Some(first) = files.requests.first_mut() {
+            first.media_id = Some(media_id.clone());
+            first.upload_id = Some(upload_id.clone());
+        }
+        let name = (files.group_filename.clone())
+            .or_else(|| (files.requests.first()).and_then(Self::request_progress_filename));
+        let url = (files.requests.first())
+            .map(|r| r.url.clone())
+            .unwrap_or_default();
+        let waiting = files.clone();
+        let tx_progress = self.create_progress_sender(
+            library_id.to_owned(),
+            Some(upload_id.clone()),
+            Some(media_id.clone()),
+        );
+
+        let result = self
+            .download_grouped(
+                library_id,
+                files,
+                origin,
+                origin_url,
+                store,
+                requesting_user,
+                media_id,
+                &upload_id,
+                &tx_progress,
+            )
+            .await;
+        // A duplicate told its end already.
+        if let Err(error) = &result
+            && !matches!(error, RsError::Model(Error::Duplicate(..)))
+        {
+            let need = blocker_need(error);
+            let joined = match (&need, join) {
+                (Some(need), Some(wait)) => Some(self.wait_on(
+                    seen,
+                    need.clone(),
+                    BlockedWork {
+                        kind: BlockedWorkKind::Download,
+                        library: Some(library_id.to_string()),
+                        name: waiting.group_filename.clone(),
+                    },
+                    wait.job(library_id, waiting),
+                )),
+                _ => None,
+            };
+            // Its need closed since it started: its run again or its failure tells, a
+            // waiting message after it would come last.
+            if !matches!(joined, Some(Joined::Closed(_))) {
+                self.send_download_failure(
+                    library_id,
+                    &upload_id,
+                    name,
+                    &url,
+                    error,
+                    need.as_ref().map(waiting_message),
+                    &tx_progress,
+                )
+                .await;
+            }
+        }
+        result
+    }
+
+    /// Handle grouped downloads - creates a zip file from multiple requests. Its events
+    /// go to `tx_progress`; an error other than a duplicate is the caller's to tell.
     async fn download_grouped(
         &self,
         library_id: &str,
@@ -2873,6 +2943,9 @@ impl ModelController {
         origin_url: Option<String>,
         store: &crate::model::store::sql::library::SqliteLibraryStore,
         requesting_user: &ConnectedUser,
+        media_id: String,
+        upload_id: &str,
+        tx_progress: &mpsc::Sender<RsProgress>,
     ) -> RsResult<Vec<Media>> {
         let m = self.source_for_library(library_id).await?;
         let thumbnail = files.group_thumbnail.clone();
@@ -2904,17 +2977,6 @@ impl ModelController {
             infos = infos.merged(infos_group);
         }
 
-        let upload_id = nanoid!();
-        // An album is one media: the id of its first request.
-        let media_id = (files.requests.first())
-            .and_then(|r| r.media_id.clone())
-            .unwrap_or_else(|| nanoid!());
-        let tx_progress = self.create_progress_sender(
-            library_id.to_owned(),
-            Some(upload_id.clone()),
-            Some(media_id.clone()),
-        );
-
         // Check for origin duplicate
         if let Some(origin) = &mut infos.origin {
             let origin_filename = origin_url.as_ref().and_then(|url| filename_from_path(url));
@@ -2923,8 +2985,8 @@ impl ModelController {
                 origin,
                 origin_filename,
                 infos.ignore_origin_duplicate,
-                Some(&tx_progress),
-                &upload_id,
+                Some(tx_progress),
+                upload_id,
             )
             .await?;
 
@@ -2970,7 +3032,7 @@ impl ModelController {
         let mut pages = 0usize;
         let mut total_size = 0u64;
         let len = files.requests.len() as u64;
-        let mut blocked = None;
+        let mut failed = None;
 
         for request in &files.requests {
             let reader = SourceRead::Request(request.clone())
@@ -3011,27 +3073,30 @@ impl ModelController {
                 let _ = tx_progress
                     .send(RsProgress {
                         media: None,
-                        id: upload_id.clone(),
+                        id: upload_id.to_owned(),
                         total: Some(estimated),
                         current: Some(total_size),
                         kind: RsProgressType::Download,
-                        filename: Some(filename.clone()),
+                        filename: (files.group_filename.clone()).or_else(|| Some(filename.clone())),
                     })
                     .await;
             } else if let Err(error) = reader {
                 // A blocker met (an anti-bot check, a sign-in): the album waits for it as
                 // a whole, its partial file removed, never saved as finished.
                 if blocker_need(&error).is_some() {
-                    blocked = Some(error);
+                    failed = Some(error);
+                    pages = 0;
                     break;
                 }
                 log_error(
                     LogServiceType::Source,
                     format!("Error adding {} to ZIP: {error:#}", request.url),
                 );
+                failed.get_or_insert(error);
             }
         }
-        if let Some(error) = blocked {
+        // None of its files could be read, or it waits: an empty album is not one.
+        if let Some(error) = failed.filter(|_| pages == 0) {
             drop(zip_writer);
             drop(enc_writer);
             drop(plain_writer);
@@ -3062,7 +3127,7 @@ impl ModelController {
 
         // Check for hash duplicate
         let m = if let Some(hash) = &infos.md5 {
-            self.check_hash_duplicate(store, m, hash, None, &upload_id)
+            self.check_hash_duplicate(store, m, hash, Some(tx_progress), upload_id)
                 .await?
         } else {
             m
@@ -3125,7 +3190,7 @@ impl ModelController {
         let _ = tx_progress
             .send(RsProgress {
                 media: None,
-                id: upload_id.clone(),
+                id: upload_id.to_owned(),
                 total: media.item.size,
                 current: media.item.size,
                 kind: RsProgressType::Finished,
@@ -3230,7 +3295,7 @@ impl ModelController {
                         // Its need closed since it started: its run again or its failure
                         // tells, a waiting message after it would come last.
                         if !matches!(joined, Some(Joined::Closed(_))) {
-                            self.send_individual_download_failure(
+                            self.send_download_failure(
                                 library_id,
                                 &upload_id,
                                 filename,
@@ -3558,7 +3623,7 @@ impl ModelController {
         });
     }
 
-    async fn send_individual_download_failure(
+    async fn send_download_failure(
         &self,
         library_id: &str,
         upload_id: &str,
@@ -3574,7 +3639,7 @@ impl ModelController {
                 log_error(
                     LogServiceType::Source,
                     format!(
-                        "Unable to download individual media request {}: {:#}",
+                        "Unable to download media request {}: {:#}",
                         request_url, error
                     ),
                 );
@@ -6041,6 +6106,32 @@ mod blocker_download_tests {
         failed
     }
 
+    fn failed(message: &str) -> RsProgressType {
+        RsProgressType::Failed(message.to_string())
+    }
+
+    /// The next end of a download told by events: its ids (upload, media) and its kind.
+    async fn ended(
+        events: &mut tokio::sync::broadcast::Receiver<SseEvent>,
+    ) -> ((String, Option<String>), RsProgressType) {
+        let next = async {
+            loop {
+                if let SseEvent::UploadProgress(message) = events.recv().await.unwrap()
+                    && !matches!(
+                        message.progress.kind,
+                        RsProgressType::Download | RsProgressType::Transfert
+                    )
+                {
+                    let progress = message.progress;
+                    return ((progress.id, progress.media), progress.kind);
+                }
+            }
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(20), next)
+            .await
+            .expect("an end is told")
+    }
+
     /// The files under `root`, at any depth.
     fn files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
         let mut files = vec![];
@@ -6079,12 +6170,18 @@ mod blocker_download_tests {
             requests: vec![request(1), request(2)],
             ..Default::default()
         };
+        files.requests[0].upload_id = Some("album-add".into());
         mc.give_media_ids("library", &mut files).await;
+        let mut events = mc.sse_tx.subscribe();
         let error = mc
             .download_given("library", files.clone(), &ConnectedUser::ServerAdmin)
             .await
             .unwrap_err();
         assert_eq!(blocker_need(&error), Some(need.clone()));
+        // Told once, under the ids of its first request.
+        let waiting = "Waiting for an anti-bot check on album-waiting.example";
+        let ids = ("album-add".to_string(), files.requests[0].media_id.clone());
+        assert_eq!(ended(&mut events).await, (ids.clone(), failed(waiting)));
         // Nothing saved: no media, no partial ZIP.
         assert!(files_under(root.path()).is_empty());
         let store = mc.store.get_library_store("library").unwrap();
@@ -6101,10 +6198,75 @@ mod blocker_download_tests {
             blockers[0].waiting[0].job,
             BlockedJob::Download {
                 library: "library".into(),
-                download: files,
+                download: files.clone(),
                 principal: JobPrincipal::ServerAdmin,
             }
         );
+        // Its blocker dismissed, it fails once, under the same ids.
+        mc.fail_download("library", &files, "Dismissed");
+        assert_eq!(ended(&mut events).await, (ids, failed("Dismissed")));
+        assert!(failures(&mut events).is_empty());
+    }
+
+    /// A server of two pictures, `/1.jpg` and `/2.jpg`; anything else is not found.
+    async fn pictures() -> String {
+        use axum::{Router, routing::get};
+        let router = Router::new()
+            .route("/1.jpg", get(|| async { b"one".to_vec() }))
+            .route("/2.jpg", get(|| async { b"two".to_vec() }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        format!("http://{address}")
+    }
+
+    #[tokio::test]
+    async fn an_album_tells_its_end_under_the_id_of_its_first_request() {
+        let root = tempfile::tempdir().unwrap();
+        let mc = controller("PathProvider", root.path()).await;
+        let mut events = mc.sse_tx.subscribe();
+        let server = pictures().await;
+        let album = |files: [&str; 2]| {
+            let mut requests = files.map(|file| RsRequest {
+                status: RsRequestStatus::FinalPrivate,
+                ..RsRequest::from_url(&format!("{server}/{file}"))
+            });
+            requests[0].upload_id = Some("add".into());
+            RsGroupDownload {
+                group: true,
+                group_filename: Some("Album".into()),
+                requests: requests.to_vec(),
+                ..Default::default()
+            }
+        };
+
+        let mut files = album(["1.jpg", "2.jpg"]);
+        mc.give_media_ids("library", &mut files).await;
+        let id = files.requests[0].media_id.clone();
+        let added = mc
+            .download_given("library", files, &ConnectedUser::ServerAdmin)
+            .await
+            .unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(
+            ended(&mut events).await,
+            (("add".to_string(), id), RsProgressType::Finished)
+        );
+
+        // None of its files can be read: it fails, no empty album is saved.
+        let kept = files_under(root.path()).len();
+        let mut files = album(["3.jpg", "4.jpg"]);
+        mc.give_media_ids("library", &mut files).await;
+        let id = files.requests[0].media_id.clone().unwrap();
+        mc.download_given("library", files, &ConnectedUser::ServerAdmin)
+            .await
+            .unwrap_err();
+        let (ids, end) = ended(&mut events).await;
+        assert_eq!(ids, ("add".to_string(), Some(id.clone())));
+        assert!(matches!(end, RsProgressType::Failed(_)));
+        assert_eq!(files_under(root.path()).len(), kept);
+        let store = mc.store.get_library_store("library").unwrap();
+        assert!(store.get_media(&id, None).await.unwrap().is_none());
     }
 
     #[tokio::test]

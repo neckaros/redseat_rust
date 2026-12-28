@@ -493,8 +493,10 @@ downloads nothing: its event is `{"needFileSelection": request}`, the request's 
 and what names it (`filename`, `title`). Every reader of the library gets it, so its link,
 headers, cookies and body stay on the server: the client sends its own request again with
 `selectedFile` set. A spawned download answers
-nothing else, so a client follows these events. An album (`group: true`) is the
-exception: its events carry an `uploadId` of its own, and a failure sends no event.
+nothing else, so a client follows these events. An album (`group: true`) is
+followed as one download: its events carry the `uploadId` and `media` of its first
+request, `Failed` when it could not be saved or none of its files could be read (a file
+missing among others is only logged).
 
 A request meeting a blocker (an anti-bot check on its site, a sign-in for its plugin,
 "Blockers" below) is not failed: it waits on the blocker and the server downloads it
@@ -503,7 +505,7 @@ again, under the same `uploadId` and media id, once the blocker is solved. Its e
 a.example`, `Waiting for a sign-in for the plugin <id>`), the event having no other way
 to say it, sent only once it waits: a request whose blocker was closed since it started
 sends none, its download again (solved) or its `Failed` (`Dismissed: ...`) tells; a download answering at once answers 409 (a check, as a request waiting for
-the user, `docs/PLUGINS.md`). An album waits as a whole, without event: nothing of it
+the user, `docs/PLUGINS.md`). An album waits as a whole, told once: nothing of it
 is saved (its partial file is removed). A link added to a virtual library waits the
 same way, nothing stored. It runs again as the user who asked, looked up again (a user
 deleted or no longer allowed to add to the library, or an upload key removed or
