@@ -19,15 +19,15 @@ impl FfprobeResult {
         }
     }
 
+    /// The first video stream's size as shown, which is how FFmpeg decodes it: the coded
+    /// sides swapped when the file turns the picture a quarter.
     pub fn size(&self) -> (Option<u32>, Option<u32>) {
-        let video_stream = self
-            .streams
-            .iter()
-            .find(|x| x.codec_type == CodecType::Video);
-        if let Some(stream) = video_stream {
-            (stream.width, stream.height)
-        } else {
-            (None, None)
+        match self.video_stream() {
+            Some(stream) if stream.rotation().rem_euclid(180) == 90 => {
+                (stream.height, stream.width)
+            }
+            Some(stream) => (stream.width, stream.height),
+            None => (None, None),
         }
     }
 
@@ -101,6 +101,9 @@ pub struct FfprobeStream {
     pub r_frame_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disposition: Option<StreamDisposition>,
+    /// Read as any JSON: an odd value must not make the probe fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub side_data_list: Option<serde_json::Value>,
 }
 
 /// What ffprobe says a stream is for (1 or 0).
@@ -113,6 +116,21 @@ pub struct StreamDisposition {
 }
 
 impl FfprobeStream {
+    /// The degrees the file says to turn the picture by, 0 when it says none: the display
+    /// matrix, or the `rotate` tag of older ffprobe.
+    pub fn rotation(&self) -> i64 {
+        let side_data = self
+            .side_data_list
+            .as_ref()
+            .and_then(|list| list.as_array())
+            .and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()));
+        let tag = || {
+            let rotate = self.tags.as_ref()?.rotate.as_ref()?;
+            rotate.as_str()?.parse().ok()
+        };
+        side_data.or_else(tag).unwrap_or(0)
+    }
+
     pub fn number_of_frames(&self) -> Option<isize> {
         if let Some(nb) = &self.nb_frames {
             nb.parse::<isize>().ok()
@@ -173,6 +191,8 @@ pub struct StreamTags {
     number_of_frames: Option<String>,
     #[serde(rename = "DURATION")]
     duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotate: Option<serde_json::Value>,
 }
 
 #[cfg(test)]
@@ -197,6 +217,48 @@ mod tests {
             .map(|stream| probe.stream_duration(stream).unwrap())
             .collect();
         assert_eq!(durations, vec![80.5, 62.5, 100.0, 100.0]);
+    }
+
+    #[test]
+    fn a_turned_video_has_its_size_as_shown() {
+        let size = |stream: serde_json::Value| {
+            let mut video = serde_json::json!(
+                { "index": 0, "codec_type": "video", "width": 1920, "height": 1080 }
+            );
+            video
+                .as_object_mut()
+                .unwrap()
+                .extend(stream.as_object().unwrap().clone());
+            let probe: FfprobeResult = serde_json::from_value(serde_json::json!({
+                "format": { "duration": "10.0" },
+                "streams": [video]
+            }))
+            .unwrap();
+            probe.size()
+        };
+        let coded = (Some(1920), Some(1080));
+        let turned = (Some(1080), Some(1920));
+        let matrix = |rotation: serde_json::Value| {
+            serde_json::json!({ "side_data_list": [
+                { "side_data_type": "Other" },
+                { "side_data_type": "Display Matrix", "rotation": rotation }
+            ] })
+        };
+        assert_eq!(size(serde_json::json!({})), coded);
+        assert_eq!(size(matrix(90.into())), turned);
+        assert_eq!(size(matrix((-90).into())), turned);
+        assert_eq!(size(matrix(270.into())), turned);
+        assert_eq!(size(matrix(180.into())), coded);
+        assert_eq!(size(matrix("odd".into())), coded);
+        assert_eq!(size(serde_json::json!({ "side_data_list": "odd" })), coded);
+        assert_eq!(
+            size(serde_json::json!({ "tags": { "rotate": "90" } })),
+            turned
+        );
+        assert_eq!(
+            size(serde_json::json!({ "tags": { "rotate": "odd" } })),
+            coded
+        );
     }
 
     #[test]

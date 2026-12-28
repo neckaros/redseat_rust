@@ -780,7 +780,7 @@ pub fn fits_hevc_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
 }
 
 /// Whether a `width` x `height` video at `fps` fits AV1 level 5.1 whichever way it is
-/// rotated (the conversion applies a rotation the probe doesn't read): its sample counts,
+/// rotated (the conversion applies the file's rotation): its sample counts,
 /// and no side above 4352, the level's height cap (its width cap, 8192, is then met). A
 /// portrait or landscape 4K fits, a 5120x1440 doesn't.
 pub fn fits_av1_level_51(width: u32, height: u32, fps: Option<f64>) -> bool {
