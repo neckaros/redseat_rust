@@ -291,6 +291,21 @@ The server's plugin list (`GET /plugins`, `Plugin`) reports both (`domains`, `si
 read from the loaded plugin's infos: an app shows the plugin's Sign in by default when it
 is `required`, signing in on the site through a session stored for one of its domains.
 
+**Adding a page with its plugin.** `GET /libraries/:id/plugins/pages` (write role on the
+library) lists the library's request plugins that name their sites, as
+`[{"id", "name", "domains"}]` (`PagePlugin`): the `domains` of a wasm plugin's infos, or the
+sites of a gallery-dl plugin (one with a path, `a.example/novel`, covers only the pages
+under it). An app with a browser gets the list once, looks for the open page's site itself
+(the server isn't told the pages the user opens) and offers to add the page with that
+plugin: it sends the page's link, which the server's plugins read as any link. A request
+plugin should then declare the `domains` it reads, also when it needs no session there.
+The list ends with the gallery-dl sites that need no account and that none of these
+plugins reads: the server reads their pages without a plugin (`docs/GALLERY_DL.md`,
+"Fallback"). Their `id` is their plugin path (`gallery-dl:<category>`), no plugin's id.
+Until the server downloaded gallery-dl's list (the first minutes of a new one), the
+gallery-dl sites are left out, not an error: the library's other plugins are still told.
+An app asks again each time its browser opens.
+
 A plugin that imports this function only loads on a server that offers it.
 
 

@@ -35,6 +35,7 @@ pub const BODY_LIMIT: usize = 1024 * 1024;
 
 pub fn routes(mc: ModelController) -> Router {
     Router::new()
+        .route("/pages", get(handler_page_plugins))
         .route("/url/parse", get(handler_parse))
         .route("/url/expand", post(handler_expand))
         .route("/requests/process", post(handler_request_process))
@@ -88,6 +89,16 @@ pub fn routes(mc: ModelController) -> Router {
 #[derive(Debug, Serialize, Deserialize, Clone)]
 struct ExpandQuery {
     pub url: String,
+}
+
+/// The library's plugins reading the pages of some sites, with their sites.
+async fn handler_page_plugins(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    let plugins = mc.get_page_plugins(&library_id, &user).await?;
+    Ok(Json(json!(plugins)))
 }
 
 async fn handler_parse(

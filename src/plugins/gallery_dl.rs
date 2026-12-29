@@ -24,6 +24,7 @@ use rs_plugin_common_interfaces::{
     domain::{
         blocker::{BlockerNeed, SiteSession},
         gallery_dl::{GalleryDlLogin, GalleryDlSite},
+        plugin::PagePlugin,
     },
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
     request::{RsCookie, RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
@@ -94,6 +95,44 @@ pub fn plugin_infos(site: &GalleryDlSite) -> PluginInformation {
         max_instances: Some(1),
         ..Default::default()
     }
+}
+
+/// The site's domains as a plugin declares its own (`a.example`), with their path when
+/// only the pages under it are the site's (`a.example/novel`).
+pub fn page_domains(site: &GalleryDlSite) -> Vec<String> {
+    let mut domains = vec![];
+    for root in &site.domains {
+        let Some((host, url)) = reqwest::Url::parse(root)
+            .ok()
+            .and_then(|url| Some((url.host_str()?.to_string(), url)))
+        else {
+            continue;
+        };
+        let host = host.strip_prefix("www.").unwrap_or(&host);
+        let domain = format!("{host}{}", url.path().trim_end_matches('/'));
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    domains
+}
+
+/// The sites whose pages the server reads with gallery-dl though no plugin does
+/// ([`process_unclaimed`]): those needing no account, without the domains of `plugins`
+/// (the library's). Each is listed as its plugin would be, its path for id.
+pub fn unclaimed_sites(sites: &[GalleryDlSite], plugins: &[PagePlugin]) -> Vec<PagePlugin> {
+    let claimed: HashSet<&String> = plugins.iter().flat_map(|p| &p.domains).collect();
+    (sites.iter())
+        .filter(|site| site.login == GalleryDlLogin::None)
+        .map(|site| PagePlugin {
+            id: plugin_path(&site.category),
+            name: plugin_infos(site).name,
+            domains: (page_domains(site).into_iter())
+                .filter(|domain| !claimed.contains(domain))
+                .collect(),
+        })
+        .filter(|site| !site.domains.is_empty())
+        .collect()
 }
 
 fn call_error(error: GalleryDlError) -> CallError {
@@ -1631,6 +1670,58 @@ mod tests {
             login: GalleryDlLogin::Login,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_domains_of_a_site_as_a_plugin_declares_them() {
+        let site = GalleryDlSite {
+            domains: vec![
+                "https://www.a.example/".into(),
+                "https://a.example/".into(),
+                "https://b.example/novel/".into(),
+                "not a link".into(),
+            ],
+            ..bluesky()
+        };
+        assert_eq!(page_domains(&site), ["a.example", "b.example/novel"]);
+    }
+
+    #[test]
+    fn the_sites_no_plugin_reads_are_listed_when_they_need_no_account() {
+        let site = |category: &str, domains: &[&str], login| GalleryDlSite {
+            category: category.into(),
+            name: category.to_uppercase(),
+            domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            login,
+            ..Default::default()
+        };
+        let none = GalleryDlLogin::None;
+        let sites = [
+            site("open", &["https://www.open.example/"], none),
+            site(
+                "account",
+                &["https://account.example/"],
+                GalleryDlLogin::Cookies,
+            ),
+            site("added", &["https://added.example/"], none),
+            site("both", &["https://b.example/", "https://c.example/"], none),
+            site("nowhere", &[], none),
+        ];
+        let plugins = [PagePlugin {
+            id: "p1".into(),
+            name: "Added".into(),
+            domains: vec!["added.example".into(), "b.example".into()],
+        }];
+        let listed = unclaimed_sites(&sites, &plugins);
+        let open = PagePlugin {
+            id: "gallery-dl:open".into(),
+            name: "OPEN (gallery-dl)".into(),
+            domains: vec!["open.example".into()],
+        };
+        assert_eq!(listed[0], open);
+        // Only the domain the plugin reads is left to it.
+        assert_eq!(listed[1].domains, ["c.example"]);
+        assert_eq!(listed.len(), 2);
     }
 
     #[test]
