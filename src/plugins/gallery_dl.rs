@@ -118,8 +118,8 @@ pub fn page_domains(site: &GalleryDlSite) -> Vec<String> {
 }
 
 /// The sites whose pages the server reads with gallery-dl though no plugin does
-/// ([`process_unclaimed`]): those needing no account, on no domain of `plugins` (the
-/// library's). Each is listed as its plugin would be, its path for id.
+/// ([`process_unclaimed`]): those needing no account, without the domains of `plugins`
+/// (the library's). Each is listed as its plugin would be, its path for id.
 pub fn unclaimed_sites(sites: &[GalleryDlSite], plugins: &[PagePlugin]) -> Vec<PagePlugin> {
     let claimed: HashSet<&String> = plugins.iter().flat_map(|p| &p.domains).collect();
     (sites.iter())
@@ -127,10 +127,11 @@ pub fn unclaimed_sites(sites: &[GalleryDlSite], plugins: &[PagePlugin]) -> Vec<P
         .map(|site| PagePlugin {
             id: plugin_path(&site.category),
             name: plugin_infos(site).name,
-            domains: page_domains(site),
+            domains: (page_domains(site).into_iter())
+                .filter(|domain| !claimed.contains(domain))
+                .collect(),
         })
         .filter(|site| !site.domains.is_empty())
-        .filter(|site| !site.domains.iter().any(|domain| claimed.contains(domain)))
         .collect()
 }
 
@@ -1702,24 +1703,25 @@ mod tests {
                 &["https://account.example/"],
                 GalleryDlLogin::Cookies,
             ),
-            site(
-                "added",
-                &["https://added.example/", "https://b.example/"],
-                none,
-            ),
+            site("added", &["https://added.example/"], none),
+            site("both", &["https://b.example/", "https://c.example/"], none),
             site("nowhere", &[], none),
         ];
         let plugins = [PagePlugin {
             id: "p1".into(),
             name: "Added".into(),
-            domains: vec!["b.example".into()],
+            domains: vec!["added.example".into(), "b.example".into()],
         }];
+        let listed = unclaimed_sites(&sites, &plugins);
         let open = PagePlugin {
             id: "gallery-dl:open".into(),
             name: "OPEN (gallery-dl)".into(),
             domains: vec!["open.example".into()],
         };
-        assert_eq!(unclaimed_sites(&sites, &plugins), [open]);
+        assert_eq!(listed[0], open);
+        // Only the domain the plugin reads is left to it.
+        assert_eq!(listed[1].domains, ["c.example"]);
+        assert_eq!(listed.len(), 2);
     }
 
     #[test]

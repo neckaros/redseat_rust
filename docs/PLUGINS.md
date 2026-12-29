@@ -302,6 +302,9 @@ plugin should then declare the `domains` it reads, also when it needs no session
 The list ends with the gallery-dl sites that need no account and that none of these
 plugins reads: the server reads their pages without a plugin (`docs/GALLERY_DL.md`,
 "Fallback"). Their `id` is their plugin path (`gallery-dl:<category>`), no plugin's id.
+Until the server downloaded gallery-dl's list (the first minutes of a new one), the
+gallery-dl sites are left out, not an error: the library's other plugins are still told.
+An app asks again each time its browser opens.
 
 A plugin that imports this function only loads on a server that offers it.
 
