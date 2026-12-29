@@ -24,6 +24,7 @@ use rs_plugin_common_interfaces::{
     domain::{
         blocker::{BlockerNeed, SiteSession},
         gallery_dl::{GalleryDlLogin, GalleryDlSite},
+        plugin::PagePlugin,
     },
     lookup::{RsLookupQuery, RsLookupSourceResult, RsLookupWrapper},
     request::{RsCookie, RsRequest, RsRequestFiles, RsRequestPluginRequest, RsRequestStatus},
@@ -114,6 +115,23 @@ pub fn page_domains(site: &GalleryDlSite) -> Vec<String> {
         }
     }
     domains
+}
+
+/// The sites whose pages the server reads with gallery-dl though no plugin does
+/// ([`process_unclaimed`]): those needing no account, on no domain of `plugins` (the
+/// library's). Each is listed as its plugin would be, its path for id.
+pub fn unclaimed_sites(sites: &[GalleryDlSite], plugins: &[PagePlugin]) -> Vec<PagePlugin> {
+    let claimed: HashSet<&String> = plugins.iter().flat_map(|p| &p.domains).collect();
+    (sites.iter())
+        .filter(|site| site.login == GalleryDlLogin::None)
+        .map(|site| PagePlugin {
+            id: plugin_path(&site.category),
+            name: plugin_infos(site).name,
+            domains: page_domains(site),
+        })
+        .filter(|site| !site.domains.is_empty())
+        .filter(|site| !site.domains.iter().any(|domain| claimed.contains(domain)))
+        .collect()
 }
 
 fn call_error(error: GalleryDlError) -> CallError {
@@ -1665,6 +1683,43 @@ mod tests {
             ..bluesky()
         };
         assert_eq!(page_domains(&site), ["a.example", "b.example/novel"]);
+    }
+
+    #[test]
+    fn the_sites_no_plugin_reads_are_listed_when_they_need_no_account() {
+        let site = |category: &str, domains: &[&str], login| GalleryDlSite {
+            category: category.into(),
+            name: category.to_uppercase(),
+            domains: domains.iter().map(|domain| domain.to_string()).collect(),
+            login,
+            ..Default::default()
+        };
+        let none = GalleryDlLogin::None;
+        let sites = [
+            site("open", &["https://www.open.example/"], none),
+            site(
+                "account",
+                &["https://account.example/"],
+                GalleryDlLogin::Cookies,
+            ),
+            site(
+                "added",
+                &["https://added.example/", "https://b.example/"],
+                none,
+            ),
+            site("nowhere", &[], none),
+        ];
+        let plugins = [PagePlugin {
+            id: "p1".into(),
+            name: "Added".into(),
+            domains: vec!["b.example".into()],
+        }];
+        let open = PagePlugin {
+            id: "gallery-dl:open".into(),
+            name: "OPEN (gallery-dl)".into(),
+            domains: vec!["open.example".into()],
+        };
+        assert_eq!(unclaimed_sites(&sites, &plugins), [open]);
     }
 
     #[test]

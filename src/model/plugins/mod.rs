@@ -254,6 +254,7 @@ impl ModelController {
 
     /// The request plugins of the library that say which sites they read: those an app
     /// offers to add a page of these sites with. A plugin naming no site isn't listed.
+    /// Then the sites gallery-dl reads without them ([`gallery_dl::unclaimed_sites`]).
     pub async fn get_page_plugins(
         &self,
         library_id: &str,
@@ -270,7 +271,7 @@ impl ModelController {
             )
             .await?;
         let loaded = self.plugin_manager.plugins.read().await;
-        Ok(plugins
+        let mut plugins: Vec<PagePlugin> = plugins
             .into_iter()
             .filter_map(|plugin| {
                 let infos = &loaded.iter().find(|l| l.filename == plugin.path)?.infos;
@@ -286,7 +287,11 @@ impl ModelController {
                     domains,
                 })
             })
-            .collect())
+            .collect();
+        if let Some(sites) = gallery_dl_sites::sites() {
+            plugins.extend(gallery_dl::unclaimed_sites(&sites, &plugins));
+        }
+        Ok(plugins)
     }
 
     pub async fn get_plugins_with_credential(
@@ -1865,7 +1870,7 @@ mod page_plugins_tests {
             ModelController,
             users::{ConnectedUser, ServerUser, ServerUserLibrariesRights, UserRole},
         },
-        plugins::taggers::loaded_plugin,
+        plugins::{gallery_dl, taggers::loaded_plugin},
         tools::tagging::BuiltinTagger,
     };
 
@@ -1934,7 +1939,9 @@ mod page_plugins_tests {
         add(&mc, "search", PluginType::Lookup, "library", &["c.example"]).await;
 
         let writer = user(LibraryRole::Write);
-        let plugins = mc.get_page_plugins("library", &writer).await.unwrap();
+        let mut plugins = mc.get_page_plugins("library", &writer).await.unwrap();
+        // The sites read without a plugin, when this computer has gallery-dl's list.
+        plugins.retain(|plugin| !plugin.id.starts_with(gallery_dl::PATH_PREFIX));
         let only = PagePlugin {
             id: "a".into(),
             name: "Plugin a".into(),

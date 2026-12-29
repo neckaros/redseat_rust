@@ -299,6 +299,9 @@ under it). An app with a browser gets the list once, looks for the open page's s
 (the server isn't told the pages the user opens) and offers to add the page with that
 plugin: it sends the page's link, which the server's plugins read as any link. A request
 plugin should then declare the `domains` it reads, also when it needs no session there.
+The list ends with the gallery-dl sites that need no account and that none of these
+plugins reads: the server reads their pages without a plugin (`docs/GALLERY_DL.md`,
+"Fallback"). Their `id` is their plugin path (`gallery-dl:<category>`), no plugin's id.
 
 A plugin that imports this function only loads on a server that offers it.
 
