@@ -22,8 +22,8 @@ use crate::{
         backup::Backup,
         library::LibraryRole,
         plugin::{
-            LoadedPlugin, Plugin, PluginForAdd, PluginForInsert, PluginForInstall, PluginForUpdate,
-            PluginWithCredential,
+            LoadedPlugin, PagePlugin, Plugin, PluginForAdd, PluginForInsert, PluginForInstall,
+            PluginForUpdate, PluginWithCredential,
         },
         progress::{RsProgress, RsProgressCallback},
         request_processing::{
@@ -52,6 +52,7 @@ use rs_plugin_common_interfaces::domain::gallery_dl::GalleryDlSite;
 use super::{
     ModelController,
     error::{Error, Result},
+    site_sessions::normalize_domain,
     users::{ConnectedUser, UserRole},
 };
 
@@ -249,6 +250,43 @@ impl ModelController {
         let plugins = self.store.get_plugins(query).await?;
 
         Ok(plugins)
+    }
+
+    /// The request plugins of the library that say which sites they read: those an app
+    /// offers to add a page of these sites with. A plugin naming no site isn't listed.
+    pub async fn get_page_plugins(
+        &self,
+        library_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> Result<Vec<PagePlugin>> {
+        let plugins = self
+            .get_plugins(
+                PluginQuery {
+                    kind: Some(PluginType::Request),
+                    library: Some(library_id.to_string()),
+                    ..Default::default()
+                },
+                requesting_user,
+            )
+            .await?;
+        let loaded = self.plugin_manager.plugins.read().await;
+        Ok(plugins
+            .into_iter()
+            .filter_map(|plugin| {
+                let infos = &loaded.iter().find(|l| l.filename == plugin.path)?.infos;
+                let domains = match gallery_dl::path_category(&plugin.path) {
+                    Some(category) => gallery_dl::page_domains(&gallery_dl_sites::site(category)?),
+                    None => (infos.domains.iter())
+                        .filter_map(|domain| normalize_domain(domain).ok())
+                        .collect(),
+                };
+                (!domains.is_empty()).then_some(PagePlugin {
+                    id: plugin.id,
+                    name: plugin.name,
+                    domains,
+                })
+            })
+            .collect())
     }
 
     pub async fn get_plugins_with_credential(
@@ -1811,6 +1849,100 @@ mod prepared_request_target_tests {
 
         let merged = with_original_target(finished.clone(), None);
         assert_eq!(merged, finished);
+    }
+}
+
+#[cfg(test)]
+mod page_plugins_tests {
+    use rs_plugin_common_interfaces::PluginType;
+
+    use crate::{
+        domain::{
+            library::{LibraryRole, LibraryType},
+            plugin::{LoadedPlugin, PagePlugin, PluginForAdd, PluginForInsert},
+        },
+        model::{
+            ModelController,
+            users::{ConnectedUser, ServerUser, ServerUserLibrariesRights, UserRole},
+        },
+        plugins::taggers::loaded_plugin,
+        tools::tagging::BuiltinTagger,
+    };
+
+    async fn add(
+        mc: &ModelController,
+        id: &str,
+        kind: PluginType,
+        library: &str,
+        domains: &[&str],
+    ) {
+        let filename = format!("{id}.wasm");
+        let plugin = PluginForAdd {
+            name: format!("Plugin {id}"),
+            path: filename.clone(),
+            repo: None,
+            repov: None,
+            version: 1,
+            description: String::new(),
+            credential_type: None,
+            capabilities: vec![kind],
+            settings: Default::default(),
+            libraries: vec![library.into()],
+            credential: None,
+            params: vec![],
+        };
+        let id = id.into();
+        (mc.store.add_plugin(PluginForInsert { id, plugin }).await).unwrap();
+        let mut loaded = LoadedPlugin {
+            filename,
+            ..loaded_plugin(BuiltinTagger::WdV3)
+        };
+        loaded.infos.domains = domains.iter().map(|domain| domain.to_string()).collect();
+        mc.plugin_manager.plugins.write().await.push(loaded);
+    }
+
+    fn user(role: LibraryRole) -> ConnectedUser {
+        ConnectedUser::Server(ServerUser {
+            id: "u".into(),
+            role: UserRole::Read,
+            libraries: vec![ServerUserLibrariesRights {
+                id: "library".into(),
+                name: "library".into(),
+                kind: LibraryType::Photos,
+                roles: vec![role],
+                limits: Default::default(),
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[tokio::test]
+    async fn the_plugins_of_a_library_reading_pages_are_listed_with_their_sites() {
+        let mc = ModelController::for_tests("library").await;
+        let request = || PluginType::Request;
+        // A domain no session could be stored for is left out.
+        add(
+            &mc,
+            "a",
+            request(),
+            "library",
+            &[".A.example", "not a site"],
+        )
+        .await;
+        add(&mc, "no-site", request(), "library", &[]).await;
+        add(&mc, "elsewhere", request(), "other", &["b.example"]).await;
+        add(&mc, "search", PluginType::Lookup, "library", &["c.example"]).await;
+
+        let writer = user(LibraryRole::Write);
+        let plugins = mc.get_page_plugins("library", &writer).await.unwrap();
+        let only = PagePlugin {
+            id: "a".into(),
+            name: "Plugin a".into(),
+            domains: vec!["a.example".into()],
+        };
+        assert_eq!(plugins, [only]);
+        let reader = user(LibraryRole::Read);
+        assert!(mc.get_page_plugins("library", &reader).await.is_err());
     }
 }
 

@@ -96,6 +96,26 @@ pub fn plugin_infos(site: &GalleryDlSite) -> PluginInformation {
     }
 }
 
+/// The site's domains as a plugin declares its own (`a.example`), with their path when
+/// only the pages under it are the site's (`a.example/novel`).
+pub fn page_domains(site: &GalleryDlSite) -> Vec<String> {
+    let mut domains = vec![];
+    for root in &site.domains {
+        let Some((host, url)) = reqwest::Url::parse(root)
+            .ok()
+            .and_then(|url| Some((url.host_str()?.to_string(), url)))
+        else {
+            continue;
+        };
+        let host = host.strip_prefix("www.").unwrap_or(&host);
+        let domain = format!("{host}{}", url.path().trim_end_matches('/'));
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    domains
+}
+
 fn call_error(error: GalleryDlError) -> CallError {
     (extism::Error::msg(error.message), error.code)
 }
@@ -1631,6 +1651,20 @@ mod tests {
             login: GalleryDlLogin::Login,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn the_domains_of_a_site_as_a_plugin_declares_them() {
+        let site = GalleryDlSite {
+            domains: vec![
+                "https://www.a.example/".into(),
+                "https://a.example/".into(),
+                "https://b.example/novel/".into(),
+                "not a link".into(),
+            ],
+            ..bluesky()
+        };
+        assert_eq!(page_domains(&site), ["a.example", "b.example/novel"]);
     }
 
     #[test]
