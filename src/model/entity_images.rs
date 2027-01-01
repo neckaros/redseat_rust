@@ -160,7 +160,7 @@ impl ModelController {
                 false,
             )
             .await?;
-            let stored = match self.library_file_keys(library_id).await? {
+            let stored = match self.library_writing_keys(library_id).await? {
                 Some(keys) => keys.encrypt(&image_subject(&image_path), &resized)?,
                 None => resized,
             };

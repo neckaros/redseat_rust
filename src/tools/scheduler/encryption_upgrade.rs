@@ -1,5 +1,6 @@
-//! Encrypts again, in the second version of the format, the files the server protected
-//! before. See `docs/MEDIA_FILES.md`, "Conversion of the files of the first version".
+//! Converts the files of the libraries the server protects: those of the first version of
+//! the format, and all of them when a protection is turned on or off. See
+//! `docs/MEDIA_FILES.md`, "Conversion of the files".
 
 use axum::async_trait;
 use serde::{Deserialize, Serialize};
@@ -22,16 +23,21 @@ const RETRY_DELAY: u64 = 24 * 3600;
 
 /// Converts the libraries one at a time, and has nothing to do once each is converted.
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
-pub struct EncryptionUpgradeTask {}
+pub struct EncryptionUpgradeTask {
+    /// Only this one, as its admin asked: it doesn't wait for the others.
+    library: Option<String>,
+}
 
 impl EncryptionUpgradeTask {
-    /// Starts a pass in `delay` seconds.
-    pub async fn schedule(mc: &ModelController, delay: u64) -> RsResult<()> {
+    /// Starts a pass in `delay` seconds, on one library or on all.
+    pub async fn schedule(mc: &ModelController, library: Option<&str>, delay: u64) -> RsResult<()> {
         mc.scheduler
             .add(
                 RsTaskType::EncryptionUpgrade,
                 RsSchedulerWhen::At(get_time().as_secs().saturating_add(delay)),
-                Self::default(),
+                Self {
+                    library: library.map(str::to_string),
+                },
             )
             .await
     }
@@ -42,6 +48,9 @@ impl RsSchedulerTask for EncryptionUpgradeTask {
     async fn execute(&self, mc: ModelController) -> RsResult<()> {
         let mut left = false;
         for library in mc.store.get_libraries().await? {
+            if (self.library.as_ref()).is_some_and(|only| *only != library.id) {
+                continue;
+            }
             match mc.upgrade_library_encryption(&library.id, true).await {
                 Ok(totals) => left |= totals.is_some_and(|totals| !totals.complete()),
                 Err(error) => {
@@ -49,7 +58,7 @@ impl RsSchedulerTask for EncryptionUpgradeTask {
                     log_error(
                         LogServiceType::Scheduler,
                         format!(
-                            "Unable to encrypt again the files of library {}: {error:#}",
+                            "Unable to convert the files of library {}: {error:#}",
                             library.name
                         ),
                     );
@@ -60,7 +69,8 @@ impl RsSchedulerTask for EncryptionUpgradeTask {
             }
         }
         if left {
-            Self::schedule(&mc, RETRY_DELAY).await?;
+            // On all of them: a pass an admin just asked for on one isn't put off.
+            Self::schedule(&mc, None, RETRY_DELAY).await?;
         }
         Ok(())
     }

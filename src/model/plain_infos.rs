@@ -27,13 +27,18 @@ pub struct WrittenFile {
 }
 
 impl WrittenFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
     /// Its size and hash.
+    #[cfg(test)]
     pub fn into_parts(self) -> (u64, String) {
         (self.size, self.hash)
     }
 
     /// Over the infos its storage gave, if any: those of an encrypted file aren't the file's.
-    fn fill(self, encrypted: bool, infos: &mut MediaForUpdate) {
+    pub fn fill(self, encrypted: bool, infos: &mut MediaForUpdate) {
         infos.size = Some(self.size);
         if encrypted || infos.md5.is_none() {
             infos.md5 = Some(self.hash);

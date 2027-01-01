@@ -1,5 +1,8 @@
 pub use crate::domain::library::{LibrarySocketMessage, ServerLibraryForRead};
-use std::{cmp::Ordering, collections::HashSet, io::ErrorKind, path::PathBuf, str::FromStr};
+use std::{
+    cmp::Ordering, collections::HashSet, io::ErrorKind, path::PathBuf, str::FromStr,
+    sync::PoisonError,
+};
 
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::RsRequest;
@@ -17,7 +20,7 @@ use crate::{
             ServerLibrary, ServerLibrarySettings, ServerLibrarySettingsPatch, UserMapping,
         },
     },
-    error::RsResult,
+    error::{RsError, RsResult},
     plugins::sources::{
         AsyncReadPinBox, FileStreamResult, Source, SourceRead, error::SourcesError,
         is_missing_file_error, path_provider::PathProvider,
@@ -34,7 +37,7 @@ use crate::tools::scheduler::encryption_upgrade::{EncryptionUpgradeTask, UPGRADE
 use super::{
     ModelController,
     error::{Error, Result},
-    library_crypt::FileKeys,
+    library_crypt::{Change, FileKeys},
     shared_requests::{SHARED_REQUESTS, check_shareable},
     users::{ConnectedUser, UserRole},
 };
@@ -54,45 +57,13 @@ pub struct ServerLibraryInvitation {
     pub limits: LibraryLimits,
 }
 
-#[derive(Debug, Clone)]
-pub struct LibraryEncryptionJob {
-    pub id: String,
-    pub library_id: String,
-    pub source_password: Option<String>,
-    pub target_password: Option<String>,
-    pub phase: String,
-    pub snapshot_complete: bool,
-    pub total_items: u64,
-    pub completed_items: u64,
-    pub last_error: Option<String>,
-    pub retry_count: u32,
-}
-
-impl LibraryEncryptionJob {
-    pub fn is_active(&self) -> bool {
-        self.phase == "running"
-    }
-
-    pub fn blocks_io(&self) -> bool {
-        matches!(self.phase.as_str(), "running" | "failed")
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct LibraryEncryptionItem {
-    pub id: String,
-    pub job_id: String,
-    pub kind: String,
-    pub media_id: Option<String>,
-    pub source: String,
-    pub staged_source: Option<String>,
-    pub state: String,
-}
-
 /// What a library newly protected by the server keeps: a new key.
 fn new_library_secret() -> Result<String> {
-    (FileKeys::generate(None).and_then(|keys| keys.stored()))
-        .map_err(|error| Error::Other(format!("{error:#}")))
+    (FileKeys::generate(None).and_then(|keys| keys.stored())).map_err(key_error)
+}
+
+fn key_error(error: RsError) -> Error {
+    Error::Other(format!("{error:#}"))
 }
 
 pub(super) fn map_library_for_user(
@@ -410,29 +381,35 @@ impl ModelController {
             .get_internal_library(library_id)
             .await?
             .ok_or(Error::LibraryNotFound(library_id.to_string()))?;
-        let job = self.store.get_library_encryption_job(library_id).await?;
-        Ok(match job {
-            Some(job) => LibraryEncryptionStatus {
-                phase: job.phase.clone(),
-                processed_items: job.completed_items,
-                total_items: job.total_items,
-                last_error: job.last_error.clone(),
-                password_protected: library.password.is_some(),
-                target_password_protected: job.blocks_io().then_some(job.target_password.is_some()),
-            },
-            None => LibraryEncryptionStatus {
-                phase: "idle".to_string(),
-                processed_items: 0,
-                total_items: 0,
-                last_error: None,
-                password_protected: library.password.is_some(),
-                target_password_protected: None,
-            },
+        let change = match &library.password {
+            Some(stored) => FileKeys::parse(stored).map_err(key_error)?.change(),
+            None => None,
+        };
+        let progress = (self.encryption_progress.lock())
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(library_id)
+            .cloned();
+        let phase = match (change, &progress) {
+            (Some(_), Some(progress)) if progress.last_error.is_some() => "failed",
+            (Some(_), _) => "running",
+            (None, Some(_)) => "completed",
+            (None, None) => "idle",
+        };
+        let progress = progress.unwrap_or_default();
+        Ok(LibraryEncryptionStatus {
+            phase: phase.to_string(),
+            processed_items: progress.done,
+            total_items: progress.total,
+            last_error: progress.last_error,
+            password_protected: library.password.is_some(),
+            target_password_protected: change.map(|change| change == Change::On),
         })
     }
 
     /// Protects the files of a library (`protect`), with a key the server makes and keeps,
-    /// or stops to.
+    /// or stops to. What is written from now on is as asked; the files already there are
+    /// converted in the background, the library staying usable. Asked again before it is
+    /// done, it is tried again at once; asked the other way, it goes back.
     pub async fn request_library_encryption_change(
         &self,
         library_id: &str,
@@ -440,94 +417,54 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> Result<LibraryEncryptionStatus> {
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
-
-        let gate = self.library_encryption_gate(library_id).await;
-        let _migration_guard = gate.write().await;
+        self.ensure_library_encryption_writable(library_id).await?;
         if self.deleting_libraries.read().await.contains(library_id) {
             return Err(Error::LibraryDeletionInProgress(library_id.to_string()));
         }
-        if let Some(existing) = self.store.get_library_encryption_job(library_id).await? {
-            if existing.is_active() {
-                return Err(Error::LibraryEncryptionInProgress(library_id.to_string()));
+        {
+            let _update_guard = self.library_update_lock.lock().await;
+            let library = self
+                .get_internal_library(library_id)
+                .await?
+                .ok_or(Error::LibraryNotFound(library_id.to_string()))?;
+            if library.crypt.unwrap_or(false) {
+                return Err(Error::InvalidLibraryEncryptionRequest(
+                    "Server password encryption cannot be changed while legacy client encryption is enabled"
+                        .to_string(),
+                ));
             }
-            if existing.phase == "failed" {
-                if existing.target_password.is_some() != protect {
-                    return Err(Error::InvalidLibraryEncryptionRequest(
-                        "A failed migration must be resumed with the same target".to_string(),
-                    ));
-                }
-                self.store
-                    .resume_library_encryption_job(&existing.id)
-                    .await?;
-                if let Err(error) = self.schedule_library_encryption_job(&existing).await {
-                    let message = error.to_string();
-                    self.store
-                        .fail_library_encryption_job(&existing.id, message.clone())
-                        .await?;
-                    return Err(Error::Other(message));
-                }
-                return self
-                    .get_library_encryption_status(library_id, requesting_user)
-                    .await;
+            if library.source == "virtual" {
+                return Err(Error::InvalidLibraryEncryptionRequest(
+                    "Virtual libraries do not contain files to encrypt".to_string(),
+                ));
             }
+            let keys = match &library.password {
+                Some(stored) => (FileKeys::parse(stored).map_err(key_error)?).turned(protect),
+                None if protect => Some(FileKeys::turned_on().map_err(key_error)?),
+                None => None,
+            };
+            let Some(keys) = keys else {
+                return Err(Error::InvalidLibraryEncryptionRequest(
+                    "The requested encryption state is already active".to_string(),
+                ));
+            };
+            let library =
+                (self.set_library_keys(library_id, Some(&keys)).await).map_err(key_error)?;
+            // That of the change before this one.
+            (self.encryption_progress.lock())
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(library_id);
+            self.send_library(LibraryMessage {
+                action: crate::domain::ElementAction::Updated,
+                library,
+            });
         }
-
-        let library = self
-            .get_internal_library(library_id)
-            .await?
-            .ok_or(Error::LibraryNotFound(library_id.to_string()))?;
-        if library.crypt.unwrap_or(false) {
-            return Err(Error::InvalidLibraryEncryptionRequest(
-                "Server password encryption cannot be changed while legacy client encryption is enabled"
-                    .to_string(),
-            ));
-        }
-        if library.source == "virtual" {
-            return Err(Error::InvalidLibraryEncryptionRequest(
-                "Virtual libraries do not contain files to encrypt".to_string(),
-            ));
-        }
-        if library.password.is_some() == protect {
-            return Err(Error::InvalidLibraryEncryptionRequest(
-                "The requested encryption state is already active".to_string(),
-            ));
-        }
-        let target_password = match protect {
-            true => Some(new_library_secret()?),
-            false => None,
-        };
-
-        let job = LibraryEncryptionJob {
-            id: nanoid!(),
-            library_id: library_id.to_string(),
-            source_password: library.password.clone(),
-            target_password,
-            phase: "running".to_string(),
-            snapshot_complete: false,
-            total_items: 0,
-            completed_items: 0,
-            last_error: None,
-            retry_count: 0,
-        };
-        self.store
-            .create_library_encryption_job(job.clone())
-            .await?;
-        if let Err(error) = self.schedule_library_encryption_job(&job).await {
-            let message = error.to_string();
-            self.store
-                .fail_library_encryption_job(&job.id, message.clone())
-                .await?;
-            return Err(Error::Other(message));
-        }
-
-        Ok(LibraryEncryptionStatus {
-            phase: job.phase,
-            processed_items: 0,
-            total_items: 0,
-            last_error: None,
-            password_protected: library.password.is_some(),
-            target_password_protected: Some(protect),
-        })
+        // Were it not to start now, it would with the server.
+        EncryptionUpgradeTask::schedule(self, Some(library_id), 0)
+            .await
+            .map_err(key_error)?;
+        self.get_library_encryption_status(library_id, requesting_user)
+            .await
     }
 
     /// The key of a library the server protects, for its admin to keep: it opens the files
@@ -542,26 +479,6 @@ impl ModelController {
             .await?
             .ok_or(Error::LibraryNotFound(library_id.to_string()))?
             .recovery_key()
-    }
-
-    async fn schedule_library_encryption_job(&self, job: &LibraryEncryptionJob) -> RsResult<()> {
-        use crate::tools::scheduler::{
-            RsSchedulerWhen, RsTaskType, encrypt_library::EncryptLibraryTask,
-        };
-        self.scheduler
-            .add(
-                RsTaskType::EncryptLibrary,
-                RsSchedulerWhen::At(0),
-                EncryptLibraryTask::new(job.id.clone(), job.library_id.clone()),
-            )
-            .await
-    }
-
-    pub async fn initialize_library_encryption_jobs(&self) -> RsResult<()> {
-        for job in self.store.list_active_library_encryption_jobs().await? {
-            self.schedule_library_encryption_job(&job).await?;
-        }
-        Ok(())
     }
 
     pub async fn add_library(
@@ -609,11 +526,12 @@ impl ModelController {
 
             ..Default::default()
         };
-        // The files of a library an earlier server protected are converted from now on.
+        // The files of a library an earlier server protected are converted from now on, and
+        // those of one saved while its protection was being turned on or off.
         let to_convert = (library.password.as_deref())
-            .is_some_and(|stored| FileKeys::parse(stored).is_ok_and(|keys| keys.to_convert()));
+            .is_some_and(|stored| FileKeys::parse(stored).is_ok_and(|keys| keys.unfinished()));
         if to_convert {
-            EncryptionUpgradeTask::schedule(self, UPGRADE_START_DELAY).await?;
+            EncryptionUpgradeTask::schedule(self, Some(&library_id), UPGRADE_START_DELAY).await?;
         }
         self.store.add_library(library).await?;
         let user_id = requesting_user.user_id()?;

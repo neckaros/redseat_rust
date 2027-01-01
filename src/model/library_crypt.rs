@@ -4,7 +4,8 @@
 //!
 //! Files are written in the second version of the format (`redseat_crypto::v2`), with a
 //! random key of the library. Those of the first version, whose key came from a password,
-//! are still read, until they are converted ([`super::library_crypt_upgrade`]).
+//! are still read, until they are converted ([`super::library_crypt_upgrade`]). So are the
+//! files in clear, while the protection of the library is being turned on or off.
 
 use std::{
     io::Cursor,
@@ -17,7 +18,7 @@ use std::{
 use redseat_crypto::v2::{
     self, Layout, MasterKey, OBJECT_START_SIZE, ObjectDecryptor, ObjectEncryptor, ObjectHeader,
     Subject,
-    async_io::{ObjectReader, ObjectWriter, read_header},
+    async_io::{ObjectReader, ObjectWriter},
     is_object,
 };
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,17 @@ struct Secret {
     /// made before hold files it opens.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     converted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    change: Option<Change>,
+}
+
+/// The protection of a library being turned on or off: its files are converted one by one,
+/// and those of both kinds are read until none is left to convert.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Change {
+    On,
+    Off,
 }
 
 /// The start of a [`Secret`], which no password has.
@@ -60,6 +72,7 @@ pub struct FileKeys {
     master: Option<MasterKey>,
     password: Option<String>,
     converted: bool,
+    change: Option<Change>,
 }
 
 impl std::fmt::Debug for FileKeys {
@@ -79,6 +92,7 @@ impl FileKeys {
             master: Some(MasterKey::generate().map_err(crypto_error)?),
             password,
             converted: false,
+            change: None,
         })
     }
 
@@ -89,6 +103,7 @@ impl FileKeys {
                 master: None,
                 password: Some(stored.to_string()),
                 converted: false,
+                change: None,
             });
         }
         // Never the content in the error.
@@ -99,6 +114,7 @@ impl FileKeys {
             master: Some(master),
             password: secret.password,
             converted: secret.converted,
+            change: secret.change,
         })
     }
 
@@ -108,6 +124,7 @@ impl FileKeys {
             master_key: self.master()?.recovery_key().to_string(),
             password: self.password.clone(),
             converted: self.converted,
+            change: self.change,
         })?)
     }
 
@@ -137,10 +154,80 @@ impl FileKeys {
         self.password.is_some() && !self.converted
     }
 
-    /// The same, once no file is in the first version.
-    pub fn converted(mut self) -> Self {
-        self.converted = true;
-        self
+    /// Whether the protection is being turned on or off.
+    pub fn change(&self) -> Option<Change> {
+        self.change
+    }
+
+    /// Whether files of the library are to be converted.
+    pub fn unfinished(&self) -> bool {
+        self.to_convert() || self.change.is_some()
+    }
+
+    /// Whether the library may have files in clear. Those of the first version can't be
+    /// told from them: they are converted first, before a protection is turned off.
+    fn mixed(&self) -> bool {
+        self.change.is_some() && !self.to_convert()
+    }
+
+    /// Whether the files must end encrypted, and are written so: always, but while the
+    /// protection is turned off.
+    pub fn encrypts(&self) -> bool {
+        !(self.mixed() && self.change == Some(Change::Off))
+    }
+
+    /// The keys of a library whose protection an admin turns on or off; the same when it is
+    /// being done. `None` when it is done.
+    pub fn turned(mut self, protect: bool) -> Option<Self> {
+        self.change = match (protect, self.change) {
+            (true, None) => return None,
+            // Nothing was decrypted yet: nothing to undo.
+            (true, Some(Change::Off)) if self.to_convert() => None,
+            (true, Some(_)) => Some(Change::On),
+            (false, _) => Some(Change::Off),
+        };
+        Some(self)
+    }
+
+    /// The keys of a library nobody protects yet, its protection being turned on.
+    pub fn turned_on() -> RsResult<Self> {
+        Ok(Self {
+            change: Some(Change::On),
+            ..Self::generate(None)?
+        })
+    }
+
+    /// The keys once all the files are as [`Self::encrypts`] wants them. `None` when the
+    /// library is no longer protected.
+    pub fn done(mut self) -> Option<Self> {
+        if self.to_convert() {
+            self.converted = true;
+            return Some(self);
+        }
+        if self.change == Some(Change::Off) {
+            return None;
+        }
+        self.change = None;
+        Some(self)
+    }
+
+    /// How a stored file is written, from its start (its header at least).
+    pub fn form(&self, start: &[u8]) -> RsResult<Form> {
+        if is_object(start) {
+            let header = ObjectHeader::parse(start);
+            // An object made with another key is a file as any other: someone stored it.
+            let ours =
+                (header.as_ref().ok().zip(self.master.as_ref())).is_some_and(|(header, master)| {
+                    header.cipher(&[header.subject().clone()], master).is_ok()
+                });
+            if ours || !self.mixed() {
+                return Ok(Form::Encrypted(Box::new(header.map_err(crypto_error)?)));
+            }
+        }
+        Ok(match self.mixed() {
+            true => Form::Plain,
+            false => Form::First,
+        })
     }
 
     fn encryptor(&self, subject: &Subject) -> RsResult<ObjectEncryptor> {
@@ -169,7 +256,7 @@ impl FileKeys {
 
     /// A small file, from how it is stored.
     pub async fn decrypt(&self, stored: Vec<u8>, expected: &[Subject]) -> RsResult<Vec<u8>> {
-        let (mut stream, _) = StoredStream::open(Box::pin(Cursor::new(stored)))
+        let (mut stream, _) = StoredStream::open(Box::pin(Cursor::new(stored)), self)
             .await?
             .decrypt(self, expected, None)?;
         let mut plain = Vec::new();
@@ -225,36 +312,66 @@ pub fn image_file_subject(root: &Path, file: &Path) -> Subject {
     image_subject(&file.strip_prefix(root).unwrap_or(file).to_string_lossy())
 }
 
-/// A stored file read from its start, its version known.
+/// How a stored file is written.
+pub enum Form {
+    /// In the first version of the format: nothing in the file says so.
+    First,
+    /// In the second version, with its header.
+    Encrypted(Box<ObjectHeader>),
+    /// As it is, which only a library whose protection changes may have.
+    Plain,
+}
+
+impl Form {
+    /// Whether the file is as a library must have it in the end.
+    pub fn is_final(&self, encrypted: bool) -> bool {
+        match self {
+            Form::First => false,
+            Form::Encrypted(_) => encrypted,
+            Form::Plain => !encrypted,
+        }
+    }
+}
+
+/// A stored file read from its start, its form known.
 pub struct StoredStream {
-    /// `None` for the first version.
-    header: Option<ObjectHeader>,
-    /// What follows the header, or a file of the first version whole.
+    form: Form,
+    /// What follows the header, or the whole of a file that has none.
     rest: AsyncReadPinBox,
 }
 
 impl StoredStream {
-    pub async fn open(mut stream: AsyncReadPinBox) -> RsResult<Self> {
+    pub async fn open(mut stream: AsyncReadPinBox, keys: &FileKeys) -> RsResult<Self> {
         let mut start = Vec::with_capacity(OBJECT_START_SIZE);
         (&mut stream)
             .take(v2::OBJECT_MAGIC.len() as u64)
             .read_to_end(&mut start)
             .await?;
-        let object = is_object(&start);
-        let mut whole: AsyncReadPinBox = Box::pin(Cursor::new(start).chain(stream));
-        let header = match object {
-            true => Some(read_header(&mut whole).await.map_err(crypto_error)?),
-            false => None,
+        if is_object(&start) {
+            let fixed = OBJECT_START_SIZE - start.len();
+            (&mut stream)
+                .take(fixed as u64)
+                .read_to_end(&mut start)
+                .await?;
+            // One that can't be told is no header: the form says what that means.
+            if let Ok(length) = ObjectHeader::length(&start) {
+                let fields = length - start.len();
+                (&mut stream)
+                    .take(fields as u64)
+                    .read_to_end(&mut start)
+                    .await?;
+            }
+        }
+        let form = keys.form(&start)?;
+        let rest: AsyncReadPinBox = match &form {
+            Form::Encrypted(_) => stream,
+            Form::First | Form::Plain => Box::pin(Cursor::new(start).chain(stream)),
         };
-        Ok(Self {
-            header,
-            rest: whole,
-        })
+        Ok(Self { form, rest })
     }
 
-    /// Whether the file is in the second version of the format.
-    pub fn is_current(&self) -> bool {
-        self.header.is_some()
+    pub fn form(&self) -> &Form {
+        &self.form
     }
 
     /// The plain file when it is one of those expected, and its size from the one it has
@@ -265,10 +382,14 @@ impl StoredStream {
         expected: &[Subject],
         stored_size: Option<u64>,
     ) -> RsResult<(AsyncReadPinBox, Option<u64>)> {
-        let Some(header) = self.header else {
-            let size = stored_size.map(|size| size.saturating_sub(CTR_NONCE_SIZE));
-            let plain = CtrDecryptReader::new(self.rest, &v1_key(keys)?);
-            return Ok((Box::pin(plain), size));
+        let header = match self.form {
+            Form::Plain => return Ok((self.rest, stored_size)),
+            Form::First => {
+                let size = stored_size.map(|size| size.saturating_sub(CTR_NONCE_SIZE));
+                let plain = CtrDecryptReader::new(self.rest, &v1_key(keys)?);
+                return Ok((Box::pin(plain), size));
+            }
+            Form::Encrypted(header) => header,
         };
         let cipher = header
             .cipher(expected, keys.master()?)
@@ -300,7 +421,7 @@ pub async fn decrypt_stream(
     keys: &FileKeys,
     expected: &[Subject],
 ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
-    let (stream, size) = StoredStream::open(read.stream)
+    let (stream, size) = StoredStream::open(read.stream, keys)
         .await?
         .decrypt(keys, expected, read.size)?;
     read.stream = stream;
@@ -328,6 +449,7 @@ enum StoredVersion {
         layout: Layout,
         key: MasterKey,
     },
+    Plain,
 }
 
 /// Read at once at the start of a file: more than any header the server writes.
@@ -341,23 +463,31 @@ impl StoredFile {
         keys: &FileKeys,
         expected: &[Subject],
     ) -> RsResult<Self> {
-        if !is_object(start) {
-            let nonce = (start.first_chunk::<16>())
-                .ok_or_else(|| RsError::Error("The stored file is too short".to_string()))?;
-            return Ok(Self {
-                version: StoredVersion::First {
-                    key: v1_key(keys)?,
-                    nonce: *nonce,
-                },
-                size: stored_size.saturating_sub(CTR_NONCE_SIZE),
-            });
-        }
-        let header = ObjectHeader::parse(start).map_err(crypto_error)?;
+        let header = match keys.form(start)? {
+            Form::Plain => {
+                return Ok(Self {
+                    version: StoredVersion::Plain,
+                    size: stored_size,
+                });
+            }
+            Form::First => {
+                let nonce = (start.first_chunk::<16>())
+                    .ok_or_else(|| RsError::Error("The stored file is too short".to_string()))?;
+                return Ok(Self {
+                    version: StoredVersion::First {
+                        key: v1_key(keys)?,
+                        nonce: *nonce,
+                    },
+                    size: stored_size.saturating_sub(CTR_NONCE_SIZE),
+                });
+            }
+            Form::Encrypted(header) => header,
+        };
         header.expect(expected).map_err(crypto_error)?;
         let layout = header.layout(stored_size).map_err(crypto_error)?;
         Ok(Self {
             version: StoredVersion::Second {
-                header: Box::new(header),
+                header,
                 layout,
                 key: keys.master()?.clone(),
             },
@@ -366,10 +496,10 @@ impl StoredFile {
     }
 
     /// Where the end that proves the size is (the last byte included), for
-    /// [`Self::check_size`]. The first version has none.
+    /// [`Self::check_size`]. Only the second version has one.
     fn proof(&self) -> Option<(u64, u64)> {
         match &self.version {
-            StoredVersion::First { .. } => None,
+            StoredVersion::First { .. } | StoredVersion::Plain => None,
             StoredVersion::Second { layout, .. } => {
                 let last = layout.last_chunk();
                 Some((last.start, last.end - 1))
@@ -391,10 +521,22 @@ impl StoredFile {
         Ok(())
     }
 
-    /// Whether it is one of those expected. The first version doesn't say.
-    fn is_one_of(&self, expected: &[Subject]) -> bool {
+    /// Whether it is as a library must have it in the end.
+    pub fn is_final(&self, encrypted: bool) -> bool {
         match &self.version {
-            StoredVersion::First { .. } => true,
+            StoredVersion::First { .. } => false,
+            StoredVersion::Second { .. } => encrypted,
+            StoredVersion::Plain => !encrypted,
+        }
+    }
+
+    /// Whether it is one of those expected in a library with `keys`. Only the second version
+    /// says which one it is.
+    fn is_one_of(&self, expected: &[Subject], keys: &FileKeys) -> bool {
+        match &self.version {
+            StoredVersion::First { .. } => !keys.mixed(),
+            // Never kept: another file may take its name.
+            StoredVersion::Plain => false,
             StoredVersion::Second { header, .. } => header.expect(expected).is_ok(),
         }
     }
@@ -411,6 +553,7 @@ impl StoredFile {
             return Err(crate::Error::RangeNotSatisfiable(self.size));
         }
         match &self.version {
+            StoredVersion::Plain => Ok((start, end)),
             StoredVersion::First { .. } => Ok((start + CTR_NONCE_SIZE, end + CTR_NONCE_SIZE)),
             StoredVersion::Second { layout, .. } => {
                 let stored = layout.stored_range(start..end + 1).map_err(crypto_error)?;
@@ -428,6 +571,7 @@ impl StoredFile {
         end: u64,
     ) -> RsResult<AsyncReadPinBox> {
         Ok(match &self.version {
+            StoredVersion::Plain => Box::pin(stored.take(end - start + 1)),
             StoredVersion::First { key, nonce } => {
                 let plain = CtrDecryptReader::new_at_offset(stored, key, nonce, start)?;
                 Box::pin(plain.take(end - start + 1))
@@ -487,8 +631,16 @@ fn keep_file(name: String, file: StoredFile) {
 }
 
 impl ModelController {
-    /// The keys of a library the server protects. `None` for another, whose files are
-    /// stored as they come.
+    /// What a library the server protects writes its files with: as [`Self::library_file_keys`],
+    /// and `None` too while its protection is turned off.
+    pub async fn library_writing_keys(&self, library_id: &str) -> RsResult<Option<FileKeys>> {
+        let keys = self.library_file_keys(library_id).await?;
+        Ok(keys.filter(FileKeys::encrypts))
+    }
+
+    /// The keys of a library the server protects, to read its files. `None` for another,
+    /// whose files are stored as they come. Read once the library is held, or the file opened:
+    /// the library then takes both kinds of files until nobody holds it.
     pub async fn library_file_keys(&self, library_id: &str) -> RsResult<Option<FileKeys>> {
         self.cache_get_library(library_id)
             .await
@@ -567,14 +719,16 @@ impl ModelController {
         // under the same name.
         let name = (storage.local_path(source).is_none()).then(|| format!("{library_id}/{source}"));
         let kept = name.as_deref().and_then(kept_file);
-        if let Some(kept) = kept.filter(|kept| kept.is_one_of(expected)) {
+        if let Some(kept) = kept.filter(|kept| kept.is_one_of(expected, keys)) {
             return Ok(Some(kept));
         }
         let file = self
             .read_stored_file(storage, library_id, source, keys, expected, requesting_user)
             .await?;
         if let (Some(name), Some(file)) = (name, &file) {
-            keep_file(name, file.clone());
+            if !matches!(file.version, StoredVersion::Plain) {
+                keep_file(name, file.clone());
+            }
         }
         Ok(file)
     }
@@ -597,7 +751,8 @@ impl ModelController {
             return Ok(None);
         };
         if is_object(&start) {
-            let length = ObjectHeader::length(&start).map_err(crypto_error)?;
+            // One that can't be told is no header.
+            let length = ObjectHeader::length(&start).unwrap_or_default();
             if length > start.len() {
                 let Some((longer, _)) = read((0, length as u64 - 1)).await? else {
                     return Ok(None);
@@ -685,8 +840,8 @@ impl ModelController {
         decrypt_stream(read, keys, expected).await
     }
 
-    /// Gives a key to the libraries protected before they had one, and to the changes of
-    /// protection under way. What they wrote stays readable: the password is kept with it.
+    /// Gives a key to the libraries protected before they had one. What they wrote stays
+    /// readable: the password is kept with it.
     /// A library it fails for is only read, never written, until the next start.
     pub(super) async fn give_library_keys(&self) -> RsResult<()> {
         for library in self.store.get_libraries().await? {
@@ -701,28 +856,14 @@ impl ModelController {
     }
 
     async fn give_library_key(&self, library: &ServerLibrary) -> RsResult<()> {
-        let job = (self.store.get_library_encryption_job(&library.id).await?)
-            .filter(|job| job.blocks_io());
-        // A change under way gives the library the key it ends with.
-        let stored = match &job {
-            Some(job) => job.target_password.as_deref(),
-            None => library.password.as_deref(),
-        };
-        let Some(keys) = stored.map(FileKeys::with_master_key).transpose()?.flatten() else {
-            return Ok(());
-        };
-        let keys = keys.stored()?;
-        match job {
-            Some(job) => {
-                self.store
-                    .set_library_encryption_target(&job.id, keys)
-                    .await?
-            }
-            None => {
-                self.store
-                    .set_library_password(&library.id, Some(keys))
-                    .await?
-            }
+        let keys = (library.password.as_deref())
+            .map(FileKeys::with_master_key)
+            .transpose()?
+            .flatten();
+        if let Some(keys) = keys {
+            self.store
+                .set_library_password(&library.id, Some(keys.stored()?))
+                .await?;
         }
         Ok(())
     }
@@ -764,7 +905,7 @@ pub(crate) mod tests {
         assert_eq!(read.password.as_deref(), Some("old password"));
         assert!(FileKeys::with_master_key(&stored).unwrap().is_none());
 
-        let converted = FileKeys::parse(&read.converted().stored().unwrap()).unwrap();
+        let converted = FileKeys::parse(&read.done().unwrap().stored().unwrap()).unwrap();
         assert!(!converted.to_convert());
         assert_eq!(converted.password.as_deref(), Some("old password"));
 
@@ -810,7 +951,7 @@ pub(crate) mod tests {
                 second.len() as u64
             );
             for stored in [first_version("old password", &plain).await, second] {
-                let stream = StoredStream::open(Box::pin(Cursor::new(stored.clone())))
+                let stream = StoredStream::open(Box::pin(Cursor::new(stored.clone())), &keys)
                     .await
                     .unwrap();
                 let (stream, told) = stream
@@ -838,6 +979,71 @@ pub(crate) mod tests {
                 }
             }
         }
+    }
+
+    /// Both kinds of files are read while the protection changes, and a file of someone that
+    /// is an object of the format too, made with another key, is a file as any other.
+    #[tokio::test]
+    async fn files_in_clear_are_read_only_while_the_protection_changes() {
+        let media = [Subject::media("media")];
+        let on = FileKeys::turned_on().unwrap();
+        let off = on.clone().turned(false).unwrap();
+        let other = FileKeys::generate(None).unwrap();
+        let plain = vec![7u8; 100_000];
+        let object = other.encrypt(&media[0], &plain).unwrap();
+        let damaged = [v2::OBJECT_MAGIC.as_slice(), &[0xff; 100]].concat();
+        let encrypted = on.encrypt(&media[0], &plain).unwrap();
+        for keys in [&on, &off] {
+            for file in [&plain, &object, &damaged, &Vec::new()] {
+                assert_eq!(&keys.decrypt(file.clone(), &media).await.unwrap(), file);
+                let opened = StoredFile::of_bytes(file, keys, &media).unwrap();
+                assert!(opened.is_final(false) && opened.size() == file.len() as u64);
+                if file.len() > 20 {
+                    assert_eq!(opened.stored_range(10, 20).unwrap(), (10, 20));
+                    let part = Box::pin(Cursor::new(file[10..].to_vec()));
+                    let part = opened.decrypt_range(part, 10, 20).unwrap();
+                    assert_eq!(read_all(part).await.unwrap(), file[10..=20]);
+                }
+            }
+            assert!(keys.decrypt(encrypted.clone(), &media).await.unwrap() == plain);
+            // Ours, for another media: never given as it is.
+            assert!(
+                keys.decrypt(encrypted.clone(), &[Subject::media("other")])
+                    .await
+                    .is_err()
+            );
+        }
+        let done = on.done().unwrap();
+        for file in [&plain, &object, &damaged] {
+            assert!(done.decrypt(file.clone(), &media).await.is_err());
+        }
+        assert!(off.done().is_none());
+    }
+
+    #[test]
+    fn a_protection_is_turned_on_and_off() {
+        let on = FileKeys::turned_on().unwrap();
+        assert!(on.encrypts() && on.unfinished());
+        let on = FileKeys::parse(&on.stored().unwrap()).unwrap();
+        assert_eq!(on.change(), Some(Change::On));
+        // Asked again, then the other way, before it is done.
+        assert_eq!(on.clone().turned(true).unwrap().change(), Some(Change::On));
+        let off = on.clone().turned(false).unwrap();
+        assert!(!off.encrypts());
+        assert_eq!(off.recovery_key().unwrap(), on.recovery_key().unwrap());
+        assert_eq!(off.turned(true).unwrap().change(), Some(Change::On));
+
+        let done = on.done().unwrap();
+        assert!(!done.unfinished() && done.encrypts());
+        assert!(done.turned(true).is_none());
+
+        // Files of the first version look like files in clear: they are converted first.
+        let off = keys().turned(false).unwrap();
+        assert!(off.to_convert() && off.encrypts());
+        assert_eq!(off.clone().turned(true).unwrap().change(), None);
+        let off = off.done().unwrap();
+        assert!(!off.to_convert() && !off.encrypts() && off.unfinished());
+        assert!(off.done().is_none());
     }
 
     #[tokio::test]

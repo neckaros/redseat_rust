@@ -369,8 +369,9 @@ async fn decrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> Rs
     }
 }
 
+/// `data` as the library of `key` writes it: in clear while its protection is turned off.
 fn encrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> RsResult<Vec<u8>> {
-    match key {
+    match key.filter(|key| key.encrypts()) {
         Some(key) => key.encrypt(subject, &data),
         None => Ok(data),
     }

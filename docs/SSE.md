@@ -219,14 +219,14 @@ its entity relationship.
 - `delete-failed: ...`
 
 Protecting a library, or stopping to (`docs/LIBRARIES.md` "Protection by the server"),
-emits these messages while the library's file operations are temporarily unavailable:
+emits these messages. The library stays usable all along:
 
-- `encryption-running`
-- `encryption-retry: ...`
-- `encryption-failed: ...`
+- `encryption-running`: its files start to be converted
+- `encryption-retry: ...`: some couldn't be, and are tried again later
 - `encryption-completed`
 
-The conversion of the files earlier servers encrypted sends none: the library stays usable.
+A `library` event comes when the change is asked for, and when it is done. The conversion of
+the files earlier servers encrypted sends none.
 
 A `channels` event carries `{ library, channels: [{ action, channel }] }`. The
 channel object is the one returned by `GET /libraries/{libraryId}/channels`: it

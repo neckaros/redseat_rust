@@ -26,7 +26,6 @@ use crate::{
         users::{ConnectedUser, UploadKey},
     },
     routes::{libraries, medias, mw_range::mw_range},
-    tools::scheduler::{RsSchedulerTask, encrypt_library::EncryptLibraryTask},
 };
 
 const LIBRARY: &str = "library";
@@ -887,11 +886,8 @@ async fn the_server_makes_the_key_of_a_library_it_protects() {
         let path = format!("{LIBRARY}/encryption");
         let (status, _) = send_json(&mc, method, &path, &body).await;
         if status == StatusCode::ACCEPTED {
-            let job = mc.store.get_library_encryption_job(LIBRARY).await.unwrap();
-            EncryptLibraryTask::new(job.unwrap().id, LIBRARY.into())
-                .execute(mc.clone())
-                .await
-                .unwrap();
+            let pass = mc.upgrade_library_encryption(LIBRARY, false).await.unwrap();
+            assert!(pass.unwrap().complete());
         }
         status
     };
