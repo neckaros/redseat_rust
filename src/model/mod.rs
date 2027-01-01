@@ -34,6 +34,7 @@ pub mod people;
 pub mod person_follows;
 pub mod person_links;
 pub mod person_lookups;
+mod plain_infos;
 pub mod series;
 pub mod shared_requests;
 pub mod site_sessions;

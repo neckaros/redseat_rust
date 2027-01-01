@@ -121,6 +121,7 @@ use super::{
     blockers::{BlockedJob, JobPrincipal, Joined, blocker_need, request_check, waiting_message},
     convert_progress::plugin_job_progress,
     error::{Error, Result},
+    plain_infos::{HashingWriter, WrittenFile, fill_stored_infos, fill_written_infos},
     plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
@@ -1339,11 +1340,12 @@ impl ModelController {
         let (source, file) = m.writerseek(&disk_filename).await?;
         // Until it is a media, a write that fails or stops leaves no file behind.
         let m = UnsavedFile::written(m, source.clone());
-        let mut file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
+        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
             Box::pin(CtrEncryptWriter::new(file, key)?)
         } else {
             file
         };
+        let mut file = HashingWriter::new(file);
         let mut zip_writer = ZipFileWriter::with_tokio(&mut file);
         let pages = page_data.len();
         for (filename, temp) in page_data {
@@ -1373,9 +1375,8 @@ impl ModelController {
             .map_err(|_| Error::ServiceError("Unable to close zip file".to_string(), None))?;
         file.flush().await?;
         file.shutdown().await?;
-        drop(file);
-
-        m.fill_infos(&source, &mut infos).await?;
+        let (encrypted, written) = (encryption_key.is_some(), file.written());
+        fill_written_infos(&*m, &source, encrypted, written, &mut infos).await?;
 
         if let Some(hash) = &infos.md5 {
             let existing = store
@@ -2194,22 +2195,21 @@ impl ModelController {
         // Until it is a media, a write that fails or stops leaves no file behind. The
         // file, bound after, is closed first.
         let mut m = UnsavedFile::pending(m, source);
-        let mut file = file;
-        if let Some(ref key) = encryption_key {
-            let mut enc_file = CtrEncryptWriter::new(file, key)?;
-            copy(&mut progress_reader, &mut enc_file).await?;
-            tokio::io::AsyncWriteExt::flush(&mut enc_file).await?;
-            tokio::io::AsyncWriteExt::shutdown(&mut enc_file).await?;
+        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
+            Box::pin(CtrEncryptWriter::new(file, key)?)
         } else {
-            copy(&mut progress_reader, &mut file).await?;
-            file.flush().await?;
-            file.shutdown().await?;
-            drop(file);
-        }
+            file
+        };
+        let mut file = HashingWriter::new(file);
+        copy(&mut progress_reader, &mut file).await?;
+        file.flush().await?;
+        file.shutdown().await?;
+        let written = file.written();
         let source = m.source().await?;
         drop(progress_reader);
         if !crypted {
-            let _ = m.fill_infos(&source, &mut infos).await;
+            let encrypted = encryption_key.is_some();
+            let _ = fill_written_infos(&*m, &source, encrypted, written, &mut infos).await;
         }
         if let Some(hash) = &infos.md5 {
             let existing = store
@@ -3012,22 +3012,13 @@ impl ModelController {
         // Until it is a media, a write that fails or stops leaves no file behind.
         let mut m = UnsavedFile::pending(m, source_promise);
         // If library has password, wrap writer with encryption
-        let mut enc_writer: Option<CtrEncryptWriter<Pin<Box<dyn tokio::io::AsyncWrite + Send>>>> =
-            None;
-        let mut plain_writer: Option<Pin<Box<dyn tokio::io::AsyncWrite + Send>>> = None;
-        if let Some(ref key) = encryption_key {
-            enc_writer = Some(CtrEncryptWriter::new(file, key)?);
+        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
+            Box::pin(CtrEncryptWriter::new(file, key)?)
         } else {
-            plain_writer = Some(file);
-        }
-        // Get a mutable reference to whichever writer is active
-        let writer_ref: &mut (dyn tokio::io::AsyncWrite + Unpin + Send) =
-            if let Some(ref mut w) = enc_writer {
-                w
-            } else {
-                plain_writer.as_mut().unwrap()
-            };
-        let mut zip_writer = ZipFileWriter::with_tokio(writer_ref);
+            file
+        };
+        let mut file = HashingWriter::new(file);
+        let mut zip_writer = ZipFileWriter::with_tokio(&mut file);
 
         let mut pages = 0usize;
         let mut total_size = 0u64;
@@ -3098,8 +3089,7 @@ impl ModelController {
         // None of its files could be read, or it waits: an empty album is not one.
         if let Some(error) = failed.filter(|_| pages == 0) {
             drop(zip_writer);
-            drop(enc_writer);
-            drop(plain_writer);
+            drop(file);
             if let Err(removing) = m.discard().await {
                 log_error(
                     LogServiceType::Source,
@@ -3113,17 +3103,13 @@ impl ModelController {
             .close()
             .await
             .map_err(|_| Error::ServiceError("Unable to close zip file".to_string(), None))?;
-        if let Some(mut w) = enc_writer {
-            tokio::io::AsyncWriteExt::flush(&mut w).await?;
-            tokio::io::AsyncWriteExt::shutdown(&mut w).await?;
-        } else if let Some(mut w) = plain_writer {
-            // Shut down, not only dropped: a plugin's upload sends only a finished file.
-            w.flush().await?;
-            w.shutdown().await?;
-        }
+        // Shut down, not only dropped: a plugin's upload sends only a finished file.
+        file.flush().await?;
+        file.shutdown().await?;
+        let (encrypted, written) = (encryption_key.is_some(), file.written());
 
         let source = m.source().await?;
-        m.fill_infos(&source, &mut infos).await?;
+        fill_written_infos(&*m, &source, encrypted, written, &mut infos).await?;
 
         // Check for hash duplicate
         let m = if let Some(hash) = &infos.md5 {
@@ -3441,47 +3427,38 @@ impl ModelController {
         // Until it is a media, a write that fails or stops leaves no file behind. The
         // file, bound after, is closed first.
         let m = UnsavedFile::written(m, source.clone());
-        let mut file = file;
-        let write_result: RsResult<()> = if let Some(ref key) = encryption_key {
-            match CtrEncryptWriter::new(file, key) {
-                Ok(mut enc_file) => {
-                    let result: RsResult<()> = async {
-                        copy(&mut progress_reader, &mut enc_file).await?;
-                        tokio::io::AsyncWriteExt::flush(&mut enc_file).await?;
-                        tokio::io::AsyncWriteExt::shutdown(&mut enc_file).await?;
-                        Ok(())
-                    }
-                    .await;
-                    result
-                }
-                Err(error) => Err(error.into()),
-            }
-        } else {
-            let result: RsResult<()> = async {
-                copy(&mut progress_reader, &mut file).await?;
-                file.flush().await?;
-                file.shutdown().await?;
-                Ok(())
-            }
-            .await;
-            drop(file);
-            result
-        };
-        if let Err(error) = write_result {
-            if let Err(cleanup_error) = m.discard().await {
-                log_error(
-                    LogServiceType::Source,
-                    format!(
-                        "Unable to clean failed download {} after write error: {:#}",
-                        source, cleanup_error
-                    ),
-                );
-            }
-            return Err(error);
+        let write_result: RsResult<WrittenFile> = async {
+            let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
+                Box::pin(CtrEncryptWriter::new(file, key)?)
+            } else {
+                file
+            };
+            let mut file = HashingWriter::new(file);
+            copy(&mut progress_reader, &mut file).await?;
+            file.flush().await?;
+            file.shutdown().await?;
+            Ok(file.written())
         }
+        .await;
+        let written = match write_result {
+            Ok(written) => written,
+            Err(error) => {
+                if let Err(cleanup_error) = m.discard().await {
+                    log_error(
+                        LogServiceType::Source,
+                        format!(
+                            "Unable to clean failed download {} after write error: {:#}",
+                            source, cleanup_error
+                        ),
+                    );
+                }
+                return Err(error);
+            }
+        };
         drop(progress_reader);
 
-        let _ = m.fill_infos(&source, &mut infos).await;
+        let encrypted = encryption_key.is_some();
+        let _ = fill_written_infos(&*m, &source, encrypted, written, &mut infos).await;
 
         // Check for hash duplicate
         let m = if let Some(hash) = &infos.md5 {
@@ -5697,8 +5674,10 @@ impl ModelController {
 
         let mut update = MediaForUpdate::default();
         let m = self.source_for_library(&library_id).await?;
-        m.fill_infos(&media.source.unwrap_or_default(), &mut update)
-            .await?;
+        // Read once the provider holds the maintenance guard, as for a new file.
+        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let source = media.source.unwrap_or_default();
+        fill_stored_infos(&*m, &source, encryption_key.as_ref(), &mut update).await?;
 
         self.update_media(
             library_id,

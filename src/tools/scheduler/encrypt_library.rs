@@ -33,6 +33,7 @@ const LOCAL_FOLDERS: &[&str] = &[
     ".series",
     ".books",
     ".faces",
+    ".channels",
     "cache",
 ];
 
@@ -561,6 +562,13 @@ mod tests {
     #[test]
     fn encryption_snapshot_includes_movie_artwork() {
         assert!(super::LOCAL_FOLDERS.contains(&".movies"));
+    }
+
+    /// Channel logos are encrypted like every library image: left out, they can no longer be
+    /// read once the library's encryption changed.
+    #[test]
+    fn encryption_snapshot_includes_channel_logos() {
+        assert!(super::LOCAL_FOLDERS.contains(&".channels"));
     }
 
     #[test]
