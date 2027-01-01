@@ -335,6 +335,28 @@ mod tests {
 
     #[test]
     fn handshake_uses_post_quantum_key_exchange() {
+        assert_eq!(
+            negotiated_group(crypto_provider()),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    /// A client that puts X25519 first, as rustls did by default before 0.23.49.
+    #[test]
+    fn a_client_preferring_x25519_still_gets_the_post_quantum_key_exchange() {
+        use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+        let client = rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::X25519MLKEM768],
+            ..default_provider()
+        };
+        assert_eq!(
+            negotiated_group(Arc::new(client)),
+            rustls::NamedGroup::X25519MLKEM768
+        );
+    }
+
+    /// The key exchange our server and a client with `provider` agree on.
+    fn negotiated_group(provider: Arc<rustls::crypto::CryptoProvider>) -> rustls::NamedGroup {
         let host = "1-2-3-4.abcdefghijklmnopqrstuvwxyz234567.servers.redseat.cloud";
         let (chain, key) = self_signed(vec![NAME.to_string()]);
         let resolver = Arc::new(SniResolver::default());
@@ -343,7 +365,7 @@ mod tests {
         for certificate in CertificateDer::pem_slice_iter(chain.as_bytes()) {
             roots.add(certificate.unwrap()).unwrap();
         }
-        let client_config = rustls::ClientConfig::builder_with_provider(crypto_provider())
+        let client_config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .unwrap()
             .with_root_certificates(roots)
@@ -364,7 +386,6 @@ mod tests {
             client.read_tls(&mut buffer.as_slice()).unwrap();
             client.process_new_packets().unwrap();
         }
-        let group = server.negotiated_key_exchange_group().unwrap().name();
-        assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+        server.negotiated_key_exchange_group().unwrap().name()
     }
 }
