@@ -41,6 +41,8 @@ Ranges let a player stream and seek encrypted data. CBC decrypts any block on it
 
 Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates. For a range, the nonce is read on its own with a range of its 16 bytes (`read_ctr_nonce`): a plugin's source reads only what the range of its request asks, never the whole file.
 
+A media's `size` and `md5` are those of the plain file, never of what is stored: the same file is found again whatever its nonce (`fill_plain_infos`). Medias a local library stored before this keep the hash of their encrypted file, so a second upload of one of them is not recognized.
+
 ## Album pages (`page`)
 
 `?page=N` (1-based) on an album or a RAR answers that page's image, the archive's image files in their stored order.

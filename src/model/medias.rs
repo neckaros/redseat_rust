@@ -39,6 +39,7 @@ use rusqlite::{
     types::{FromSql, FromSqlError, FromSqlResult, ToSqlOutput, ValueRef},
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use strum_macros::EnumString;
 use tokio::{
     fs::File,
@@ -105,7 +106,9 @@ use crate::{
     tools::{
         auth::{ClaimsLocal, sign_local},
         encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter},
-        file_tools::{file_type_from_mime_or_filename, get_extension_from_mime},
+        file_tools::{
+            file_type_from_mime_or_filename, get_extension_from_mime, get_mime_from_filename,
+        },
         image_tools::{self, ImageSize, resize_image_reader},
         log::{LogServiceType, log_error, log_info, log_warn},
         rar::{count_rar_pages, is_image_name, read_rar_page},
@@ -417,6 +420,52 @@ mod video_processing_times_tests {
 pub use rs_plugin_common_interfaces::domain::media::{
     MediaFileQuery, MediaQuery, RsSort, RsSortOrder,
 };
+
+/// Fills the infos of a file of the library from its storage, its size and hash being those of
+/// the file itself: in a password-encrypted library (`key`), the storage only knows the
+/// encrypted one, whose hash changes at each write, so it never names a duplicate.
+///
+/// A file on disk is read and decrypted. One of a plugin's storage isn't downloaded again: it
+/// keeps the hash its sender gave, if any.
+async fn fill_plain_infos(
+    storage: &dyn Source,
+    source: &str,
+    key: Option<&[u8; 32]>,
+    infos: &mut MediaForUpdate,
+) -> RsResult<()> {
+    let Some(key) = key else {
+        return storage.fill_infos(source, infos).await;
+    };
+    let Some(path) = storage.local_path(source) else {
+        let sent = infos.md5.take();
+        let plain_size = infos.size.take();
+        let filled = storage.fill_infos(source, infos).await;
+        infos.md5 = sent;
+        infos.size = (infos.size)
+            .map(|size| size.saturating_sub(CTR_NONCE_SIZE))
+            .or(plain_size);
+        return filled;
+    };
+    let file = tokio::fs::File::open(&path).await?;
+    let mut plain = CtrDecryptReader::new(file, key);
+    let mut hasher = Sha256::new();
+    let mut size = 0;
+    let mut buffer = vec![0u8; 1024 * 1024];
+    loop {
+        let read = plain.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        size += read as u64;
+    }
+    infos.size = Some(size);
+    infos.md5 = Some(format!("{:x}", hasher.finalize()));
+    if let Some(mime) = get_mime_from_filename(source) {
+        infos.mimetype = Some(mime);
+    }
+    Ok(())
+}
 
 /// The range of the CTR nonce that starts a password-encrypted file: its first 16
 /// bytes (the end is inclusive).
@@ -1375,7 +1424,7 @@ impl ModelController {
         file.shutdown().await?;
         drop(file);
 
-        m.fill_infos(&source, &mut infos).await?;
+        fill_plain_infos(&*m, &source, encryption_key.as_ref(), &mut infos).await?;
 
         if let Some(hash) = &infos.md5 {
             let existing = store
@@ -2209,7 +2258,7 @@ impl ModelController {
         let source = m.source().await?;
         drop(progress_reader);
         if !crypted {
-            let _ = m.fill_infos(&source, &mut infos).await;
+            let _ = fill_plain_infos(&*m, &source, encryption_key.as_ref(), &mut infos).await;
         }
         if let Some(hash) = &infos.md5 {
             let existing = store
@@ -3123,7 +3172,7 @@ impl ModelController {
         }
 
         let source = m.source().await?;
-        m.fill_infos(&source, &mut infos).await?;
+        fill_plain_infos(&*m, &source, encryption_key.as_ref(), &mut infos).await?;
 
         // Check for hash duplicate
         let m = if let Some(hash) = &infos.md5 {
@@ -3481,7 +3530,7 @@ impl ModelController {
         }
         drop(progress_reader);
 
-        let _ = m.fill_infos(&source, &mut infos).await;
+        let _ = fill_plain_infos(&*m, &source, encryption_key.as_ref(), &mut infos).await;
 
         // Check for hash duplicate
         let m = if let Some(hash) = &infos.md5 {
@@ -5697,8 +5746,10 @@ impl ModelController {
 
         let mut update = MediaForUpdate::default();
         let m = self.source_for_library(&library_id).await?;
-        m.fill_infos(&media.source.unwrap_or_default(), &mut update)
-            .await?;
+        // Read once the provider holds the maintenance guard, as for a new file.
+        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let source = media.source.unwrap_or_default();
+        fill_plain_infos(&*m, &source, encryption_key.as_ref(), &mut update).await?;
 
         self.update_media(
             library_id,
@@ -6360,6 +6411,37 @@ mod blocker_download_tests {
 #[cfg(test)]
 mod ctr_nonce_tests {
     use super::*;
+
+    /// The size and hash kept are those of the file itself: the same file twice has the same
+    /// hash, though encrypted differently each time.
+    #[tokio::test]
+    async fn an_encrypted_file_keeps_the_size_and_hash_of_the_plain_one() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = PathProvider::new_for_local(root.path().to_path_buf());
+        let key = [7u8; 32];
+        let plain = b"the same photo".repeat(200_000);
+        let hash = format!("{:x}", Sha256::digest(&plain));
+        for name in ["first", "second"] {
+            let (source, file) = storage.writer(name, None, None).await.unwrap();
+            let mut file = CtrEncryptWriter::new(file, &key).unwrap();
+            file.write_all(&plain).await.unwrap();
+            file.shutdown().await.unwrap();
+            let source = source.await.unwrap().unwrap();
+            let mut infos = MediaForUpdate::default();
+            fill_plain_infos(&storage, &source, Some(&key), &mut infos)
+                .await
+                .unwrap();
+            assert_eq!(infos.size, Some(plain.len() as u64));
+            assert_eq!(infos.md5.as_deref(), Some(hash.as_str()));
+
+            // Without a key, those of the stored file, as before.
+            fill_plain_infos(&storage, &source, None, &mut infos)
+                .await
+                .unwrap();
+            assert_eq!(infos.size, Some(plain.len() as u64 + CTR_NONCE_SIZE));
+            assert_ne!(infos.md5.as_deref(), Some(hash.as_str()));
+        }
+    }
     use axum::{Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::get};
     use std::sync::{Arc, Mutex};
 
