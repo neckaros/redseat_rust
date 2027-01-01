@@ -71,9 +71,9 @@ fn decrypted_backup(mut encrypted: AsyncReadPinBox, key: &[u8; 32]) -> Result<As
     let (writer, plain) = tokio::io::duplex(256 * 1024);
     let mut decrypter = AesTokioDecryptStream::new(writer, key, None)
         .map_err(|error| Error::Other(error.to_string()))?;
-    let (ended, outcome) = oneshot::channel();
+    let (mut ended, outcome) = oneshot::channel();
     tokio::spawn(async move {
-        let result = async {
+        let decrypt = async {
             let mut buffer = vec![0; 64 * 1024];
             loop {
                 let read = encrypted.read(&mut buffer).await?;
@@ -84,15 +84,13 @@ fn decrypted_backup(mut encrypted: AsyncReadPinBox, key: &[u8; 32]) -> Result<As
                     .map_err(std::io::Error::other)?;
             }
             decrypter.finalize().await.map_err(std::io::Error::other)
-        }
-        .await;
-        // Nobody listens anymore when the reader was dropped: a download given up.
-        if let Err(Err(error)) = ended.send(result) {
-            log_info(
-                crate::tools::log::LogServiceType::Other,
-                format!("Backup read stopped: {error}"),
-            );
-        }
+        };
+        let result = tokio::select! {
+            result = decrypt => result,
+            // The reader was dropped (a download given up): the storage isn't read further.
+            _ = ended.closed() => return,
+        };
+        let _ = ended.send(result);
     });
     Ok(Box::pin(DecryptedBackup {
         plain,
@@ -631,7 +629,8 @@ impl ModelController {
 
             SourceRead::Stream(FileStreamResult {
                 stream: decrypted_backup(reader.stream, &key)?,
-                size: media.as_ref().map(|m| m.item.size.to_owned()).flatten(),
+                // Not the media's: the backup holds the file as it was stored that day.
+                size: None,
                 accept_range: false,
                 range: None,
                 mime: media.as_ref().map(|m| m.item.mimetype.to_owned()),
@@ -714,7 +713,8 @@ impl ModelController {
 
             SourceRead::Stream(FileStreamResult {
                 stream: decrypted_backup(reader.stream, &key)?,
-                size: media.as_ref().map(|m| m.item.size.to_owned()).flatten(),
+                // Not the media's: the backup holds the file as it was stored that day.
+                size: None,
                 accept_range: false,
                 range: None,
                 mime: media.as_ref().map(|m| m.item.mimetype.to_owned()),
@@ -1381,6 +1381,29 @@ mod tests {
         let mut read = decrypted_backup(Box::pin(Failing(false)), &[1; 32]).unwrap();
         let error = read.read_to_end(&mut Vec::new()).await.unwrap_err();
         assert!(error.to_string().contains("storage gone"));
+    }
+
+    /// A download given up frees the storage at once, even one that answers nothing.
+    #[tokio::test]
+    async fn a_dropped_backup_read_stops_reading_the_storage() {
+        struct Stalled(#[allow(dead_code)] oneshot::Sender<()>);
+        impl AsyncRead for Stalled {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let (held, released) = oneshot::channel();
+        let read = decrypted_backup(Box::pin(Stalled(held)), &[1; 32]).unwrap();
+        drop(read);
+        // The sender is dropped with the storage's reader.
+        tokio::time::timeout(std::time::Duration::from_secs(5), released)
+            .await
+            .expect("still reading")
+            .unwrap_err();
     }
 
     #[tokio::test]
