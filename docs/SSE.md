@@ -612,6 +612,10 @@ interface LibrarySignIn {
   since: number; // ms since epoch
 }
 // ServerLibrary.signIn?: LibrarySignIn[]
+// ServerLibrary.keyring?: string, the keys of a library encrypted by its clients; sent
+// again (`updated`) when they change. See docs/LIBRARIES.md "The keyring of a library".
+// In such a library, Media.record?: string and Media.recordRevision?: number, see
+// docs/MEDIA_FILES.md "Libraries with a keyring".
 
 interface LibraryStatusMessage {
   message: string;

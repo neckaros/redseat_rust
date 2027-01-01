@@ -66,6 +66,14 @@ pub enum Error {
     /// saves. Its `canceled` progress is sent already.
     ConvertGainTooSmall(f32),
     InvalidLibraryEncryptionRequest(String),
+    /// Something a client encrypted that the library can't take: the name of the error in
+    /// the format (`WrongKey`, `WrongObject`...), or what is missing or in clear.
+    InvalidEncryption(String),
+    /// A change based on what another device changed meanwhile (a library's keyring, a
+    /// media's record or file): the id.
+    ChangedSinceRead(String),
+    /// The id a client chose for a new media is another one's.
+    MediaIdTaken(String),
     InvalidLibrarySettings(String),
     InvalidBackupSchedule(String),
     /// A site session that can't be stored: what is wrong with it.
@@ -258,6 +266,20 @@ impl Error {
                 ClientError::Custom {
                     message: message.clone(),
                 },
+            ),
+            Error::InvalidEncryption(reason) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::INVALID_ENCRYPTION {
+                    reason: reason.clone(),
+                },
+            ),
+            Error::ChangedSinceRead(id) => (
+                StatusCode::CONFLICT,
+                ClientError::CHANGED_SINCE_READ { id: id.clone() },
+            ),
+            Error::MediaIdTaken(id) => (
+                StatusCode::CONFLICT,
+                ClientError::MEDIA_ID_TAKEN { id: id.clone() },
             ),
             Error::RequestNotShareable(message) => (
                 StatusCode::BAD_REQUEST,

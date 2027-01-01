@@ -75,6 +75,19 @@ pub struct MediaBackup {
     pub source_hash: Option<String>,
 }
 
+/// What [`SqliteLibraryStore::replace_media_file`] writes.
+pub struct ReplacedFile {
+    /// The media's `modified` when its client read it.
+    pub modified: i64,
+    pub source: String,
+    pub size: u64,
+    pub name: String,
+    pub mimetype: String,
+    pub md5: String,
+    pub original_hash: Option<String>,
+    pub record: String,
+}
+
 pub trait RsSortExt {
     fn to_media_query(&self) -> String;
 }
@@ -104,7 +117,8 @@ const MEDIA_QUERY: &str = "SELECT
             m.fnumber, m.icc, m.mp,
 			m.progress as user_progress,
 			art.rating as user_rating,
-            m.originalhash, m.originalid, m.face_recognition_error
+            m.originalhash, m.originalid, m.face_recognition_error,
+            m.record, m.recordv
 
             FROM medias as m
             LEFT JOIN
@@ -137,7 +151,8 @@ fn media_query(user_id: &Option<String>) -> String {
             m.fnumber, m.icc, m.mp,
 			mp.progress as user_progress,
 			rt.rating as user_rating,
-            m.originalhash, m.originalid, m.face_recognition_error
+            m.originalhash, m.originalid, m.face_recognition_error,
+            m.record, m.recordv
 
             FROM medias as m
             LEFT JOIN
@@ -233,6 +248,7 @@ impl SqliteLibraryStore {
             thumb_size: row.get(4)?,
             size: row.get(5)?,
             mime: row.get(6)?,
+            encrypted_object: row.get(7)?,
         })
     }
 
@@ -331,6 +347,9 @@ impl SqliteLibraryStore {
                 original_hash: row.get(51)?,
                 original_id: row.get(52)?,
                 face_recognition_error: row.get(53)?,
+
+                record: row.get(54)?,
+                record_revision: row.get(55)?,
             },
             relations,
         })
@@ -844,7 +863,7 @@ impl SqliteLibraryStore {
             .call(move |conn| {
                 let mut query = conn.prepare(
                     "SELECT
-            id, source, name, type, thumbsize, size, mimetype
+            id, source, name, type, thumbsize, size, mimetype, record IS NOT NULL
             FROM medias
             WHERE id = ?",
                 )?;
@@ -1093,6 +1112,7 @@ impl SqliteLibraryStore {
         mut update: MediaForUpdate,
         user_id: Option<String>,
     ) -> Result<()> {
+        let changed = Error::ChangedSinceRead(media_id.to_string());
         let id = media_id.to_string();
         let existing = self
             .get_media(media_id, user_id.clone())
@@ -1320,7 +1340,20 @@ impl SqliteLibraryStore {
             }
         }
 
-        self.connection.call( move |conn| {
+        let written = self.connection.call( move |conn| {
+            // All or nothing.
+            let tx = conn.transaction()?;
+            if let Some(record) = &update.record {
+                let written = tx.execute(
+                    "UPDATE medias SET record = ?, recordv = recordv + 1
+                    WHERE id = ? AND record IS NOT NULL AND recordv = ?",
+                    params![record, id, update.record_revision],
+                )?;
+                if written == 0 {
+                    return Ok(false);
+                }
+            }
+
             let mut where_query = QueryBuilder::new();
 
 
@@ -1387,16 +1420,16 @@ impl SqliteLibraryStore {
             where_query.add_where(QueryWhereType::Equal("id", &id));
             if !where_query.columns_update.is_empty() {
                 let update_sql = format!("UPDATE medias SET {} {}", where_query.format_update(), where_query.format());
-                conn.execute(&update_sql, where_query.values())?;
+                tx.execute(&update_sql, where_query.values())?;
             }
 
 
            /*  if let Some(user_id) = user_id {
                 if let Some(rating) = update.rating {
-                    conn.execute("INSERT OR REPLACE INTO ratings (media_ref, user_ref, rating) VALUES (? ,? , ?)", params![id, user_id, rating])?;
+                    tx.execute("INSERT OR REPLACE INTO ratings (media_ref, user_ref, rating) VALUES (? ,? , ?)", params![id, user_id, rating])?;
                 }
                 if let Some(progress) = update.progress {
-                    conn.execute("INSERT OR REPLACE INTO media_progress (media_ref, user_ref, progress) VALUES (? ,? , ?)", params![id, user_id, progress])?;
+                    tx.execute("INSERT OR REPLACE INTO media_progress (media_ref, user_ref, progress) VALUES (? ,? , ?)", params![id, user_id, progress])?;
                 }
             }*/
 
@@ -1407,7 +1440,7 @@ impl SqliteLibraryStore {
                 for tag in add_tags {
                     if !all_tags.contains(&tag.id) {
                         // A client's or an import's add: never a model's score.
-                        let r = conn.execute(ADD_MEDIA_TAG, params![id, tag.id, tag.conf, Option::<String>::None]);
+                        let r = tx.execute(ADD_MEDIA_TAG, params![id, tag.id, tag.conf, Option::<String>::None]);
                         if let Err(error) = r {
                             log_info(LogServiceType::Source, format!("unable to add tag {:?}: {:?}", tag, error));
                         }
@@ -1416,7 +1449,7 @@ impl SqliteLibraryStore {
             }
             if let Some(remove_tags) = update.remove_tags {
                 for tag in remove_tags {
-                    conn.execute("DELETE FROM media_tag_mapping WHERE media_ref = ? and tag_ref = ?", params![id, tag])?;
+                    tx.execute("DELETE FROM media_tag_mapping WHERE media_ref = ? and tag_ref = ?", params![id, tag])?;
                 }
             }
 
@@ -1427,7 +1460,7 @@ impl SqliteLibraryStore {
                 for person in add_people {
                     if !all_people.contains(&person.id)  {
                         // Only a person the library has: an id is never a name.
-                        let r = conn.execute("INSERT OR REPLACE INTO media_people_mapping (media_ref, people_ref, confidence) SELECT ?, id, ? FROM people WHERE id = ?", params![id, person.conf, person.id]);
+                        let r = tx.execute("INSERT OR REPLACE INTO media_people_mapping (media_ref, people_ref, confidence) SELECT ?, id, ? FROM people WHERE id = ?", params![id, person.conf, person.id]);
                         if let Err(error) = r {
                             log_info(LogServiceType::Source, format!("unable to add person {:?}: {:?}", person, error));
                         }
@@ -1436,7 +1469,7 @@ impl SqliteLibraryStore {
             }
             if let Some(remove_people) = update.remove_people {
                 for person in remove_people {
-                    conn.execute("DELETE FROM media_people_mapping WHERE media_ref = ? and people_ref = ?", params![id, person])?;
+                    tx.execute("DELETE FROM media_people_mapping WHERE media_ref = ? and people_ref = ?", params![id, person])?;
                 }
             }
 
@@ -1447,7 +1480,7 @@ impl SqliteLibraryStore {
                     if !all_series.contains(&file_episode) {
                         let mut current_episode = file_episode.episode.clone();
                         loop {
-                            let r = conn.execute("INSERT INTO media_serie_mapping (media_ref, serie_ref, season, episode) VALUES (? ,? , ?, ?) ", params![id, file_episode.id, file_episode.season, current_episode]);
+                            let r = tx.execute("INSERT INTO media_serie_mapping (media_ref, serie_ref, season, episode) VALUES (? ,? , ?, ?) ", params![id, file_episode.id, file_episode.season, current_episode]);
                             if let Err(error) = r {
                                 log_info(LogServiceType::Source, format!("unable to add serie {:?}: {:?}", file_episode, error));
                             }
@@ -1468,23 +1501,75 @@ impl SqliteLibraryStore {
                 for file_serie in remove_series {
                     if let Some(season) = file_serie.season {
                         if let Some(episode) = file_serie.episode {
-                            conn.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and season = ? and episode = ?", params![id, file_serie.id, season, episode])?;
+                            tx.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and season = ? and episode = ?", params![id, file_serie.id, season, episode])?;
                         } else {
-                            conn.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and season = ?", params![id, file_serie.id, season])?;
+                            tx.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and season = ?", params![id, file_serie.id, season])?;
                         }
                     } else if let Some(episode) = file_serie.episode {
-                        conn.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and episode = ?", params![id, file_serie.id, episode])?;
+                        tx.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ? and episode = ?", params![id, file_serie.id, episode])?;
                     } else {
-                        conn.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ?", params![id, file_serie.id])?;
+                        tx.execute("DELETE FROM media_serie_mapping WHERE media_ref = ? and serie_ref = ?", params![id, file_serie.id])?;
                     }
 
                 }
             }
 
-            Ok(())
+            tx.commit()?;
+            Ok(true)
         }).await?;
 
-        Ok(())
+        if written { Ok(()) } else { Err(changed) }
+    }
+
+    /// Gives a media another file with its record, and forgets all that was known of the
+    /// former one, but its dates, type, dimensions, duration and relations: see
+    /// `MediaFileReplacement`. Answers the former file, or nothing when the media changed
+    /// since `file.modified`, which is then left as it is.
+    pub async fn replace_media_file(
+        &self,
+        media_id: String,
+        file: ReplacedFile,
+    ) -> Result<Option<Option<String>>> {
+        let former = self
+            .connection
+            .call(move |conn| {
+                let tx = conn.transaction()?;
+                let former: Option<Option<String>> = tx
+                    .query_row(
+                        "SELECT source FROM medias WHERE id = ? AND ifnull(modified, 0) = ?",
+                        params![media_id, file.modified],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if former.is_some() {
+                    tx.execute(
+                        "UPDATE medias SET source = ?, size = ?, name = ?, mimetype = ?, md5 = ?,
+                            originalhash = ?, record = ?, recordv = ifnull(recordv, 0) + 1,
+                            iv = NULL, thumbsize = NULL, description = NULL, params = NULL,
+                            thumb = NULL, phash = NULL, thumbhash = NULL, focal = NULL,
+                            iso = NULL, colorSpace = NULL, icc = NULL, mp = NULL, sspeed = NULL,
+                            fnumber = NULL, orientation = NULL, acodecs = NULL, achan = NULL,
+                            vcodecs = NULL, fps = NULL, bitrate = NULL, long = NULL, lat = NULL,
+                            model = NULL, pages = NULL, origin = NULL, lang = NULL,
+                            originalid = NULL
+                        WHERE id = ?",
+                        params![
+                            file.source,
+                            file.size,
+                            file.name,
+                            file.mimetype,
+                            file.md5,
+                            file.original_hash,
+                            file.record,
+                            media_id
+                        ],
+                    )?;
+                }
+                tx.commit()?;
+                Ok(former)
+            })
+            .await?;
+        Ok(former)
     }
 
     pub async fn add_media(&self, insert: MediaForInsert) -> Result<()> {
@@ -1493,12 +1578,14 @@ impl SqliteLibraryStore {
             id, source, name, description, type, mimetype, size, md5, params, width,
             height, phash, thumbhash, focal, iso, colorSpace, icc, mp, sspeed, fnumber, orientation, duration, acodecs,
             achan, vcodecs, fps, bitrate, long, lat, model, pages, progress, thumb,
-            thumbv, thumbsize, iv, origin, movie, book, lang, uploader, uploadkey, originalhash, originalid
+            thumbv, thumbsize, iv, origin, movie, book, lang, uploader, uploadkey, originalhash, originalid,
+            record, recordv
             )
             VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?)", params![
                 insert.id,
                 insert.media.source,
                 insert.media.name,
@@ -1546,7 +1633,10 @@ impl SqliteLibraryStore {
                 insert.media.uploadkey,
 
                 insert.media.original_hash,
-                insert.media.original_id
+                insert.media.original_id,
+
+                insert.media.record,
+                insert.media.record.as_ref().map(|_| 1)
             ])?;
 
             Ok(())

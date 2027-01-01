@@ -17,7 +17,7 @@ use domain::ffmpeg;
 use error::RsError;
 use http::{StatusCode, Uri};
 use hyper::header::{
-    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE,
+    ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
 };
 use model::{ModelController, server::AuthMessage, store::SqliteStore};
 use plugins::{
@@ -312,6 +312,7 @@ async fn app() -> Result<(Router, ModelController)> {
             CONTENT_LENGTH,
             CONTENT_RANGE,
             CONTENT_TYPE,
+            ETAG,
         ])
         // Private Network Access: lets the public web app call this server on a LAN address.
         .allow_private_network(true)

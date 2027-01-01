@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use crate::{
     Error, Result,
-    domain::library::{LibraryLimits, LibraryRole},
+    domain::library::{LibraryKeyringUpdate, LibraryLimits, LibraryRole},
     model::{
         ModelController,
         deleted::DeletedQuery,
@@ -49,6 +49,7 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/encryption", get(handler_encryption_status))
         .route("/:id/encryption", put(handler_encryption_put))
         .route("/:id/encryption", delete(handler_encryption_delete))
+        .route("/:id/keyring", put(handler_keyring_put))
         .route("/:id/deleted", get(handler_list_deleted))
         .route("/:id/progresses", get(handler_list_progress))
         .route("/:id/ratings", get(handler_list_ratings))
@@ -93,6 +94,18 @@ async fn handler_encryption_delete(
         .request_library_encryption_change(&library_id, None, &user)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(json!(status))))
+}
+
+async fn handler_keyring_put(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(update): Json<LibraryKeyringUpdate>,
+) -> Result<Json<Value>> {
+    let library = mc
+        .set_library_keyring(&library_id, &update.keyring, &user)
+        .await?;
+    Ok(Json(json!(library)))
 }
 
 async fn handler_libraries(
@@ -239,7 +252,7 @@ async fn handler_import(
 
         log_info(
             crate::tools::log::LogServiceType::LibraryCreation,
-            format!("Importing library: {:?}", library_add),
+            format!("Importing library: {}", library_add.name),
         );
         log_info(
             crate::tools::log::LogServiceType::LibraryCreation,

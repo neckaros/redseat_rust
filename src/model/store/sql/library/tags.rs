@@ -796,6 +796,7 @@ impl SqliteLibraryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::store::sql::library::UNDO_MEDIA_RECORD;
 
     async fn tag_root_store() -> SqliteLibraryStore {
         let store =
@@ -1338,7 +1339,10 @@ mod tests {
         // Back to version 69, with the ids still among alternative names.
         store
             .connection
-            .call(|conn| Ok(conn.pragma_update(None, "user_version", 69)?))
+            .call(|conn| {
+                conn.execute_batch(UNDO_MEDIA_RECORD)?;
+                Ok(conn.pragma_update(None, "user_version", 69)?)
+            })
             .await
             .unwrap();
         insert_raw_tags(

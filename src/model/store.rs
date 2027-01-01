@@ -33,6 +33,16 @@ impl SqliteStore {
         sql::migrate_database(&server_store)
             .await
             .expect("server database migrated");
+        let store = Self {
+            server_store,
+            libraries_stores: RwLock::new(HashMap::new()),
+        };
+        store.add_in_memory_library(library_id).await;
+        store
+    }
+
+    /// The database of one more library, in memory. For tests only.
+    pub async fn add_in_memory_library(&self, library_id: &str) {
         let library = SqliteLibraryStore::new(
             Connection::open_in_memory()
                 .await
@@ -40,13 +50,8 @@ impl SqliteStore {
         )
         .await
         .expect("library database migrated");
-        Self {
-            server_store,
-            libraries_stores: RwLock::new(HashMap::from([(
-                library_id.to_string(),
-                Arc::new(library),
-            )])),
-        }
+        (self.libraries_stores.write().expect("library stores"))
+            .insert(library_id.to_string(), Arc::new(library));
     }
 }
 

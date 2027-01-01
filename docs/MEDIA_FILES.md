@@ -37,6 +37,29 @@ Files are stored as `[312-byte header][encrypted thumbnail][encrypted data]` (re
 
 Ranges let a player stream and seek encrypted data. CBC decrypts any block on its own: plaintext block `i` is `AES-decrypt(C[i]) XOR C[i-1]`, and `C[-1]` is the media's IV. To read plaintext bytes `a..b`, fetch from the block before the one holding `a` (or block 0) through the block holding `b`, then decrypt with the first fetched block as the IV. Only the last block of the data carries the PKCS#7 padding.
 
+### Libraries with a keyring
+
+A `crypt` library gets a **keyring** (`keyring` of the library, see `docs/LIBRARIES.md` "The keyring of a library") when its clients move it to the second version of the format, described in `docs/FORMAT_V2.md` of redseat-crypto. From then on it takes only files of that version. The server has no key: it keeps what clients send and checks the little it can read (`src/model/encrypted_medias.rs`). The medias already there stay as above until a client replaces their files, one by one.
+
+A media of the second version is one that has a **`record`**: one encrypted text with everything about the media the server must not read, under the names of the API's `Media` (its real `name`, `mimetype` and `size`, `description`, place, camera, origin...). Its other fields say nothing of it:
+
+| Field | Value |
+|-------|-------|
+| `name`, `mimetype` | `<id>.bin`, `application/octet-stream`, set by the server |
+| `size` | the size of the encrypted file |
+| `md5`, `originalHash` | a keyed hash (`h2.`...) of the SHA-256 of the plain file: the same file is still found again |
+| `type`, `created`, `width`, `height`, `duration`, tags, people, series, movie, book, rating, progress | in clear: the server sorts and filters by them |
+
+Anything else beside a record is refused (`names_in_clear`: a new field of `MediaForUpdate` has to be put on a side).
+
+- **Add**: `POST /libraries/:id/medias`, a form with its parts in this order: `info` (`MediaForUpdate` with the `id` the client chose, 16 to 64 characters of `A-Z a-z 0-9 - _`, as the file is encrypted for it, `record` and `md5`), `thumb` if there is one, `file`. A file already in the library answers its media, as in other libraries. The server keeps the files as sent, writes nothing of a refused one, and reads what is left of it first, so the client gets the answer. A file of the first version is refused, as is anything the server would make itself (a download, a conversion, a split, a merge).
+- **Read**: the whole file, header included, `raw` or not; ranges address it. `Layout` and `ObjectCipher` of redseat-crypto give the range of the stored file to ask for, and check what comes.
+- **Thumbnail**: an encrypted file of its own (`.thumbs/<id>`), never in the media's file. Sent with the file or by `POST .../medias/:id/image`, it must be the one of this media, with the current key.
+- **Change the infos**: `PATCH .../medias/:id` with the new `record` and the `recordRevision` of the one it is based on. Changed by another device meanwhile: `409 CHANGED_SINCE_READ` and nothing is written; read the media again and apply the change to its new record. The fields in clear can change without a record.
+- **Replace the file**: `PUT .../medias/:id/file`, the same form with a `MediaFileReplacement` as its `info`: `modified` (the media's, as the client read it: `409 CHANGED_SINCE_READ` when it changed), `record`, `md5`, `originalHash`. The file, its thumbnail and all that was known of the former one (place, camera, description, origin...) change at once, and the former file is removed; the fields in clear of the table above and the relations stay. Without `thumb`, a thumbnail of the second version stays and one of the first is removed. This moves a media to the second version, and edits it after. An upload key can't: it only adds medias, and changes the infos of its own.
+
+Errors: `400 INVALID_ENCRYPTION { reason }` (the name of the error in the format: `WrongKey` for another key than the current one, `WrongObject` for a file encrypted for another media...; or what is missing or in clear), `409 CHANGED_SINCE_READ { id }`, `409 MEDIA_ID_TAKEN { id }`.
+
 ## Password-encrypted libraries (CTR)
 
 Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates. For a range, the nonce is read on its own with a range of its 16 bytes (`read_ctr_nonce`): a plugin's source reads only what the range of its request asks, never the whole file.

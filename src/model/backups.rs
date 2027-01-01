@@ -1030,6 +1030,7 @@ impl ModelController {
                     credentials: library.credentials,
                     plugin: library.plugin,
                     password: library.password,
+                    keyring: library.keyring,
                 };
                 // Create prefix
                 let json_str = serde_json::to_string(&library_add)?;

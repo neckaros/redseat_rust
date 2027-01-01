@@ -33,7 +33,7 @@ rand = "0.8.5"
 rcgen = "0.13"
 regex = "1.10.4"
 reqwest = { version = "0.12.3", default-features = false, features = ["rustls-tls-native-roots-no-provider", "rustls-tls-webpki-roots-no-provider", "charset", "http2", "system-proxy", "stream", "gzip", "json"] }
-rs-plugin-common-interfaces = "0.81.0"
+rs-plugin-common-interfaces = "0.82.0"
 # From 0.23.49 a server picks the post-quantum hybrid whenever the client offers it, whatever
 # the client's order.
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum"] }
@@ -148,7 +148,7 @@ base64 = "0.22.1"
 extism = "1.13.0"
 psl = "2"
 rs-plugin-common-interfaces = { workspace = true, features = ["rusqlite"] }
-redseat-crypto = { version = "0.2.1", features = ["tokio"] }
+redseat-crypto = { version = "0.3", features = ["tokio", "v2"] }
 async-recursion = "1.1.0"
 async-compression = { version = "0.4.6", features = ["tokio"] }
 youtube_dl = { version = "0.10.0", features = ["tokio", "downloader-rustls-tls"] }

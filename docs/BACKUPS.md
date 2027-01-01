@@ -17,6 +17,9 @@ and does not support byte ranges or change the stored backup.
 Use the `.rslibrary` package when importing a library back into Redseat; the SQLite
 download does not include the library settings required by that importer.
 
+The package of a library encrypted by its clients carries its keyring, see
+`docs/LIBRARIES.md` "The keyring of a library".
+
 # Version retention
 
 After each run, a backup keeps the newest `maxVersions` content versions of each

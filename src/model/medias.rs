@@ -453,6 +453,9 @@ pub struct MediaSource {
     pub size: Option<u64>,
 
     pub mime: String,
+    /// Encrypted by its clients in the second version of the format: the whole file is
+    /// theirs to read, with nothing before its data.
+    pub encrypted_object: bool,
 }
 
 #[derive(Debug)]
@@ -476,6 +479,7 @@ impl TryFrom<Media> for MediaSource {
             thumb_size: value.thumbsize,
             size: value.size,
             mime: value.mimetype,
+            encrypted_object: value.record.is_some(),
         })
     }
 }
@@ -951,13 +955,14 @@ impl ModelController {
         let store = self.store.get_library_store(library_id)?;
         // A missing media is a 404 (a client replaying queued changes drops them),
         // checked before anything is written for it (its rating, its progress).
-        if store
+        let Some(existing) = store
             .get_media(&media_id, requesting_user.user_id().ok())
             .await?
-            .is_none()
-        {
+        else {
             return Err(Error::MediaNotFound(media_id).into());
-        }
+        };
+        self.check_encrypted_update(library_id, &existing.item, &update)
+            .await?;
         if let Some(origin) = &update.origin_url {
             update.origin = Some(
                 self.exec_parse(
@@ -969,7 +974,12 @@ impl ModelController {
             )
         }
 
-        if let Some(rating) = update.rating.clone() {
+        // After the media: a change refused there writes nothing.
+        let (rating, progress) = (update.rating, update.progress);
+        store
+            .update_media(&media_id, update, requesting_user.user_id().ok())
+            .await?;
+        if let Some(rating) = rating {
             self.set_media_rating(
                 library_id,
                 ElementType::Media,
@@ -979,7 +989,7 @@ impl ModelController {
             )
             .await?;
         }
-        if let Some(progress) = update.progress.clone() {
+        if let Some(progress) = progress {
             self.set_media_progress(
                 library_id,
                 media_id.clone(),
@@ -988,10 +998,6 @@ impl ModelController {
             )
             .await?;
         }
-
-        store
-            .update_media(&media_id, update, requesting_user.user_id().ok())
-            .await?;
         let media = store
             .get_media(&media_id, requesting_user.user_id().ok())
             .await?
@@ -1010,6 +1016,24 @@ impl ModelController {
             });
         }
         Ok(media.item)
+    }
+
+    /// An upload key only changes what was sent with it.
+    pub async fn check_own_upload(
+        &self,
+        library_id: &str,
+        media_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<()> {
+        let ConnectedUser::UploadKey(key) = requesting_user else {
+            return Ok(());
+        };
+        requesting_user.check_upload_key(library_id)?;
+        let store = self.store.get_library_store(library_id)?;
+        match store.get_media(media_id, None).await? {
+            Some(media) if media.item.uploadkey.as_ref() == Some(&key.id) => Ok(()),
+            _ => Err(Error::ShareTokenInsufficient.into()),
+        }
     }
 
     pub fn send_media(&self, message: MediasMessage) {
@@ -1255,6 +1279,7 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Media> {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
+        self.cache_check_library_notcrypt(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
         let media = store
             .get_media(&media_id, requesting_user.user_id().ok())
@@ -1477,6 +1502,8 @@ impl ModelController {
         let converted = if self.cache_get_library_crypt(library_id).await {
             let mut data = Vec::new();
             reader.read_to_end(&mut data).await?;
+            self.check_encrypted_thumb(library_id, media_id, &data)
+                .await?;
             data
         } else {
             resize_image_reader(
@@ -1586,7 +1613,9 @@ impl ModelController {
         // A client-encrypted media is served without its header and thumbnail: the
         // client's range addresses that data part (see `RangeDefinition::within`).
         // Raw requests address the whole file and go through untouched.
+        // So do the files of the second version, read whole by clients.
         let crypted_data_offset = CRYPTO_HEADER_SIZE + existing.thumb_size.unwrap_or(0);
+        let crypted = crypted && !existing.encrypted_object;
         if crypted && !query.raw {
             range = Some(
                 client_range
@@ -2154,6 +2183,11 @@ impl ModelController {
         } else {
             requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         }
+        // One with a keyring takes only what its clients encrypted with it
+        // (`add_encrypted_media`).
+        if self.library_keyring(library_id).await?.is_some() {
+            return Err(crate::Error::UnavailableForCryptedLibraries);
+        }
         let store = self.store.get_library_store(library_id)?;
         let upload_id = infos.upload_id.clone().unwrap_or_else(|| nanoid!());
         let crypted = self.cache_get_library_crypt(library_id).await;
@@ -2459,7 +2493,7 @@ impl ModelController {
 
     /// The media already in the library that an add answers when `error` is a duplicate
     /// of a media, given the `people` it lacks. Any other error stays one.
-    async fn already_added(
+    pub(super) async fn already_added(
         &self,
         library_id: &str,
         error: RsError,
@@ -4269,6 +4303,7 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> crate::Result<()> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Write)?;
+        self.cache_check_library_notcrypt(library_id).await?;
         vmaf::check_request(&request, plugin_id.is_some())?;
         self.ensure_library_encryption_writable(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
@@ -5315,6 +5350,7 @@ impl ModelController {
         request: VideoMergeRequest,
         requesting_user: &ConnectedUser,
     ) -> crate::Result<Media> {
+        self.cache_check_library_notcrypt(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
         let _maintenance_guard = self
             .library_encryption_gate(library_id)

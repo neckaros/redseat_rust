@@ -502,9 +502,25 @@ pub enum ClientError {
     NOT_FOR_CRYPTED_LIBRARY,
     INVALID_PARAMS,
     SERVICE_ERROR,
-    Custom { message: String },
+    Custom {
+        message: String,
+    },
     DUPLICATE(DuplicateClientError),
-    PLUGIN { code: i32, message: String },
+    PLUGIN {
+        code: i32,
+        message: String,
+    },
+    /// What was sent isn't encrypted as the library's keyring says.
+    INVALID_ENCRYPTION {
+        reason: String,
+    },
+    /// Another device changed it first: to read again before the change.
+    CHANGED_SINCE_READ {
+        id: String,
+    },
+    MEDIA_ID_TAKEN {
+        id: String,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]

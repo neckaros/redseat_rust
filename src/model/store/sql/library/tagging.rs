@@ -1006,6 +1006,7 @@ mod tests {
     use rs_plugin_common_interfaces::PluginType;
 
     use super::*;
+    use crate::model::store::sql::library::UNDO_MEDIA_RECORD;
     use crate::{
         domain::{
             media::{FileType, MediaForAdd, MediaForAddExt},
@@ -1064,6 +1065,7 @@ mod tests {
         store
             .connection
             .call(|conn| {
+                conn.execute_batch(UNDO_MEDIA_RECORD)?;
                 conn.execute_batch(
                     "DROP TRIGGER cleanup_media_tagging;
                      DROP TABLE media_tagging;
@@ -1984,6 +1986,7 @@ mod tests {
         ] {
             map(&store, media, tag, confidence, None).await;
         }
+        execute(&store, UNDO_MEDIA_RECORD).await;
         execute(
             &store,
             "DROP INDEX idx_media_tag_mapping_model;
@@ -2367,6 +2370,7 @@ mod tests {
         map(&store, "m1", "cat", Some(60), None).await;
         map(&store, "m1", "dog", Some(70), None).await;
         map(&store, "m2", "dog", Some(80), None).await;
+        execute(&store, UNDO_MEDIA_RECORD).await;
         execute(
             &store,
             "DROP TRIGGER cleanup_media_tagging;
@@ -2545,6 +2549,7 @@ mod tests {
         add_media(&store, "a", FileType::Photo, 1).await;
         tag(&store, "dog", None, true, &["wd-v3:1"]).await;
         map(&store, "a", "dog", Some(50), None).await;
+        execute(&store, UNDO_MEDIA_RECORD).await;
         execute(
             &store,
             "INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence) VALUES (NULL, 'dog', 50);

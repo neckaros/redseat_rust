@@ -10,7 +10,7 @@ use crate::{
     domain::{
         ElementAction,
         embedding::{MediaEmbeddingProcessResult, MediaEmbeddingProcessStatus},
-        library::LibraryType,
+        library::{LibraryRole, LibraryType},
         media::{
             self, ConvertMessage, ConvertProgress, FileType, ItemWithRelations, MediaForUpdate,
             MediaGeoCell, MediaGeoQuery, MediaItemReference, MediaWithAction, MediasMessage,
@@ -25,6 +25,7 @@ use crate::{
     model::{
         self, ModelController,
         embeddings::MediaEmbeddingSearchQuery,
+        image_files::MAX_IMAGE_BYTES,
         medias::{MediaFileQuery, MediaQuery},
         series::{SerieForUpdate, SerieQuery},
         users::ConnectedUser,
@@ -36,7 +37,7 @@ use axum::{
     Json, Router,
     body::Body,
     debug_handler,
-    extract::{Multipart, Path, State},
+    extract::{Multipart, Path, State, multipart::Field},
     http::HeaderMap,
     response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
@@ -45,11 +46,11 @@ use axum_extra::extract::Query;
 use futures::TryStreamExt;
 use hyper::{StatusCode, header::ACCEPT_RANGES};
 use rs_plugin_common_interfaces::{
-    domain::request_processing::MediaReadiness,
+    domain::{media::MediaFileReplacement, request_processing::MediaReadiness},
     request::{RsGroupDownload, RsRequest},
     video::{RsVideoTranscodeStatus, VideoConvertRequest},
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -119,6 +120,7 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/progress", patch(handler_patch_progress))
         .route("/:id/rating", patch(handler_patch_rating))
         .route("/:id", delete(handler_delete))
+        .route("/:id/file", put(handler_put_file))
         .route("/:id/image", get(handler_image))
         .route("/:id/image", post(handler_post_image))
         .route("/:id/faces", get(handler_get_media_faces))
@@ -218,6 +220,16 @@ async fn handler_transfert(
     user: ConnectedUser,
     Json(query): Json<MediasTransfertRequest>,
 ) -> Result<Json<Value>> {
+    user.check_library_role(&library_id, LibraryRole::Read)?;
+    user.check_library_role(&destination, LibraryRole::Write)?;
+    if library_id == destination {
+        return Err(Error::InvalidParams(
+            "The medias are in this library already".to_owned(),
+        ));
+    }
+    // The server can't encrypt again what its clients encrypted, nor for them.
+    mc.cache_check_library_notcrypt(&library_id).await?;
+    mc.cache_check_library_notcrypt(&destination).await?;
     let mut new_medias = vec![];
     for id in query.ids {
         let existing = mc.get_media(&library_id, id.clone(), &user).await?.ok_or(
@@ -232,10 +244,8 @@ async fn handler_transfert(
                 &library_id,
                 &id,
                 None,
-                MediaFileQuery {
-                    raw: true,
-                    ..Default::default()
-                },
+                // As it is: the destination encrypts it with its own password.
+                MediaFileQuery::default(),
                 &user,
             )
             .await?
@@ -629,6 +639,8 @@ async fn handler_merge(
     if request.items.len() < 2 {
         return Err(Error::Error("Merge requires at least 2 items".to_string()));
     }
+    user.check_library_role(&library_id, LibraryRole::Write)?;
+    mc.cache_check_library_notcrypt(&library_id).await?;
 
     let response_id = request.id.clone();
     let request_id = request.id.clone();
@@ -755,6 +767,7 @@ async fn handler_patch(
     user: ConnectedUser,
     Json(update): Json<MediaForUpdate>,
 ) -> Result<Json<Value>> {
+    mc.check_own_upload(&library_id, &media_id, &user).await?;
     let new_credential = mc
         .update_media(&library_id, media_id, update, true, &user)
         .await?;
@@ -785,6 +798,7 @@ async fn handler_patch_rating(
     user: ConnectedUser,
     Json(update): Json<MediaForUpdate>,
 ) -> Result<Json<Value>> {
+    mc.check_own_upload(&library_id, &media_id, &user).await?;
     let new_credential = mc
         .update_media(&library_id, media_id, update, true, &user)
         .await?;
@@ -807,6 +821,21 @@ async fn handler_post(
     user: ConnectedUser,
     mut multipart: Multipart,
 ) -> Result<Json<Value>> {
+    user.check_library_role(&library_id, LibraryRole::Write)?;
+    if mc.library_keyring(&library_id).await?.is_some() {
+        let mut parts = EncryptedParts::new();
+        let file = loop {
+            if let Some(file) = parts.read(multipart.next_field().await?).await? {
+                break file;
+            }
+        };
+        let (info, thumb) = parts.info()?;
+        let size = part_size(&file);
+        let media = mc
+            .add_encrypted_media(&library_id, info, thumb, part_reader(file), size, &user)
+            .await?;
+        return Ok(Json(json!(media)));
+    }
     let mut info: MediaForUpdate = MediaForUpdate::default();
     while let Some(field) = multipart.next_field().await.unwrap() {
         let name = field.name().unwrap().to_string();
@@ -820,27 +849,124 @@ async fn handler_post(
             } else {
                 info.mimetype
             };
-            let size = field
-                .headers()
-                .get("Content-Length")
-                .and_then(|len| len.to_str().ok())
-                .and_then(|len_str| len_str.parse::<u64>().ok());
+            let size = part_size(&field);
 
             info.name = info.name.or(Some(filename.clone()));
             info.mimetype = mime;
             info.size = size;
 
-            let reader = StreamReader::new(field.map_err(|multipart_error| {
-                std::io::Error::new(std::io::ErrorKind::Other, multipart_error)
-            }));
-
             let media = mc
-                .upload_library_file(&library_id, &filename, Some(info), reader, &user)
+                .upload_library_file(
+                    &library_id,
+                    &filename,
+                    Some(info),
+                    part_reader(field),
+                    &user,
+                )
                 .await?;
             return Ok(Json(json!(media)));
         }
     }
     Err(Error::Error("No media provided".to_owned()))
+}
+
+/// The size a part of a form says it has.
+fn part_size(part: &Field<'_>) -> Option<u64> {
+    part.headers()
+        .get("Content-Length")
+        .and_then(|len| len.to_str().ok())
+        .and_then(|len| len.parse().ok())
+}
+
+fn part_reader(part: Field<'_>) -> impl AsyncRead + Send + Unpin + '_ {
+    StreamReader::new(part.map_err(std::io::Error::other))
+}
+
+/// A part of a form kept in memory, of `max` bytes at most.
+async fn read_part(part: Field<'_>, max: u64) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    part_reader(part)
+        .take(max + 1)
+        .read_to_end(&mut data)
+        .await?;
+    if data.len() as u64 > max {
+        return Err(Error::InvalidParams(format!(
+            "A part of more than {max} bytes"
+        )));
+    }
+    Ok(data)
+}
+
+/// The largest `info`: the longest record, and the rest.
+const MAX_INFO_BYTES: u64 = 2 * 1024 * 1024;
+
+/// A file sent to a library with a keyring: its JSON (`info`), its thumbnail (`thumb`) if it
+/// has one, then the file (`file`), left to read.
+struct EncryptedParts<T> {
+    info: Option<T>,
+    thumb: Option<Vec<u8>>,
+}
+
+impl<T: DeserializeOwned> EncryptedParts<T> {
+    fn new() -> Self {
+        Self {
+            info: None,
+            thumb: None,
+        }
+    }
+
+    /// Keeps the next part of the form, or gives it back when it is the file.
+    async fn read<'a>(&mut self, part: Option<Field<'a>>) -> Result<Option<Field<'a>>> {
+        let part = part.ok_or_else(|| Error::InvalidParams("No file provided".to_owned()))?;
+        match part.name() {
+            Some("info") => {
+                self.info = Some(serde_json::from_slice(
+                    &read_part(part, MAX_INFO_BYTES).await?,
+                )?)
+            }
+            Some("thumb") => self.thumb = Some(read_part(part, MAX_IMAGE_BYTES).await?),
+            Some("file") => return Ok(Some(part)),
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    fn info(self) -> Result<(T, Option<Vec<u8>>)> {
+        let info =
+            (self.info).ok_or_else(|| Error::InvalidParams("No info provided".to_owned()))?;
+        Ok((info, self.thumb))
+    }
+}
+
+/// Replaces the file of a media and all that is known about it, in a library with a keyring
+/// ([`MediaFileReplacement`]).
+async fn handler_put_file(
+    Path((library_id, media_id)): Path<(String, String)>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    mut multipart: Multipart,
+) -> Result<Json<Value>> {
+    user.check_file_replacement(&library_id)?;
+    let mut parts = EncryptedParts::new();
+    let file = loop {
+        if let Some(file) = parts.read(multipart.next_field().await?).await? {
+            break file;
+        }
+    };
+    let (info, thumb): (MediaFileReplacement, _) = parts.info()?;
+    let size = part_size(&file);
+    let media = mc
+        .replace_media_file(
+            &library_id,
+            &media_id,
+            info,
+            thumb,
+            part_reader(file),
+            size,
+            &user,
+        )
+        .await?;
+    Ok(Json(json!(media)))
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -1009,6 +1135,7 @@ async fn handler_post_image(
     user: ConnectedUser,
     mut multipart: Multipart,
 ) -> Result<Json<Value>> {
+    mc.check_own_upload(&library_id, &media_id, &user).await?;
     let mut thumbnail_updated = false;
     while let Some(field) = multipart.next_field().await.unwrap() {
         let mut reader = StreamReader::new(field.map_err(|multipart_error| {

@@ -17,6 +17,7 @@ mod convert_quality;
 mod convert_saves;
 pub mod deleted;
 pub mod embeddings;
+mod encrypted_medias;
 pub mod entity_images;
 pub mod entity_people;
 pub mod entity_search;

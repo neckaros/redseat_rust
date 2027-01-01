@@ -36,6 +36,16 @@ pub struct SqliteLibraryStore {
     connection: Connection,
 }
 
+/// Undoes migration 78, for the tests that bring a library back to an older version: a column
+/// can't be added twice.
+#[cfg(test)]
+pub(crate) const UNDO_MEDIA_RECORD: &str = concat!(
+    "DROP TRIGGER modified_medias;
+     ALTER TABLE medias DROP COLUMN record;
+     ALTER TABLE medias DROP COLUMN recordv;",
+    include_str!("060 - OPTIONAL MOVIE MEDIA DELETE.sql")
+);
+
 // Constructor
 impl SqliteLibraryStore {
     pub async fn new(connection: Connection) -> Result<Self> {
@@ -689,6 +699,20 @@ impl SqliteLibraryStore {
                         "077 - PEOPLE TAGS.sql"
                     )))?;
                     version = 77;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 78 {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "078 - MEDIA RECORD.sql"
+                    )))?;
+                    version = 78;
                     tx.pragma_update(None, "user_version", version)?;
                     tx.commit()?;
                     log_info(
