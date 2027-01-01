@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{OnceCell, RefCell},
     env,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::OnceLock,
     time::Duration,
 };
@@ -25,6 +25,7 @@ use tokio::{
     io::AsyncWriteExt,
     sync::Mutex,
 };
+use zeroize::Zeroizing;
 
 static CONFIG: OnceLock<Mutex<ServerConfig>> = OnceLock::new();
 
@@ -456,18 +457,28 @@ pub async fn get_install_url() -> Result<String> {
     ))
 }
 
+/// Writes a file of the config folder: keys and certificates for most.
 pub async fn write_server_file(name: &str, data: &[u8]) -> Result<()> {
-    let mut dir_path: PathBuf = get_server_local_path().await?;
-    dir_path.push(name);
-    let Ok(mut file) = File::create(dir_path).await else {
-        return Err(Error::ServerUnableToAccessServerLocalFolder);
-    };
-    if file.write_all(&data).await.is_err() {
-        return Err(Error::ServerNoServerId);
-    } else {
-        return Ok(());
-    }
+    let path = get_server_local_path().await?.join(name);
+    let data = Zeroizing::new(data.to_vec());
+    tokio::task::spawn_blocking(move || replace_private_file(&path, &data))
+        .await
+        .map_err(|error| Error::Error(error.to_string()))?
+        .map_err(|error| Error::Error(format!("Unable to write a server file: {error}")))
 }
+
+/// Creates or replaces a file at once, so a crash or a full disk never leaves half of it. On
+/// unix, only the server's user can read it (0600, as `tempfile` creates it).
+fn replace_private_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let folder = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.write_all(data)?;
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
 pub async fn get_server_file_path(name: &str) -> Result<PathBuf> {
     let mut dir_path: PathBuf = get_server_local_path().await?;
     dir_path.push(name);
@@ -739,5 +750,28 @@ mod domain_report_tests {
             serde_json::to_value(&report).unwrap(),
             serde_json::json!({ "domain": null, "port": null })
         );
+    }
+}
+
+#[cfg(test)]
+mod private_file_tests {
+    use super::replace_private_file;
+
+    #[test]
+    fn a_private_file_is_replaced_whole() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("key");
+        for content in ["a first, longer content", "second"] {
+            replace_private_file(&path, content.as_bytes()).unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
+        }
+        // No temporary file stays beside it.
+        assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
     }
 }

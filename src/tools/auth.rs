@@ -139,11 +139,12 @@ async fn load_or_create_local_keys() -> Result<LocalKeys> {
         None => {
             let text = new_local_key()?;
             write_server_file(LOCAL_KEY_FILE, text.as_bytes()).await?;
-            remove_legacy_local_keys().await;
             text
         }
     };
-    local_keys_from_text(&text)
+    let keys = local_keys_from_text(&text)?;
+    remove_legacy_local_keys().await;
+    Ok(keys)
 }
 
 fn new_local_key() -> Result<Zeroizing<String>> {
