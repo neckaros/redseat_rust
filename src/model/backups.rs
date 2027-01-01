@@ -1,5 +1,11 @@
 use crate::domain::backup::BackupProcessStatusExt;
-use std::{io::Cursor, path::PathBuf};
+use std::{
+    future::Future,
+    io::Cursor,
+    path::PathBuf,
+    pin::Pin,
+    task::{Context, Poll, ready},
+};
 
 use axum::{
     body::Body,
@@ -13,8 +19,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tokio::{
     fs::{self, File},
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, copy},
-    sync::mpsc,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream, ReadBuf, copy},
+    sync::{mpsc, oneshot},
 };
 use tokio_stream::StreamExt;
 use tokio_util::io::{ReaderStream, StreamReader};
@@ -58,6 +64,72 @@ use super::{
     users::{ConnectedUser, UserRole},
 };
 use crate::routes::sse::SseEvent;
+
+/// Decrypts a backup's file as it is read. A failure (the storage's, a wrong password, a
+/// damaged file) ends the read with an error, never as if the file were complete.
+fn decrypted_backup(mut encrypted: AsyncReadPinBox, key: &[u8; 32]) -> Result<AsyncReadPinBox> {
+    let (writer, plain) = tokio::io::duplex(256 * 1024);
+    let mut decrypter = AesTokioDecryptStream::new(writer, key, None)
+        .map_err(|error| Error::Other(error.to_string()))?;
+    let (ended, outcome) = oneshot::channel();
+    tokio::spawn(async move {
+        let result = async {
+            let mut buffer = vec![0; 64 * 1024];
+            loop {
+                let read = encrypted.read(&mut buffer).await?;
+                if read == 0 {
+                    break;
+                }
+                (decrypter.write_decrypted(&buffer[..read]).await)
+                    .map_err(std::io::Error::other)?;
+            }
+            decrypter.finalize().await.map_err(std::io::Error::other)
+        }
+        .await;
+        // Nobody listens anymore when the reader was dropped: a download given up.
+        if let Err(Err(error)) = ended.send(result) {
+            log_info(
+                crate::tools::log::LogServiceType::Other,
+                format!("Backup read stopped: {error}"),
+            );
+        }
+    });
+    Ok(Box::pin(DecryptedBackup {
+        plain,
+        outcome: Some(outcome),
+    }))
+}
+
+/// The reader of [`decrypted_backup`]: once the plain bytes end, it tells how.
+struct DecryptedBackup {
+    plain: DuplexStream,
+    /// `None` once read.
+    outcome: Option<oneshot::Receiver<std::io::Result<()>>>,
+}
+
+impl AsyncRead for DecryptedBackup {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let this = self.get_mut();
+        let filled = buf.filled().len();
+        ready!(Pin::new(&mut this.plain).poll_read(cx, buf))?;
+        if buf.filled().len() > filled || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let Some(outcome) = &mut this.outcome else {
+            return Poll::Ready(Ok(()));
+        };
+        let result = ready!(Pin::new(outcome).poll(cx));
+        this.outcome = None;
+        Poll::Ready(
+            result
+                .unwrap_or_else(|_| Err(std::io::Error::other("The backup's decryption stopped"))),
+        )
+    }
+}
 
 /// Extract SQLite from a decrypted backup without buffering the database.
 /// Library backups have a little-endian i32 metadata length and JSON prefix;
@@ -541,7 +613,7 @@ impl ModelController {
         let mut source_read = source.get_file(&backup_file.path, None).await?;
 
         let source = if let Some(password) = backup_info.password.clone() {
-            let mut reader = source_read
+            let reader = source_read
                 .into_reader(
                     Some(&library_id.to_string()),
                     None,
@@ -557,30 +629,8 @@ impl ModelController {
 
             let key = derive_key(backup_info.password.clone().unwrap_or_default());
 
-            let (asyncwriter, asyncreader) = tokio::io::duplex(256 * 1024);
-            //let mut streamreader = tokio_util::io::ReaderStream::new(asyncreader);
-
-            let mut decrypt_stream = AesTokioDecryptStream::new(asyncwriter, &key, None)?;
-
-            tokio::spawn(async move {
-                let mut buffer = vec![0; 1024];
-                loop {
-                    let bytes_read = reader.stream.read(&mut buffer).await.unwrap();
-                    if bytes_read == 0 {
-                        break;
-                    }
-                    decrypt_stream
-                        .write_decrypted(&buffer[..bytes_read])
-                        .await
-                        .unwrap();
-                }
-
-                decrypt_stream.finalize().await.unwrap();
-            })
-            .map_err(|r| RsError::Error("Unable to get plugin writer".to_string()));
-
             SourceRead::Stream(FileStreamResult {
-                stream: Box::pin(asyncreader),
+                stream: decrypted_backup(reader.stream, &key)?,
                 size: media.as_ref().map(|m| m.item.size.to_owned()).flatten(),
                 accept_range: false,
                 range: None,
@@ -643,7 +693,7 @@ impl ModelController {
         let mut source_read = source.get_file(&backup_file.path, None).await?;
 
         let source = if let Some(password) = backup_info.password.clone() {
-            let mut reader = source_read
+            let reader = source_read
                 .into_reader(
                     backup_file.library.as_deref(),
                     None,
@@ -662,30 +712,8 @@ impl ModelController {
 
             let key = derive_key(backup_info.password.clone().unwrap_or_default());
 
-            let (asyncwriter, asyncreader) = tokio::io::duplex(256 * 1024);
-            //let mut streamreader = tokio_util::io::ReaderStream::new(asyncreader);
-
-            let mut decrypt_stream = AesTokioDecryptStream::new(asyncwriter, &key, None)?;
-
-            tokio::spawn(async move {
-                let mut buffer = vec![0; 1024];
-                loop {
-                    let bytes_read = reader.stream.read(&mut buffer).await.unwrap();
-                    if bytes_read == 0 {
-                        break;
-                    }
-                    decrypt_stream
-                        .write_decrypted(&buffer[..bytes_read])
-                        .await
-                        .unwrap();
-                }
-
-                decrypt_stream.finalize().await.unwrap();
-            })
-            .map_err(|r| RsError::Error("Unable to get plugin writer".to_string()));
-
             SourceRead::Stream(FileStreamResult {
-                stream: Box::pin(asyncreader),
+                stream: decrypted_backup(reader.stream, &key)?,
                 size: media.as_ref().map(|m| m.item.size.to_owned()).flatten(),
                 accept_range: false,
                 range: None,
@@ -1299,6 +1327,60 @@ mod tests {
             name: None,
             cleanup: None,
         }
+    }
+
+    async fn encrypted_backup(plain: &[u8], key: &[u8; 32]) -> Vec<u8> {
+        let iv = random_iv().unwrap();
+        let mut writer =
+            AesTokioEncryptStream::new(Vec::new(), key, &iv, None, None, None).unwrap();
+        writer.write_encrypted(plain).await.unwrap();
+        writer.finish().await.unwrap()
+    }
+
+    async fn read_backup(encrypted: Vec<u8>, key: &[u8; 32]) -> std::io::Result<Vec<u8>> {
+        let mut plain = Vec::new();
+        decrypted_backup(Box::pin(Cursor::new(encrypted)), key)
+            .unwrap()
+            .read_to_end(&mut plain)
+            .await?;
+        Ok(plain)
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_backup_is_read_back() {
+        let (key, plain) = ([1u8; 32], b"saved".repeat(100_000));
+        let encrypted = encrypted_backup(&plain, &key).await;
+        assert_eq!(read_backup(encrypted, &key).await.unwrap(), plain);
+    }
+
+    /// Never the start of the file as if it were all of it.
+    #[tokio::test]
+    async fn a_backup_cut_short_ends_with_an_error() {
+        let key = [1u8; 32];
+        let mut encrypted = encrypted_backup(&b"saved".repeat(100_000), &key).await;
+        encrypted.truncate(encrypted.len() - 7);
+        assert!(read_backup(encrypted, &key).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_storage_failing_midway_ends_with_an_error() {
+        struct Failing(bool);
+        impl AsyncRead for Failing {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if std::mem::replace(&mut self.0, true) {
+                    return Poll::Ready(Err(std::io::Error::other("storage gone")));
+                }
+                buf.put_slice(&[0; 1024]);
+                Poll::Ready(Ok(()))
+            }
+        }
+        let mut read = decrypted_backup(Box::pin(Failing(false)), &[1; 32]).unwrap();
+        let error = read.read_to_end(&mut Vec::new()).await.unwrap_err();
+        assert!(error.to_string().contains("storage gone"));
     }
 
     #[tokio::test]
