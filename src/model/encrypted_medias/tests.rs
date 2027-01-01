@@ -22,9 +22,11 @@ use crate::{
     },
     model::{
         ModelController,
+        library_crypt::FileKeys,
         users::{ConnectedUser, UploadKey},
     },
     routes::{libraries, medias, mw_range::mw_range},
+    tools::scheduler::{RsSchedulerTask, encrypt_library::EncryptLibraryTask},
 };
 
 const LIBRARY: &str = "library";
@@ -814,7 +816,7 @@ async fn a_media_goes_to_another_library_readable() {
     let mc = ModelController::for_tests(LIBRARY).await;
     for (id, root) in [(LIBRARY, &from), ("other", &to)] {
         let library = ServerLibrary {
-            password: Some(format!("password of {id}")),
+            password: Some(FileKeys::generate(None).unwrap().stored().unwrap()),
             ..path_library(id, root.path())
         };
         add_library(&mc, library).await;
@@ -858,4 +860,64 @@ async fn a_media_goes_to_another_library_readable() {
         let (status, _) = send_json(&mc, "POST", path, &json!({ "ids": [media.id] })).await;
         assert!(status.is_client_error(), "{path} {status}");
     }
+}
+
+/// A library the server protects: the server makes the key, whatever a client sends, and only
+/// an admin of the library reads it.
+#[tokio::test]
+async fn the_server_makes_the_key_of_a_library_it_protects() {
+    let root = tempfile::tempdir().unwrap();
+    let mc = ModelController::for_tests(LIBRARY).await;
+    add_library(&mc, path_library(LIBRARY, root.path())).await;
+    let admin = ConnectedUser::ServerAdmin;
+    let content = std::io::Cursor::new(b"some text".to_vec());
+    let id = (mc.add_library_file(LIBRARY, "file.txt", None, content, &admin))
+        .await
+        .unwrap()
+        .id;
+    let key = format!("{LIBRARY}/encryption/key");
+    let read_key = async |user| {
+        let request = Request::get(format!("/libraries/{key}"));
+        call_as(&mc, user, request.body(Body::empty()).unwrap()).await
+    };
+    let (status, _) = read_key(ConnectedUser::ServerAdmin).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let change = async |method: &str, body: Value| {
+        let path = format!("{LIBRARY}/encryption");
+        let (status, _) = send_json(&mc, method, &path, &body).await;
+        if status == StatusCode::ACCEPTED {
+            let job = mc.store.get_library_encryption_job(LIBRARY).await.unwrap();
+            EncryptLibraryTask::new(job.unwrap().id, LIBRARY.into())
+                .execute(mc.clone())
+                .await
+                .unwrap();
+        }
+        status
+    };
+    let read_file = async || {
+        let request = Request::get(format!("/libraries/{LIBRARY}/medias/{id}"));
+        call(&mc, request.body(Body::empty()).unwrap()).await.1
+    };
+    let stored = || std::fs::read(&media_files(root.path())[0]).unwrap();
+
+    let status = change("PUT", json!({ "password": "typed in an older app" })).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert!(redseat_crypto::v2::is_object(&stored()));
+    assert_eq!(read_file().await, b"some text");
+
+    let (status, answer) = read_key(ConnectedUser::ServerAdmin).await;
+    assert_eq!(status, StatusCode::OK);
+    let answer: Value = serde_json::from_slice(&answer).unwrap();
+    let key = MasterKey::from_recovery_key(answer["recoveryKey"].as_str().unwrap()).unwrap();
+    let plain = decrypt_object(&stored(), &[Subject::media(&id)], &key).unwrap();
+    assert_eq!(plain, b"some text");
+    let (status, _) = read_key(ConnectedUser::Anonymous).await;
+    assert!(status.is_client_error());
+
+    // Protected already; then no longer.
+    assert_eq!(change("PUT", json!({})).await, StatusCode::BAD_REQUEST);
+    assert_eq!(change("DELETE", json!({})).await, StatusCode::ACCEPTED);
+    assert_eq!(stored(), b"some text");
+    assert_eq!(read_file().await, b"some text");
 }

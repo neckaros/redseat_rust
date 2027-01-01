@@ -527,6 +527,11 @@ impl PluginManager {
         library: ServerLibrary,
         controller: ModelController,
     ) -> RsResult<Box<dyn Source>> {
+        #[cfg(test)]
+        if library.source == sources::test_remote::TestRemote::NAME {
+            let source = sources::test_remote::TestRemote::new(library, controller).await?;
+            return Ok(Box::new(source));
+        }
         let source: Box<dyn Source> = if library.source == "PathProvider" {
             let source = PathProvider::new(library, controller).await?;
             Box::new(source)

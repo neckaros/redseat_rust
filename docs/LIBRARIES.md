@@ -3,8 +3,8 @@
 `PATCH /libraries/:id` changes a library. It needs the Admin role on the library
 and returns the library as it is after the change. Fields left out of the body
 (`name`, `source`, `root`, `credentials`, `plugin`, `settings`) are not changed.
-The body is `ServerLibraryForUpdate`, and the encryption calls take and give
-`LibraryEncryptionRequest` and `LibraryEncryptionStatus`: all in `domain::library` of
+The body is `ServerLibraryForUpdate`, and the encryption calls give
+`LibraryEncryptionStatus`: all in `domain::library` of
 the shared crate `rs-plugin-common-interfaces`, with `ServerLibraryForAdd`.
 
 ## Settings
@@ -87,6 +87,32 @@ whose id isn't known yet. The `.rslibrary` backup of a library has its keyring. 
 the library has a new id: its clients read its files with the former keyring, and set one
 of its own before they write: until then the server takes nothing new
 (`400 INVALID_ENCRYPTION`, `WrongObject`).
+
+## Protection by the server (`passwordProtected`)
+
+The server can encrypt the files of a library itself, to hide them from the storage they
+are on (`docs/MEDIA_FILES.md` "Libraries protected by the server"). It makes the key and
+keeps it: nobody is asked for anything. All the calls need the Admin role on the library.
+
+| Call | Effect |
+|------|--------|
+| `PUT /libraries/:id/encryption` | Protects the library: all its files are encrypted. The body is ignored: older apps send a password, which isn't used. |
+| `DELETE /libraries/:id/encryption` | The opposite: all its files are decrypted. |
+| `GET /libraries/:id/encryption` | `LibraryEncryptionStatus`: how far a change is. |
+| `GET /libraries/:id/encryption/key` | `{ "recoveryKey": "..." }`, never cached: the key as text, to keep apart. With it the files can be opened without the server (`docs/FORMAT_V2.md` of redseat-crypto). `404` when the library isn't protected. |
+
+The first two answer `202` and go on in the background, the files of the library being
+unavailable meanwhile (`library-status` events, `docs/SSE.md`). They answer `400` when the
+library is already so, is `crypt` or is virtual. To change the key, stop the protection and
+start it again. A library created with a `password` is protected from the start, with a key
+of its own.
+
+The key is in the database of the server (`Libraries.password`, as JSON: `masterKey`, the
+recovery key; `password`, the one its files were encrypted with by earlier servers;
+`converted`, once no such file is left) and in the `.rslibrary` backup of the library: a
+library restored from it reads its files. A library protected by an earlier server gets
+its key when the server starts (`give_library_keys`), a library whose protection is under
+way too.
 
 ## Plugins to sign in again (`signIn`)
 

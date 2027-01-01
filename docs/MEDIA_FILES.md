@@ -60,18 +60,37 @@ Anything else beside a record is refused (`names_in_clear`: a new field of `Medi
 
 Errors: `400 INVALID_ENCRYPTION { reason }` (the name of the error in the format: `WrongKey` for another key than the current one, `WrongObject` for a file encrypted for another media...; or what is missing or in clear), `409 CHANGED_SINCE_READ { id }`, `409 MEDIA_ID_TAKEN { id }`.
 
-## Password-encrypted libraries (CTR)
+## Libraries protected by the server
 
-Files are `[16-byte nonce][AES-256-CTR data]`, decrypted by the server. Ranges address the plaintext; the server shifts them past the nonce and answers in plaintext coordinates. For a range, the nonce is read on its own with a range of its 16 bytes (`read_ctr_nonce`): a plugin's source reads only what the range of its request asks, never the whole file.
+The server can protect the files of a library (`passwordProtected`): it encrypts all it writes for it, media files and images, and decrypts them for its users, who never enter anything. It hides them from the storage they are on; the server has the key. Code: `src/model/library_crypt.rs`. The calls, and where the key is kept: `docs/LIBRARIES.md` "Protection by the server".
 
-A media's `size` and `md5` are those of the plain file, never of what is stored: the same file is found again whatever its nonce. The plain bytes are hashed as they are written (`HashingWriter` in `src/model/plain_infos.rs`), also on a plugin's storage, and a hash the sender gives is not kept. Medias stored before this keep the hash of their encrypted file, so a second upload of one of them is not recognized.
+Files are objects of the second version of the format (redseat-crypto, `docs/FORMAT_V2.md`), made with a random key of the library. Each says which file it is, and it is refused in the place of another: a media's file is `Subject::media(<media id>)`, an image the one of its slot, whatever its size and format (`image_subject`: `.series/<id>.Poster.small.webp` is the poster of that serie). A media whose file has another media's id is served when both have the same `source`.
+
+Files written by earlier servers are `[16-byte nonce][AES-256-CTR data]`, with a key made from a password. They are read as before, told apart by their first bytes, until they are converted (below). Nothing is written this way anymore: a library whose key can't be read, or that has none, is not written to.
+
+**Ranges** address the plain file, in the answer too. A stored file is opened with its first 1024 bytes and its last chunk, which proves its size, then only the chunks of the range are read (`StoredFile`). For a plugin's storage what opening read is kept in memory (64 files, 30 minutes), so the next ranges are one request each. A storage that doesn't answer ranges gives the whole file (`200`).
+
+A media's `size` and `md5` are those of the plain file, never of what is stored: the same file is found again however it is encrypted. The plain bytes are hashed as they are written (`HashingWriter` in `src/model/plain_infos.rs`), also on a plugin's storage, and a hash the sender gives is not kept.
+
+### Conversion of the files of the first version
+
+`EncryptionUpgradeTask` (`src/tools/scheduler/encryption_upgrade.rs`) starts three minutes after the server and converts, one library and one file at a time, what is still in the first version (`src/model/library_crypt_upgrade.rs`), resting after each file as long as it took (a minute at most). The library stays usable: both versions are read.
+
+- **On this machine**: the file is encrypted again beside itself (`.redseat-converting-<media id>`), then renamed over the former one.
+- **On a plugin's storage**: the file is downloaded and uploaded again once, under a new name; the media gets it, then the former file is removed. Each upload is read back first (its header, its last chunk and its size).
+- **Images**: as the AVIF conversion does, under the lock of the images (`.converting`).
+- A file is replaced only while nobody reads or writes the library, and only if the media still has it. The task tries every two seconds and never waits in line, so it never holds up a reader; a long video only delays it.
+- Medias stored long ago had the size and hash of their encrypted file: they get those of the plain one, so a second upload of them is recognized.
+- **Resuming**: what is left is found by reading the start of each file. A pass can be stopped at any moment. A file that can't be read (its disk is away) stays as it is, and the pass starts again a day later.
+- Once nothing is left the library says so in its key (`converted`) and the task has nothing more to do for it. The password it had stays with the key: backups made before have files it opens.
+- **Progress**: the log (`Scheduler`), a line a minute, then the totals.
 
 ## Album pages (`page`)
 
 `?page=N` (1-based) on an album or a RAR answers that page's image, the archive's image files in their stored order.
 
-- **ZIP on a source that answers ranges** (a plugin's link: pCloud...): `tools/zip_range.rs` reads the ZIP's end, its central directory, then the one page (its local header and data in one request), never the whole archive. In a password-encrypted library the ranges are shifted past the nonce and decrypted where they are (CTR); the nonce and the stored size come from a first `bytes=0-15`. The page list (and nonce) is kept in memory per archive (16 archives, 30 minutes, keyed by library, media, source and size), so a page after the first is one request; a kept list that fails (the file changed) is read again.
-- **Otherwise**: a plain local file is read in place. An encrypted one, a RAR from a remote source, a source without ranges, or a ranged read that failed: the archive is read from its start (decrypted in a password-encrypted library) to a temporary file, and the page is taken from it.
+- **ZIP on a source that answers ranges** (a plugin's link: pCloud...): `tools/zip_range.rs` reads the ZIP's end, its central directory, then the one page (its local header and data in one request), never the whole archive. In a library the server protects, the stored file is opened as for a range (see above) and only the chunks of each part are read and decrypted. The page list is kept in memory per archive (16 archives, 30 minutes, keyed by library, media, source and size), so a page after the first is one request; a kept list that fails (the file changed) is read again.
+- **Otherwise**: a plain local file is read in place. An encrypted one, a RAR from a remote source, a source without ranges, or a ranged read that failed: the archive is read from its start (decrypted in a library the server protects) to a temporary file, and the page is taken from it.
 
 ## Virtual libraries: readiness
 
@@ -232,7 +251,7 @@ file, never decoding it. See `docs/MAP.md` "Where positions come from".
 
 The images the server makes are lossy WebP (libwebp through the `webp` crate; the `image` crate's own WebP encoder is lossless only): media thumbnails, posters, backdrops and logos of movies, series, books and channels, face crops, person portraits made from a face, and the entity image cache. `save_image_native` gives the encoder 8 bits a channel, RGB or RGBA, the only pixels it takes: a frame of a 10-bit video (16 bits) or a gray picture is converted first. ImageMagick (`imagesUseIm`) encodes WebP too. Qualities are `THUMB_QUALITY`, `POSTER_QUALITY` and `PORTRAIT_QUALITY` in `tools/image_tools.rs`.
 
-They live in the library's local folder (`dataPath`, `.redseat` of a path library, or `libraries/<id>` in the server folder), one file per slot: `{folder}/{id}{.kind}{.size}.webp`, with `folder` one of `.thumbs`, `.portraits`, `.faces`, `.movies`, `.series` (episode stills in `.series/<serieId>/`), `.books`, `.channels`, and `cache/{prefix}-{externalId}-{kind}.webp` for the cache. A person has one portrait, without a kind (`.portraits/{id}.webp`): asked or sent as a `Poster`, it is that one. Downloaded episode stills and uploaded portraits are stored as they come (often JPEG) under the same name, and so is a thumbnail uploaded in a `crypt` library (encrypted by its client, see above). In a password-encrypted library each file is CTR-encrypted like media files.
+They live in the library's local folder (`dataPath`, `.redseat` of a path library, or `libraries/<id>` in the server folder), one file per slot: `{folder}/{id}{.kind}{.size}.webp`, with `folder` one of `.thumbs`, `.portraits`, `.faces`, `.movies`, `.series` (episode stills in `.series/<serieId>/`), `.books`, `.channels`, and `cache/{prefix}-{externalId}-{kind}.webp` for the cache. A person has one portrait, without a kind (`.portraits/{id}.webp`): asked or sent as a `Poster`, it is that one. Downloaded episode stills and uploaded portraits are stored as they come (often JPEG) under the same name, and so is a thumbnail uploaded in a `crypt` library (encrypted by its client, see above). In a library the server protects each file is encrypted like media files.
 
 - **Serving**: the `Content-Type` is read from the image's first bytes (`image_tools::with_sniffed_image_mime`), never from the file name, and the `Content-Disposition` name gets the matching extension. Clients get WebP, AVIF (a slot not converted yet) or JPEG/PNG (stored as they came).
 - **Reading a slot** (`model/image_files.rs`): its `.avif` file first, then its `.webp`. Since the move to WebP nothing writes AVIF, and every write of a slot removes its `.avif` and `.webp` (and every size, for the original), so an `.avif` that exists is the newest image of its slot. Servers before AVIF wrote `.webp` files that the AVIF servers ignored: a stale one beside an `.avif` is never read, and the conversion replaces it; a slot that only has such a `.webp` is served from it again, as those servers did.
@@ -245,7 +264,7 @@ Every image route answers through `routes/image_cache.rs` (`ImageCache`): `GET .
 - **Versioned URL**: a request whose `v` query parameter is the image's current version gets `Cache-Control: private, max-age=31536000, immutable`. A new image has a new version, so a new URL.
 - **Every image response** has `Vary: authorization, sharetoken` (added beside any other `Vary`): a browser never reuses one user's cached image for another who signs in with other headers.
 - **Larger than 64 MiB** (`image_files::MAX_IMAGE_BYTES`, read before trusting the declared size, which for a `crypt` library is the uploader's): streamed as it is, `private, no-cache` without an `ETag`.
-- **Anything else** (no `v`, another version, an image without version): `Cache-Control: private, no-cache` and an `ETag`, the first 16 bytes of the SHA-256 of the bytes served (decrypted for a password-encrypted library, as stored for a `crypt` one). A request whose `If-None-Match` names it gets `304 Not Modified` without body.
+- **Anything else** (no `v`, another version, an image without version): `Cache-Control: private, no-cache` and an `ETag`, the first 16 bytes of the SHA-256 of the bytes served (decrypted for a library the server protects, as stored for a `crypt` one). A request whose `If-None-Match` names it gets `304 Not Modified` without body.
 
 | Image | Version |
 |-------|---------|
@@ -266,7 +285,7 @@ The rule that makes it safe: **every write of a versioned slot raises its versio
 Each file: read and decrypt the `.avif`, encode, write `<slot>.webp.converting`, sync it, read it back and decode it, then, under the lock and only if the `.avif` is unchanged since it was read (otherwise a newer image took the slot), rename the staged file over the `.webp` and remove the `.avif`. A file that fails (unreadable, not an image, empty) stays as it is and is still served; it is tried again at the next start.
 
 - **Resuming**: the `.avif` files left are what remains to do. A start removes the `.converting` files a stopped pass left. Stopped between the rename and the removal, a slot has both files; the next pass converts its `.avif` again. A pass with nothing to convert only lists the image folders.
-- **Encryption**: libraries the clients encrypt (`crypt`) are skipped: the server has no key. Password-encrypted libraries are converted with the server's key, each file holding the library's encryption gate like any image write; a library whose encryption change is running is left and the task runs again an hour later.
+- **Encryption**: libraries the clients encrypt (`crypt`) are skipped: the server has no key. Libraries the server protects are converted with their key, each file holding the library's encryption gate like any image write; a library whose encryption change is running is left and the task runs again an hour later.
 - **Progress**: the log (`Scheduler`): the number of AVIF images found in a library, a line a minute, then the totals (converted, moved, replaced meanwhile, failed, bytes before and after). A library is done when a pass logs nothing for it, or when no `.avif` file is left in its image folders.
 
 ## Video conversions

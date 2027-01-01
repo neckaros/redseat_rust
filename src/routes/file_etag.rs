@@ -73,7 +73,7 @@ mod tests {
     use super::*;
     use crate::{
         domain::library::{LibraryType, ServerLibrary},
-        model::{ModelController, users::ConnectedUser},
+        model::{ModelController, library_crypt::FileKeys, users::ConnectedUser},
         routes::{medias, mw_range::mw_range},
     };
     use axum::{Router, body::Body, http::Request, middleware};
@@ -82,10 +82,10 @@ mod tests {
 
     const LIBRARY: &str = "library";
 
-    /// A library (password-encrypted with `password`) with the file `name`, and its id.
+    /// A library (`protected` by the server) with a file of these `bytes`, and its id.
     async fn library(
         root: &std::path::Path,
-        password: Option<&str>,
+        protected: bool,
         bytes: &[u8],
     ) -> (ModelController, String) {
         let mc = ModelController::for_tests(LIBRARY).await;
@@ -95,7 +95,7 @@ mod tests {
             source: "PathProvider".into(),
             root: Some(root.to_string_lossy().to_string()),
             kind: LibraryType::Movies,
-            password: password.map(str::to_owned),
+            password: protected.then(|| FileKeys::generate(None).unwrap().stored().unwrap()),
             ..Default::default()
         };
         mc.store.add_library(library.clone()).await.unwrap();
@@ -138,10 +138,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_download_goes_on_while_its_file_is_the_same() {
-        for password in [None, Some("password")] {
+        for protected in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let bytes: Vec<u8> = (0..100).collect();
-            let (mc, id) = library(root.path(), password, &bytes).await;
+            let (mc, id) = library(root.path(), protected, &bytes).await;
 
             let (status, etag, body) = get(&mc, &id, &[]).await;
             assert_eq!((status, &body), (StatusCode::OK, &bytes));
@@ -172,7 +172,7 @@ mod tests {
     async fn a_share_link_reads_its_file_and_nothing_else() {
         use crate::tools::auth::{ClaimsLocal, ClaimsLocalType};
         let root = tempfile::tempdir().unwrap();
-        let (mc, id) = library(root.path(), None, b"shared").await;
+        let (mc, id) = library(root.path(), false, b"shared").await;
         let other = mc
             .add_library_file(
                 LIBRARY,
@@ -246,7 +246,7 @@ mod tests {
     #[tokio::test]
     async fn a_file_written_again_has_another_etag() {
         let root = tempfile::tempdir().unwrap();
-        let (mc, id) = library(root.path(), None, b"before").await;
+        let (mc, id) = library(root.path(), false, b"before").await;
         let (_, before, _) = get(&mc, &id, &[]).await;
         let source = (mc.store.get_library_store(LIBRARY).unwrap())
             .get_media_source(&id)

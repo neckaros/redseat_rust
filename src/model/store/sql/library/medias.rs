@@ -957,6 +957,19 @@ impl SqliteLibraryStore {
         Ok(rows)
     }
 
+    /// The medias whose file is `source`: one, unless a file is shared.
+    pub async fn get_media_ids_with_source(&self, source: &str) -> Result<Vec<String>> {
+        let source = source.to_string();
+        Ok(self
+            .connection
+            .call(move |conn| {
+                let mut query = conn.prepare("SELECT id FROM medias WHERE source = ?")?;
+                let rows = query.query_map([source], |row| row.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
+            })
+            .await?)
+    }
+
     /// Update the source field for a media record (used after re-encrypting plugin files)
     pub async fn update_media_source(&self, media_id: &str, new_source: &str) -> Result<()> {
         let id = media_id.to_string();

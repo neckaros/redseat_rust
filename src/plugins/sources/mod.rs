@@ -53,6 +53,8 @@ pub mod async_reader_progress;
 pub mod error;
 pub mod path_provider;
 pub mod plugin_provider;
+#[cfg(test)]
+pub mod test_remote;
 pub mod virtual_provider;
 
 pub type AsyncReadPinBox = Pin<Box<dyn AsyncRead + Send + Sync>>;

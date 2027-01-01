@@ -1,0 +1,306 @@
+use std::{io::Cursor, path::Path};
+
+use redseat_crypto::v2::is_object;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+
+use super::*;
+use crate::{
+    domain::library::{LibraryType, ServerLibrary, ServerLibrarySettings},
+    model::{libraries::LibraryEncryptionJob, library_crypt::tests::first_version},
+    plugins::sources::test_remote::TestRemote,
+    routes::mw_range::RangeDefinition,
+};
+
+const LIBRARY: &str = "library";
+const PASSWORD: &str = "old password";
+const ADMIN: ConnectedUser = ConnectedUser::ServerAdmin;
+
+fn library(root: &Path, password: Option<String>) -> ServerLibrary {
+    ServerLibrary {
+        id: LIBRARY.into(),
+        name: "Library".into(),
+        source: "PathProvider".into(),
+        root: Some(root.to_string_lossy().to_string()),
+        kind: LibraryType::Photos,
+        password,
+        ..Default::default()
+    }
+}
+
+async fn with_library(library: ServerLibrary) -> ModelController {
+    let mc = ModelController::for_tests(LIBRARY).await;
+    mc.store.add_library(library.clone()).await.unwrap();
+    mc.cache_update_library(library).await;
+    mc
+}
+
+fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+/// The id of a media with the file `plain`, stored in the first version, and its path.
+async fn former_media(
+    mc: &ModelController,
+    root: &Path,
+    name: &str,
+    plain: &[u8],
+) -> (String, PathBuf) {
+    let content = Cursor::new(plain.to_vec());
+    let media = (mc.add_library_file(LIBRARY, name, None, content, &ADMIN))
+        .await
+        .unwrap();
+    let store = mc.store.get_library_store(LIBRARY).unwrap();
+    let source = (store.get_media_source(&media.id).await.unwrap())
+        .unwrap()
+        .source;
+    let path = root.join(source);
+    assert!(is_object(&std::fs::read(&path).unwrap()));
+    std::fs::write(&path, first_version(PASSWORD, plain).await).unwrap();
+    (media.id, path)
+}
+
+async fn read(mc: &ModelController, id: &str, range: Option<(u64, u64)>) -> Vec<u8> {
+    let range = range.map(|(start, end)| RangeDefinition {
+        start: Some(start),
+        end: Some(end),
+    });
+    let mut read = mc
+        .library_file(LIBRARY, id, range, Default::default(), &ADMIN)
+        .await
+        .unwrap()
+        .into_reader(Some(LIBRARY), None, None, Some((mc.clone(), &ADMIN)), None)
+        .await
+        .unwrap();
+    let mut bytes = Vec::new();
+    read.stream.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+async fn upgrade(mc: &ModelController) -> Option<UpgradeTotals> {
+    mc.upgrade_library_encryption(LIBRARY, false).await.unwrap()
+}
+
+/// What is beside the files of the library once all is done.
+fn leftovers(folder: &Path) -> Vec<PathBuf> {
+    let mut found = files_in(folder);
+    found.retain(|path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with(CONVERTING_START) || name.ends_with(CONVERTING_SUFFIX)
+    });
+    found
+}
+
+#[tokio::test]
+async fn the_files_of_a_library_are_converted_while_it_is_used() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(library(root.path(), Some(keys.stored().unwrap()))).await;
+    let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (first, first_path) = former_media(&mc, root.path(), "first.bin", &plain).await;
+    let (second, second_path) = former_media(&mc, root.path(), "second.bin", b"second").await;
+    let (missing, missing_path) = former_media(&mc, root.path(), "missing.bin", b"away").await;
+    let away = std::fs::read(&missing_path).unwrap();
+    std::fs::remove_file(&missing_path).unwrap();
+
+    // Stored long ago: the size and hash of the encrypted file.
+    let store = mc.store.get_library_store(LIBRARY).unwrap();
+    let encrypted = MediaForUpdate {
+        size: Some(300_016),
+        md5: Some("of the encrypted file".to_string()),
+        ..Default::default()
+    };
+    mc.write_media_update(LIBRARY, first.clone(), encrypted, false, &ADMIN)
+        .await
+        .unwrap();
+
+    // An image of the first version.
+    let images = mc
+        .library_source_for_library_unchecked(LIBRARY)
+        .await
+        .unwrap()
+        .root()
+        .join(".thumbs");
+    std::fs::create_dir_all(&images).unwrap();
+    let image = images.join(format!("{second}.webp"));
+    let webp = b"RIFF\x04\x00\x00\x00WEBPVP8 ".to_vec();
+    std::fs::write(&image, first_version(PASSWORD, &webp).await).unwrap();
+
+    assert!(read(&mc, &first, None).await == plain);
+    assert_eq!(
+        read(&mc, &first, Some((70_000, 70_009))).await,
+        plain[70_000..70_010]
+    );
+
+    let totals = upgrade(&mc).await.unwrap();
+    assert_eq!((totals.converted, totals.failed), (3, 1), "{totals:?}");
+    assert!(!totals.complete());
+    for path in [&first_path, &second_path, &image] {
+        assert!(is_object(&std::fs::read(path).unwrap()), "{path:?}");
+    }
+    assert!(leftovers(root.path()).is_empty());
+    assert!(read(&mc, &first, None).await == plain);
+    assert_eq!(
+        read(&mc, &first, Some((70_000, 70_009))).await,
+        plain[70_000..70_010]
+    );
+    assert_eq!(read(&mc, &second, None).await, b"second");
+    let stored = std::fs::read(&image).unwrap();
+    let subject = Subject::image(".thumbs", &second, None);
+    assert_eq!(keys.decrypt(stored, &[subject]).await.unwrap(), webp);
+    let media = store.get_media(&first, None).await.unwrap().unwrap().item;
+    assert_eq!(media.size, Some(300_000));
+    assert_eq!(media.md5, Some(hash(&plain)));
+
+    // The file that was away is back: the library is done, and says so.
+    std::fs::write(&missing_path, away).unwrap();
+    let totals = upgrade(&mc).await.unwrap();
+    assert_eq!((totals.converted, totals.current), (1, 3), "{totals:?}");
+    assert!(totals.complete());
+    assert_eq!(read(&mc, &missing, None).await, b"away");
+    assert_eq!(upgrade(&mc).await, None);
+    let secret = mc.store.get_library(LIBRARY).await.unwrap().unwrap();
+    let kept = FileKeys::parse(&secret.password.unwrap()).unwrap();
+    assert!(!kept.to_convert());
+    assert_eq!(kept.recovery_key().unwrap(), keys.recovery_key().unwrap());
+}
+
+/// A file read meanwhile, a video for instance, is replaced once it no longer is.
+#[tokio::test]
+async fn a_file_is_replaced_once_nobody_reads_the_library() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(library(root.path(), Some(keys.stored().unwrap()))).await;
+    let (id, path) = former_media(&mc, root.path(), "file.bin", b"a video").await;
+
+    let gate = mc.library_encryption_gate(LIBRARY).await;
+    let reading = gate.clone().read_owned().await;
+    let (pass, ()) = tokio::join!(upgrade(&mc), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!is_object(&std::fs::read(&path).unwrap()));
+        // Others still read: nothing waits in line for the library.
+        assert!(gate.try_read().is_ok());
+        drop(reading);
+    });
+    assert!(pass.unwrap().complete());
+    assert!(is_object(&std::fs::read(&path).unwrap()));
+    assert_eq!(read(&mc, &id, None).await, b"a video");
+}
+
+#[tokio::test]
+async fn a_library_gets_its_key_at_the_start_and_keeps_its_password() {
+    let root = tempfile::tempdir().unwrap();
+    let mc = with_library(library(root.path(), Some(PASSWORD.to_string()))).await;
+    let content = Cursor::new(b"photo".to_vec());
+    // Never in clear, nor in the first version.
+    assert!(
+        mc.add_library_file(LIBRARY, "photo.bin", None, content, &ADMIN)
+            .await
+            .is_err()
+    );
+
+    mc.give_library_keys().await.unwrap();
+    let given = mc.store.get_library(LIBRARY).await.unwrap().unwrap();
+    let secret = given.password.clone().unwrap();
+    assert!(FileKeys::parse(&secret).unwrap().to_convert());
+    mc.cache_update_library(given).await;
+    let (id, _) = former_media(&mc, root.path(), "photo.bin", b"photo").await;
+    assert_eq!(read(&mc, &id, None).await, b"photo");
+
+    // Once only.
+    mc.give_library_keys().await.unwrap();
+    let again = mc.store.get_library(LIBRARY).await.unwrap().unwrap();
+    assert_eq!(again.password, Some(secret));
+}
+
+/// A library being protected when the server was updated: the key goes to the change, and the
+/// library gets it at its end.
+#[tokio::test]
+async fn a_protection_under_way_gets_the_key() {
+    let root = tempfile::tempdir().unwrap();
+    let mc = with_library(library(root.path(), None)).await;
+    let job = LibraryEncryptionJob {
+        id: "job".into(),
+        library_id: LIBRARY.into(),
+        source_password: None,
+        target_password: Some(PASSWORD.into()),
+        phase: "running".into(),
+        snapshot_complete: true,
+        total_items: 0,
+        completed_items: 0,
+        last_error: None,
+        retry_count: 0,
+    };
+    mc.store.create_library_encryption_job(job).await.unwrap();
+    mc.give_library_keys().await.unwrap();
+
+    let job = mc.store.get_library_encryption_job(LIBRARY).await.unwrap();
+    let keys = FileKeys::parse(&job.unwrap().target_password.unwrap()).unwrap();
+    assert!(keys.to_convert() && keys.recovery_key().is_ok());
+    let library = mc.store.get_library(LIBRARY).await.unwrap().unwrap();
+    assert_eq!(library.password, None);
+}
+
+/// On a plugin's storage a file is uploaded again under another name, and the former one goes
+/// only once the new one was read back.
+#[tokio::test]
+async fn a_remote_file_is_replaced_once_its_upload_is_checked() {
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(ServerLibrary {
+        source: TestRemote::NAME.into(),
+        settings: ServerLibrarySettings {
+            data_path: Some(data.path().to_string_lossy().to_string()),
+            ..Default::default()
+        },
+        ..library(root.path(), Some(keys.stored().unwrap()))
+    })
+    .await;
+    let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (id, former) = former_media(&mc, root.path(), "file.bin", &plain).await;
+    let stored = std::fs::read(&former).unwrap();
+    let files = || files_in(root.path());
+    assert_eq!(
+        read(&mc, &id, Some((70_000, 70_009))).await,
+        plain[70_000..70_010]
+    );
+
+    // An upload the storage didn't keep whole: the former file stays, the new one goes.
+    let cuts = root.path().join(TestRemote::CUTS);
+    std::fs::write(&cuts, b"").unwrap();
+    let totals = upgrade(&mc).await.unwrap();
+    assert_eq!((totals.converted, totals.failed), (0, 1), "{totals:?}");
+    assert_eq!(std::fs::read(&former).unwrap(), stored);
+    std::fs::remove_file(&cuts).unwrap();
+    for _ in 0..50 {
+        if files().len() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(files(), std::slice::from_ref(&former));
+    assert!(read(&mc, &id, None).await == plain);
+
+    assert!(upgrade(&mc).await.unwrap().complete());
+    let now = files();
+    assert!(now.len() == 1 && now[0] != former, "{now:?}");
+    assert!(is_object(&std::fs::read(&now[0]).unwrap()));
+    assert!(read(&mc, &id, None).await == plain);
+    assert_eq!(
+        read(&mc, &id, Some((70_000, 70_009))).await,
+        plain[70_000..70_010]
+    );
+}
+
+/// All the files below a folder.
+fn files_in(folder: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        match path.is_dir() {
+            true => found.extend(files_in(&path)),
+            false => found.push(path),
+        }
+    }
+    found
+}

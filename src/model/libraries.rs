@@ -32,12 +32,13 @@ use crate::{
 use super::{
     ModelController,
     error::{Error, Result},
+    library_crypt::FileKeys,
     shared_requests::{SHARED_REQUESTS, check_shareable},
     users::{ConnectedUser, UserRole},
 };
 
 pub use crate::domain::library::{
-    LibraryEncryptionRequest, LibraryEncryptionStatus, ServerLibraryForAdd, ServerLibraryForUpdate,
+    LibraryEncryptionStatus, ServerLibraryForAdd, ServerLibraryForUpdate,
 };
 
 // region:    --- Library Role
@@ -84,6 +85,12 @@ pub struct LibraryEncryptionItem {
     pub source: String,
     pub staged_source: Option<String>,
     pub state: String,
+}
+
+/// What a library newly protected by the server keeps: a new key.
+fn new_library_secret() -> Result<String> {
+    (FileKeys::generate(None).and_then(|keys| keys.stored()))
+        .map_err(|error| Error::Other(format!("{error:#}")))
 }
 
 pub(super) fn map_library_for_user(
@@ -422,18 +429,15 @@ impl ModelController {
         })
     }
 
+    /// Protects the files of a library (`protect`), with a key the server makes and keeps,
+    /// or stops to.
     pub async fn request_library_encryption_change(
         &self,
         library_id: &str,
-        target_password: Option<String>,
+        protect: bool,
         requesting_user: &ConnectedUser,
     ) -> Result<LibraryEncryptionStatus> {
         requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
-        if target_password.as_deref().is_some_and(str::is_empty) {
-            return Err(Error::InvalidLibraryEncryptionRequest(
-                "Password must not be empty; use DELETE to remove encryption".to_string(),
-            ));
-        }
 
         let gate = self.library_encryption_gate(library_id).await;
         let _migration_guard = gate.write().await;
@@ -445,10 +449,9 @@ impl ModelController {
                 return Err(Error::LibraryEncryptionInProgress(library_id.to_string()));
             }
             if existing.phase == "failed" {
-                if existing.target_password != target_password {
+                if existing.target_password.is_some() != protect {
                     return Err(Error::InvalidLibraryEncryptionRequest(
-                        "A failed migration must be resumed with the same target password"
-                            .to_string(),
+                        "A failed migration must be resumed with the same target".to_string(),
                     ));
                 }
                 self.store
@@ -482,17 +485,21 @@ impl ModelController {
                 "Virtual libraries do not contain files to encrypt".to_string(),
             ));
         }
-        if library.password == target_password {
+        if library.password.is_some() == protect {
             return Err(Error::InvalidLibraryEncryptionRequest(
-                "The requested password state is already active".to_string(),
+                "The requested encryption state is already active".to_string(),
             ));
         }
+        let target_password = match protect {
+            true => Some(new_library_secret()?),
+            false => None,
+        };
 
         let job = LibraryEncryptionJob {
             id: nanoid!(),
             library_id: library_id.to_string(),
             source_password: library.password.clone(),
-            target_password: target_password.clone(),
+            target_password,
             phase: "running".to_string(),
             snapshot_complete: false,
             total_items: 0,
@@ -517,8 +524,22 @@ impl ModelController {
             total_items: 0,
             last_error: None,
             password_protected: library.password.is_some(),
-            target_password_protected: Some(target_password.is_some()),
+            target_password_protected: Some(protect),
         })
+    }
+
+    /// The key of a library the server protects, for its admin to keep: it opens the files
+    /// without the server.
+    pub async fn library_recovery_key(
+        &self,
+        library_id: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<String> {
+        requesting_user.check_library_role(library_id, LibraryRole::Admin)?;
+        self.library_file_keys(library_id)
+            .await?
+            .ok_or(Error::LibraryNotFound(library_id.to_string()))?
+            .recovery_key()
     }
 
     async fn schedule_library_encryption_job(&self, job: &LibraryEncryptionJob) -> RsResult<()> {
@@ -557,6 +578,15 @@ impl ModelController {
             .into());
         }
         let library_id = nanoid!();
+        // A new library gets a key of its own; the files of a restored one keep theirs.
+        let password = match (library_for_add.password, &importData) {
+            (Some(stored), Some(_)) => match FileKeys::with_master_key(&stored)? {
+                Some(keys) => Some(keys.stored()?),
+                None => Some(stored),
+            },
+            (Some(_), None) => Some(new_library_secret()?),
+            (None, _) => None,
+        };
         let source = if library_for_add.kind == LibraryType::Iptv {
             "virtual".to_string()
         } else {
@@ -572,7 +602,7 @@ impl ModelController {
             settings: library_for_add.settings,
             plugin: library_for_add.plugin,
             credentials: library_for_add.credentials,
-            password: library_for_add.password,
+            password,
             keyring: library_for_add.keyring,
 
             ..Default::default()

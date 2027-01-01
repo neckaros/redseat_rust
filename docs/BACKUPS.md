@@ -18,7 +18,9 @@ Use the `.rslibrary` package when importing a library back into Redseat; the SQL
 download does not include the library settings required by that importer.
 
 The package of a library encrypted by its clients carries its keyring, see
-`docs/LIBRARIES.md` "The keyring of a library".
+`docs/LIBRARIES.md` "The keyring of a library". The one of a library the server protects
+carries its key (`docs/LIBRARIES.md` "Protection by the server"): give the backup a password
+when it goes to the same storage as the files.
 
 # Version retention
 

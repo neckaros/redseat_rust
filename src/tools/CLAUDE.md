@@ -64,7 +64,7 @@ builder.run_file(dest).await?;
 ```
 
 - Above: files of a `crypt` library, encrypted by the client, AES-256-CBC with PKCS7 padding
-- Password libraries, encrypted by the server: a CTR nonce, then the data (`CtrEncryptWriter` / `CtrDecryptReader`)
+- Libraries the server protects: objects of the second version (`redseat_crypto::v2`, see `src/model/library_crypt.rs`); files of earlier servers, only read: a CTR nonce, then the data (`CtrDecryptReader`)
 
 ## SCHEDULER
 

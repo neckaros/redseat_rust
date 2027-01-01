@@ -1,16 +1,14 @@
 //! Album pages of a ZIP read by HTTP byte ranges, without downloading the archive:
 //! its end, its central directory (the page list), then the one page.
 //!
-//! The file may be a password-protected library's (`[nonce][AES-256-CTR
-//! ciphertext]`): plaintext byte `n` is stored at `n + 16` and decrypts alone, so
-//! the ranges are read shifted and decrypted where they are.
+//! The file may be encrypted, in a library the server protects: a [`StoredFile`] says which
+//! stored bytes to read for a part of it, and decrypts them.
 //!
-//! An album's pages are read one after another: its page list (and nonce) is kept
-//! in memory ([`DIRECTORIES_KEPT`] archives, for [`DIRECTORY_TTL`]), so a page
+//! An album's pages are read one after another: its page list is kept in memory ([`DIRECTORIES_KEPT`] archives, for [`DIRECTORY_TTL`]), so a page
 //! after the first is one request.
 
 use std::{
-    io::Read,
+    io::{Cursor, Read},
     path::Path,
     sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Duration, Instant},
@@ -18,14 +16,15 @@ use std::{
 
 use flate2::read::DeflateDecoder;
 use futures::TryStreamExt;
-use redseat_crypto::{CtrCipher, Nonce};
 use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
+use tokio::io::AsyncReadExt;
 
 use crate::{
     error::{Error, RsResult},
+    model::library_crypt::StoredFile,
     plugins::sources::{RsRequestHeader, SourceRead},
     routes::mw_range::RangeDefinition,
-    tools::{encryption::CTR_NONCE_SIZE, rar::is_image_name},
+    tools::rar::is_image_name,
 };
 
 const EOCD_MIN_SIZE: u64 = 22;
@@ -57,27 +56,24 @@ struct CentralDirectoryEntry {
 /// One client for every range: pages reuse the source's connection.
 static CLIENT: LazyLock<reqwest::Client> = LazyLock::new(reqwest::Client::new);
 
-/// Where a ZIP's ranges come from: a source answering byte ranges, its file encrypted
-/// (key and nonce) or not.
+/// Where a ZIP's ranges come from: a source answering byte ranges, its file encrypted or
+/// not.
 struct Ranges<'a> {
     request: &'a RsRequest,
-    crypt: Option<(&'a [u8; 32], Nonce)>,
+    encrypted: Option<&'a StoredFile>,
 }
 
 impl Ranges<'_> {
     /// Plaintext bytes `start..=end`.
     async fn fetch(&self, start: u64, end: u64) -> RsResult<Vec<u8>> {
-        let Some((key, nonce)) = &self.crypt else {
-            return Ok(fetch_range(&CLIENT, self.request, start, end).await?.0);
+        let Some(file) = self.encrypted else {
+            return fetch_range(&CLIENT, self.request, start, end).await;
         };
-        let shift = |n: u64| {
-            n.checked_add(CTR_NONCE_SIZE)
-                .ok_or_else(|| invalid_zip("ZIP byte range overflow"))
-        };
-        let (mut bytes, _) = fetch_range(&CLIENT, self.request, shift(start)?, shift(end)?).await?;
-        CtrCipher::new_at_offset(key, nonce, start)
-            .map_err(|error| invalid_zip(format!("Unable to decrypt ZIP range: {error}")))?
-            .apply_keystream(&mut bytes);
+        let (from, to) = file.stored_range(start, end)?;
+        let stored = fetch_range(&CLIENT, self.request, from, to).await?;
+        let mut plain = file.decrypt_range(Box::pin(Cursor::new(stored)), start, end)?;
+        let mut bytes = Vec::with_capacity((end - start + 1) as usize);
+        plain.read_to_end(&mut bytes).await?;
         Ok(bytes)
     }
 }
@@ -86,7 +82,6 @@ impl Ranges<'_> {
 #[derive(Clone)]
 struct Directory {
     entries: Arc<Vec<CentralDirectoryEntry>>,
-    nonce: Option<Nonce>,
     /// The plaintext size.
     size: u64,
 }
@@ -134,13 +129,13 @@ fn request_failed(error: reqwest::Error) -> Error {
     invalid_zip(format!("ZIP range request failed: {}", error.without_url()))
 }
 
-/// Bytes `start..=end` of the source, and the size of its file (`Content-Range`).
+/// Bytes `start..=end` of the source.
 async fn fetch_range(
     client: &reqwest::Client,
     request: &RsRequest,
     start: u64,
     end: u64,
-) -> RsResult<(Vec<u8>, Option<u64>)> {
+) -> RsResult<Vec<u8>> {
     if start > end {
         return Err(invalid_zip(format!("Invalid ZIP byte range {start}-{end}")));
     }
@@ -169,13 +164,11 @@ async fn fetch_range(
         .headers()
         .get(reqwest::header::CONTENT_RANGE)
         .and_then(|value| value.to_str().ok());
-    let Some(total) = content_range.and_then(|value| value.strip_prefix(&expected_content_range))
-    else {
+    if !content_range.is_some_and(|value| value.starts_with(&expected_content_range)) {
         return Err(invalid_zip(format!(
             "ZIP source returned an invalid Content-Range for {start}-{end}"
         )));
-    };
-    let total = total.parse::<u64>().ok();
+    }
     if response
         .content_length()
         .is_some_and(|content_length| content_length != expected)
@@ -201,7 +194,7 @@ async fn fetch_range(
             bytes.len()
         )));
     }
-    Ok((bytes, total))
+    Ok(bytes)
 }
 
 fn read_u16_le(data: &[u8], offset: usize) -> RsResult<u16> {
@@ -475,7 +468,7 @@ async fn read_central_directory(
 pub async fn count_zip_pages_from_request(request: &RsRequest, file_size: u64) -> RsResult<usize> {
     let ranges = Ranges {
         request,
-        crypt: None,
+        encrypted: None,
     };
     let entries = read_central_directory(&ranges, file_size).await?;
     Ok(count_pages(&entries))
@@ -498,58 +491,41 @@ pub fn ranged_link(read: &SourceRead) -> Option<RsRequest> {
 /// Extract a 1-based album page using HTTP ranges rather than downloading the full ZIP.
 /// Supports ZIP32 and ZIP64 central directories and verifies page size and CRC.
 ///
-/// - `file_size`: the ZIP's size; needed for a plain file (an encrypted one gives its
-///   own with its nonce).
-/// - `key`: a password-protected library's key, its file encrypted.
+/// - `file_size`: the ZIP's size; needed for a plain file (an encrypted one has its own).
+/// - `encrypted`: what decrypts it, in a library the server protects.
 /// - `cache_key`: names this file (its library, media and size): its page list is kept
 ///   for the next pages.
 pub async fn extract_zip_page_from_request(
     request: &RsRequest,
     page: usize,
     file_size: Option<u64>,
-    key: Option<&[u8; 32]>,
+    encrypted: Option<&StoredFile>,
     cache_key: &str,
 ) -> RsResult<(Vec<u8>, Option<String>)> {
     if let Some(directory) = cached_directory(cache_key) {
-        match read_page(request, page, key, &directory).await {
+        match read_page(request, page, encrypted, &directory).await {
             Ok(found) => return Ok(found),
             // Changed since, or the request failed: read again from the start.
             Err(_) => forget_directory(cache_key),
         }
     }
-    let directory = open_directory(request, file_size, key).await?;
+    let directory = open_directory(request, file_size, encrypted).await?;
     keep_directory(cache_key, directory.clone());
-    read_page(request, page, key, &directory).await
+    read_page(request, page, encrypted, &directory).await
 }
 
-/// Reads a ZIP's page list (and an encrypted file's nonce and size).
+/// Reads a ZIP's page list.
 async fn open_directory(
     request: &RsRequest,
     file_size: Option<u64>,
-    key: Option<&[u8; 32]>,
+    encrypted: Option<&StoredFile>,
 ) -> RsResult<Directory> {
-    let (nonce, size) = match key {
-        Some(_) => {
-            let (nonce, stored) = fetch_range(&CLIENT, request, 0, CTR_NONCE_SIZE - 1).await?;
-            let nonce: Nonce = (nonce.as_slice().try_into())
-                .map_err(|_| invalid_zip("Invalid encrypted ZIP nonce"))?;
-            let size = (stored.and_then(|stored| stored.checked_sub(CTR_NONCE_SIZE)))
-                .ok_or_else(|| invalid_zip("Encrypted ZIP source did not give its size"))?;
-            (Some(nonce), size)
-        }
-        None => (
-            None,
-            file_size.ok_or_else(|| invalid_zip("ZIP size is unknown"))?,
-        ),
-    };
-    let ranges = Ranges {
-        request,
-        crypt: key.zip(nonce),
-    };
+    let size = (encrypted.map(StoredFile::size).or(file_size))
+        .ok_or_else(|| invalid_zip("ZIP size is unknown"))?;
+    let ranges = Ranges { request, encrypted };
     let entries = read_central_directory(&ranges, size).await?;
     Ok(Directory {
         entries: Arc::new(entries),
-        nonce,
         size,
     })
 }
@@ -557,13 +533,10 @@ async fn open_directory(
 async fn read_page(
     request: &RsRequest,
     page: usize,
-    key: Option<&[u8; 32]>,
+    encrypted: Option<&StoredFile>,
     directory: &Directory,
 ) -> RsResult<(Vec<u8>, Option<String>)> {
-    let ranges = Ranges {
-        request,
-        crypt: key.zip(directory.nonce),
-    };
+    let ranges = Ranges { request, encrypted };
     let file_size = directory.size;
     let entry = select_page(&directory.entries, page)?;
 
@@ -687,7 +660,7 @@ mod tests {
 
     use axum::http::{HeaderMap, StatusCode, header};
     use axum::response::IntoResponse;
-    use redseat_crypto::CtrCipher;
+    use redseat_crypto::v2::Subject;
     use rs_plugin_common_interfaces::request::{RsRequest, RsRequestStatus};
     use zip::write::SimpleFileOptions;
     use zip::{CompressionMethod, ZipWriter};
@@ -705,11 +678,10 @@ mod tests {
     use crate::domain::media::MediaForUpdate;
     use crate::error::RsResult;
     use crate::model::ModelController;
+    use crate::model::library_crypt::{FileKeys, StoredFile, tests::first_version};
     use crate::plugins::sources::error::SourcesResult;
     use crate::plugins::sources::{AsyncSeekableWrite, GuardedSource, Source, SourceRead};
     use crate::routes::mw_range::RangeDefinition;
-
-    const KEY: [u8; 32] = [7; 32];
 
     /// A ZIP of `pages` pages: `NNN.jpg`, stored and deflated in turn, page `n` made
     /// of `n` repeated.
@@ -728,14 +700,21 @@ mod tests {
         zip.finish().unwrap().into_inner()
     }
 
-    /// As a password-protected library stores it: nonce, then AES-256-CTR.
-    fn encrypted(plain: &[u8]) -> Vec<u8> {
-        let nonce = [3u8; 16];
-        let mut data = plain.to_vec();
-        CtrCipher::new(&KEY, &nonce).apply_keystream(&mut data);
-        let mut file = nonce.to_vec();
-        file.extend(data);
-        file
+    /// A file as a library the server protects stores it, and what decrypts it.
+    fn encrypted(plain: &[u8]) -> (Vec<u8>, StoredFile) {
+        let keys = FileKeys::generate(None).unwrap();
+        let media = Subject::media("album");
+        let stored = keys.encrypt(&media, plain).unwrap();
+        let opened = StoredFile::of_bytes(&stored, &keys, &[media]).unwrap();
+        (stored, opened)
+    }
+
+    /// The same, in the first version of the format.
+    async fn encrypted_before(plain: &[u8]) -> (Vec<u8>, StoredFile) {
+        let keys = FileKeys::parse("password").unwrap();
+        let stored = first_version("password", plain).await;
+        let opened = StoredFile::of_bytes(&stored, &keys, &[]).unwrap();
+        (stored, opened)
     }
 
     /// A source answering byte ranges of the file it holds; counts its requests.
@@ -821,28 +800,28 @@ mod tests {
 
     #[tokio::test]
     async fn reads_a_page_of_an_encrypted_zip_decrypting_its_ranges_only() {
-        let server = RangeServer::start(encrypted(&album(6))).await;
-        let request = server.request();
-        let (data, _) = extract_zip_page_from_request(&request, 3, None, Some(&KEY), "encrypted")
-            .await
-            .unwrap();
-        assert_eq!(data, vec![3; 3003]);
-        // The nonce, the end of the ZIP, its directory, the page.
-        assert_eq!(server.requests(), 4);
+        let files = [
+            ("second", encrypted(&album(6))),
+            ("first", encrypted_before(&album(6)).await),
+        ];
+        for (version, (stored, opened)) in files {
+            let server = RangeServer::start(stored).await;
+            let request = server.request();
+            let page = async |page: u8| {
+                extract_zip_page_from_request(&request, page as usize, None, Some(&opened), version)
+                    .await
+                    .unwrap()
+                    .0
+            };
+            assert_eq!(page(3).await, vec![3; 3003]);
+            // The end of the ZIP, its directory, the page.
+            assert_eq!(server.requests(), 3);
 
-        // The next pages: the page list is kept, one request each.
-        for page in [4u8, 6, 1] {
-            let (data, _) = extract_zip_page_from_request(
-                &request,
-                page as usize,
-                None,
-                Some(&KEY),
-                "encrypted",
-            )
-            .await
-            .unwrap();
-            assert_eq!(data, vec![page; 3000 + page as usize]);
-            assert_eq!(server.requests(), 1, "page {page}");
+            // The next pages: the page list is kept, one request each.
+            for number in [4u8, 6, 1] {
+                assert_eq!(page(number).await, vec![number; 3000 + number as usize]);
+                assert_eq!(server.requests(), 1, "page {number}");
+            }
         }
     }
 
@@ -909,7 +888,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_page_of_a_guarded_plugin_link_is_read_by_ranges_under_the_guard() {
-        let server = RangeServer::start(encrypted(&album(3))).await;
+        let (stored, opened) = encrypted(&album(3));
+        let server = RangeServer::start(stored).await;
         // As the model gives sources: guarded against a library's maintenance.
         let maintenance = Arc::new(tokio::sync::RwLock::new(()));
         let source = GuardedSource::new(
@@ -921,7 +901,7 @@ mod tests {
         let read = source.get_file("album.zip", None).await.unwrap();
         assert!(matches!(read, SourceRead::Guarded(..)));
         let request = ranged_link(&read).expect("the link inside the guard");
-        let (data, _) = extract_zip_page_from_request(&request, 2, None, Some(&KEY), "guarded")
+        let (data, _) = extract_zip_page_from_request(&request, 2, None, Some(&opened), "guarded")
             .await
             .unwrap();
         assert_eq!(data, vec![2; 3002]);
@@ -934,14 +914,17 @@ mod tests {
 
     #[tokio::test]
     async fn a_kept_page_list_of_a_file_changed_since_is_read_again() {
-        let server = RangeServer::start(encrypted(&album(2))).await;
+        let (former, replaced) = (album(2), album(5));
+        let size = Some(former.len() as u64);
+        let server = RangeServer::start(former).await;
         let request = server.request();
-        extract_zip_page_from_request(&request, 1, None, Some(&KEY), "changed")
+        extract_zip_page_from_request(&request, 1, size, None, "changed")
             .await
             .unwrap();
         // Replaced by an album of other pages, under the same name.
-        *server.file.lock().unwrap() = encrypted(&album(5));
-        let (data, _) = extract_zip_page_from_request(&request, 5, None, Some(&KEY), "changed")
+        let size = Some(replaced.len() as u64);
+        *server.file.lock().unwrap() = replaced;
+        let (data, _) = extract_zip_page_from_request(&request, 5, size, None, "changed")
             .await
             .unwrap();
         assert_eq!(data, vec![5; 3005]);

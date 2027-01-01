@@ -70,5 +70,5 @@ process_media() spawns:
 
 - `FaceRecognitionService` is shared; each of its three model sessions has its own mutex, so concurrent scans queue per model
 - `person_image` has recursive resolution (local → external → face crop)
-- Encryption sits in the I/O paths: the server encrypts (CTR) libraries that have a password; files of a `crypt` library arrive already encrypted by the client
+- Encryption sits in the I/O paths: the server encrypts the libraries it protects (`library_crypt.rs`); files of a `crypt` library arrive already encrypted by the client
 - 512-float embeddings stored in DB - can grow rapidly

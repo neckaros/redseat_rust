@@ -3,18 +3,20 @@ use crate::{
     error::{RsError, RsResult},
     model::{
         ModelController,
+        image_files::IMAGE_FOLDERS,
         libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
+        library_crypt::{FileKeys, StoredStream, image_file_subject, library_writer},
         users::ConnectedUser,
     },
     plugins::sources::{AsyncReadPinBox, Source},
     tools::{
-        encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter, derive_key},
         get_time,
         log::{LogServiceType, log_error},
     },
 };
 use axum::async_trait;
 use nanoid::nanoid;
+use redseat_crypto::v2::Subject;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::PathBuf, pin::Pin};
 use tokio::{
@@ -26,16 +28,6 @@ use super::{RsSchedulerTask, RsSchedulerWhen, RsTaskType};
 
 const RETRY_DELAY_SECONDS: u64 = 60;
 const MAX_RETRIES: u32 = 5;
-const LOCAL_FOLDERS: &[&str] = &[
-    ".thumbs",
-    ".portraits",
-    ".movies",
-    ".series",
-    ".books",
-    ".faces",
-    ".channels",
-    "cache",
-];
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct EncryptLibraryTask {
@@ -196,7 +188,7 @@ impl EncryptLibraryTask {
             .library_source_for_library_unchecked(&job.library_id)
             .await?;
         if let Some(root) = local.local_path("") {
-            for folder in LOCAL_FOLDERS {
+            for folder in IMAGE_FOLDERS {
                 for path in Self::files_below(root.join(folder)).await? {
                     let path = path.to_string_lossy().into_owned();
                     if local_paths.insert(path.clone()) {
@@ -281,11 +273,19 @@ impl EncryptLibraryTask {
         if staged.exists() {
             fs::remove_file(&staged).await?;
         }
+        let (subject, former) = Self::item_subjects(mc, job, item).await?;
         let input: AsyncReadPinBox = Box::pin(BufReader::new(fs::File::open(&path).await?));
+        let (input, _) = Self::plain_input(input, None, job, &former).await?;
         let output: Pin<Box<dyn AsyncWrite + Send>> =
             Box::pin(BufWriter::new(fs::File::create(&staged).await?));
-        Self::transform(input, output, job).await?;
-        fs::File::open(&staged).await?.sync_all().await?;
+        Self::write_output(input, output, job, &subject).await?;
+        // Opened to be written: Windows refuses to flush a file that is only read.
+        fs::File::options()
+            .write(true)
+            .open(&staged)
+            .await?
+            .sync_all()
+            .await?;
         Self::sync_parent(&staged).await?;
         let staged = staged.to_string_lossy().into_owned();
         mc.store
@@ -310,15 +310,16 @@ impl EncryptLibraryTask {
                 None,
             )
             .await?;
-        let output_size = Self::transformed_size(
-            file.size,
-            job.source_password.is_some(),
-            job.target_password.is_some(),
-        );
+        let (subject, former) = Self::item_subjects(mc, job, item).await?;
+        let (input, size) = Self::plain_input(file.stream, file.size, job, &former).await?;
+        let output_size = match (Self::keys(&job.target_password)?, size) {
+            (Some(keys), Some(size)) => Some(keys.stored_size(&subject, size)?),
+            (_, size) => size,
+        };
         let (staged_source, writer) = source
             .writer(&item.source, output_size, file.mime.clone())
             .await?;
-        Self::transform(file.stream, writer, job).await?;
+        Self::write_output(input, writer, job, &subject).await?;
         let staged_source = staged_source.await??;
         if staged_source == item.source {
             return Err(RsError::Error(
@@ -331,40 +332,59 @@ impl EncryptLibraryTask {
         Ok(staged_source)
     }
 
-    fn transformed_size(size: Option<u64>, source: bool, target: bool) -> Option<u64> {
-        size.map(|size| {
-            let plaintext = if source {
-                size.saturating_sub(CTR_NONCE_SIZE)
-            } else {
-                size
-            };
-            if target {
-                plaintext.saturating_add(CTR_NONCE_SIZE)
-            } else {
-                plaintext
-            }
-        })
+    fn keys(stored: &Option<String>) -> RsResult<Option<FileKeys>> {
+        stored.as_deref().map(FileKeys::parse).transpose()
     }
 
-    async fn transform(
+    /// What an item is encrypted as once done, and what it may be now.
+    async fn item_subjects(
+        mc: &ModelController,
+        job: &LibraryEncryptionJob,
+        item: &LibraryEncryptionItem,
+    ) -> RsResult<(Subject, Vec<Subject>)> {
+        let Some(media_id) = &item.media_id else {
+            let images = mc
+                .library_source_for_library_unchecked(&job.library_id)
+                .await?;
+            let subject = image_file_subject(images.root(), std::path::Path::new(&item.source));
+            return Ok((subject.clone(), vec![subject]));
+        };
+        let store = mc.store.get_library_store(&job.library_id)?;
+        let source = store.get_media_source(media_id).await?;
+        let former = match source {
+            Some(media) => {
+                mc.media_subjects(&job.library_id, media_id, &media.source)
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        Ok((Subject::media(media_id), former))
+    }
+
+    /// The plain bytes of a stored file, in any version of the format, and their size.
+    async fn plain_input(
+        input: AsyncReadPinBox,
+        stored_size: Option<u64>,
+        job: &LibraryEncryptionJob,
+        expected: &[Subject],
+    ) -> RsResult<(AsyncReadPinBox, Option<u64>)> {
+        match Self::keys(&job.source_password)? {
+            Some(keys) => (StoredStream::open(input).await?).decrypt(&keys, expected, stored_size),
+            None => Ok((input, stored_size)),
+        }
+    }
+
+    async fn write_output(
         mut input: AsyncReadPinBox,
         output: Pin<Box<dyn AsyncWrite + Send>>,
         job: &LibraryEncryptionJob,
+        subject: &Subject,
     ) -> RsResult<()> {
-        if let Some(password) = &job.source_password {
-            input = Box::pin(CtrDecryptReader::new(input, &derive_key(password.clone())));
-        }
-        if let Some(password) = &job.target_password {
-            let mut writer = CtrEncryptWriter::new(output, &derive_key(password.clone()))?;
-            copy(&mut input, &mut writer).await?;
-            writer.flush().await?;
-            writer.shutdown().await?;
-        } else {
-            let mut output = output;
-            copy(&mut input, &mut output).await?;
-            output.flush().await?;
-            output.shutdown().await?;
-        }
+        let keys = Self::keys(&job.target_password)?;
+        let mut output = library_writer(keys.as_ref(), subject, output)?;
+        copy(&mut input, &mut output).await?;
+        output.flush().await?;
+        output.shutdown().await?;
         Ok(())
     }
 
@@ -537,38 +557,25 @@ impl EncryptLibraryTask {
 #[cfg(test)]
 mod tests {
     use super::EncryptLibraryTask;
-    use crate::model::libraries::{LibraryEncryptionItem, LibraryEncryptionJob};
-    use crate::tools::encryption::CTR_NONCE_SIZE;
+    use crate::model::{
+        libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
+        library_crypt::{FileKeys, tests::first_version},
+    };
+    use redseat_crypto::v2::Subject;
     use std::path::Path;
     use tokio::fs;
     use tokio::io::{AsyncReadExt, duplex};
 
     #[test]
-    fn transformed_size_accounts_for_both_encryption_layers() {
-        assert_eq!(
-            EncryptLibraryTask::transformed_size(Some(100), false, true),
-            Some(100 + CTR_NONCE_SIZE)
-        );
-        assert_eq!(
-            EncryptLibraryTask::transformed_size(Some(100), true, false),
-            Some(100 - CTR_NONCE_SIZE)
-        );
-        assert_eq!(
-            EncryptLibraryTask::transformed_size(Some(100), true, true),
-            Some(100)
-        );
-    }
-
-    #[test]
     fn encryption_snapshot_includes_movie_artwork() {
-        assert!(super::LOCAL_FOLDERS.contains(&".movies"));
+        assert!(super::IMAGE_FOLDERS.contains(&".movies"));
     }
 
     /// Channel logos are encrypted like every library image: left out, they can no longer be
     /// read once the library's encryption changed.
     #[test]
     fn encryption_snapshot_includes_channel_logos() {
-        assert!(super::LOCAL_FOLDERS.contains(&".channels"));
+        assert!(super::IMAGE_FOLDERS.contains(&".channels"));
     }
 
     #[test]
@@ -673,14 +680,16 @@ mod tests {
         assert_eq!(fs::read(original).await.unwrap(), b"old");
     }
 
+    /// A library gets a protection, and loses it: its files of both versions come out plain.
     #[tokio::test]
-    async fn transform_rekeys_via_plaintext() {
-        let plaintext = b"redseat durable encryption".to_vec();
-        let encrypt_job = LibraryEncryptionJob {
+    async fn files_are_encrypted_and_decrypted_back() {
+        let plain = b"redseat durable encryption".repeat(5000);
+        let subject = Subject::media("media");
+        let job = |source: Option<String>, target: Option<String>| LibraryEncryptionJob {
             id: "job".into(),
             library_id: "library".into(),
-            source_password: None,
-            target_password: Some("old-password".into()),
+            source_password: source,
+            target_password: target,
             phase: "running".into(),
             snapshot_complete: true,
             total_items: 1,
@@ -688,49 +697,32 @@ mod tests {
             last_error: None,
             retry_count: 0,
         };
-        let (encrypted_writer, mut encrypted_reader) = duplex(1024);
-        EncryptLibraryTask::transform(
-            Box::pin(std::io::Cursor::new(plaintext.clone())),
-            Box::pin(encrypted_writer),
-            &encrypt_job,
-        )
-        .await
-        .unwrap();
-        let mut encrypted = Vec::new();
-        encrypted_reader.read_to_end(&mut encrypted).await.unwrap();
-
-        let rekey_job = LibraryEncryptionJob {
-            source_password: Some("old-password".into()),
-            target_password: Some("new-password".into()),
-            ..encrypt_job.clone()
+        let run = async |input: Vec<u8>, job: LibraryEncryptionJob| {
+            let (writer, mut reader) = duplex(1024);
+            let written = async {
+                let size = Some(input.len() as u64);
+                let expected = [subject.clone()];
+                let input = Box::pin(std::io::Cursor::new(input));
+                let (input, _) = EncryptLibraryTask::plain_input(input, size, &job, &expected)
+                    .await
+                    .unwrap();
+                EncryptLibraryTask::write_output(input, Box::pin(writer), &job, &subject)
+                    .await
+                    .unwrap();
+            };
+            let mut output = Vec::new();
+            let (_, read) = tokio::join!(written, reader.read_to_end(&mut output));
+            read.unwrap();
+            output
         };
-        let (rekeyed_writer, mut rekeyed_reader) = duplex(1024);
-        EncryptLibraryTask::transform(
-            Box::pin(std::io::Cursor::new(encrypted)),
-            Box::pin(rekeyed_writer),
-            &rekey_job,
-        )
-        .await
-        .unwrap();
-        let mut rekeyed = Vec::new();
-        rekeyed_reader.read_to_end(&mut rekeyed).await.unwrap();
 
-        let decrypt_job = LibraryEncryptionJob {
-            source_password: Some("new-password".into()),
-            target_password: None,
-            ..encrypt_job
-        };
-        let (plain_writer, mut plain_reader) = duplex(1024);
-        EncryptLibraryTask::transform(
-            Box::pin(std::io::Cursor::new(rekeyed)),
-            Box::pin(plain_writer),
-            &decrypt_job,
-        )
-        .await
-        .unwrap();
-        let mut decrypted = Vec::new();
-        plain_reader.read_to_end(&mut decrypted).await.unwrap();
-
-        assert_eq!(decrypted, plaintext);
+        let keys = FileKeys::generate(Some("old password".into())).unwrap();
+        let stored = Some(keys.stored().unwrap());
+        let encrypted = run(plain.clone(), job(None, stored.clone())).await;
+        assert!(redseat_crypto::v2::is_object(&encrypted));
+        let former = first_version("old password", &plain).await;
+        for encrypted in [encrypted, former] {
+            assert!(run(encrypted, job(stored.clone(), None)).await == plain);
+        }
     }
 }

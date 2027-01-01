@@ -14,7 +14,9 @@ use crate::{
     },
 };
 
-use super::{ModelController, error::Error, image_files, users::ConnectedUser};
+use super::{
+    ModelController, error::Error, image_files, library_crypt::image_subject, users::ConnectedUser,
+};
 
 /// Configuration for entity image operations.
 /// Each entity type (movie, serie, book, person) constructs one of these.
@@ -158,18 +160,15 @@ impl ModelController {
                 false,
             )
             .await?;
+            let stored = match self.library_file_keys(library_id).await? {
+                Some(keys) => keys.encrypt(&image_subject(&image_path), &resized)?,
+                None => resized,
+            };
             let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
-            let (_, writer) = local_provider.get_file_write_stream(&image_path).await?;
+            let (_, mut writer) = local_provider.get_file_write_stream(&image_path).await?;
             let write_result: crate::error::RsResult<()> = async {
-                if let Some(key) = self.get_library_encryption_key(library_id).await {
-                    let mut writer = crate::tools::encryption::CtrEncryptWriter::new(writer, &key)?;
-                    writer.write_all(&resized).await?;
-                    writer.shutdown().await?;
-                } else {
-                    let mut writer = writer;
-                    writer.write_all(&resized).await?;
-                    writer.shutdown().await?;
-                }
+                writer.write_all(&stored).await?;
+                writer.shutdown().await?;
                 Ok(())
             }
             .await;
@@ -181,11 +180,12 @@ impl ModelController {
             }
         }
 
-        let source = match local_provider.get_file(&read_paths[0], None).await {
+        let (path, source) = match local_provider.get_file(&read_paths[0], None).await {
             Err(crate::Error::Source(SourcesError::NotFound(_))) => {
-                local_provider.get_file(&image_path, None).await?
+                let source = local_provider.get_file(&image_path, None).await?;
+                (&image_path, source)
             }
-            result => result?,
+            result => (&read_paths[0], result?),
         };
         let source = source
             .into_reader(
@@ -196,8 +196,8 @@ impl ModelController {
                 None,
             )
             .await?;
-        let key = self.get_library_encryption_key(library_id).await;
-        with_sniffed_image_mime(Self::decrypt_stream_if_needed(source, &key)).await
+        let keys = self.library_file_keys(library_id).await?;
+        with_sniffed_image_mime(Self::plain_image(source, &keys, path).await?).await
     }
 
     /// Serve a local entity image (non-external-ID path).
