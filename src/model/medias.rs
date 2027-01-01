@@ -1547,6 +1547,8 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<SourceRead> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Read)?;
+        // First, as it holds the library's guard: the file named then is still there.
+        let m = self.source_for_library(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
         let existing =
             store
@@ -1564,7 +1566,6 @@ impl ModelController {
             .unwrap_or(false);
         let client_range = range.clone();
 
-        let m = self.source_for_library(library_id).await?;
         // The server's own protection, apart from what clients encrypt. Read once the
         // storage holds the library's guard: a change of protection is over.
         let keys = if !query.raw {
@@ -1689,7 +1690,8 @@ impl ModelController {
         let mut reader_response = match &keys {
             // A storage without ranges answers the whole file (200), as without one.
             Some(keys) => {
-                let part = match &client_range {
+                // After the header of a file its client encrypted too, as for the others.
+                let part = match &range {
                     Some(range) => {
                         self.plain_range(
                             m.as_ref(),
@@ -3693,6 +3695,31 @@ impl ModelController {
         Ok(read.stream)
     }
 
+    /// A video on this machine as FFmpeg can read it: its `path`, or a decrypted copy in a
+    /// library the server protects, removed once dropped. `storage` is held by the caller.
+    pub(super) async fn readable_video(
+        &self,
+        storage: &dyn Source,
+        library_id: &str,
+        media: &Media,
+        path: String,
+    ) -> RsResult<(String, Option<tempfile::TempPath>)> {
+        let Some(keys) = self.library_file_keys(library_id).await? else {
+            return Ok((path, None));
+        };
+        let source = media.source.clone().unwrap_or_default();
+        let subjects = self.media_subjects(library_id, &media.id, &source).await?;
+        let admin = &ConnectedUser::ServerAdmin;
+        let plain = self
+            .plain_file(storage, library_id, &source, &keys, &subjects, admin)
+            .await?;
+        let copy = Self::spool_to_temp(plain.stream, ".video").await?;
+        let path = (copy.to_str())
+            .ok_or_else(|| RsError::Error("The temporary folder has no readable name".into()))?
+            .to_string();
+        Ok((path, Some(copy)))
+    }
+
     /// The size, and the hash when it costs no download, of a file already in the library.
     async fn stored_infos(
         &self,
@@ -5131,6 +5158,9 @@ impl ModelController {
                 path
             )))?
             .to_string();
+        let (path, _plain_copy) = self
+            .readable_video(m.as_ref(), &element.library, &media, path)
+            .await?;
         let filename = element.status.filename;
         let dest_source = format!(".cache/{}", filename);
         let dest = local.get_full_path(&dest_source);
@@ -5348,6 +5378,7 @@ impl ModelController {
 
         // Validate all medias upfront and resolve local paths
         let mut media_paths: Vec<(Media, String)> = Vec::new();
+        let mut plain_copies = Vec::new();
         for item in &request.items {
             requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
             let media = store
@@ -5375,6 +5406,10 @@ impl ModelController {
                     path
                 )))?
                 .to_string();
+            let (path_str, plain_copy) = self
+                .readable_video(m.as_ref(), library_id, &media, path_str)
+                .await?;
+            plain_copies.extend(plain_copy);
             media_paths.push((media, path_str));
         }
 
@@ -5680,13 +5715,14 @@ impl ModelController {
     ) -> crate::Result<()> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Write)?;
         self.cache_check_library_notcrypt(library_id).await?;
+        // First, as it holds the library's guard: the file named then is still there.
+        let m = self.source_for_library(&library_id).await?;
         let media = self
             .get_media(library_id, media_id.to_owned(), requesting_user)
             .await?
             .ok_or(crate::model::Error::MediaNotFound(media_id.to_string()))?
             .item;
 
-        let m = self.source_for_library(&library_id).await?;
         let source = media.source.unwrap_or_default();
         let update = self
             .stored_infos(&*m, library_id, media_id, &source, requesting_user)

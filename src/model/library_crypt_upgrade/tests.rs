@@ -86,7 +86,7 @@ fn leftovers(folder: &Path) -> Vec<PathBuf> {
     let mut found = files_in(folder);
     found.retain(|path| {
         let name = path.file_name().unwrap().to_string_lossy();
-        name.starts_with(CONVERTING_START) || name.ends_with(CONVERTING_SUFFIX)
+        name.starts_with(CONVERTING_START) || name.ends_with(ENCRYPTING_SUFFIX)
     });
     found
 }
@@ -125,6 +125,10 @@ async fn the_files_of_a_library_are_converted_while_it_is_used() {
     let image = images.join(format!("{second}.webp"));
     let webp = b"RIFF\x04\x00\x00\x00WEBPVP8 ".to_vec();
     std::fs::write(&image, first_version(PASSWORD, &webp).await).unwrap();
+    // Left by a pass stopped in the middle of an image, and the other conversion's.
+    std::fs::write(images.join(format!("a.webp{ENCRYPTING_SUFFIX}")), b"half").unwrap();
+    let other = images.join(format!("b.webp{CONVERTING_SUFFIX}"));
+    std::fs::write(&other, b"being written").unwrap();
 
     assert!(read(&mc, &first, None).await == plain);
     assert_eq!(
@@ -139,6 +143,7 @@ async fn the_files_of_a_library_are_converted_while_it_is_used() {
         assert!(is_object(&std::fs::read(path).unwrap()), "{path:?}");
     }
     assert!(leftovers(root.path()).is_empty());
+    assert_eq!(std::fs::read(&other).unwrap(), b"being written");
     assert!(read(&mc, &first, None).await == plain);
     assert_eq!(
         read(&mc, &first, Some((70_000, 70_009))).await,
@@ -303,4 +308,88 @@ fn files_in(folder: &Path) -> Vec<PathBuf> {
         }
     }
     found
+}
+
+/// A library whose clients encrypted its files in the first version, and protected by the
+/// server too: ranges address what is after the clients' header.
+#[tokio::test]
+async fn ranges_skip_the_header_of_a_file_its_client_encrypted_too() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(None).unwrap();
+    let mc = with_library(ServerLibrary {
+        crypt: Some(true),
+        ..library(root.path(), Some(keys.stored().unwrap()))
+    })
+    .await;
+    let header = vec![0u8; 312];
+    let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8 + 1).collect();
+    let content = Cursor::new([header, data.clone()].concat());
+    let media = (mc.add_library_file(LIBRARY, "file.bin", None, content, &ADMIN))
+        .await
+        .unwrap();
+    assert_eq!(read(&mc, &media.id, Some((0, 99))).await, data[..100]);
+    assert!(read(&mc, &media.id, None).await == data);
+}
+
+/// Cleaning the library may remove an upload before its media has it: the media gets the
+/// former file back.
+#[tokio::test]
+async fn a_media_gets_its_former_file_back_when_the_new_one_is_gone() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let secret = keys.stored().unwrap();
+    let mc = with_library(library(root.path(), Some(secret.clone()))).await;
+    let (id, path) = former_media(&mc, root.path(), "file.bin", b"photo").await;
+    let store = mc.store.get_library_store(LIBRARY).unwrap();
+    let former = store.get_media_source(&id).await.unwrap().unwrap().source;
+    store
+        .update_media_sources(&former, "cleaned")
+        .await
+        .unwrap();
+
+    let pass = Pass {
+        mc: &mc,
+        library_id: LIBRARY,
+        secret,
+        keys,
+        background: false,
+    };
+    let storage = mc.source_for_library_unchecked(LIBRARY).await.unwrap();
+    let replaced = pass.replaced(&*storage, &id, &former, "cleaned", 5).await;
+    assert!(replaced.is_err());
+    assert!(path.exists());
+    assert_eq!(read(&mc, &id, None).await, b"photo");
+}
+
+/// Without the disk of its images, a library isn't done.
+#[tokio::test]
+async fn a_library_whose_images_are_away_is_not_done() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(library(root.path(), Some(keys.stored().unwrap()))).await;
+    let (id, _) = former_media(&mc, root.path(), "file.bin", b"photo").await;
+    let store = mc.store.get_library_store(LIBRARY).unwrap();
+    store.update_media_thumb(id).await.unwrap();
+    assert!(mc.upgrade_library_encryption(LIBRARY, false).await.is_err());
+}
+
+/// FFmpeg reads a decrypted copy of a protected video, which goes with its conversion.
+#[tokio::test]
+async fn ffmpeg_gets_a_plain_copy_of_a_protected_video() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(library(root.path(), Some(keys.stored().unwrap()))).await;
+    let (id, path) = former_media(&mc, root.path(), "video.mp4", b"a video").await;
+    let store = mc.store.get_library_store(LIBRARY).unwrap();
+    let media = store.get_media(&id, None).await.unwrap().unwrap().item;
+    let storage = mc.source_for_library_unchecked(LIBRARY).await.unwrap();
+    let path = path.to_string_lossy().to_string();
+    let (readable, copy) = mc
+        .readable_video(&*storage, LIBRARY, &media, path.clone())
+        .await
+        .unwrap();
+    assert_ne!(readable, path);
+    assert_eq!(std::fs::read(&readable).unwrap(), b"a video");
+    drop(copy);
+    assert!(!Path::new(&readable).exists());
 }

@@ -29,6 +29,8 @@ use crate::{
     },
 };
 
+use crate::tools::scheduler::encryption_upgrade::{EncryptionUpgradeTask, UPGRADE_START_DELAY};
+
 use super::{
     ModelController,
     error::{Error, Result},
@@ -607,6 +609,12 @@ impl ModelController {
 
             ..Default::default()
         };
+        // The files of a library an earlier server protected are converted from now on.
+        let to_convert = (library.password.as_deref())
+            .is_some_and(|stored| FileKeys::parse(stored).is_ok_and(|keys| keys.to_convert()));
+        if to_convert {
+            EncryptionUpgradeTask::schedule(self, UPGRADE_START_DELAY).await?;
+        }
         self.store.add_library(library).await?;
         let user_id = requesting_user.user_id()?;
         self.store

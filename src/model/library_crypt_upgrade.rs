@@ -19,7 +19,11 @@ use tokio::{
 
 use super::{
     ModelController,
-    image_files::{CONVERTING_SUFFIX, IMAGE_FILES_LOCK, IMAGE_FOLDERS, file_state, files_below},
+    gps_repair::library_root_reachable,
+    image_files::{
+        CONVERTING_SUFFIX, ENCRYPTING_SUFFIX, IMAGE_FILES_LOCK, IMAGE_FOLDERS, file_state,
+        files_below,
+    },
     library_crypt::{FileKeys, StoredStream, image_file_subject},
     plain_infos::HashingWriter,
     users::ConnectedUser,
@@ -140,7 +144,9 @@ impl ModelController {
             Some(parent) => fs::try_exists(&images).await? || fs::try_exists(parent).await?,
             None => true,
         };
-        if !there {
+        // An empty folder, or none, where thumbnails were written: its disk is away.
+        let store = self.store.get_library_store(library_id)?;
+        if !there || (!library_root_reachable(&images).await && store.has_thumbnails().await?) {
             return Err(RsError::Error(
                 "The folder of the library can't be read".to_string(),
             ));
@@ -232,7 +238,16 @@ impl Pass<'_> {
         for folder in IMAGE_FOLDERS {
             images.extend(files_below(root.join(folder)).await?);
         }
-        images.retain(|path| !path.to_string_lossy().ends_with(CONVERTING_SUFFIX));
+        // What a pass stopped in the middle of an image left: nothing else writes them.
+        for path in &images {
+            if path.to_string_lossy().ends_with(ENCRYPTING_SUFFIX) {
+                fs::remove_file(path).await?;
+            }
+        }
+        images.retain(|path| {
+            let path = path.to_string_lossy();
+            !path.ends_with(CONVERTING_SUFFIX) && !path.ends_with(ENCRYPTING_SUFFIX)
+        });
         images.sort();
         Ok(images)
     }
@@ -334,6 +349,22 @@ impl Pass<'_> {
             ));
         }
 
+        // Checked before the library is held: nothing waits for a disk or a storage.
+        let written = match &staged.0 {
+            Some(path) => {
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .await?
+                    .sync_all()
+                    .await?;
+                let beside = Path::new(source).with_file_name(&staged_name);
+                beside.to_string_lossy().to_string()
+            }
+            None => new_source.clone(),
+        };
+        self.check(&*storage, &written, &subject, size).await?;
+
         let Some(held) = self.hold().await else {
             return Ok(Upgrade::Stopped);
         };
@@ -344,48 +375,55 @@ impl Pass<'_> {
             if file_state(original).await? != state {
                 return Ok(Upgrade::Gone);
             }
-            let beside = Path::new(source).with_file_name(&staged_name);
-            self.check(&*storage, &beside.to_string_lossy(), &subject, size)
-                .await?;
-            fs::File::options()
-                .write(true)
-                .open(&path)
-                .await?
-                .sync_all()
-                .await?;
             fs::rename(&path, original).await?;
             staged.0 = None;
         }
         if let Some(uploaded) = uploaded {
-            // Once more: cleaning the library removes the files that are of no media.
-            self.check(&*storage, &new_source, &subject, size).await?;
-            let (library, former, new) = (
-                mc.store.get_library_store(library_id)?,
-                source.to_string(),
-                new_source,
-            );
+            let (library, former, new) = (store.clone(), source.to_string(), new_source.clone());
             uploaded
                 .save(async move {
                     library.update_media_sources(&former, &new).await?;
                     Ok(())
                 })
                 .await?;
-            // The file is converted whatever happens to the former one.
-            if let Err(error) = storage.remove(source).await {
-                if !is_missing_file_error(&error) {
-                    log_error(
-                        LogServiceType::Source,
-                        format!(
-                            "Unable to remove {source}, the former file of media {media_id}: {error:#}"
-                        ),
-                    );
-                }
-            }
+            drop(held);
+            self.replaced(&*storage, media_id, source, &new_source, size)
+                .await?;
         }
-        drop(held);
 
         self.correct_infos(media_id, size, hash).await?;
         Ok(Upgrade::Converted)
+    }
+
+    /// Removes the `former` file of a media that has its `new` one. Cleaning the library
+    /// removes the files that are of no media, which the new one was until now: if it is
+    /// gone, the media gets the former one back.
+    async fn replaced(
+        &self,
+        storage: &dyn Source,
+        media_id: &str,
+        former: &str,
+        new: &str,
+        size: u64,
+    ) -> RsResult<()> {
+        let checked = self
+            .check(storage, new, &Subject::media(media_id), size)
+            .await;
+        let store = self.mc.store.get_library_store(self.library_id)?;
+        let (unused, result) = match checked {
+            Err(error) if store.update_media_sources(new, former).await? > 0 => (new, Err(error)),
+            // The media was removed or got another file meanwhile.
+            _ => (former, Ok(())),
+        };
+        if let Err(error) = storage.remove(unused).await {
+            if !is_missing_file_error(&error) {
+                log_error(
+                    LogServiceType::Source,
+                    format!("Unable to remove {unused}, a file of media {media_id}: {error:#}"),
+                );
+            }
+        }
+        result
     }
 
     /// Checks that a converted file is there, whole.
@@ -398,7 +436,7 @@ impl Pass<'_> {
     ) -> RsResult<()> {
         let file = self
             .mc
-            .open_stored_file(
+            .read_stored_file(
                 storage,
                 self.library_id,
                 source,
@@ -476,7 +514,7 @@ impl Pass<'_> {
             plain = stored;
         }
         let converted = self.keys.encrypt(&subject, &plain)?;
-        let staged = PathBuf::from(format!("{}{CONVERTING_SUFFIX}", path.display()));
+        let staged = PathBuf::from(format!("{}{ENCRYPTING_SUFFIX}", path.display()));
         let mut file = fs::File::create(&staged).await?;
         let mut staged = StagedFile(Some(staged));
         file.write_all(&converted).await?;

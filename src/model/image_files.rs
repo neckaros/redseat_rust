@@ -46,6 +46,9 @@ pub const IMAGE_FOLDERS: &[&str] = &[
 /// library encryption job leaves these files out: they are never read, and a pass
 /// removes the ones an interrupted pass left.
 pub(crate) const CONVERTING_SUFFIX: &str = ".converting";
+/// As [`CONVERTING_SUFFIX`], of an image being encrypted again: both conversions may work on
+/// the same slot at once.
+pub(crate) const ENCRYPTING_SUFFIX: &str = ".encrypting";
 
 /// Largest image a slot takes: an upload or a download past it is refused rather than
 /// held in memory.

@@ -70,18 +70,18 @@ Files written by earlier servers are `[16-byte nonce][AES-256-CTR data]`, with a
 
 **Ranges** address the plain file, in the answer too. A stored file is opened with its first 1024 bytes and its last chunk, which proves its size, then only the chunks of the range are read (`StoredFile`). For a plugin's storage what opening read is kept in memory (64 files, 30 minutes), so the next ranges are one request each. A storage that doesn't answer ranges gives the whole file (`200`).
 
-A media's `size` and `md5` are those of the plain file, never of what is stored: the same file is found again however it is encrypted. The plain bytes are hashed as they are written (`HashingWriter` in `src/model/plain_infos.rs`), also on a plugin's storage, and a hash the sender gives is not kept.
+A media's `size` and `md5` are those of the plain file, never of what is stored: the same file is found again however it is encrypted. FFmpeg converts or merges a video in a folder from a decrypted copy in the temporary folder of the system, removed at the end. The plain bytes are hashed as they are written (`HashingWriter` in `src/model/plain_infos.rs`), also on a plugin's storage, and a hash the sender gives is not kept.
 
 ### Conversion of the files of the first version
 
 `EncryptionUpgradeTask` (`src/tools/scheduler/encryption_upgrade.rs`) starts three minutes after the server and converts, one library and one file at a time, what is still in the first version (`src/model/library_crypt_upgrade.rs`), resting after each file as long as it took (a minute at most). The library stays usable: both versions are read.
 
-- **On this machine**: the file is encrypted again beside itself (`.redseat-converting-<media id>`), then renamed over the former one.
-- **On a plugin's storage**: the file is downloaded and uploaded again once, under a new name; the media gets it, then the former file is removed. Each upload is read back first (its header, its last chunk and its size).
-- **Images**: as the AVIF conversion does, under the lock of the images (`.converting`).
+- **On this machine**: the file is encrypted again beside itself (`.redseat-converting-<media id>`), checked, then renamed over the former one.
+- **On a plugin's storage**: the file is downloaded and uploaded again once, under a new name. The upload is read back (its header, its last chunk and its size), the media gets it, and the former file is removed once the new one was read again: cleaning the library removes files that are of no media. If it is gone, the media gets the former one back.
+- **Images**: as the AVIF conversion does, under the lock of the images, with a suffix of its own (`.encrypting`): both may work on a slot at once.
 - A file is replaced only while nobody reads or writes the library, and only if the media still has it. The task tries every two seconds and never waits in line, so it never holds up a reader; a long video only delays it.
 - Medias stored long ago had the size and hash of their encrypted file: they get those of the plain one, so a second upload of them is recognized.
-- **Resuming**: what is left is found by reading the start of each file. A pass can be stopped at any moment. A file that can't be read (its disk is away) stays as it is, and the pass starts again a day later.
+- **Resuming**: what is left is found by reading the start of each file. A pass can be stopped at any moment. A file that can't be read (its disk is away) stays as it is, and the pass starts again a day later. So does a library whose folder of images is empty though it has thumbnails.
 - Once nothing is left the library says so in its key (`converted`) and the task has nothing more to do for it. The password it had stays with the key: backups made before have files it opens.
 - **Progress**: the log (`Scheduler`), a line a minute, then the totals.
 

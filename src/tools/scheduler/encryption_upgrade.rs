@@ -24,6 +24,19 @@ const RETRY_DELAY: u64 = 24 * 3600;
 #[derive(Debug, Serialize, Deserialize, Clone, Default)]
 pub struct EncryptionUpgradeTask {}
 
+impl EncryptionUpgradeTask {
+    /// Starts a pass in `delay` seconds.
+    pub async fn schedule(mc: &ModelController, delay: u64) -> RsResult<()> {
+        mc.scheduler
+            .add(
+                RsTaskType::EncryptionUpgrade,
+                RsSchedulerWhen::At(get_time().as_secs().saturating_add(delay)),
+                Self::default(),
+            )
+            .await
+    }
+}
+
 #[async_trait]
 impl RsSchedulerTask for EncryptionUpgradeTask {
     async fn execute(&self, mc: ModelController) -> RsResult<()> {
@@ -47,13 +60,7 @@ impl RsSchedulerTask for EncryptionUpgradeTask {
             }
         }
         if left {
-            mc.scheduler
-                .add(
-                    RsTaskType::EncryptionUpgrade,
-                    RsSchedulerWhen::At(get_time().as_secs().saturating_add(RETRY_DELAY)),
-                    Self::default(),
-                )
-                .await?;
+            Self::schedule(&mc, RETRY_DELAY).await?;
         }
         Ok(())
     }

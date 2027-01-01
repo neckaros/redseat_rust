@@ -958,6 +958,20 @@ impl SqliteLibraryStore {
     }
 
     /// The medias whose file is `source`: one, unless a file is shared.
+    /// Whether a thumbnail was ever written for a media.
+    pub async fn has_thumbnails(&self) -> Result<bool> {
+        Ok(self
+            .connection
+            .call(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM medias WHERE thumbv IS NOT NULL)",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .await?)
+    }
+
     pub async fn get_media_ids_with_source(&self, source: &str) -> Result<Vec<String>> {
         let source = source.to_string();
         Ok(self

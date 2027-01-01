@@ -20,7 +20,8 @@ download does not include the library settings required by that importer.
 The package of a library encrypted by its clients carries its keyring, see
 `docs/LIBRARIES.md` "The keyring of a library". The one of a library the server protects
 carries its key (`docs/LIBRARIES.md` "Protection by the server"): give the backup a password
-when it goes to the same storage as the files.
+when it goes to the same storage as the files. The package is sent again when the settings
+of the library or its key change, not only its database.
 
 # Version retention
 

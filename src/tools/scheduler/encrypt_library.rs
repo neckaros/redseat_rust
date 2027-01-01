@@ -3,7 +3,7 @@ use crate::{
     error::{RsError, RsResult},
     model::{
         ModelController,
-        image_files::IMAGE_FOLDERS,
+        image_files::{CONVERTING_SUFFIX, ENCRYPTING_SUFFIX, IMAGE_FOLDERS},
         libraries::{LibraryEncryptionItem, LibraryEncryptionJob},
         library_crypt::{FileKeys, StoredStream, image_file_subject, library_writer},
         users::ConnectedUser,
@@ -232,9 +232,9 @@ impl EncryptLibraryTask {
                     pending.push(path);
                 } else if path.is_file()
                     && !path.to_string_lossy().contains(".redseat-encryption-")
-                    && !path
-                        .to_string_lossy()
-                        .ends_with(crate::model::image_files::CONVERTING_SUFFIX)
+                    && ![CONVERTING_SUFFIX, ENCRYPTING_SUFFIX]
+                        .iter()
+                        .any(|suffix| path.to_string_lossy().ends_with(suffix))
                 {
                     result.push(path);
                 }

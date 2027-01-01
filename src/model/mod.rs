@@ -426,17 +426,11 @@ impl ModelController {
             .await?;
         // Files encrypted before the second version of the format, encrypted again; nothing
         // is read of a library that has none left.
-        scheduler
-            .add(
-                RsTaskType::EncryptionUpgrade,
-                scheduler::RsSchedulerWhen::At(
-                    crate::tools::get_time()
-                        .as_secs()
-                        .saturating_add(scheduler::encryption_upgrade::UPGRADE_START_DELAY),
-                ),
-                scheduler::encryption_upgrade::EncryptionUpgradeTask::default(),
-            )
-            .await?;
+        scheduler::encryption_upgrade::EncryptionUpgradeTask::schedule(
+            &mc,
+            scheduler::encryption_upgrade::UPGRADE_START_DELAY,
+        )
+        .await?;
         // Photo positions read before their hemisphere was kept, read again from the
         // files once per library; a library done only has its marker read.
         scheduler

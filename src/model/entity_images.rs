@@ -165,18 +165,22 @@ impl ModelController {
                 None => resized,
             };
             let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
-            let (_, mut writer) = local_provider.get_file_write_stream(&image_path).await?;
-            let write_result: crate::error::RsResult<()> = async {
-                writer.write_all(&stored).await?;
-                writer.shutdown().await?;
-                Ok(())
-            }
-            .await;
-            if let Err(error) = write_result {
-                // A failed write may leave a partial cache entry that would otherwise be
-                // treated as valid by the next request.
-                let _ = local_provider.remove(&image_path).await;
-                return Err(error.into());
+            // Another request may have written it meanwhile: a second file would get
+            // another name.
+            if !local_provider.exists(&image_path).await {
+                let (_, mut writer) = local_provider.get_file_write_stream(&image_path).await?;
+                let write_result: crate::error::RsResult<()> = async {
+                    writer.write_all(&stored).await?;
+                    writer.shutdown().await?;
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = write_result {
+                    // A failed write may leave a partial cache entry that would otherwise be
+                    // treated as valid by the next request.
+                    let _ = local_provider.remove(&image_path).await;
+                    return Err(error.into());
+                }
             }
         }
 

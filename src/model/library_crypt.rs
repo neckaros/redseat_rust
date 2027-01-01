@@ -391,6 +391,14 @@ impl StoredFile {
         Ok(())
     }
 
+    /// Whether it is one of those expected. The first version doesn't say.
+    fn is_one_of(&self, expected: &[Subject]) -> bool {
+        match &self.version {
+            StoredVersion::First { .. } => true,
+            StoredVersion::Second { header, .. } => header.expect(expected).is_ok(),
+        }
+    }
+
     /// The size of the plain file.
     pub fn size(&self) -> u64 {
         self.size
@@ -463,8 +471,7 @@ fn stored_files() -> MutexGuard<'static, Vec<(String, Instant, StoredFile)>> {
 fn kept_file(name: &str) -> Option<StoredFile> {
     let mut kept = stored_files();
     kept.retain(|(_, at, _)| at.elapsed() < STORED_FILE_TTL);
-    let (_, at, file) = kept.iter_mut().find(|(other, _, _)| other == name)?;
-    *at = Instant::now();
+    let (_, _, file) = kept.iter().find(|(other, _, _)| other == name)?;
     Some(file.clone())
 }
 
@@ -472,7 +479,7 @@ fn keep_file(name: String, file: StoredFile) {
     let mut kept = stored_files();
     kept.retain(|(other, _, _)| *other != name);
     if kept.len() >= STORED_FILES_KEPT {
-        // The one read least recently goes.
+        // The one opened first goes.
         kept.sort_by_key(|(_, at, _)| *at);
         kept.remove(0);
     }
@@ -577,9 +584,29 @@ impl ModelController {
         // Not for a file on this machine: it is quick to read, and may be written again
         // under the same name.
         let name = (storage.local_path(source).is_none()).then(|| format!("{library_id}/{source}"));
-        if let Some(kept) = name.as_deref().and_then(kept_file) {
+        let kept = name.as_deref().and_then(kept_file);
+        if let Some(kept) = kept.filter(|kept| kept.is_one_of(expected)) {
             return Ok(Some(kept));
         }
+        let file = self
+            .read_stored_file(storage, library_id, source, keys, expected, requesting_user)
+            .await?;
+        if let (Some(name), Some(file)) = (name, &file) {
+            keep_file(name, file.clone());
+        }
+        Ok(file)
+    }
+
+    /// As [`Self::open_stored_file`], always read from the storage.
+    pub(super) async fn read_stored_file(
+        &self,
+        storage: &dyn Source,
+        library_id: &str,
+        source: &str,
+        keys: &FileKeys,
+        expected: &[Subject],
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Option<StoredFile>> {
         let read = async |range| {
             self.read_stored(storage, library_id, source, range, requesting_user)
                 .await
@@ -608,9 +635,6 @@ impl ModelController {
                     file.check_size(&proof)?;
                 }
             }
-        }
-        if let Some(name) = name {
-            keep_file(name, file.clone());
         }
         Ok(Some(file))
     }
