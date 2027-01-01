@@ -121,7 +121,7 @@ fn check_thumb(media_id: &str, thumb: &[u8], key: &KeyId) -> Result<()> {
 
 /// The names of `infos` that are only in the record of a media that has one: the server
 /// must not learn them. Every field is named here, so a new one has to be put on a side.
-fn names_in_clear(infos: &MediaForUpdate) -> Vec<&'static str> {
+pub(super) fn names_in_clear(infos: &MediaForUpdate) -> Vec<&'static str> {
     let MediaForUpdate {
         // Said in clear.
         id: _,
@@ -546,7 +546,7 @@ impl ModelController {
                     Ok(())
                 })
                 .await?;
-            mc.update_media(&library, id.clone(), infos, false, &user)
+            mc.write_media_update(&library, id.clone(), infos, false, &user)
                 .await?;
             mc.encrypted_media_changed(&library, &id, ElementAction::Added, &user)
                 .await

@@ -767,7 +767,6 @@ async fn handler_patch(
     user: ConnectedUser,
     Json(update): Json<MediaForUpdate>,
 ) -> Result<Json<Value>> {
-    mc.check_own_upload(&library_id, &media_id, &user).await?;
     let new_credential = mc
         .update_media(&library_id, media_id, update, true, &user)
         .await?;
@@ -798,7 +797,6 @@ async fn handler_patch_rating(
     user: ConnectedUser,
     Json(update): Json<MediaForUpdate>,
 ) -> Result<Json<Value>> {
-    mc.check_own_upload(&library_id, &media_id, &user).await?;
     let new_credential = mc
         .update_media(&library_id, media_id, update, true, &user)
         .await?;

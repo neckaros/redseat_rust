@@ -943,7 +943,24 @@ impl ModelController {
         Ok(media)
     }
 
+    /// Changes a media as asked by a user, or by an upload key for what it sent.
     pub async fn update_media(
+        &self,
+        library_id: &str,
+        media_id: String,
+        update: MediaForUpdate,
+        notif: bool,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<Media> {
+        self.check_own_upload(library_id, &media_id, requesting_user)
+            .await?;
+        self.write_media_update(library_id, media_id, update, notif, requesting_user)
+            .await
+    }
+
+    /// [`Self::update_media`] for the server's own changes: the infos of a media just added,
+    /// what a file sent again says of the one already there.
+    pub(super) async fn write_media_update(
         &self,
         library_id: &str,
         media_id: String,
@@ -1452,7 +1469,7 @@ impl ModelController {
         let inserting = self.store.get_library_store(library_id)?;
         m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
+        self.write_media_update(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         let r = self
             .generate_thumb(&library_id, &id, &ConnectedUser::ServerAdmin)
@@ -1615,8 +1632,8 @@ impl ModelController {
         // Raw requests address the whole file and go through untouched.
         // So do the files of the second version, read whole by clients.
         let crypted_data_offset = CRYPTO_HEADER_SIZE + existing.thumb_size.unwrap_or(0);
-        let crypted = crypted && !existing.encrypted_object;
-        if crypted && !query.raw {
+        let after_header = crypted && !existing.encrypted_object && !query.raw;
+        if after_header {
             range = Some(
                 client_range
                     .as_ref()
@@ -1755,7 +1772,7 @@ impl ModelController {
             return Self::extract_zip_page(reader, page, Some(temp_path)).await;
         }
 
-        if crypted && !query.raw {
+        if after_header {
             if let SourceRead::Stream(reader) = &mut reader_response {
                 // The answer describes the data part: a 206 relative to it for a range
                 // request, the whole data part (200) otherwise.
@@ -1835,7 +1852,9 @@ impl ModelController {
         }
 
         if !query.unsupported_mime.is_empty() && !query.raw {
-            if existing.kind == FileType::Photo
+            // Nothing the server can convert in what a client encrypted.
+            if !crypted
+                && existing.kind == FileType::Photo
                 && !IMAGES_MIME_FULL_BROWSER_SUPPORT.contains(&existing.mime.as_str())
                 && (query.unsupported_mime.contains(&existing.mime)
                     || query.unsupported_mime.contains(&"all".to_owned()))
@@ -2302,7 +2321,7 @@ impl ModelController {
         m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
         let size = infos.size;
-        self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
+        self.write_media_update(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
         // The transfer's last event: after its progress, once nothing can fail it.
         let _ = tx_progress
@@ -2519,7 +2538,7 @@ impl ModelController {
             add_people: Some(missing),
             ..Default::default()
         };
-        self.update_media(library_id, existing.id, update, true, requesting_user)
+        self.write_media_update(library_id, existing.id, update, true, requesting_user)
             .await
     }
 
@@ -2794,7 +2813,7 @@ impl ModelController {
                 media: new_file,
             })
             .await?;
-        self.update_media(library_id, id.clone(), infos, false, requesting_user)
+        self.write_media_update(library_id, id.clone(), infos, false, requesting_user)
             .await?;
 
         if !library.crypt.unwrap_or_default() {
@@ -3175,7 +3194,7 @@ impl ModelController {
         let inserting = self.store.get_library_store(library_id)?;
         m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
+        self.write_media_update(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
         // Load thumbnail; the picture of a link is a page, not a picture.
@@ -3543,7 +3562,7 @@ impl ModelController {
         let inserting = self.store.get_library_store(library_id)?;
         m.save(async move { Ok(inserting.add_media(insert).await?) })
             .await?;
-        self.update_media(library_id, id.to_owned(), infos, false, requesting_user)
+        self.write_media_update(library_id, id.to_owned(), infos, false, requesting_user)
             .await?;
 
         if let Err(e) = self
@@ -5680,7 +5699,7 @@ impl ModelController {
             update.fps = video_stream.fps()
         }
 
-        self.update_media(
+        self.write_media_update(
             library_id,
             media_id.to_owned(),
             update,
@@ -5715,7 +5734,7 @@ impl ModelController {
         let source = media.source.unwrap_or_default();
         fill_stored_infos(&*m, &source, encryption_key.as_ref(), &mut update).await?;
 
-        self.update_media(
+        self.write_media_update(
             library_id,
             media_id.to_owned(),
             update,
@@ -5757,7 +5776,7 @@ impl ModelController {
 
         let update = image_infos(&mut m.stream).await?;
 
-        self.update_media(
+        self.write_media_update(
             library_id,
             media_id.to_owned(),
             update,
@@ -5858,7 +5877,7 @@ impl ModelController {
             kind: Some(FileType::Album),
             ..Default::default()
         };
-        self.update_media(
+        self.write_media_update(
             library_id,
             media_id.to_owned(),
             update,

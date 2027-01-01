@@ -17,6 +17,7 @@ use rs_plugin_common_interfaces::domain::{ItemWithRelations, Relations};
 
 use super::{Result, SqliteLibraryStore};
 use crate::model::Error;
+use crate::model::encrypted_medias::names_in_clear;
 use crate::{
     domain::{
         library::LibraryLimits,
@@ -1113,6 +1114,7 @@ impl SqliteLibraryStore {
         user_id: Option<String>,
     ) -> Result<()> {
         let changed = Error::ChangedSinceRead(media_id.to_string());
+        let in_clear = !names_in_clear(&update).is_empty();
         let id = media_id.to_string();
         let existing = self
             .get_media(media_id, user_id.clone())
@@ -1343,6 +1345,20 @@ impl SqliteLibraryStore {
         let written = self.connection.call( move |conn| {
             // All or nothing.
             let tx = conn.transaction()?;
+            // Its file may have been replaced by an encrypted one since it was read: what is
+            // in clear must not come back beside its record.
+            if in_clear
+                && tx
+                    .query_row(
+                        "SELECT record IS NOT NULL FROM medias WHERE id = ?",
+                        params![id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or(false)
+            {
+                return Ok(false);
+            }
             if let Some(record) = &update.record {
                 let written = tx.execute(
                     "UPDATE medias SET record = ?, recordv = recordv + 1

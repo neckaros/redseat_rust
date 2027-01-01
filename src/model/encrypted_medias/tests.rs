@@ -377,7 +377,11 @@ async fn an_encrypted_media_is_kept_and_read_as_sent() {
     assert_eq!(std::fs::read(&files[0]).unwrap(), sent);
 
     // The whole file, header included, with ranges of it.
-    for path in [ID.to_string(), format!("{ID}?raw=true")] {
+    for path in [
+        ID.to_string(),
+        format!("{ID}?raw=true"),
+        format!("{ID}?unsupportedMime=all"),
+    ] {
         assert_eq!(get(&mc, &path, None).await, (StatusCode::OK, sent.clone()));
         let (status, body) = get(&mc, &path, Some("bytes=10-99")).await;
         assert_eq!(status, StatusCode::PARTIAL_CONTENT);
@@ -552,6 +556,15 @@ async fn a_record_changes_from_the_one_that_was_read() {
     let same = store.get_media(ID, None).await.unwrap().unwrap().item;
     assert_eq!((same.record_revision, same.created), (Some(2), Some(77)));
 
+    // Nor what is in clear, from a change that began before the media had a record.
+    let raced = MediaForUpdate {
+        description: Some("a place".into()),
+        ..Default::default()
+    };
+    assert!(store.update_media(ID, raced, None).await.is_err());
+    let same = store.get_media(ID, None).await.unwrap().unwrap().item;
+    assert_eq!(same.description, None);
+
     // What is in clear changes without a record, and is seen by a sync.
     let (status, dated) = send_json(&mc, "PATCH", &path, &json!({ "created": 78 })).await;
     assert_eq!((status, &dated["created"]), (StatusCode::OK, &json!(78)));
@@ -589,6 +602,14 @@ async fn an_upload_key_only_changes_what_it_sent() {
         let (status, _) = call_as(&mc, key(), request).await;
         assert_eq!(status.is_success(), expected, "{status}");
     }
+    // Nor many at once.
+    let request = Request::patch(format!("/libraries/{LIBRARY}/medias"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({ "ids": [ID], "update": { "created": 5 } }).to_string(),
+        ))
+        .unwrap();
+    assert!(call_as(&mc, key(), request).await.0 == StatusCode::FORBIDDEN);
     let image = form("POST", &format!("/{ID}/image"), &[("image", &thumb(ID))]);
     assert!(call_as(&mc, key(), image).await.0.is_client_error());
     assert_eq!(
