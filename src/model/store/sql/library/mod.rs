@@ -48,6 +48,15 @@ pub(crate) const UNDO_MEDIA_RECORD: &str = concat!(
 
 // Constructor
 impl SqliteLibraryStore {
+    /// Runs `sql` as it is. For tests only.
+    #[cfg(test)]
+    pub async fn execute_batch(&self, sql: &'static str) -> Result<()> {
+        Ok(self
+            .connection
+            .call(move |conn| Ok(conn.execute_batch(sql)?))
+            .await?)
+    }
+
     pub async fn new(connection: Connection) -> Result<Self> {
         let new = Self { connection };
         new.migrate().await?;

@@ -40,15 +40,22 @@ INSERT INTO media_serie_mapping (media_ref, serie_ref, season, episode)
             AND has.season IS former.season AND has.episode IS former.episode
     );
 
--- The last rating and progress of each user.
-INSERT INTO ratings (type, ref, user_ref, rating, modified)
-    SELECT type, kept, user_ref, rating, modified
-    FROM same_file JOIN ratings ON type = 'media' AND ref = extra WHERE true
-    ON CONFLICT DO UPDATE SET rating = excluded.rating WHERE excluded.modified > modified;
-INSERT INTO media_progress (media_ref, user_ref, progress, modified)
-    SELECT kept, user_ref, progress, modified
-    FROM same_file JOIN media_progress ON media_ref = extra WHERE true
-    ON CONFLICT DO UPDATE SET progress = excluded.progress WHERE excluded.modified > modified;
+-- The last rating and progress of each user, chosen before any is written: the triggers
+-- date what is written from now.
+CREATE TEMP TABLE same_file_all AS
+    SELECT kept, extra AS media FROM same_file UNION SELECT kept, kept FROM same_file;
+INSERT OR REPLACE INTO ratings (type, ref, user_ref, rating)
+    SELECT 'media', kept, user_ref, rating FROM (
+        SELECT kept, media, user_ref, rating, row_number() OVER (
+            PARTITION BY kept, user_ref ORDER BY modified DESC, media <> kept) AS place
+        FROM same_file_all JOIN ratings ON type = 'media' AND ref = media
+    ) WHERE place = 1 AND media <> kept;
+INSERT OR REPLACE INTO media_progress (media_ref, user_ref, progress)
+    SELECT kept, user_ref, progress FROM (
+        SELECT kept, media, user_ref, progress, row_number() OVER (
+            PARTITION BY kept, user_ref ORDER BY modified DESC, media <> kept) AS place
+        FROM same_file_all JOIN media_progress ON media_ref = media
+    ) WHERE place = 1 AND media <> kept;
 
 INSERT OR IGNORE INTO shares (media_ref, platform, idex, params)
     SELECT kept, platform, idex, params FROM same_file JOIN shares ON media_ref = extra;
@@ -79,6 +86,7 @@ INSERT OR REPLACE INTO deleted (type, id, date)
     SELECT 'media', extra, round((julianday('now') - 2440587.5) * 86400.0 * 1000) FROM same_file;
 DELETE FROM medias WHERE id IN (SELECT extra FROM same_file);
 DROP TABLE same_file_faces;
+DROP TABLE same_file_all;
 DROP TABLE same_file;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_medias_one_per_file ON medias(source)

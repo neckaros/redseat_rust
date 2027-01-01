@@ -74,13 +74,13 @@ A media's `size` and `md5` are those of the plain file, never of what is stored:
 
 ### Conversion of the files of the first version
 
-`EncryptionUpgradeTask` (`src/tools/scheduler/encryption_upgrade.rs`) starts three minutes after the server and converts, one library and one file at a time, what is still in the first version (`src/model/library_crypt_upgrade.rs`), resting after each file as long as it took (a minute at most). The library stays usable: both versions are read.
+`EncryptionUpgradeTask` (`src/tools/scheduler/encryption_upgrade.rs`) starts three minutes after the server and converts, one library and one file at a time, what is still in the first version (`src/model/library_crypt_upgrade.rs`), resting after each file as long as it took (a minute at most). A second pass asked for meanwhile waits for the first. The library stays usable: both versions are read.
 
 - **On this machine**: the file is encrypted again beside itself (`.redseat-converting-<media id>`), checked, then renamed over the former one.
 - **On a plugin's storage**: the file is downloaded and uploaded again once, under a new name. The upload is read back (its header, its last chunk and its size), the media gets it, and the former file is removed once the new one was read again: cleaning the library removes files that are of no media. If it is gone, the media gets the former one back.
 - **Images**: as the AVIF conversion does, under the lock of the images, with a suffix of its own (`.encrypting`): both may work on a slot at once.
 - A file is replaced only while nobody reads or writes the library, and only if the media still has it. The task tries every two seconds and never waits in line, so it never holds up a reader; a long video only delays it.
-- Medias stored long ago had the size and hash of their encrypted file: they get those of the plain one, so a second upload of them is recognized.
+- Medias stored long ago had the size and hash of their encrypted file: they get those of the plain one, so a second upload of them is recognized. It is written before the file is replaced, so a server stopped in between leaves nothing wrong.
 - **Resuming**: what is left is found by reading the start of each file. A pass can be stopped at any moment. A file that can't be read (its disk is away) stays as it is, and the pass starts again a day later. So does a library whose folder of images is empty though it has thumbnails.
 - Once nothing is left the library says so in its key (`converted`) and the task has nothing more to do for it. The password it had stays with the key: backups made before have files it opens.
 - **Progress**: the log (`Scheduler`), a line a minute, then the totals.

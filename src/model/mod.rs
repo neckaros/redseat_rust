@@ -219,6 +219,8 @@ pub struct ModelController {
     /// lock for all libraries: updates are rare and short.
     pub library_update_lock: Arc<tokio::sync::Mutex<()>>,
     pub deleting_libraries: Arc<RwLock<HashSet<String>>>,
+    /// Held by a pass that converts the files of protected libraries: one at a time.
+    pub encryption_upgrade_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes migration creation against file mutations within each library. Mutations
     /// hold a read guard; creating the durable job briefly holds the matching write guard.
     pub library_encryption_gates: Arc<RwLock<HashMap<String, Arc<RwLock<()>>>>>,
@@ -270,6 +272,7 @@ impl ModelController {
             library_sign_ins: Default::default(),
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
+            encryption_upgrade_lock: Arc::new(tokio::sync::Mutex::new(())),
             library_encryption_gates: Arc::new(RwLock::new(HashMap::new())),
             ai_tag_locks: Arc::new(RwLock::new(HashMap::new())),
             tagging_write_gates: Arc::new(RwLock::new(HashMap::new())),

@@ -2266,9 +2266,15 @@ mod tests {
                      INSERT INTO media_serie_mapping (media_ref, serie_ref, season, episode) VALUES
                         ('kept', 's', 1, NULL), ('extra', 's', 1, NULL), ('extra', 's', 1, 2);
                      INSERT INTO ratings (type, ref, user_ref, rating) VALUES
-                        ('media', 'kept', 'u', 1), ('media', 'extra', 'u', 4), ('media', 'extra', 'v', 3);
-                     UPDATE ratings SET modified = 10;
-                     INSERT INTO media_progress (media_ref, user_ref, progress) VALUES ('extra', 'u', 9);
+                        ('media', 'kept', 'u', 1), ('media', 'extra', 'u', 4), ('media', 'extra', 'v', 3),
+                        ('media', 'third', 'u', 5);
+                     INSERT INTO media_progress (media_ref, user_ref, progress) VALUES
+                        ('kept', 'u', 7), ('extra', 'u', 8), ('third', 'u', 9);
+                     DROP TRIGGER updated_ratings; DROP TRIGGER updated_media_progress;
+                     UPDATE ratings SET modified = CASE ref
+                        WHEN 'kept' THEN 10 WHEN 'extra' THEN 20 ELSE 30 END;
+                     UPDATE media_progress SET modified = CASE media_ref
+                        WHEN 'kept' THEN 30 WHEN 'extra' THEN 10 ELSE 20 END;
                      PRAGMA user_version = 78;",
                 )?)
             })
@@ -2319,10 +2325,16 @@ mod tests {
             "kept1 kept12"
         );
         assert_eq!(
-            rows("SELECT ref || user_ref || count(*) FROM ratings GROUP BY ref, user_ref").await,
-            "keptu1 keptv1"
+            rows(
+                "SELECT ref || user_ref || CAST(rating AS INTEGER) FROM ratings ORDER BY user_ref"
+            )
+            .await,
+            "keptu5 keptv3"
         );
-        assert_eq!(rows("SELECT media_ref FROM media_progress").await, "kept");
+        assert_eq!(
+            rows("SELECT media_ref || progress FROM media_progress").await,
+            "kept7"
+        );
         assert_eq!(
             rows("SELECT id FROM deleted WHERE type = 'media' ORDER BY id").await,
             "extra third"

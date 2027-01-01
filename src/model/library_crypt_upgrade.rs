@@ -119,6 +119,9 @@ impl ModelController {
         library_id: &str,
         background: bool,
     ) -> RsResult<Option<UpgradeTotals>> {
+        // Another pass may be under way (a library restored meanwhile asks for one): both
+        // would write the same files beside those they replace.
+        let _pass = self.encryption_upgrade_lock.lock().await;
         let Some(secret) = (self.cache_get_library(library_id).await)
             .and_then(|library| library.password)
             .filter(|secret| FileKeys::parse(secret).is_ok_and(|keys| keys.to_convert()))
@@ -375,6 +378,11 @@ impl Pass<'_> {
             if file_state(original).await? != state {
                 return Ok(Upgrade::Gone);
             }
+        }
+        // Before the file is replaced: they are those of the plain file, right for both
+        // versions, and nothing would correct them once the file is in the second one.
+        self.correct_infos(media_id, size, hash).await?;
+        if let (Some(original), Some(path)) = (&original, staged.0.clone()) {
             fs::rename(&path, original).await?;
             staged.0 = None;
         }
@@ -390,8 +398,6 @@ impl Pass<'_> {
             self.replaced(&*storage, media_id, source, &new_source, size)
                 .await?;
         }
-
-        self.correct_infos(media_id, size, hash).await?;
         Ok(Upgrade::Converted)
     }
 

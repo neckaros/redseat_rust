@@ -358,6 +358,55 @@ async fn a_media_gets_its_former_file_back_when_the_new_one_is_gone() {
     assert_eq!(read(&mc, &id, None).await, b"photo");
 }
 
+/// Two passes at once would write the same files beside those they replace.
+#[tokio::test]
+async fn passes_are_made_one_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+    let mc = with_library(library(root.path(), Some(keys.stored().unwrap()))).await;
+    let (id, _) = former_media(&mc, root.path(), "file.bin", b"photo").await;
+    let (first, second) = tokio::join!(upgrade(&mc), upgrade(&mc));
+    assert_eq!(first.unwrap().converted, 1);
+    // All was done when its turn came.
+    assert_eq!(second, None);
+    assert_eq!(read(&mc, &id, None).await, b"photo");
+}
+
+/// A file is replaced once what is known of it is right: nothing corrects it after.
+#[tokio::test]
+async fn a_file_whose_infos_are_not_written_is_converted_later() {
+    for remote in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
+        let mut library = library(root.path(), Some(keys.stored().unwrap()));
+        if remote {
+            library.source = TestRemote::NAME.into();
+        }
+        let mc = with_library(library).await;
+        let (id, path) = former_media(&mc, root.path(), "file.bin", b"photo").await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .execute_batch(
+                "UPDATE medias SET size = 21, md5 = 'encrypted';
+                 CREATE TRIGGER fails BEFORE UPDATE OF md5 ON medias
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+            )
+            .await
+            .unwrap();
+        let totals = upgrade(&mc).await.unwrap();
+        assert_eq!((totals.converted, totals.failed), (0, 1));
+        assert!(!is_object(&std::fs::read(&path).unwrap()));
+        assert_eq!(read(&mc, &id, None).await, b"photo");
+
+        store.execute_batch("DROP TRIGGER fails;").await.unwrap();
+        assert_eq!(upgrade(&mc).await.unwrap().converted, 1);
+        let media = store.get_media(&id, None).await.unwrap().unwrap().item;
+        assert_eq!(media.size, Some(5));
+        assert_eq!(media.md5, Some(hash(b"photo")));
+        assert_eq!(read(&mc, &id, None).await, b"photo");
+    }
+}
+
 /// Without the disk of its images, a library isn't done.
 #[tokio::test]
 async fn a_library_whose_images_are_away_is_not_done() {
