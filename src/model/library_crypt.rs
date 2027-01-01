@@ -497,24 +497,6 @@ impl ModelController {
             .transpose()
     }
 
-    /// What the file `source` of a media is encrypted as: this media's, or another's when
-    /// both have the same file.
-    pub(crate) async fn media_subjects(
-        &self,
-        library_id: &str,
-        media_id: &str,
-        source: &str,
-    ) -> RsResult<Vec<Subject>> {
-        let store = self.store.get_library_store(library_id)?;
-        let mut subjects = vec![Subject::media(media_id)];
-        for id in store.get_media_ids_with_source(source).await? {
-            if id != media_id {
-                subjects.push(Subject::media(&id));
-            }
-        }
-        Ok(subjects)
-    }
-
     /// Bytes `start..=end` of a stored file, as many as it has, and the size of the file.
     /// `None` when its storage doesn't answer ranges, or doesn't say the size.
     async fn read_stored(

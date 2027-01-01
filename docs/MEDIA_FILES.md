@@ -64,7 +64,7 @@ Errors: `400 INVALID_ENCRYPTION { reason }` (the name of the error in the format
 
 The server can protect the files of a library (`passwordProtected`): it encrypts all it writes for it, media files and images, and decrypts them for its users, who never enter anything. It hides them from the storage they are on; the server has the key. Code: `src/model/library_crypt.rs`. The calls, and where the key is kept: `docs/LIBRARIES.md` "Protection by the server".
 
-Files are objects of the second version of the format (redseat-crypto, `docs/FORMAT_V2.md`), made with a random key of the library. Each says which file it is, and it is refused in the place of another: a media's file is `Subject::media(<media id>)`, an image the one of its slot, whatever its size and format (`image_subject`: `.series/<id>.Poster.small.webp` is the poster of that serie). A media whose file has another media's id is served when both have the same `source`.
+Files are objects of the second version of the format (redseat-crypto, `docs/FORMAT_V2.md`), made with a random key of the library. Each says which file it is, and it is refused in the place of another: a media's file is `Subject::media(<media id>)`, an image the one of its slot, whatever its size and format (`image_subject`: `.series/<id>.Poster.small.webp` is the poster of that serie).
 
 Files written by earlier servers are `[16-byte nonce][AES-256-CTR data]`, with a key made from a password. They are read as before, told apart by their first bytes, until they are converted (below). Nothing is written this way anymore: a library whose key can't be read, or that has none, is not written to.
 
@@ -160,6 +160,12 @@ plugin's storage would do slowly.
 On a disk, a name already taken gets a number (`video-2.mp4`). The name is taken by
 creating the file (`PathProvider::create_unused`), so two writes of the same name at once
 never share a file.
+
+**A file is one media's**: the database refuses a second media with the same `source`
+(`079 - ONE MEDIA PER FILE.sql`, which made one media of those that had the same file: the
+first added, with the tags, people, ratings and progress of the others). Such a refusal
+never removes the file, which is the other media's. The link of a virtual library's media
+is no file: several medias may have the same one.
 
 A plugin's storage gets only a finished file: its upload is sent when the writer is shut
 down. A write stopped before (which ends the upload's stream as a shutdown does) fails

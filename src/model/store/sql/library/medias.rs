@@ -877,25 +877,6 @@ impl SqliteLibraryStore {
         Ok(row)
     }
 
-    pub async fn media_source_has_other_references(
-        &self,
-        media_id: &str,
-        source: &str,
-    ) -> Result<bool> {
-        let media_id = media_id.to_string();
-        let source = source.to_string();
-        Ok(self
-            .connection
-            .call(move |conn| {
-                Ok(conn.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM medias WHERE source = ?1 AND id != ?2)",
-                    params![source, media_id],
-                    |row| row.get(0),
-                )?)
-            })
-            .await?)
-    }
-
     pub async fn get_media_ids_for_book(&self, book_id: &str) -> Result<Vec<String>> {
         let book_id = book_id.to_string();
         Ok(self
@@ -957,7 +938,6 @@ impl SqliteLibraryStore {
         Ok(rows)
     }
 
-    /// The medias whose file is `source`: one, unless a file is shared.
     /// Whether a thumbnail was ever written for a media.
     pub async fn has_thumbnails(&self) -> Result<bool> {
         Ok(self
@@ -972,36 +952,9 @@ impl SqliteLibraryStore {
             .await?)
     }
 
-    pub async fn get_media_ids_with_source(&self, source: &str) -> Result<Vec<String>> {
-        let source = source.to_string();
-        Ok(self
-            .connection
-            .call(move |conn| {
-                let mut query = conn.prepare("SELECT id FROM medias WHERE source = ?")?;
-                let rows = query.query_map([source], |row| row.get(0))?;
-                Ok(rows.collect::<std::result::Result<Vec<String>, _>>()?)
-            })
-            .await?)
-    }
-
-    /// Update the source field for a media record (used after re-encrypting plugin files)
-    pub async fn update_media_source(&self, media_id: &str, new_source: &str) -> Result<()> {
-        let id = media_id.to_string();
-        let source = new_source.to_string();
-        self.connection
-            .call(move |conn| {
-                conn.execute(
-                    "UPDATE medias SET source = ? WHERE id = ?",
-                    params![source, id],
-                )?;
-                Ok(())
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// Repoint every media row that shares one physical provider source.
-    pub async fn update_media_sources(&self, old_source: &str, new_source: &str) -> Result<usize> {
+    /// Gives the media whose file is `old_source` the file `new_source`: 0 when no media
+    /// has it anymore.
+    pub async fn replace_source(&self, old_source: &str, new_source: &str) -> Result<usize> {
         let old_source = old_source.to_string();
         let new_source = new_source.to_string();
         Ok(self
@@ -2241,71 +2194,140 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn updating_a_physical_source_repoints_every_media_reference() {
-        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
-        let store = SqliteLibraryStore::new(connection).await.unwrap();
-        for id in ["media-1", "media-2"] {
-            store
-                .add_media(
-                    MediaForAdd {
-                        name: format!("{id}.jpg"),
-                        source: Some("shared/source.jpg".to_string()),
-                        ..Default::default()
-                    }
-                    .into_insert_with_id(id.to_string()),
-                )
-                .await
-                .unwrap();
-        }
-
-        let updated = store
-            .update_media_sources("shared/source.jpg", "staged/source.jpg")
-            .await
-            .unwrap();
-
-        assert_eq!(updated, 2);
-        for id in ["media-1", "media-2"] {
-            assert_eq!(
-                store.get_media_source(id).await.unwrap().unwrap().source,
-                "staged/source.jpg"
-            );
-        }
+    async fn add_with_source(
+        store: &SqliteLibraryStore,
+        id: &str,
+        source: &str,
+    ) -> super::Result<()> {
+        let media = MediaForAdd {
+            name: format!("{id}.jpg"),
+            source: Some(source.to_string()),
+            ..Default::default()
+        };
+        store.add_media(media.into_insert_with_id(id.into())).await
     }
 
     #[tokio::test]
-    async fn shared_source_detection_excludes_the_media_being_removed() {
+    async fn a_file_is_one_medias() {
         let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
         let store = SqliteLibraryStore::new(connection).await.unwrap();
-        for id in ["first", "second"] {
-            store
-                .add_media(
-                    MediaForAdd {
-                        source: Some("shared/source.jpg".to_string()),
-                        name: id.to_string(),
-                        kind: FileType::Photo,
-                        mimetype: "image/jpeg".to_string(),
-                        ..Default::default()
-                    }
-                    .into_insert_with_id(id.to_string()),
-                )
+        add_with_source(&store, "first", "2026/photo.jpg")
+            .await
+            .unwrap();
+        assert!(
+            add_with_source(&store, "second", "2026/photo.jpg")
                 .await
-                .unwrap();
+                .is_err()
+        );
+        // Medias without a file, and the links of a virtual library.
+        for source in ["", "https://site.example/video|a.mp4", "magnet:?xt=a"] {
+            for id in ["a", "b"] {
+                add_with_source(&store, &format!("{id}{source}"), source)
+                    .await
+                    .unwrap();
+            }
         }
+    }
 
-        assert!(
-            store
-                .media_source_has_other_references("first", "shared/source.jpg")
-                .await
-                .unwrap()
+    /// The medias that had the same file before the database refused it.
+    #[tokio::test]
+    async fn medias_with_the_same_file_become_one() {
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = SqliteLibraryStore::new(connection).await.unwrap();
+        (store.connection)
+            .call(|conn| Ok(conn.execute_batch("DROP INDEX idx_medias_one_per_file;")?))
+            .await
+            .unwrap();
+        for (id, source) in [
+            ("kept", "photo.jpg"),
+            ("extra", "photo.jpg"),
+            ("third", "photo.jpg"),
+            ("alone", "other.jpg"),
+            ("link1", "https://site.example/a"),
+            ("link2", "https://site.example/a"),
+        ] {
+            add_with_source(&store, id, source).await.unwrap();
+        }
+        (store.connection)
+            .call(|conn| {
+                Ok(conn.execute_batch(
+                    "UPDATE medias SET added = 1, created = 50 WHERE id = 'kept';
+                     UPDATE medias SET added = 2, created = 20, movie = 'film' WHERE id = 'extra';
+                     UPDATE medias SET added = 3, created = 30, face_processed = 1 WHERE id = 'third';
+                     INSERT INTO media_tag_mapping (media_ref, tag_ref, confidence, model) VALUES
+                        ('kept', 'both', 40, 'm'), ('extra', 'both', 100, NULL),
+                        ('kept', 'mine', 100, NULL), ('extra', 'mine', 30, 'm'),
+                        ('third', 'new', 60, 'm');
+                     INSERT INTO people (id, name) VALUES ('ana', 'Ana');
+                     INSERT INTO people_faces (id, people_ref, embedding, media_ref)
+                        VALUES ('face', 'ana', x'00', 'third');
+                     INSERT INTO media_people_mapping (media_ref, people_ref, people_face_ref)
+                        VALUES ('third', 'ana', 'face');
+                     INSERT INTO media_serie_mapping (media_ref, serie_ref, season, episode) VALUES
+                        ('kept', 's', 1, NULL), ('extra', 's', 1, NULL), ('extra', 's', 1, 2);
+                     INSERT INTO ratings (type, ref, user_ref, rating) VALUES
+                        ('media', 'kept', 'u', 1), ('media', 'extra', 'u', 4), ('media', 'extra', 'v', 3);
+                     UPDATE ratings SET modified = 10;
+                     INSERT INTO media_progress (media_ref, user_ref, progress) VALUES ('extra', 'u', 9);
+                     PRAGMA user_version = 78;",
+                )?)
+            })
+            .await
+            .unwrap();
+        store.migrate().await.unwrap();
+
+        let rows = |sql: &'static str| {
+            let connection = store.connection.clone();
+            async move {
+                connection
+                    .call(move |conn| {
+                        let mut query = conn.prepare(sql)?;
+                        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+                        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?.join(" "))
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        assert_eq!(
+            rows("SELECT id FROM medias ORDER BY id").await,
+            "alone kept link1 link2"
         );
-        store.remove_media("second".to_string()).await.unwrap();
-        assert!(
-            !store
-                .media_source_has_other_references("first", "shared/source.jpg")
-                .await
-                .unwrap()
+        assert_eq!(
+            rows("SELECT movie || created || face_processed FROM medias WHERE id = 'kept'").await,
+            "film201"
         );
+        assert_eq!(
+            rows(
+                "SELECT media_ref || ':' || tag_ref || confidence || coalesce(model, '')
+                 FROM media_tag_mapping ORDER BY tag_ref"
+            )
+            .await,
+            "kept:both100 kept:mine100 kept:new60m"
+        );
+        assert_eq!(
+            rows("SELECT media_ref || people_face_ref FROM media_people_mapping").await,
+            "keptface"
+        );
+        assert_eq!(rows("SELECT media_ref FROM people_faces").await, "kept");
+        assert_eq!(
+            rows(
+                "SELECT media_ref || season || coalesce(episode, '') FROM media_serie_mapping
+                 ORDER BY episode"
+            )
+            .await,
+            "kept1 kept12"
+        );
+        assert_eq!(
+            rows("SELECT ref || user_ref || count(*) FROM ratings GROUP BY ref, user_ref").await,
+            "keptu1 keptv1"
+        );
+        assert_eq!(rows("SELECT media_ref FROM media_progress").await, "kept");
+        assert_eq!(
+            rows("SELECT id FROM deleted WHERE type = 'media' ORDER BY id").await,
+            "extra third"
+        );
+        assert!(add_with_source(&store, "again", "photo.jpg").await.is_err());
     }
 
     #[tokio::test]

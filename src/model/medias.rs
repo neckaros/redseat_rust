@@ -700,7 +700,7 @@ impl ModelController {
             .await
             .map(|iwr| iwr.item)
         {
-            file.discard().await?;
+            file.discard_duplicate(existing.source.as_deref()).await?;
             if let Some(tx) = tx_progress {
                 let _ = tx
                     .send(RsProgress {
@@ -1369,7 +1369,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.discard().await?;
+                m.discard_duplicate(existing.source.as_deref()).await?;
                 //let _ = tx_progress.send(RsProgress { id: upload_id.clone(), total: existing.size, current: existing.size, kind: RsProgressType::Duplicate(existing.id.clone()), filename: Some(existing.name.to_owned()) }).await;
                 return Err(Error::Duplicate(
                     existing.id.to_owned(),
@@ -1573,13 +1573,7 @@ impl ModelController {
         } else {
             None
         };
-        let subjects = match &keys {
-            Some(_) => {
-                self.media_subjects(library_id, media_id, &existing.source)
-                    .await?
-            }
-            None => Vec::new(),
-        };
+        let subjects = [Subject::media(media_id)];
         // A client-encrypted media is served without its header and thumbnail: the
         // client's range addresses that data part (see `RangeDefinition::within`).
         // Raw requests address the whole file and go through untouched.
@@ -2184,7 +2178,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.discard().await?;
+                m.discard_duplicate(existing.source.as_deref()).await?;
                 let _ = tx_progress
                     .send(RsProgress {
                         media: None,
@@ -3669,7 +3663,7 @@ impl ModelController {
     ) -> RsResult<AsyncReadPinBox> {
         let source = &media.source;
         if let Some(keys) = self.library_file_keys(library_id).await? {
-            let subjects = self.media_subjects(library_id, &media.id, source).await?;
+            let subjects = [Subject::media(&media.id)];
             let read = self
                 .plain_file(
                     storage,
@@ -3708,7 +3702,7 @@ impl ModelController {
             return Ok((path, None));
         };
         let source = media.source.clone().unwrap_or_default();
-        let subjects = self.media_subjects(library_id, &media.id, &source).await?;
+        let subjects = [Subject::media(&media.id)];
         let admin = &ConnectedUser::ServerAdmin;
         let plain = self
             .plain_file(storage, library_id, &source, &keys, &subjects, admin)
@@ -3734,7 +3728,7 @@ impl ModelController {
             storage.fill_infos(source, &mut infos).await?;
             return Ok(infos);
         };
-        let subjects = self.media_subjects(library_id, media_id, source).await?;
+        let subjects = [Subject::media(media_id)];
         if storage.local_path(source).is_some() {
             let plain = self
                 .plain_file(
@@ -5906,23 +5900,18 @@ impl ModelController {
         };
 
         if let Some(existing) = existing {
-            let shared_source = store
-                .media_source_has_other_references(media_id, &existing.source)
-                .await?;
-            if !shared_source {
-                let m = self.source_for_library_unchecked(&library_id).await?;
-                // Virtual providers leave external files untouched. For other providers,
-                // retain the entry on failure so deletion can be retried.
-                match m.remove(&existing.source).await {
-                    Ok(()) => {}
-                    Err(error) if is_missing_file_error(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                log_info(
-                    crate::tools::log::LogServiceType::Source,
-                    format!("Removed media source {}", existing.source),
-                );
+            let m = self.source_for_library_unchecked(&library_id).await?;
+            // Virtual providers leave external files untouched. For other providers,
+            // retain the entry on failure so deletion can be retried.
+            match m.remove(&existing.source).await {
+                Ok(()) => {}
+                Err(error) if is_missing_file_error(&error) => {}
+                Err(error) => return Err(error),
             }
+            log_info(
+                crate::tools::log::LogServiceType::Source,
+                format!("Removed media source {}", existing.source),
+            );
             store.remove_media(media_id.to_string()).await?;
             self.remove_media_from_embedding_index(library_id, media_id)
                 .await;

@@ -273,9 +273,9 @@ impl EncryptLibraryTask {
         if staged.exists() {
             fs::remove_file(&staged).await?;
         }
-        let (subject, former) = Self::item_subjects(mc, job, item).await?;
+        let subject = Self::item_subject(mc, job, item).await?;
         let input: AsyncReadPinBox = Box::pin(BufReader::new(fs::File::open(&path).await?));
-        let (input, _) = Self::plain_input(input, None, job, &former).await?;
+        let (input, _) = Self::plain_input(input, None, job, &subject).await?;
         let output: Pin<Box<dyn AsyncWrite + Send>> =
             Box::pin(BufWriter::new(fs::File::create(&staged).await?));
         Self::write_output(input, output, job, &subject).await?;
@@ -310,8 +310,8 @@ impl EncryptLibraryTask {
                 None,
             )
             .await?;
-        let (subject, former) = Self::item_subjects(mc, job, item).await?;
-        let (input, size) = Self::plain_input(file.stream, file.size, job, &former).await?;
+        let subject = Self::item_subject(mc, job, item).await?;
+        let (input, size) = Self::plain_input(file.stream, file.size, job, &subject).await?;
         let output_size = match (Self::keys(&job.target_password)?, size) {
             (Some(keys), Some(size)) => Some(keys.stored_size(&subject, size)?),
             (_, size) => size,
@@ -336,29 +336,20 @@ impl EncryptLibraryTask {
         stored.as_deref().map(FileKeys::parse).transpose()
     }
 
-    /// What an item is encrypted as once done, and what it may be now.
-    async fn item_subjects(
+    /// What an item is encrypted as, before the job and once done.
+    async fn item_subject(
         mc: &ModelController,
         job: &LibraryEncryptionJob,
         item: &LibraryEncryptionItem,
-    ) -> RsResult<(Subject, Vec<Subject>)> {
+    ) -> RsResult<Subject> {
         let Some(media_id) = &item.media_id else {
             let images = mc
                 .library_source_for_library_unchecked(&job.library_id)
                 .await?;
             let subject = image_file_subject(images.root(), std::path::Path::new(&item.source));
-            return Ok((subject.clone(), vec![subject]));
+            return Ok(subject);
         };
-        let store = mc.store.get_library_store(&job.library_id)?;
-        let source = store.get_media_source(media_id).await?;
-        let former = match source {
-            Some(media) => {
-                mc.media_subjects(&job.library_id, media_id, &media.source)
-                    .await?
-            }
-            None => Vec::new(),
-        };
-        Ok((Subject::media(media_id), former))
+        Ok(Subject::media(media_id))
     }
 
     /// The plain bytes of a stored file, in any version of the format, and their size.
@@ -366,10 +357,14 @@ impl EncryptLibraryTask {
         input: AsyncReadPinBox,
         stored_size: Option<u64>,
         job: &LibraryEncryptionJob,
-        expected: &[Subject],
+        subject: &Subject,
     ) -> RsResult<(AsyncReadPinBox, Option<u64>)> {
         match Self::keys(&job.source_password)? {
-            Some(keys) => (StoredStream::open(input).await?).decrypt(&keys, expected, stored_size),
+            Some(keys) => (StoredStream::open(input).await?).decrypt(
+                &keys,
+                std::slice::from_ref(subject),
+                stored_size,
+            ),
             None => Ok((input, stored_size)),
         }
     }
@@ -492,7 +487,7 @@ impl EncryptLibraryTask {
             .as_deref()
             .ok_or_else(|| RsError::Error("Remote encryption item was not staged".into()))?;
         let store = mc.store.get_library_store(&job.library_id)?;
-        let updated = store.update_media_sources(&item.source, staged).await?;
+        let updated = store.replace_source(&item.source, staged).await?;
         if updated == 0
             && store
                 .get_media_source(media_id)
@@ -701,9 +696,8 @@ mod tests {
             let (writer, mut reader) = duplex(1024);
             let written = async {
                 let size = Some(input.len() as u64);
-                let expected = [subject.clone()];
                 let input = Box::pin(std::io::Cursor::new(input));
-                let (input, _) = EncryptLibraryTask::plain_input(input, size, &job, &expected)
+                let (input, _) = EncryptLibraryTask::plain_input(input, size, &job, &subject)
                     .await
                     .unwrap();
                 EncryptLibraryTask::write_output(input, Box::pin(writer), &job, &subject)

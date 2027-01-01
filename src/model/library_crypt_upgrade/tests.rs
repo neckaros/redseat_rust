@@ -342,10 +342,7 @@ async fn a_media_gets_its_former_file_back_when_the_new_one_is_gone() {
     let (id, path) = former_media(&mc, root.path(), "file.bin", b"photo").await;
     let store = mc.store.get_library_store(LIBRARY).unwrap();
     let former = store.get_media_source(&id).await.unwrap().unwrap().source;
-    store
-        .update_media_sources(&former, "cleaned")
-        .await
-        .unwrap();
+    store.replace_source(&former, "cleaned").await.unwrap();
 
     let pass = Pass {
         mc: &mc,

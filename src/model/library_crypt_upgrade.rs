@@ -382,7 +382,7 @@ impl Pass<'_> {
             let (library, former, new) = (store.clone(), source.to_string(), new_source.clone());
             uploaded
                 .save(async move {
-                    library.update_media_sources(&former, &new).await?;
+                    library.replace_source(&former, &new).await?;
                     Ok(())
                 })
                 .await?;
@@ -411,7 +411,7 @@ impl Pass<'_> {
             .await;
         let store = self.mc.store.get_library_store(self.library_id)?;
         let (unused, result) = match checked {
-            Err(error) if store.update_media_sources(new, former).await? > 0 => (new, Err(error)),
+            Err(error) if store.replace_source(new, former).await? > 0 => (new, Err(error)),
             // The media was removed or got another file meanwhile.
             _ => (former, Ok(())),
         };

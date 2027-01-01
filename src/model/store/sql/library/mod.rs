@@ -721,6 +721,20 @@ impl SqliteLibraryStore {
                     );
                 }
 
+                if version < 79 {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "079 - ONE MEDIA PER FILE.sql"
+                    )))?;
+                    version = 79;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
                 // VACUUM is expensive on large media libraries; schema startup
                 // should be read-only once the database is current.
                 if initial_version != version {
