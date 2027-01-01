@@ -169,7 +169,7 @@ pub(crate) async fn sqlite_backup_reader(
     Ok(reader)
 }
 
-fn backup_media_version_key(md5: Option<String>, backup_file_id: &str) -> String {
+pub(crate) fn backup_media_version_key(md5: Option<String>, backup_file_id: &str) -> String {
     match md5.filter(|hash| !hash.is_empty()) {
         Some(hash) => format!("version:{hash}:{backup_file_id}"),
         None => format!("version:missing:{backup_file_id}"),

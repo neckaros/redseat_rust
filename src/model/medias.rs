@@ -1151,8 +1151,7 @@ impl ModelController {
         if reader.size == Some(0) {
             return Ok(None);
         }
-        let keys = self.library_file_keys(library_id).await?;
-        let mut reader = Self::plain_image(reader, &keys, &path).await?;
+        let mut reader = self.plain_image(library_id, reader, &path).await?;
         // Encrypted bytes: the client decrypts them with the media's IV.
         reader.mime = Some("application/octet-stream".to_string());
         Ok(Some(reader))

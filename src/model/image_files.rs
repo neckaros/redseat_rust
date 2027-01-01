@@ -636,8 +636,8 @@ mod tests {
             &provider, ".movies", "m1", kind, &None,
         )
         .await?;
-        let mut stream =
-            super::super::ModelController::library_image_stream(reader, &None, &path).await?;
+        let mc = super::super::ModelController::for_tests("images").await;
+        let mut stream = mc.library_image_stream("images", reader, &path).await?;
         let mut bytes = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut stream.stream, &mut bytes).await?;
         let mime = stream.mime.unwrap_or_default();

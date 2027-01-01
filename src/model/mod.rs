@@ -714,16 +714,18 @@ impl ModelController {
     }
 
     /// The image stored at `path` of the library's folder of images, decrypted in a library
-    /// the server protects (`keys`).
+    /// the server protects. The keys are read here, once the file is opened: the protection
+    /// may be turned on while the folder is held, and the file written after.
     async fn plain_image(
+        &self,
+        library_id: &str,
         reader: FileStreamResult<AsyncReadPinBox>,
-        keys: &Option<FileKeys>,
         path: &str,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
-        let Some(keys) = keys else {
+        let Some(keys) = self.library_file_keys(library_id).await? else {
             return Ok(reader);
         };
-        let mut reader = decrypt_stream(reader, keys, &[image_subject(path)]).await?;
+        let mut reader = decrypt_stream(reader, &keys, &[image_subject(path)]).await?;
         reader.accept_range = false;
         Ok(reader)
     }
@@ -749,12 +751,13 @@ impl ModelController {
 
     /// The image of a slot, stored at `path`, decrypted, with the media type of its bytes.
     async fn library_image_stream(
+        &self,
+        library_id: &str,
         reader: SourceRead,
-        keys: &Option<FileKeys>,
         path: &str,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
         if let SourceRead::Stream(reader) = reader {
-            with_sniffed_image_mime(Self::plain_image(reader, keys, path).await?).await
+            with_sniffed_image_mime(self.plain_image(library_id, reader, path).await?).await
         } else {
             Err(SourcesError::NotFound(Some("library_image - not a stream".to_string())).into())
         }
@@ -774,9 +777,6 @@ impl ModelController {
 
         let m = self.library_source_for_library(library_id).await?;
         let reader_response = Self::open_library_image_file(&m, folder, id, &kind, &size).await;
-        // Read once the file is opened: the protection may have been turned on or off since
-        // the folder is held, and the file written after.
-        let keys = self.library_file_keys(library_id).await?;
 
         if let Some(int_size) = size.clone() {
             if let Err(error) = &reader_response {
@@ -813,7 +813,9 @@ impl ModelController {
                                 None,
                             )
                             .await?;
-                        let reader = Self::plain_image(reader, &keys, &original_filepath).await?;
+                        let reader = self
+                            .plain_image(library_id, reader, &original_filepath)
+                            .await?;
                         let image = resize_image_reader(
                             reader.stream,
                             512,
@@ -843,7 +845,9 @@ impl ModelController {
                             ),
                         );
                         let reader = m.get_file(&source_filepath, None).await?;
-                        return Self::library_image_stream(reader, &keys, &source_filepath).await;
+                        return self
+                            .library_image_stream(library_id, reader, &source_filepath)
+                            .await;
                     }
                 }
             }
@@ -853,7 +857,8 @@ impl ModelController {
             m.remove(&source_filepath).await?;
             return Err(RsError::CorruptedImage);
         }
-        Self::library_image_stream(reader, &keys, &source_filepath).await
+        self.library_image_stream(library_id, reader, &source_filepath)
+            .await
     }
     pub async fn has_library_image(
         &self,

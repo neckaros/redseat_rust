@@ -47,6 +47,8 @@ use crate::{
 const SWAP_RETRY: Duration = Duration::from_secs(2);
 /// The longest rest after a file.
 const LONGEST_REST: Duration = Duration::from_secs(60);
+/// How long a storage has to show an upload while the library is held.
+const LONGEST_CHECK: Duration = Duration::from_secs(20);
 /// Between two progress lines in the log.
 const PROGRESS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// The start of the name of a file being converted, beside the one it replaces.
@@ -272,7 +274,11 @@ impl ModelController {
             }
             if changing {
                 self.set_encryption_progress(library_id, |progress| {
-                    progress.done = totals.converted + totals.current + totals.gone
+                    *progress = EncryptionProgress {
+                        done: totals.converted + totals.current + totals.gone,
+                        total: count as u64,
+                        last_error: None,
+                    }
                 });
             }
             if last_log.elapsed() >= PROGRESS_LOG_INTERVAL {
@@ -383,31 +389,34 @@ impl Pass<'_> {
     }
 
     async fn media(&self, media_id: &str, source: &str) -> RsResult<Upgrade> {
+        match self.convert_media(media_id, source).await {
+            // A file that is missing keeps the library from being done, as its disk may only
+            // be away: not the one of a media removed or replaced meanwhile.
+            Err(_) if !self.has_file(media_id, source).await? => Ok(Upgrade::Gone),
+            outcome => outcome,
+        }
+    }
+
+    /// Whether a media still has this file.
+    async fn has_file(&self, media_id: &str, source: &str) -> RsResult<bool> {
+        let store = self.mc.store.get_library_store(self.library_id)?;
+        let media = store.get_media_source(media_id).await?;
+        Ok(media.is_some_and(|media| media.source == source))
+    }
+
+    async fn convert_media(&self, media_id: &str, source: &str) -> RsResult<Upgrade> {
         if self.stopped().await {
             return Ok(Upgrade::Stopped);
         }
         let (mc, library_id, user) = (self.mc, self.library_id, &ConnectedUser::ServerAdmin);
         let store = mc.store.get_library_store(library_id)?;
-        let is_same = async || -> RsResult<bool> {
-            let media = store.get_media_source(media_id).await?;
-            Ok(media.is_some_and(|media| media.source == source))
-        };
         let storage = mc.source_for_library_unchecked(library_id).await?;
         let original = storage.local_path(source);
         let state = match &original {
             Some(path) => file_state(path).await?,
             None => None,
         };
-        let read = match storage.get_file(source, None).await {
-            Ok(read) => read,
-            // A file that is missing keeps the library from being done: its disk may only
-            // be away.
-            Err(error) if is_missing_file_error(&error) && !is_same().await? => {
-                return Ok(Upgrade::Gone);
-            }
-            Err(error) => return Err(error),
-        };
-        let read = read
+        let read = (storage.get_file(source, None).await?)
             .into_reader(Some(library_id), None, None, Some((mc.clone(), user)), None)
             .await?;
         let (mime, stored_size) = (read.mime.clone(), read.size);
@@ -497,8 +506,15 @@ impl Pass<'_> {
         let Some(held) = self.hold().await else {
             return Ok(Upgrade::Stopped);
         };
-        if !is_same().await? {
+        if !self.has_file(media_id, source).await? {
             return Ok(Upgrade::Gone);
+        }
+        if uploaded.is_some() {
+            // Cleaning the library removes the files that are of no media, as this one was
+            // until now: it holds the library too, so what is there now stays.
+            let check = self.check(&*storage, &written, &subject, size);
+            (tokio::time::timeout(LONGEST_CHECK, check).await)
+                .map_err(|_| RsError::Error("The storage doesn't answer".to_string()))??;
         }
         if let (Some(original), Some(path)) = (&original, staged.0.clone()) {
             if file_state(original).await? != state {
@@ -521,41 +537,18 @@ impl Pass<'_> {
                 })
                 .await?;
             drop(held);
-            self.replaced(&*storage, media_id, source, &new_source, size)
-                .await?;
-        }
-        Ok(Upgrade::Converted)
-    }
-
-    /// Removes the `former` file of a media that has its `new` one. Cleaning the library
-    /// removes the files that are of no media, which the new one was until now: if it is
-    /// gone, the media gets the former one back.
-    async fn replaced(
-        &self,
-        storage: &dyn Source,
-        media_id: &str,
-        former: &str,
-        new: &str,
-        size: u64,
-    ) -> RsResult<()> {
-        let checked = self
-            .check(storage, new, &Subject::media(media_id), size)
-            .await;
-        let store = self.mc.store.get_library_store(self.library_id)?;
-        let (unused, result) = match checked {
-            Err(error) if store.replace_source(new, former).await? > 0 => (new, Err(error)),
-            // The media was removed or got another file meanwhile.
-            _ => (former, Ok(())),
-        };
-        if let Err(error) = storage.remove(unused).await {
-            if !is_missing_file_error(&error) {
-                log_error(
-                    LogServiceType::Source,
-                    format!("Unable to remove {unused}, a file of media {media_id}: {error:#}"),
-                );
+            if let Err(error) = storage.remove(source).await {
+                if !is_missing_file_error(&error) {
+                    log_error(
+                        LogServiceType::Source,
+                        format!(
+                            "Unable to remove {source}, the former file of media {media_id}: {error:#}"
+                        ),
+                    );
+                }
             }
         }
-        result
+        Ok(Upgrade::Converted)
     }
 
     /// Checks that a converted file is there, whole.
@@ -569,6 +562,10 @@ impl Pass<'_> {
         let encrypted = self.keys.encrypts();
         // An empty file in clear has no range to read.
         if size == 0 && !encrypted {
+            let user = Some((self.mc.clone(), &ConnectedUser::ServerAdmin));
+            (storage.get_file(source, None).await?)
+                .into_reader(Some(self.library_id), None, None, user, None)
+                .await?;
             return Ok(());
         }
         let file = self
@@ -687,10 +684,16 @@ impl Pass<'_> {
             return Ok(false);
         }
         let keys = self.keys.clone().done();
-        let library = (self.mc.set_library_keys(self.library_id, keys.as_ref())).await?;
         // The files of the first version were converted first: the change starts now.
-        let goes_on = keys.is_some_and(|keys| keys.unfinished());
-        if self.keys.change().is_some() && !goes_on {
+        let goes_on = keys.as_ref().is_some_and(|keys| keys.unfinished());
+        let changed = self.keys.change().is_some() && !goes_on;
+        if changed {
+            // What the backups have of its files isn't read with what the library has now.
+            // Before the library says it is done: a server stopped in between does it again.
+            (self.mc.store.forget_backup_versions(self.library_id)).await?;
+        }
+        let library = (self.mc.set_library_keys(self.library_id, keys.as_ref())).await?;
+        if changed {
             self.mc.send_library(LibraryMessage {
                 action: ElementAction::Updated,
                 library,

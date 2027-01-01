@@ -657,31 +657,108 @@ async fn ranges_skip_the_header_of_a_file_its_client_encrypted_too() {
     assert!(read(&mc, &media.id, None).await == data);
 }
 
-/// Cleaning the library may remove an upload before its media has it: the media gets the
-/// former file back.
+/// Cleaning the library may remove an upload before its media has it: the media keeps its
+/// file, and is converted later.
 #[tokio::test]
-async fn a_media_gets_its_former_file_back_when_the_new_one_is_gone() {
-    let root = tempfile::tempdir().unwrap();
-    let keys = FileKeys::generate(Some(PASSWORD.to_string())).unwrap();
-    let secret = keys.stored().unwrap();
-    let mc = with_library(library(root.path(), Some(secret.clone()))).await;
-    let (id, path) = former_media(&mc, root.path(), "file.bin", b"photo").await;
-    let store = mc.store.get_library_store(LIBRARY).unwrap();
-    let former = store.get_media_source(&id).await.unwrap().unwrap().source;
-    store.replace_source(&former, "cleaned").await.unwrap();
+async fn a_media_keeps_its_file_when_its_upload_is_cleaned() {
+    for (protect, content) in [(true, &b"photo"[..]), (false, b"photo"), (false, b"")] {
+        let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = root.path();
+        let mc = in_clear(root, data.path(), true).await;
+        if !protect {
+            turn(&mc, true).await;
+            assert_eq!(upgrade(&mc).await.unwrap(), UpgradeTotals::default());
+        }
+        let id = add(&mc, "file.bin", content).await;
+        let former = files_in(root);
+        turn(&mc, protect).await;
+        let keys = keys_of(&mc).await.unwrap();
+        let pass = Pass {
+            mc: &mc,
+            library_id: LIBRARY,
+            secret: keys.stored().unwrap(),
+            keys,
+            background: false,
+        };
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        let source = store.get_media_source(&id).await.unwrap().unwrap().source;
+        let gate = mc.library_encryption_gate(LIBRARY).await;
+        let reading = gate.read_owned().await;
+        let (converted, ()) = tokio::join!(pass.media(&id, &source), async {
+            while files_in(root).len() < 2 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            for file in files_in(root) {
+                if !former.contains(&file) {
+                    std::fs::remove_file(file).unwrap();
+                }
+            }
+            drop(reading);
+        });
+        assert!(converted.is_err());
+        assert_eq!(files_in(root), former);
+        assert_eq!(read(&mc, &id, None).await, content);
+        assert!(upgrade(&mc).await.unwrap().complete());
+        assert_eq!(read(&mc, &id, None).await, content);
+    }
+}
 
-    let pass = Pass {
-        mc: &mc,
-        library_id: LIBRARY,
-        secret,
-        keys,
-        background: false,
-    };
-    let storage = mc.source_for_library_unchecked(LIBRARY).await.unwrap();
-    let replaced = pass.replaced(&*storage, &id, &former, "cleaned", 5).await;
-    assert!(replaced.is_err());
-    assert!(path.exists());
-    assert_eq!(read(&mc, &id, None).await, b"photo");
+/// A media removed once the pass listed it is no failure.
+#[tokio::test]
+async fn a_media_removed_meanwhile_is_gone() {
+    for remote in [false, true] {
+        let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mc = in_clear(root.path(), data.path(), remote).await;
+        let id = add(&mc, "file.bin", b"photo").await;
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        let source = store.get_media_source(&id).await.unwrap().unwrap().source;
+        turn(&mc, true).await;
+        let keys = keys_of(&mc).await.unwrap();
+        let pass = Pass {
+            mc: &mc,
+            library_id: LIBRARY,
+            secret: keys.stored().unwrap(),
+            keys,
+            background: false,
+        };
+        mc.remove_library_file(LIBRARY, &id, &ADMIN).await.unwrap();
+        let removed = pass.media(&id, &source).await.unwrap();
+        assert!(matches!(removed, Upgrade::Gone));
+    }
+}
+
+/// What a backup has of a library isn't read with the key it has after a change: the next
+/// one sends its files again.
+#[tokio::test]
+async fn a_backup_sends_the_files_again_after_a_change() {
+    let (root, data) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mc = in_clear(root.path(), data.path(), false).await;
+    let id = add(&mc, "file.bin", b"photo").await;
+    let backup = serde_json::json!({
+        "id": "backup", "name": "Backup", "source": "PathProvider", "library": LIBRARY,
+        "path": "", "size": 0, "maxVersions": 1, "maxDatabaseVersions": 1,
+    });
+    let backup = serde_json::from_value(backup).unwrap();
+    mc.store.add_backup(backup).await.unwrap();
+    for protect in [true, false] {
+        let name = format!("sent-{protect}");
+        let sent = serde_json::json!({
+            "backup": "backup", "library": LIBRARY, "file": id, "id": name, "path": "",
+            "hash": "", "sourcehash": format!("version:{}:{name}", hash(b"photo")),
+            "size": 5, "modified": 0, "added": i64::from(!protect),
+        });
+        let sent = serde_json::from_value(sent).unwrap();
+        mc.store.add_backup_file(sent).await.unwrap();
+        let last = async || {
+            let states = mc.store.get_backup_media_states("backup", LIBRARY).await;
+            states.unwrap().remove(0).source_hash
+        };
+        turn(&mc, protect).await;
+        assert!(last().await.contains(&hash(b"photo")));
+        assert!(upgrade(&mc).await.unwrap().complete());
+        assert_eq!(last().await, format!("version:missing:{name}"));
+    }
 }
 
 /// Two passes at once would write the same files beside those they replace.

@@ -23,6 +23,14 @@ carries its key (`docs/LIBRARIES.md` "Protection by the server"): give the backu
 when it goes to the same storage as the files. The package is sent again when the settings
 of the library or its key change, not only its database.
 
+# When the protection of a library is turned on or off
+
+A backup has the files of a library as they are stored, and its package has the key to read
+them. During a change both kinds of files are read with that key. Once the change is done
+they no longer are, so the next backup sends all the files of the library again
+(`forget_backup_versions`): a change of protection costs one full backup. A backup during
+which a change ends is made again right after, as are the files sent while it changed.
+
 # Version retention
 
 After each run, a backup keeps the newest `maxVersions` content versions of each

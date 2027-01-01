@@ -200,8 +200,7 @@ impl ModelController {
                 None,
             )
             .await?;
-        let keys = self.library_file_keys(library_id).await?;
-        with_sniffed_image_mime(Self::plain_image(source, &keys, path).await?).await
+        with_sniffed_image_mime(self.plain_image(library_id, source, path).await?).await
     }
 
     /// Serve a local entity image (non-external-ID path).

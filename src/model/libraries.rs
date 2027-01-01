@@ -460,7 +460,7 @@ impl ModelController {
             });
         }
         // Were it not to start now, it would with the server.
-        EncryptionUpgradeTask::schedule(self, Some(library_id), 0)
+        EncryptionUpgradeTask::ask(self, library_id)
             .await
             .map_err(key_error)?;
         self.get_library_encryption_status(library_id, requesting_user)
