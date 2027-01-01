@@ -40,7 +40,7 @@ impl RangeDefinition {
 
     /// The same request for a part of the file that starts `offset` bytes in and runs
     /// to its end, `len` bytes long when known: an encrypted media's data after its
-    /// header and thumbnail, or a password-encrypted file after its nonce. A suffix
+    /// header and thumbnail. A suffix
     /// range stays a suffix, kept within the part when its length is known. Sums
     /// saturate: a huge end reaches the end of the file, a huge start nothing.
     pub fn within(&self, offset: u64, len: Option<u64>) -> RangeDefinition {

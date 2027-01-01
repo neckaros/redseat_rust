@@ -108,7 +108,7 @@ async fn convert_library(
             if !usable {
                 return Ok(None);
             }
-            let key = mc.get_library_encryption_key(library_id).await;
+            let key = mc.library_file_keys(library_id).await?;
             Ok(Some((gate, key)))
         },
         true,

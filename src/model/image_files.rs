@@ -14,21 +14,16 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+use redseat_crypto::v2::Subject;
 use rs_plugin_common_interfaces::ImageType;
-use tokio::{
-    fs,
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
-};
+use tokio::{fs, io::AsyncWriteExt, sync::Mutex};
 
 use crate::{
-    error::{RsError, RsResult},
-    tools::{
-        encryption::{CtrDecryptReader, CtrEncryptWriter},
-        image_tools::{
-            ImageSize, PORTRAIT_QUALITY, POSTER_QUALITY, STORED_IMAGE_FORMAT, THUMB_QUALITY,
-            image_mime, reader_to_image, save_image_native,
-        },
+    error::RsResult,
+    model::library_crypt::{FileKeys, image_file_subject},
+    tools::image_tools::{
+        ImageSize, PORTRAIT_QUALITY, POSTER_QUALITY, STORED_IMAGE_FORMAT, THUMB_QUALITY,
+        image_mime, reader_to_image, save_image_native,
     },
 };
 
@@ -51,6 +46,9 @@ pub const IMAGE_FOLDERS: &[&str] = &[
 /// library encryption job leaves these files out: they are never read, and a pass
 /// removes the ones an interrupted pass left.
 pub(crate) const CONVERTING_SUFFIX: &str = ".converting";
+/// As [`CONVERTING_SUFFIX`], of an image being encrypted again: both conversions may work on
+/// the same slot at once.
+pub(crate) const ENCRYPTING_SUFFIX: &str = ".encrypting";
 
 /// Largest image a slot takes: an upload or a download past it is refused rather than
 /// held in memory.
@@ -150,7 +148,7 @@ fn has_extension(path: &Path, extension: &str) -> bool {
         .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case(extension))
 }
 
-async fn files_below(root: PathBuf) -> RsResult<Vec<PathBuf>> {
+pub(super) async fn files_below(root: PathBuf) -> RsResult<Vec<PathBuf>> {
     let mut result = Vec::new();
     let mut pending = vec![root];
     while let Some(folder) = pending.pop() {
@@ -203,7 +201,7 @@ pub async fn convert_library_images<F, Fut, G>(
 ) -> RsResult<ImageConversionTotals>
 where
     F: FnMut() -> Fut,
-    Fut: Future<Output = RsResult<Option<(G, Option<[u8; 32]>)>>>,
+    Fut: Future<Output = RsResult<Option<(G, Option<FileKeys>)>>>,
 {
     {
         let Some(_access) = access().await? else {
@@ -227,7 +225,7 @@ where
         };
         let started = Instant::now();
         let before = fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
-        let outcome = convert_image_file(&path, key, conversion_quality(folder)).await;
+        let outcome = convert_image_file(root, &path, key, conversion_quality(folder)).await;
         drop(guard);
         match outcome {
             ImageConversion::Converted | ImageConversion::Moved => {
@@ -260,15 +258,18 @@ where
 }
 
 /// Converts one `.avif` file to the `.webp` file of its slot, see [`ImageConversion`].
-/// `key` is the library's encryption key when the server encrypts its files.
+/// `key` has the library's keys when the server protects its files, `root` its images.
 pub async fn convert_image_file(
+    root: &Path,
     path: &Path,
-    key: Option<[u8; 32]>,
+    key: Option<FileKeys>,
     quality: u16,
 ) -> ImageConversion {
     let target = path.with_extension(IMAGE_EXTENSION);
     let staged = PathBuf::from(format!("{}{}", target.display(), CONVERTING_SUFFIX));
-    let result = convert_image_file_to(path, &target, &staged, key, quality).await;
+    let subject = image_file_subject(root, path);
+    let result =
+        convert_image_file_to(path, &target, &staged, key.as_ref(), &subject, quality).await;
     if !matches!(
         result,
         Ok(ImageConversion::Converted | ImageConversion::Moved)
@@ -279,7 +280,7 @@ pub async fn convert_image_file(
 }
 
 /// The length and modification time of a file, `None` when it is not there.
-async fn file_state(path: &Path) -> RsResult<Option<(u64, Option<SystemTime>)>> {
+pub(super) async fn file_state(path: &Path) -> RsResult<Option<(u64, Option<SystemTime>)>> {
     match fs::metadata(path).await {
         Ok(metadata) => Ok(Some((metadata.len(), metadata.modified().ok()))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
@@ -291,7 +292,8 @@ async fn convert_image_file_to(
     path: &Path,
     target: &Path,
     staged: &Path,
-    key: Option<[u8; 32]>,
+    key: Option<&FileKeys>,
+    subject: &Subject,
     quality: u16,
 ) -> RsResult<ImageConversion> {
     let Some(state) = file_state(path).await? else {
@@ -307,7 +309,7 @@ async fn convert_image_file_to(
     if stored.is_empty() {
         return Ok(ImageConversion::Failed("empty file".to_string()));
     }
-    let plain = decrypt(stored, key).await?;
+    let plain = decrypt(stored, key, subject).await?;
 
     let (replacement, converted) = match image_mime(&plain) {
         Some("image/avif") => {
@@ -325,12 +327,13 @@ async fn convert_image_file_to(
     };
 
     let mut file = fs::File::create(staged).await?;
-    file.write_all(&encrypt(&replacement, key).await?).await?;
+    file.write_all(&encrypt(replacement.clone(), key, subject)?)
+        .await?;
     file.sync_all().await?;
     drop(file);
 
     // Read back what is on the disk before the original goes.
-    let written = decrypt(fs::read(staged).await?, key).await?;
+    let written = decrypt(fs::read(staged).await?, key, subject).await?;
     if converted {
         let check = written.clone();
         tokio::task::spawn_blocking(move || {
@@ -359,26 +362,18 @@ async fn convert_image_file_to(
     })
 }
 
-async fn decrypt(data: Vec<u8>, key: Option<[u8; 32]>) -> RsResult<Vec<u8>> {
-    let Some(key) = key else {
-        return Ok(data);
-    };
-    let mut plain = Vec::new();
-    CtrDecryptReader::new(std::io::Cursor::new(data), &key)
-        .read_to_end(&mut plain)
-        .await?;
-    Ok(plain)
+async fn decrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> RsResult<Vec<u8>> {
+    match key {
+        Some(key) => key.decrypt(data, std::slice::from_ref(subject)).await,
+        None => Ok(data),
+    }
 }
 
-async fn encrypt(data: &[u8], key: Option<[u8; 32]>) -> RsResult<Vec<u8>> {
-    let Some(key) = key else {
-        return Ok(data.to_vec());
-    };
-    let mut writer = CtrEncryptWriter::new(Vec::new(), &key)
-        .map_err(|error| RsError::Error(error.to_string()))?;
-    writer.write_all(data).await?;
-    writer.shutdown().await?;
-    Ok(writer.into_inner())
+fn encrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> RsResult<Vec<u8>> {
+    match key {
+        Some(key) => key.encrypt(subject, &data),
+        None => Ok(data),
+    }
 }
 
 #[cfg(test)]
@@ -404,26 +399,33 @@ mod tests {
         save_image_native(image, ImageFormat::Jpeg, Some(90), true).unwrap()
     }
 
-    async fn write(path: &Path, data: &[u8], key: Option<[u8; 32]>) {
+    async fn write(root: &Path, path: &Path, data: &[u8], key: &Option<FileKeys>) {
         fs::create_dir_all(path.parent().unwrap()).await.unwrap();
-        fs::write(path, encrypt(data, key).await.unwrap())
-            .await
-            .unwrap();
+        let subject = image_file_subject(root, path);
+        let stored = encrypt(data.to_vec(), key.as_ref(), &subject).unwrap();
+        fs::write(path, stored).await.unwrap();
     }
 
-    async fn read(path: &Path, key: Option<[u8; 32]>) -> Vec<u8> {
-        decrypt(fs::read(path).await.unwrap(), key).await.unwrap()
+    async fn read(root: &Path, path: &Path, key: &Option<FileKeys>) -> Vec<u8> {
+        let subject = image_file_subject(root, path);
+        let stored = fs::read(path).await.unwrap();
+        decrypt(stored, key.as_ref(), &subject).await.unwrap()
     }
 
-    async fn convert_all(root: &Path, key: Option<[u8; 32]>) -> ImageConversionTotals {
-        convert_library_images(root, || async { Ok(Some(((), key))) }, false, |_| {})
-            .await
-            .unwrap()
+    async fn convert_all(root: &Path, key: &Option<FileKeys>) -> ImageConversionTotals {
+        convert_library_images(
+            root,
+            || async { Ok(Some(((), key.clone()))) },
+            false,
+            |_| {},
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
     async fn the_avif_images_of_a_library_become_webp() {
-        for key in [None, Some([7u8; 32])] {
+        for key in &[None, Some(FileKeys::generate(None).unwrap())] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             let thumb = root.join(".thumbs/media1.avif");
@@ -432,13 +434,13 @@ mod tests {
             let already = root.join(".thumbs/media2.webp");
             let elsewhere = root.join("other/file.avif");
             let stale = root.join(".series/serie1/1.2.Still.webp");
-            write(&thumb, AVIF_64X48, key).await;
-            write(&still, AVIF_80X120, key).await;
-            write(&downloaded, &jpeg(), key).await;
-            write(&already, b"RIFF\0\0\0\0WEBPVP8 already", key).await;
+            write(root, &thumb, AVIF_64X48, key).await;
+            write(root, &still, AVIF_80X120, key).await;
+            write(root, &downloaded, &jpeg(), key).await;
+            write(root, &already, b"RIFF\0\0\0\0WEBPVP8 already", key).await;
             let already_bytes = fs::read(&already).await.unwrap();
-            write(&elsewhere, AVIF_64X48, key).await;
-            write(&stale, &jpeg(), key).await;
+            write(root, &elsewhere, AVIF_64X48, key).await;
+            write(root, &stale, &jpeg(), key).await;
 
             let totals = convert_all(root, key).await;
             assert_eq!(totals.found, 3);
@@ -449,7 +451,7 @@ mod tests {
 
             for (path, size) in [(&thumb, (64, 48)), (&still, (80, 120))] {
                 assert!(!path.exists());
-                let webp = read(&path.with_extension("webp"), key).await;
+                let webp = read(root, &path.with_extension("webp"), key).await;
                 assert_eq!(image_mime(&webp), Some("image/webp"));
                 let decoded =
                     image::load_from_memory_with_format(&webp, ImageFormat::WebP).unwrap();
@@ -457,10 +459,16 @@ mod tests {
             }
             // The stale `.webp` of the still was replaced by its `.avif`'s image.
             assert_eq!(stale, still.with_extension("webp"));
-            assert_eq!(image_mime(&read(&stale, key).await), Some("image/webp"));
+            assert_eq!(
+                image_mime(&read(root, &stale, key).await),
+                Some("image/webp")
+            );
             // Another format is moved as it is.
             assert!(!downloaded.exists());
-            assert_eq!(read(&downloaded.with_extension("webp"), key).await, jpeg());
+            assert_eq!(
+                read(root, &downloaded.with_extension("webp"), key).await,
+                jpeg()
+            );
             // WebP files and files outside the image folders are left alone.
             assert_eq!(fs::read(&already).await.unwrap(), already_bytes);
             assert!(elsewhere.exists());
@@ -493,13 +501,13 @@ mod tests {
         let broken = root.join(".thumbs/broken.avif");
         let mut data = AVIF_64X48.to_vec();
         data.truncate(40);
-        write(&broken, &data, None).await;
+        write(root, &broken, &data, &None).await;
         let unknown = root.join(".thumbs/unknown.avif");
-        write(&unknown, b"not an image at all", None).await;
+        write(root, &unknown, b"not an image at all", &None).await;
         let empty = root.join(".thumbs/empty.avif");
-        write(&empty, b"", None).await;
+        write(root, &empty, b"", &None).await;
 
-        let totals = convert_all(root, None).await;
+        let totals = convert_all(root, &None).await;
         assert_eq!(totals.failed, 3);
         for path in [&broken, &unknown, &empty] {
             assert!(path.exists());
@@ -521,7 +529,13 @@ mod tests {
         let root = dir.path();
         let names = ["a", "b", "c", "d"];
         for name in names {
-            write(&root.join(format!(".thumbs/{name}.avif")), AVIF_64X48, None).await;
+            write(
+                root,
+                &root.join(format!(".thumbs/{name}.avif")),
+                AVIF_64X48,
+                &None,
+            )
+            .await;
         }
         // A pass stopped in the middle of a file: its staged file was written, the
         // slot not touched yet.
@@ -551,7 +565,7 @@ mod tests {
         assert!(!staged.exists());
 
         // The next pass does only what is left.
-        let totals = convert_all(root, None).await;
+        let totals = convert_all(root, &None).await;
         assert_eq!(totals.found, 2);
         assert_eq!(totals.converted, 2);
         for name in names {
@@ -567,7 +581,7 @@ mod tests {
     async fn leftovers_stay_while_the_library_is_not_available() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        write(&root.join(".thumbs/a.avif"), AVIF_64X48, None).await;
+        write(root, &root.join(".thumbs/a.avif"), AVIF_64X48, &None).await;
         let staged = root.join(format!(".thumbs/a.webp{CONVERTING_SUFFIX}"));
         fs::write(&staged, b"half").await.unwrap();
 
@@ -575,7 +589,7 @@ mod tests {
         // leftovers of an interrupted pass.
         let totals = convert_library_images(
             root,
-            || async { Ok(None::<((), Option<[u8; 32]>)>) },
+            || async { Ok(None::<((), Option<FileKeys>)>) },
             false,
             |_| {},
         )
@@ -590,14 +604,15 @@ mod tests {
     #[tokio::test]
     async fn a_file_replaced_during_its_conversion_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join(".thumbs/media.avif");
-        write(&path, AVIF_64X48, None).await;
+        let root = dir.path().to_path_buf();
+        let path = root.join(".thumbs/media.avif");
+        write(&root, &path, AVIF_64X48, &None).await;
         // A write of the slot while the conversion encodes: under the lock, the
         // `.avif` goes and the new `.webp` is written.
         let lock = IMAGE_FILES_LOCK.lock().await;
         let conversion = tokio::spawn({
             let path = path.clone();
-            async move { convert_image_file(&path, None, THUMB_QUALITY).await }
+            async move { convert_image_file(&root, &path, None, THUMB_QUALITY).await }
         });
         tokio::time::sleep(Duration::from_millis(300)).await;
         fs::remove_file(&path).await.unwrap();
@@ -620,9 +635,10 @@ mod tests {
             &provider, ".movies", "m1", kind, &None,
         )
         .await?;
-        let mut stream = super::super::ModelController::library_image_stream(reader, &None).await?;
+        let mut stream =
+            super::super::ModelController::library_image_stream(reader, &None, &path).await?;
         let mut bytes = Vec::new();
-        stream.stream.read_to_end(&mut bytes).await?;
+        tokio::io::AsyncReadExt::read_to_end(&mut stream.stream, &mut bytes).await?;
         let mime = stream.mime.unwrap_or_default();
         assert_eq!(stream.size, Some(bytes.len() as u64));
         Ok((path, mime, stream.name.unwrap_or_default()))
@@ -641,21 +657,33 @@ mod tests {
         ));
 
         // A converted slot: its `.webp`.
-        write(&root.join(".movies/m1.Poster.webp"), &avif_as_webp(), None).await;
+        write(
+            root,
+            &root.join(".movies/m1.Poster.webp"),
+            &avif_as_webp(),
+            &None,
+        )
+        .await;
         let (path, mime, name) = open(root, &kind).await.unwrap();
         assert_eq!(path, ".movies/m1.Poster.webp");
         assert_eq!(mime, "image/webp");
         assert_eq!(name, "m1.Poster.webp");
 
         // A slot not converted yet: its `.avif`, before a stale `.webp`.
-        write(&root.join(".movies/m1.Poster.avif"), AVIF_64X48, None).await;
+        write(
+            root,
+            &root.join(".movies/m1.Poster.avif"),
+            AVIF_64X48,
+            &None,
+        )
+        .await;
         let (path, mime, name) = open(root, &kind).await.unwrap();
         assert_eq!(path, ".movies/m1.Poster.avif");
         assert_eq!(mime, "image/avif");
         assert_eq!(name, "m1.Poster.avif");
 
         // The file name does not say what the bytes are.
-        write(&root.join(".movies/m1.Poster.avif"), &jpeg(), None).await;
+        write(root, &root.join(".movies/m1.Poster.avif"), &jpeg(), &None).await;
         let (_, mime, name) = open(root, &kind).await.unwrap();
         assert_eq!(mime, "image/jpeg");
         assert_eq!(name, "m1.Poster.jpg");

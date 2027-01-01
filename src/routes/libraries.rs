@@ -6,7 +6,7 @@ use crate::{
     model::{
         ModelController,
         deleted::DeletedQuery,
-        libraries::{LibraryEncryptionRequest, ServerLibraryForAdd, ServerLibraryForUpdate},
+        libraries::{ServerLibraryForAdd, ServerLibraryForUpdate},
         media_progresses::MediaProgressesQuery,
         media_ratings::MediaRatingsQuery,
         users::ConnectedUser,
@@ -20,11 +20,11 @@ use axum::{
     Json, Router,
     extract::{Multipart, Path, Query, State},
     middleware,
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{delete, get, patch, post, put},
 };
 use futures::TryStreamExt;
-use hyper::StatusCode;
+use hyper::{StatusCode, header};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
@@ -49,6 +49,7 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/encryption", get(handler_encryption_status))
         .route("/:id/encryption", put(handler_encryption_put))
         .route("/:id/encryption", delete(handler_encryption_delete))
+        .route("/:id/encryption/key", get(handler_encryption_key))
         .route("/:id/keyring", put(handler_keyring_put))
         .route("/:id/deleted", get(handler_list_deleted))
         .route("/:id/progresses", get(handler_list_progress))
@@ -73,14 +74,14 @@ async fn handler_encryption_status(
     )))
 }
 
+/// Older clients send a password: it isn't read, the server makes the key.
 async fn handler_encryption_put(
     Path(library_id): Path<String>,
     State(mc): State<ModelController>,
     user: ConnectedUser,
-    Json(request): Json<LibraryEncryptionRequest>,
 ) -> Result<(StatusCode, Json<Value>)> {
     let status = mc
-        .request_library_encryption_change(&library_id, Some(request.password), &user)
+        .request_library_encryption_change(&library_id, true, &user)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(json!(status))))
 }
@@ -91,9 +92,22 @@ async fn handler_encryption_delete(
     user: ConnectedUser,
 ) -> Result<(StatusCode, Json<Value>)> {
     let status = mc
-        .request_library_encryption_change(&library_id, None, &user)
+        .request_library_encryption_change(&library_id, false, &user)
         .await?;
     Ok((StatusCode::ACCEPTED, Json(json!(status))))
+}
+
+/// The key that opens the files of the library without the server, for an admin to keep.
+async fn handler_encryption_key(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<impl IntoResponse> {
+    let key = mc.library_recovery_key(&library_id, &user).await?;
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "recoveryKey": key })),
+    ))
 }
 
 async fn handler_keyring_put(

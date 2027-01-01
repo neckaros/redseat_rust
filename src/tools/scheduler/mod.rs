@@ -29,6 +29,7 @@ use super::{
 pub mod backup;
 pub mod embedding;
 pub mod encrypt_library;
+pub mod encryption_upgrade;
 pub mod face_recognition;
 pub mod gps_repair;
 pub mod iptv_refresh;
@@ -326,6 +327,7 @@ pub enum RsTaskType {
     Face,
     RequestProgress,
     EncryptLibrary,
+    EncryptionUpgrade,
     IptvRefresh,
     Embedding,
     WebpImages,
@@ -375,6 +377,11 @@ impl RsSchedulerItem {
             }
             RsTaskType::Embedding => {
                 let deserialized: EmbeddingTask = serde_json::from_str(&self.task)?;
+                Ok(Box::pin(deserialized))
+            }
+            RsTaskType::EncryptionUpgrade => {
+                let deserialized: encryption_upgrade::EncryptionUpgradeTask =
+                    serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
             RsTaskType::WebpImages => {

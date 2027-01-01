@@ -53,6 +53,8 @@ pub mod async_reader_progress;
 pub mod error;
 pub mod path_provider;
 pub mod plugin_provider;
+#[cfg(test)]
+pub mod test_remote;
 pub mod virtual_provider;
 
 pub type AsyncReadPinBox = Pin<Box<dyn AsyncRead + Send + Sync>>;
@@ -64,6 +66,17 @@ pub fn is_missing_file_error(error: &crate::Error) -> bool {
         crate::Error::Source(SourcesError::NotFound(_)) => true,
         _ => false,
     }
+}
+
+/// Whether a media was refused as its file is another media's already.
+fn is_file_of_another_media(error: &crate::Error) -> bool {
+    use rusqlite::{Error::SqliteFailure, ffi::SQLITE_CONSTRAINT_UNIQUE};
+    matches!(
+        error,
+        crate::Error::Model(Error::TokioRusqlite(tokio_rusqlite::Error::Rusqlite(
+            SqliteFailure(failure, Some(message)),
+        ))) if failure.extended_code == SQLITE_CONSTRAINT_UNIQUE && message.contains("medias.source")
+    )
 }
 
 /// The user agent of the server's reads (and of the plugins' `rs_http_request` calls)
@@ -1340,8 +1353,20 @@ impl UnsavedFile {
         Ok(())
     }
 
+    /// [`UnsavedFile::discard`] for a file `existing` (the file of a media) is the same as:
+    /// kept when the storage wrote it in the place of that one.
+    pub async fn discard_duplicate(mut self, existing: Option<&str>) -> RsResult<()> {
+        match self.source().await {
+            Ok(source) if Some(source.as_str()) == existing => {
+                drop(self.saved());
+                Ok(())
+            }
+            _ => self.discard().await,
+        }
+    }
+
     /// Saves the file as a media by `insert` (its database row), and keeps it once that
-    /// worked. Runs apart from the caller: a caller dropped meanwhile must not remove the
+    /// worked, or when it is another media's: a storage may give one it already has. Runs apart from the caller: a caller dropped meanwhile must not remove the
     /// file of a row the database still writes.
     pub async fn save<F>(self, insert: F) -> RsResult<()>
     where
@@ -1349,7 +1374,7 @@ impl UnsavedFile {
     {
         tokio::spawn(async move {
             let inserted = insert.await;
-            if inserted.is_ok() {
+            if inserted.as_ref().err().is_none_or(is_file_of_another_media) {
                 drop(self.saved());
             }
             inserted
@@ -1515,6 +1540,45 @@ mod unsaved_file_tests {
             .await;
         assert!(failed.is_err());
         assert!(gone(&root.path().join("failed.bin")).await);
+    }
+
+    /// A storage may write a file in the place of a media's, and say so by its name.
+    #[tokio::test]
+    async fn the_file_of_another_media_is_never_removed() {
+        use crate::domain::media::{MediaForAdd, MediaForAddExt};
+        use crate::model::store::sql::library::SqliteLibraryStore;
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("photo.bin");
+        let connection = tokio_rusqlite::Connection::open_in_memory().await.unwrap();
+        let store = std::sync::Arc::new(SqliteLibraryStore::new(connection).await.unwrap());
+        let add = |id: &str| {
+            let media = MediaForAdd {
+                name: id.to_string(),
+                source: Some("photo.bin".to_string()),
+                ..Default::default()
+            };
+            let (store, insert) = (store.clone(), media.into_insert_with_id(id.to_string()));
+            async move { Ok(store.add_media(insert).await?) }
+        };
+        let file = written(root.path(), "photo.bin").await;
+        file.save(add("first")).await.unwrap();
+
+        let again = || {
+            let storage = PathProvider::new_for_local(root.path().to_path_buf());
+            UnsavedFile::written(Box::new(storage), "photo.bin".to_string())
+        };
+        assert!(again().save(add("second")).await.is_err());
+        (again().discard_duplicate(Some("photo.bin")))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(path.exists());
+
+        (again().discard_duplicate(Some("other.bin")))
+            .await
+            .unwrap();
+        assert!(!path.exists());
     }
 
     #[tokio::test]

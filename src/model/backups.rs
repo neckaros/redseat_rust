@@ -983,9 +983,32 @@ impl ModelController {
         name: String,
         library: Option<ServerLibrary>,
     ) -> RsResult<BackupFile> {
+        // The settings of the library and its key come before its database, to restore it.
+        let settings = match library {
+            Some(library) => {
+                let settings = serde_json::to_vec(&ServerLibraryForAdd {
+                    name: library.name,
+                    source: library.source,
+                    root: library.root,
+                    settings: library.settings,
+                    kind: library.kind,
+                    crypt: library.crypt,
+                    credentials: library.credentials,
+                    plugin: library.plugin,
+                    password: library.password,
+                    keyring: library.keyring,
+                })?;
+                let mut start = (settings.len() as i32).to_le_bytes().to_vec();
+                start.extend_from_slice(&settings);
+                start
+            }
+            None => Vec::new(),
+        };
+        // A change of either makes a new backup: a former key doesn't open the files.
         let sourcehash = {
             let mut file = File::open(&path).await?;
             let mut hasher = Sha256::new();
+            hasher.update(&settings);
             let mut buf = vec![0u8; 1024 * 1024];
             loop {
                 let n = tokio::io::AsyncReadExt::read(&mut file, &mut buf).await?;
@@ -1012,44 +1035,9 @@ impl ModelController {
             );
             Ok(exist)
         } else {
-            let file = File::open(path.clone()).await?;
-
-            let metadata = file.metadata().await?;
-            let mut file_size = metadata.len();
-
-            let file_content = fs::read(path).await?;
-
-            let reader = if let Some(library) = library {
-                let library_add = ServerLibraryForAdd {
-                    name: library.name,
-                    source: library.source,
-                    root: library.root,
-                    settings: library.settings,
-                    kind: library.kind,
-                    crypt: library.crypt,
-                    credentials: library.credentials,
-                    plugin: library.plugin,
-                    password: library.password,
-                    keyring: library.keyring,
-                };
-                // Create prefix
-                let json_str = serde_json::to_string(&library_add)?;
-                let json_bytes = json_str.as_bytes();
-                let size = json_bytes.len() as i32;
-                let size_bytes = size.to_le_bytes();
-
-                // Combine everything into a single buffer
-                let mut combined_data = Vec::new();
-                combined_data.extend_from_slice(&size_bytes);
-                combined_data.extend_from_slice(json_bytes);
-                combined_data.extend_from_slice(&file_content);
-
-                file_size += 4 + json_bytes.len() as u64;
-
-                combined_data
-            } else {
-                file_content
-            };
+            let mut reader = settings;
+            reader.extend_from_slice(&fs::read(path).await?);
+            let file_size = reader.len() as u64;
 
             println!("Backup {} prepared", file_id);
             let async_reader: AsyncReadPinBox = Box::pin(Cursor::new(reader));
@@ -1328,6 +1316,54 @@ mod tests {
             name: None,
             cleanup: None,
         }
+    }
+
+    /// The package restores a library with its key: a new key makes a new package, though
+    /// its database is the same.
+    #[tokio::test]
+    async fn a_library_with_a_new_key_is_backed_up_again() {
+        let folder = tempfile::tempdir().unwrap();
+        let mc = ModelController::for_tests("library").await;
+        let backup = Backup {
+            id: "backup".into(),
+            source: "PathProvider".into(),
+            library: Some("library".into()),
+            path: folder.path().join("backup").to_string_lossy().to_string(),
+            ..serde_json::from_value(serde_json::json!({
+                "id": "", "name": "", "source": "", "path": "", "size": 0,
+                "maxVersions": 2, "maxDatabaseVersions": 2
+            }))
+            .unwrap()
+        };
+        let library = ServerLibrary {
+            id: "library".into(),
+            root: Some("root".into()),
+            ..Default::default()
+        };
+        mc.store.add_library(library).await.unwrap();
+        mc.store.add_backup(backup.clone()).await.unwrap();
+        let database = folder.path().join("database");
+        fs::write(&database, b"the same database").await.unwrap();
+        let send = async |password: &str| {
+            let library = ServerLibrary {
+                id: "library".into(),
+                password: Some(password.into()),
+                ..Default::default()
+            };
+            mc.upload_backup_path(
+                backup.clone(),
+                "db",
+                database.clone(),
+                "db".to_string(),
+                Some(library),
+            )
+            .await
+            .unwrap()
+            .id
+        };
+        let first = send("a key").await;
+        assert_eq!(send("a key").await, first);
+        assert_ne!(send("another key").await, first);
     }
 
     async fn encrypted_backup(plain: &[u8], key: &[u8; 32]) -> Vec<u8> {

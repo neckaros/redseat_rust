@@ -218,13 +218,15 @@ its entity relationship.
 - `delete-completed`
 - `delete-failed: ...`
 
-Password-encryption maintenance emits these messages while the library's file
-operations are temporarily unavailable:
+Protecting a library, or stopping to (`docs/LIBRARIES.md` "Protection by the server"),
+emits these messages while the library's file operations are temporarily unavailable:
 
 - `encryption-running`
 - `encryption-retry: ...`
 - `encryption-failed: ...`
 - `encryption-completed`
+
+The conversion of the files earlier servers encrypted sends none: the library stays usable.
 
 A `channels` event carries `{ library, channels: [{ action, channel }] }`. The
 channel object is the one returned by `GET /libraries/{libraryId}/channels`: it

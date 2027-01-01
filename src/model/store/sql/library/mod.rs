@@ -48,6 +48,15 @@ pub(crate) const UNDO_MEDIA_RECORD: &str = concat!(
 
 // Constructor
 impl SqliteLibraryStore {
+    /// Runs `sql` as it is. For tests only.
+    #[cfg(test)]
+    pub async fn execute_batch(&self, sql: &'static str) -> Result<()> {
+        Ok(self
+            .connection
+            .call(move |conn| Ok(conn.execute_batch(sql)?))
+            .await?)
+    }
+
     pub async fn new(connection: Connection) -> Result<Self> {
         let new = Self { connection };
         new.migrate().await?;
@@ -713,6 +722,20 @@ impl SqliteLibraryStore {
                         "078 - MEDIA RECORD.sql"
                     )))?;
                     version = 78;
+                    tx.pragma_update(None, "user_version", version)?;
+                    tx.commit()?;
+                    log_info(
+                        LogServiceType::Database,
+                        format!("Update Library Database to version: {}", version),
+                    );
+                }
+
+                if version < 79 {
+                    let tx = conn.transaction()?;
+                    tx.execute_batch(&String::from_utf8_lossy(include_bytes!(
+                        "079 - ONE MEDIA PER FILE.sql"
+                    )))?;
+                    version = 79;
                     tx.pragma_update(None, "user_version", version)?;
                     tx.commit()?;
                     log_info(

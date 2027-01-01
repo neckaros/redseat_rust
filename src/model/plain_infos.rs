@@ -1,5 +1,5 @@
 //! Size and hash (`size`, `md5`) of the files of a library: always those of the file itself,
-//! never of what a password-encrypted library stores, whose hash changes at each write.
+//! never of what a library protected by the server stores, whose hash changes at each write.
 
 use std::{
     pin::Pin,
@@ -8,16 +8,9 @@ use std::{
 
 use rs_plugin_common_interfaces::domain::media::MediaForUpdate;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{
-    error::RsResult,
-    plugins::sources::Source,
-    tools::{
-        encryption::{CTR_NONCE_SIZE, CtrDecryptReader},
-        file_tools::get_mime_from_filename,
-    },
-};
+use crate::{error::RsResult, plugins::sources::Source, tools::file_tools::get_mime_from_filename};
 
 /// Writes a file, hashing what goes through. Put it around the encryption, so it sees the
 /// plain bytes: the hash costs no second read, and a plugin's storage no download.
@@ -34,6 +27,11 @@ pub struct WrittenFile {
 }
 
 impl WrittenFile {
+    /// Its size and hash.
+    pub fn into_parts(self) -> (u64, String) {
+        (self.size, self.hash)
+    }
+
     /// Over the infos its storage gave, if any: those of an encrypted file aren't the file's.
     fn fill(self, encrypted: bool, infos: &mut MediaForUpdate) {
         infos.size = Some(self.size);
@@ -50,6 +48,11 @@ impl<W> HashingWriter<W> {
             hasher: Sha256::new(),
             size: 0,
         }
+    }
+
+    /// The bytes written so far.
+    pub fn size(&self) -> u64 {
+        self.size
     }
 
     /// Drops the writer, which was shut down before: what it wrote.
@@ -104,25 +107,8 @@ pub async fn fill_written_infos(
     filled
 }
 
-/// Reads the infos of a file already in the library. In a password-encrypted one (`key`), a
-/// file on disk is decrypted; one of a plugin's storage isn't downloaded, its hash left unset.
-pub async fn fill_stored_infos(
-    storage: &dyn Source,
-    source: &str,
-    key: Option<&[u8; 32]>,
-    infos: &mut MediaForUpdate,
-) -> RsResult<()> {
-    let Some(key) = key else {
-        return storage.fill_infos(source, infos).await;
-    };
-    let Some(path) = storage.local_path(source) else {
-        storage.fill_infos(source, infos).await?;
-        infos.md5 = None;
-        infos.size = infos.size.map(|size| size.saturating_sub(CTR_NONCE_SIZE));
-        return Ok(());
-    };
-    let file = tokio::fs::File::open(&path).await?;
-    let mut plain = CtrDecryptReader::new(file, key);
+/// Hashes what is left of a file, without keeping it.
+pub async fn hash_file(mut plain: impl AsyncRead + Unpin) -> RsResult<WrittenFile> {
     let mut hashed = HashingWriter::new(tokio::io::sink());
     let mut buffer = vec![0u8; 1024 * 1024];
     loop {
@@ -130,32 +116,32 @@ pub async fn fill_stored_infos(
         if read == 0 {
             break;
         }
-        tokio::io::AsyncWriteExt::write_all(&mut hashed, &buffer[..read]).await?;
+        hashed.write_all(&buffer[..read]).await?;
     }
-    fill_written_infos(storage, source, true, hashed.written(), infos).await
+    Ok(hashed.written())
 }
 
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncWriteExt;
 
-    use super::*;
-    use crate::{
-        plugins::sources::path_provider::PathProvider, tools::encryption::CtrEncryptWriter,
-    };
+    use redseat_crypto::v2::Subject;
 
-    /// The same file twice has the same hash, though encrypted differently each time, when it
-    /// is written and when it is read again.
+    use super::*;
+    use crate::{model::library_crypt::FileKeys, plugins::sources::path_provider::PathProvider};
+
+    /// The same file twice has the same hash, though encrypted differently each time.
     #[tokio::test]
     async fn an_encrypted_file_keeps_the_size_and_hash_of_the_plain_one() {
         let root = tempfile::tempdir().unwrap();
         let storage = PathProvider::new_for_local(root.path().to_path_buf());
-        let key = [7u8; 32];
+        let keys = FileKeys::generate(None).unwrap();
         let plain = b"the same photo".repeat(200_000);
         let hash = format!("{:x}", Sha256::digest(&plain));
         for name in ["first", "second"] {
             let (source, file) = storage.writer(name, None, None).await.unwrap();
-            let mut file = HashingWriter::new(CtrEncryptWriter::new(file, &key).unwrap());
+            let file = keys.writer(&Subject::media(name), file).unwrap();
+            let mut file = HashingWriter::new(file);
             file.write_all(&plain).await.unwrap();
             file.shutdown().await.unwrap();
             let source = source.await.unwrap().unwrap();
@@ -169,14 +155,10 @@ mod tests {
                 .unwrap();
             assert_eq!(infos.size, Some(plain.len() as u64));
             assert_eq!(infos.md5.as_deref(), Some(hash.as_str()));
-
-            let mut infos = MediaForUpdate::default();
-            fill_stored_infos(&storage, &source, Some(&key), &mut infos)
-                .await
-                .unwrap();
-            assert_eq!(infos.size, Some(plain.len() as u64));
-            assert_eq!(infos.md5.as_deref(), Some(hash.as_str()));
         }
+        // And when a file is read again.
+        let (size, read) = hash_file(plain.as_slice()).await.unwrap().into_parts();
+        assert_eq!((size, read), (plain.len() as u64, hash));
     }
 
     /// A plugin's storage may hash its files or not: a media always gets a hash, and never the
@@ -191,7 +173,7 @@ mod tests {
         ] {
             let mut infos = MediaForUpdate {
                 md5: stored.map(str::to_string),
-                size: Some(7 + CTR_NONCE_SIZE),
+                size: Some(200),
                 ..Default::default()
             };
             let written = WrittenFile {
@@ -215,17 +197,13 @@ mod tests {
         file.shutdown().await.unwrap();
         let source = source.await.unwrap().unwrap();
 
-        let (mut written, mut read) = (MediaForUpdate::default(), MediaForUpdate::default());
+        let mut written = MediaForUpdate::default();
         fill_written_infos(&storage, &source, false, file.written(), &mut written)
             .await
             .unwrap();
-        fill_stored_infos(&storage, &source, None, &mut read)
-            .await
-            .unwrap();
         assert_eq!(written.size, Some(7));
-        assert_eq!(written.size, read.size);
-        assert_eq!(written.md5, read.md5);
+        let hash = format!("{:x}", Sha256::digest(b"a photo"));
+        assert_eq!(written.md5, Some(hash));
         assert_eq!(written.mimetype.as_deref(), Some("image/jpeg"));
-        assert_eq!(written.mimetype, read.mimetype);
     }
 }

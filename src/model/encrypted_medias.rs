@@ -700,13 +700,9 @@ impl ModelController {
         Ok(true)
     }
 
-    /// Removes the file a media had before its replacement, unless another media has it too.
+    /// Removes the file a media had before its replacement.
     async fn remove_former_file(&self, library_id: &str, media_id: &str, former: &str) {
         let removed = async {
-            let store = self.store.get_library_store(library_id)?;
-            if (store.media_source_has_other_references(media_id, former)).await? {
-                return Ok(());
-            }
             let storage = self.source_for_library_unchecked(library_id).await?;
             // Tried for a few seconds: someone may be reading it.
             UnsavedFile::written(storage, former.to_string())

@@ -199,6 +199,8 @@ impl RsSchedulerTask for BackupTask {
                     }
 
                     let database_snapshot = mc.create_database_snapshot(Some(library_id)).await?;
+                    // As it is now: its key may have changed while its medias were sent.
+                    let library = (mc.get_internal_library(library_id).await?).unwrap_or(library);
                     mc.upload_backup_path(
                         backup.clone(),
                         "db",

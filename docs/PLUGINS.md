@@ -826,8 +826,8 @@ a person again doesn't read the sites again:
   parsers read as a profile marks nothing. In doubt an item is not marked. When the
   parsers take more than 2 seconds for a page of results, only the links as they are
   count.
-- Nothing is kept for a library encrypted by its clients (`crypt`). For a
-  password-encrypted library, results and pictures are kept unencrypted: its password
+- Nothing is kept for a library encrypted by its clients (`crypt`). For a library the
+  server protects, results and pictures are kept unencrypted: the protection
   hides files from their storage provider, and these never leave the server's folder.
 
 The titles of a person (the metadata search of a library of books, movies or shows) are

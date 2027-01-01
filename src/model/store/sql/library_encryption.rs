@@ -316,6 +316,21 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Replaces what the library is protected with once the job ends.
+    pub async fn set_library_encryption_target(&self, job_id: &str, target: String) -> Result<()> {
+        let job_id = job_id.to_string();
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE library_encryption_jobs SET target_password = ? WHERE id = ?",
+                    params![target, job_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn set_library_password(
         &self,
         library_id: &str,

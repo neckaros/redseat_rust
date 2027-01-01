@@ -23,6 +23,7 @@ use http::header::CONTENT_TYPE;
 use mime::{APPLICATION_OCTET_STREAM, Mime};
 use mime_guess::get_mime_extensions_str;
 use nanoid::nanoid;
+use redseat_crypto::v2::Subject;
 use regex::Regex;
 use rs_plugin_common_interfaces::{
     ElementType, PluginType, RsCookie,
@@ -104,7 +105,6 @@ use crate::{
     server::{get_server_local_path, get_server_port},
     tools::{
         auth::{ClaimsLocal, sign_local},
-        encryption::{CTR_NONCE_SIZE, CtrDecryptReader, CtrEncryptWriter},
         file_tools::{file_type_from_mime_or_filename, get_extension_from_mime},
         image_tools::{self, ImageSize, resize_image_reader},
         log::{LogServiceType, log_error, log_info, log_warn},
@@ -121,7 +121,8 @@ use super::{
     blockers::{BlockedJob, JobPrincipal, Joined, blocker_need, request_check, waiting_message},
     convert_progress::plugin_job_progress,
     error::{Error, Result},
-    plain_infos::{HashingWriter, WrittenFile, fill_stored_infos, fill_written_infos},
+    library_crypt::{FileKeys, library_writer},
+    plain_infos::{HashingWriter, WrittenFile, fill_written_infos, hash_file},
     plugins::{PluginQuery, taggers::TaggingModel},
     store::{self, sql::library::medias::MediaBackup},
     users::ConnectedUser,
@@ -419,31 +420,6 @@ pub use rs_plugin_common_interfaces::domain::media::{
     MediaFileQuery, MediaQuery, RsSort, RsSortOrder,
 };
 
-/// The range of the CTR nonce that starts a password-encrypted file: its first 16
-/// bytes (the end is inclusive).
-fn ctr_nonce_range() -> RangeDefinition {
-    RangeDefinition {
-        start: Some(0),
-        end: Some(CTR_NONCE_SIZE - 1),
-    }
-}
-
-/// Reads the CTR nonce of a password-encrypted file from what its source answered for
-/// [`ctr_nonce_range`]. The range goes to the read too: a plugin's source answers a
-/// request, which only the read sends, and it would ask for the whole file without it.
-async fn read_ctr_nonce(
-    read: SourceRead,
-    library_id: &str,
-    mc: Option<(ModelController, &ConnectedUser)>,
-) -> RsResult<[u8; 16]> {
-    let mut reader = read
-        .into_reader(Some(library_id), Some(ctr_nonce_range()), None, mc, None)
-        .await?;
-    let mut nonce = [0u8; 16];
-    tokio::io::AsyncReadExt::read_exact(&mut reader.stream, &mut nonce).await?;
-    Ok(nonce)
-}
-
 pub struct MediaSource {
     pub id: String,
     pub source: String,
@@ -648,35 +624,6 @@ impl ModelController {
         Ok(path)
     }
 
-    /// The size of a stored file, read with a one-byte range. `None` when the source
-    /// does not say (not a stream).
-    async fn stored_size(source: &dyn Source, path: &str) -> RsResult<Option<u64>> {
-        let probe = RangeDefinition {
-            start: Some(0),
-            end: Some(0),
-        };
-        Ok(match source.get_file(path, Some(probe)).await? {
-            SourceRead::Stream(reader) => reader.range.and_then(|range| range.size),
-            _ => None,
-        })
-    }
-
-    /// Wraps a SourceRead stream with CTR decryption (consumes and rebuilds).
-    fn decrypt_source_read(source_read: SourceRead, key: &[u8; 32]) -> SourceRead {
-        match source_read {
-            SourceRead::Stream(mut reader) => {
-                let placeholder: AsyncReadPinBox = Box::pin(tokio::io::empty());
-                let original_stream = std::mem::replace(&mut reader.stream, placeholder);
-                let decrypted: AsyncReadPinBox =
-                    Box::pin(CtrDecryptReader::new(original_stream, key));
-                reader.stream = decrypted;
-                reader.size = reader.size.map(|s| s.saturating_sub(CTR_NONCE_SIZE));
-                SourceRead::Stream(reader)
-            }
-            other => other,
-        }
-    }
-
     /// Helper to aggregate lookup fields from multiple requests into a single deduplicated list
     fn aggregate_lookup_field<F>(requests: &[RsRequest], getter: F) -> Option<Vec<String>>
     where
@@ -753,7 +700,7 @@ impl ModelController {
             .await
             .map(|iwr| iwr.item)
         {
-            file.discard().await?;
+            file.discard_duplicate(existing.source.as_deref()).await?;
             if let Some(tx) = tx_progress {
                 let _ = tx
                     .send(RsProgress {
@@ -1195,17 +1142,17 @@ impl ModelController {
         media_id: &str,
     ) -> RsResult<Option<FileStreamResult<AsyncReadPinBox>>> {
         let m = self.library_source_for_library(library_id).await?;
-        let reader =
+        let (path, reader) =
             match Self::open_library_image_file(&m, ".thumbs", media_id, &None, &None).await {
-                Ok((_, SourceRead::Stream(reader))) => reader,
+                Ok((path, SourceRead::Stream(reader))) => (path, reader),
                 Ok(_) | Err(crate::Error::Source(SourcesError::NotFound(_))) => return Ok(None),
                 Err(error) => return Err(error),
             };
         if reader.size == Some(0) {
             return Ok(None);
         }
-        let key = self.get_library_encryption_key(library_id).await;
-        let mut reader = Self::decrypt_stream_if_needed(reader, &key);
+        let keys = self.library_file_keys(library_id).await?;
+        let mut reader = Self::plain_image(reader, &keys, &path).await?;
         // Encrypted bytes: the client decrypts them with the media's IV.
         reader.mime = Some("application/octet-stream".to_string());
         Ok(Some(reader))
@@ -1372,9 +1319,9 @@ impl ModelController {
         // Read the encryption state only after the output provider has acquired the
         // maintenance guard. The writer and key then describe the same library epoch.
         let crypted = self.cache_get_library_crypt(library_id).await;
-        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let keys = self.library_file_keys(library_id).await?;
         let id = nanoid!();
-        let disk_filename = if crypted || encryption_key.is_some() {
+        let disk_filename = if crypted || keys.is_some() {
             id.clone()
         } else {
             filename.clone()
@@ -1382,11 +1329,7 @@ impl ModelController {
         let (source, file) = m.writerseek(&disk_filename).await?;
         // Until it is a media, a write that fails or stops leaves no file behind.
         let m = UnsavedFile::written(m, source.clone());
-        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
-            Box::pin(CtrEncryptWriter::new(file, key)?)
-        } else {
-            file
-        };
+        let file = library_writer(keys.as_ref(), &Subject::media(&id), file)?;
         let mut file = HashingWriter::new(file);
         let mut zip_writer = ZipFileWriter::with_tokio(&mut file);
         let pages = page_data.len();
@@ -1417,7 +1360,7 @@ impl ModelController {
             .map_err(|_| Error::ServiceError("Unable to close zip file".to_string(), None))?;
         file.flush().await?;
         file.shutdown().await?;
-        let (encrypted, written) = (encryption_key.is_some(), file.written());
+        let (encrypted, written) = (keys.is_some(), file.written());
         fill_written_infos(&*m, &source, encrypted, written, &mut infos).await?;
 
         if let Some(hash) = &infos.md5 {
@@ -1426,7 +1369,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.discard().await?;
+                m.discard_duplicate(existing.source.as_deref()).await?;
                 //let _ = tx_progress.send(RsProgress { id: upload_id.clone(), total: existing.size, current: existing.size, kind: RsProgressType::Duplicate(existing.id.clone()), filename: Some(existing.name.to_owned()) }).await;
                 return Err(Error::Duplicate(
                     existing.id.to_owned(),
@@ -1604,6 +1547,8 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<SourceRead> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Read)?;
+        // First, as it holds the library's guard: the file named then is still there.
+        let m = self.source_for_library(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
         let existing =
             store
@@ -1619,14 +1564,16 @@ impl ModelController {
             .await
             .and_then(|l| l.crypt)
             .unwrap_or(false);
-        let encryption_key = if !query.raw {
-            self.get_library_encryption_key(library_id).await
+        let client_range = range.clone();
+
+        // The server's own protection, apart from what clients encrypt. Read once the
+        // storage holds the library's guard: a change of protection is over.
+        let keys = if !query.raw {
+            self.library_file_keys(library_id).await?
         } else {
             None
         };
-        let client_range = range.clone();
-
-        let m = self.source_for_library(library_id).await?;
+        let subjects = [Subject::media(media_id)];
         // A client-encrypted media is served without its header and thumbnail: the
         // client's range addresses that data part (see `RangeDefinition::within`).
         // Raw requests address the whole file and go through untouched.
@@ -1644,18 +1591,6 @@ impl ModelController {
                     }),
             );
         }
-        // For password-encrypted files, adjust range to account for CTR nonce prefix
-        if encryption_key.is_some() {
-            // A suffix must stay within the plaintext: it needs the stored size.
-            let plaintext_len = match &range {
-                Some(r) if r.is_suffix() => Self::stored_size(m.as_ref(), &existing.source)
-                    .await?
-                    .map(|size| size.saturating_sub(CTR_NONCE_SIZE)),
-                _ => None,
-            };
-            // No range = read full file including nonce
-            range = range.map(|r| r.within(CTR_NONCE_SIZE, plaintext_len));
-        }
         let is_rar = Self::is_rar_archive(&existing.name, &existing.mime);
         let archive_page =
             (existing.kind == FileType::Album || is_rar) && !query.raw && query.page.is_some();
@@ -1667,22 +1602,36 @@ impl ModelController {
         if archive_page {
             let page = query.page.unwrap_or(1) as usize;
 
-            // A password-encrypted ZIP from a source answering ranges: its page list
-            // and the page only, decrypted where they are (CTR).
-            if let Some(ref key) = encryption_key {
+            // An encrypted ZIP from a source answering ranges: its page list and the page
+            // only, decrypted alone.
+            if let Some(keys) = &keys {
                 if !is_rar {
                     // `read` holds the source's maintenance guard while the ranges are read.
                     let read = m.get_file(&existing.source, None).await?;
                     if let Some(request) = ranged_link(&read) {
-                        match extract_zip_page_from_request(
-                            &request,
-                            page,
-                            None,
-                            Some(key),
-                            &archive_key,
-                        )
-                        .await
-                        {
+                        let found: RsResult<_> = async {
+                            let file = self
+                                .open_stored_file(
+                                    m.as_ref(),
+                                    library_id,
+                                    &existing.source,
+                                    keys,
+                                    &subjects,
+                                    requesting_user,
+                                )
+                                .await?
+                                .ok_or("The storage doesn't answer ranges")?;
+                            extract_zip_page_from_request(
+                                &request,
+                                page,
+                                None,
+                                Some(&file),
+                                &archive_key,
+                            )
+                            .await
+                        }
+                        .await;
+                        match found {
                             Ok((data, name)) => return Ok(Self::archive_page_read(data, name)),
                             Err(error) => log_error(
                                 LogServiceType::Source,
@@ -1696,22 +1645,21 @@ impl ModelController {
                 }
             }
 
-            // Otherwise password-encrypted archives must be decrypted from the beginning
-            // before their directory can be read. A temporary file keeps memory bounded
-            // and gives ZIP a seekable reader and UnRAR the filesystem path it requires.
-            if let Some(ref key) = encryption_key {
-                let full_read = m.get_file(&existing.source, None).await?;
-                let full_read = full_read
-                    .into_reader(
-                        Some(library_id),
-                        None,
-                        None,
-                        Some((self.clone(), &requesting_user)),
-                        None,
+            // Otherwise encrypted archives must be decrypted from the beginning before
+            // their directory can be read. A temporary file keeps memory bounded and gives
+            // ZIP a seekable reader and UnRAR the filesystem path it requires.
+            if let Some(keys) = &keys {
+                let decrypted = self
+                    .plain_file(
+                        m.as_ref(),
+                        library_id,
+                        &existing.source,
+                        keys,
+                        &subjects,
+                        requesting_user,
                     )
-                    .await?;
-                let decrypted: AsyncReadPinBox =
-                    Box::pin(CtrDecryptReader::new(full_read.stream, key));
+                    .await?
+                    .stream;
                 if is_rar {
                     let temp_path = Self::spool_to_temp(decrypted, ".rar").await?;
                     return Self::extract_rar_page(temp_path.to_path_buf(), page).await;
@@ -1733,7 +1681,42 @@ impl ModelController {
             }
         }
 
-        let mut reader_response = m.get_file(&existing.source, range.clone()).await?;
+        let mut reader_response = match &keys {
+            // A storage without ranges answers the whole file (200), as without one.
+            Some(keys) => {
+                // After the header of a file its client encrypted too, as for the others.
+                let part = match &range {
+                    Some(range) => {
+                        self.plain_range(
+                            m.as_ref(),
+                            library_id,
+                            &existing.source,
+                            keys,
+                            &subjects,
+                            range,
+                            requesting_user,
+                        )
+                        .await?
+                    }
+                    None => None,
+                };
+                SourceRead::Stream(match part {
+                    Some(part) => part,
+                    None => {
+                        self.plain_file(
+                            m.as_ref(),
+                            library_id,
+                            &existing.source,
+                            keys,
+                            &subjects,
+                            requesting_user,
+                        )
+                        .await?
+                    }
+                })
+            }
+            None => m.get_file(&existing.source, range.clone()).await?,
+        };
         if archive_page {
             let page = query.page.unwrap_or(1) as usize;
             if is_rar {
@@ -1783,71 +1766,6 @@ impl ModelController {
                         .map(|r| r.relative_to(crypted_data_offset)),
                     None => None,
                 };
-            }
-        }
-
-        // Password-based CTR decryption (separate from client-side crypt flag)
-        if let Some(ref key) = encryption_key {
-            // Resolve both direct and guarded provider results so decryption wraps the
-            // actual response stream and retains the maintenance guard for its lifetime.
-            let stream_reader = reader_response
-                .into_reader(
-                    Some(library_id),
-                    range.clone(),
-                    None,
-                    Some((self.clone(), &requesting_user)),
-                    None,
-                )
-                .await?;
-            reader_response = SourceRead::Stream(stream_reader);
-
-            if let Some(ref original_range) = client_range {
-                // Range request: read nonce separately, then decrypt at offset
-                let nonce_read = m
-                    .get_file(&existing.source, Some(ctr_nonce_range()))
-                    .await?;
-                let nonce = read_ctr_nonce(
-                    nonce_read,
-                    library_id,
-                    Some((self.clone(), requesting_user)),
-                )
-                .await?;
-
-                if let SourceRead::Stream(ref mut stream_reader) = reader_response {
-                    // Never decrypt the nonce as data (a suffix longer than the
-                    // plaintext, when the stored size could not be read).
-                    if let Some(answered) = &stream_reader.range {
-                        if answered.start.is_some_and(|start| start < CTR_NONCE_SIZE) {
-                            let plaintext =
-                                answered.size.unwrap_or(0).saturating_sub(CTR_NONCE_SIZE);
-                            return Err(crate::Error::RangeNotSatisfiable(plaintext));
-                        }
-                    }
-                    // The provider resolved the range in the file, nonce included (a
-                    // suffix range too): the plaintext starts 16 bytes earlier, and the
-                    // client gets plaintext coordinates.
-                    stream_reader.range = stream_reader
-                        .range
-                        .take()
-                        .map(|r| r.relative_to(CTR_NONCE_SIZE));
-                    let plaintext_start = stream_reader
-                        .range
-                        .as_ref()
-                        .and_then(|r| r.start)
-                        .unwrap_or(original_range.start.unwrap_or(0));
-                    let placeholder: AsyncReadPinBox = Box::pin(tokio::io::empty());
-                    let original_stream = std::mem::replace(&mut stream_reader.stream, placeholder);
-                    let decrypted: AsyncReadPinBox = Box::pin(CtrDecryptReader::new_at_offset(
-                        original_stream,
-                        key,
-                        &nonce,
-                        plaintext_start,
-                    )?);
-                    stream_reader.stream = decrypted;
-                }
-            } else {
-                // No range: read full file including nonce, CtrDecryptReader reads nonce automatically
-                reader_response = Self::decrypt_source_read(reader_response, key);
             }
         }
 
@@ -2225,34 +2143,24 @@ impl ModelController {
             tx_progress.clone(),
         );
 
-        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let keys = self.library_file_keys(library_id).await?;
         let id = nanoid!();
-        let disk_filename = if encryption_key.is_some() {
+        let disk_filename = if keys.is_some() {
             id.clone()
         } else {
             filename.to_string()
         };
+        let stored_size = match (&keys, infos.size) {
+            (Some(keys), Some(size)) => Some(keys.stored_size(&Subject::media(&id), size)?),
+            (_, size) => size,
+        };
         let (source, file) = m
-            .writer(
-                &disk_filename,
-                infos.size.map(|s| {
-                    if encryption_key.is_some() {
-                        s + CTR_NONCE_SIZE
-                    } else {
-                        s
-                    }
-                }),
-                infos.mimetype.clone(),
-            )
+            .writer(&disk_filename, stored_size, infos.mimetype.clone())
             .await?;
         // Until it is a media, a write that fails or stops leaves no file behind. The
         // file, bound after, is closed first.
         let mut m = UnsavedFile::pending(m, source);
-        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
-            Box::pin(CtrEncryptWriter::new(file, key)?)
-        } else {
-            file
-        };
+        let file = library_writer(keys.as_ref(), &Subject::media(&id), file)?;
         let mut file = HashingWriter::new(file);
         copy(&mut progress_reader, &mut file).await?;
         file.flush().await?;
@@ -2261,7 +2169,7 @@ impl ModelController {
         let source = m.source().await?;
         drop(progress_reader);
         if !crypted {
-            let encrypted = encryption_key.is_some();
+            let encrypted = keys.is_some();
             let _ = fill_written_infos(&*m, &source, encrypted, written, &mut infos).await;
         }
         if let Some(hash) = &infos.md5 {
@@ -2270,7 +2178,7 @@ impl ModelController {
                 .await
                 .map(|iwr| iwr.item);
             if let Some(existing) = existing {
-                m.discard().await?;
+                m.discard_duplicate(existing.source.as_deref()).await?;
                 let _ = tx_progress
                     .send(RsProgress {
                         media: None,
@@ -3053,10 +2961,10 @@ impl ModelController {
         }
 
         // Create zip file
-        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let keys = self.library_file_keys(library_id).await?;
         let id = media_id;
         let filename = format!("{}.zip", nanoid!());
-        let disk_filename = if encryption_key.is_some() {
+        let disk_filename = if keys.is_some() {
             id.clone()
         } else {
             filename.clone()
@@ -3064,12 +2972,7 @@ impl ModelController {
         let (source_promise, file) = m.writer(&disk_filename, None, None).await?;
         // Until it is a media, a write that fails or stops leaves no file behind.
         let mut m = UnsavedFile::pending(m, source_promise);
-        // If library has password, wrap writer with encryption
-        let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
-            Box::pin(CtrEncryptWriter::new(file, key)?)
-        } else {
-            file
-        };
+        let file = library_writer(keys.as_ref(), &Subject::media(&id), file)?;
         let mut file = HashingWriter::new(file);
         let mut zip_writer = ZipFileWriter::with_tokio(&mut file);
 
@@ -3159,7 +3062,7 @@ impl ModelController {
         // Shut down, not only dropped: a plugin's upload sends only a finished file.
         file.flush().await?;
         file.shutdown().await?;
-        let (encrypted, written) = (encryption_key.is_some(), file.written());
+        let (encrypted, written) = (keys.is_some(), file.written());
 
         let source = m.source().await?;
         fill_written_infos(&*m, &source, encrypted, written, &mut infos).await?;
@@ -3469,9 +3372,9 @@ impl ModelController {
             },
             tx_progress.clone(),
         );
-        let encryption_key = self.get_library_encryption_key(library_id).await;
+        let keys = self.library_file_keys(library_id).await?;
         let id = media_id;
-        let disk_filename = if encryption_key.is_some() {
+        let disk_filename = if keys.is_some() {
             id.clone()
         } else {
             filename.clone()
@@ -3481,11 +3384,7 @@ impl ModelController {
         // file, bound after, is closed first.
         let m = UnsavedFile::written(m, source.clone());
         let write_result: RsResult<WrittenFile> = async {
-            let file: Pin<Box<dyn AsyncWrite + Send>> = if let Some(key) = &encryption_key {
-                Box::pin(CtrEncryptWriter::new(file, key)?)
-            } else {
-                file
-            };
+            let file = library_writer(keys.as_ref(), &Subject::media(&id), file)?;
             let mut file = HashingWriter::new(file);
             copy(&mut progress_reader, &mut file).await?;
             file.flush().await?;
@@ -3510,7 +3409,7 @@ impl ModelController {
         };
         drop(progress_reader);
 
-        let encrypted = encryption_key.is_some();
+        let encrypted = keys.is_some();
         let _ = fill_written_infos(&*m, &source, encrypted, written, &mut infos).await;
 
         // Check for hash duplicate
@@ -3753,6 +3652,114 @@ impl ModelController {
         tx_progress
     }
 
+    /// The whole file of a media, decrypted in a library the server protects. `storage`
+    /// holds the library's guard.
+    async fn media_file_stream(
+        &self,
+        storage: &dyn Source,
+        library_id: &str,
+        media: &MediaSource,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<AsyncReadPinBox> {
+        let source = &media.source;
+        if let Some(keys) = self.library_file_keys(library_id).await? {
+            let subjects = [Subject::media(&media.id)];
+            let read = self
+                .plain_file(
+                    storage,
+                    library_id,
+                    source,
+                    &keys,
+                    &subjects,
+                    requesting_user,
+                )
+                .await?;
+            return Ok(read.stream);
+        }
+        let read = storage.get_file(source, None).await?;
+        let read = read
+            .into_reader(
+                Some(library_id),
+                None,
+                None,
+                Some((self.clone(), requesting_user)),
+                None,
+            )
+            .await?;
+        Ok(read.stream)
+    }
+
+    /// A video on this machine as FFmpeg can read it: its `path`, or a decrypted copy in a
+    /// library the server protects, removed once dropped. `storage` is held by the caller.
+    pub(super) async fn readable_video(
+        &self,
+        storage: &dyn Source,
+        library_id: &str,
+        media: &Media,
+        path: String,
+    ) -> RsResult<(String, Option<tempfile::TempPath>)> {
+        let Some(keys) = self.library_file_keys(library_id).await? else {
+            return Ok((path, None));
+        };
+        let source = media.source.clone().unwrap_or_default();
+        let subjects = [Subject::media(&media.id)];
+        let admin = &ConnectedUser::ServerAdmin;
+        let plain = self
+            .plain_file(storage, library_id, &source, &keys, &subjects, admin)
+            .await?;
+        let copy = Self::spool_to_temp(plain.stream, ".video").await?;
+        let path = (copy.to_str())
+            .ok_or_else(|| RsError::Error("The temporary folder has no readable name".into()))?
+            .to_string();
+        Ok((path, Some(copy)))
+    }
+
+    /// The size, and the hash when it costs no download, of a file already in the library.
+    async fn stored_infos(
+        &self,
+        storage: &dyn Source,
+        library_id: &str,
+        media_id: &str,
+        source: &str,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<MediaForUpdate> {
+        let mut infos = MediaForUpdate::default();
+        let Some(keys) = self.library_file_keys(library_id).await? else {
+            storage.fill_infos(source, &mut infos).await?;
+            return Ok(infos);
+        };
+        let subjects = [Subject::media(media_id)];
+        if storage.local_path(source).is_some() {
+            let plain = self
+                .plain_file(
+                    storage,
+                    library_id,
+                    source,
+                    &keys,
+                    &subjects,
+                    requesting_user,
+                )
+                .await?;
+            let written = hash_file(plain.stream).await?;
+            fill_written_infos(storage, source, true, written, &mut infos).await?;
+        } else {
+            storage.fill_infos(source, &mut infos).await?;
+            infos.md5 = None;
+            infos.size = self
+                .open_stored_file(
+                    storage,
+                    library_id,
+                    source,
+                    &keys,
+                    &subjects,
+                    requesting_user,
+                )
+                .await?
+                .map(|file| file.size());
+        }
+        Ok(infos)
+    }
+
     pub async fn generate_thumb(
         &self,
         library_id: &str,
@@ -3760,7 +3767,6 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> crate::error::Result<()> {
         self.cache_check_library_notcrypt(library_id).await?;
-        let encryption_key = self.get_library_encryption_key(library_id).await;
 
         let m = self.source_for_library(library_id).await?;
         let store = self.store.get_library_store(library_id)?;
@@ -3777,22 +3783,9 @@ impl ModelController {
         let thumb = match effective_kind {
             FileType::Photo => {
                 let media_source: MediaSource = media.try_into()?;
-                let reader = m.get_file(&media_source.source, None).await?;
-                let mut reader = reader
-                    .into_reader(
-                        Some(library_id),
-                        None,
-                        None,
-                        Some((self.clone(), &requesting_user)),
-                        None,
-                    )
+                let stream = self
+                    .media_file_stream(m.as_ref(), library_id, &media_source, requesting_user)
                     .await?;
-                // Decrypt after resolving to stream (plugin sources return Request, not Stream)
-                let stream: AsyncReadPinBox = if let Some(ref key) = encryption_key {
-                    Box::pin(CtrDecryptReader::new(reader.stream, key))
-                } else {
-                    reader.stream
-                };
                 let image = resize_image_reader(
                     stream,
                     512,
@@ -3852,22 +3845,9 @@ impl ModelController {
             }
             FileType::Book => {
                 let media_source: MediaSource = media.try_into()?;
-                let reader = m.get_file(&media_source.source, None).await?;
-                let mut reader = reader
-                    .into_reader(
-                        Some(library_id),
-                        None,
-                        None,
-                        Some((self.clone(), &requesting_user)),
-                        None,
-                    )
+                let stream = self
+                    .media_file_stream(m.as_ref(), library_id, &media_source, requesting_user)
                     .await?;
-                // Decrypt after resolving to stream (plugin sources return Request, not Stream)
-                let stream: AsyncReadPinBox = if let Some(ref key) = encryption_key {
-                    Box::pin(CtrDecryptReader::new(reader.stream, key))
-                } else {
-                    reader.stream
-                };
                 let mut epub_bytes = Vec::new();
                 tokio::io::AsyncReadExt::read_to_end(
                     &mut tokio::io::BufReader::new(stream),
@@ -5172,6 +5152,9 @@ impl ModelController {
                 path
             )))?
             .to_string();
+        let (path, _plain_copy) = self
+            .readable_video(m.as_ref(), &element.library, &media, path)
+            .await?;
         let filename = element.status.filename;
         let dest_source = format!(".cache/{}", filename);
         let dest = local.get_full_path(&dest_source);
@@ -5389,6 +5372,7 @@ impl ModelController {
 
         // Validate all medias upfront and resolve local paths
         let mut media_paths: Vec<(Media, String)> = Vec::new();
+        let mut plain_copies = Vec::new();
         for item in &request.items {
             requesting_user.check_file_role(library_id, &item.media_id, LibraryRole::Write)?;
             let media = store
@@ -5416,6 +5400,10 @@ impl ModelController {
                     path
                 )))?
                 .to_string();
+            let (path_str, plain_copy) = self
+                .readable_video(m.as_ref(), library_id, &media, path_str)
+                .await?;
+            plain_copies.extend(plain_copy);
             media_paths.push((media, path_str));
         }
 
@@ -5721,18 +5709,18 @@ impl ModelController {
     ) -> crate::Result<()> {
         requesting_user.check_file_role(library_id, media_id, LibraryRole::Write)?;
         self.cache_check_library_notcrypt(library_id).await?;
+        // First, as it holds the library's guard: the file named then is still there.
+        let m = self.source_for_library(&library_id).await?;
         let media = self
             .get_media(library_id, media_id.to_owned(), requesting_user)
             .await?
             .ok_or(crate::model::Error::MediaNotFound(media_id.to_string()))?
             .item;
 
-        let mut update = MediaForUpdate::default();
-        let m = self.source_for_library(&library_id).await?;
-        // Read once the provider holds the maintenance guard, as for a new file.
-        let encryption_key = self.get_library_encryption_key(library_id).await;
         let source = media.source.unwrap_or_default();
-        fill_stored_infos(&*m, &source, encryption_key.as_ref(), &mut update).await?;
+        let update = self
+            .stored_infos(&*m, library_id, media_id, &source, requesting_user)
+            .await?;
 
         self.write_media_update(
             library_id,
@@ -5818,8 +5806,8 @@ impl ModelController {
             ))?;
         let is_rar = Self::is_rar_archive(&existing.name, &existing.mimetype);
         let local_path = m.local_path(&source);
-        let encryption_key = self.get_library_encryption_key(library_id).await;
-        let remote_zip_pages = if !is_rar && encryption_key.is_none() && local_path.is_none() {
+        let protected = self.library_file_keys(library_id).await?.is_some();
+        let remote_zip_pages = if !is_rar && !protected && local_path.is_none() {
             // `read` holds the source's maintenance guard while the ranges are read.
             let read = m.get_file(&source, None).await?;
             match (ranged_link(&read), existing.size) {
@@ -5833,7 +5821,7 @@ impl ModelController {
         };
         let pages = if let Some(pages) = remote_zip_pages {
             pages
-        } else if encryption_key.is_none() && local_path.is_some() {
+        } else if !protected && local_path.is_some() {
             let local_path = local_path.unwrap();
             if is_rar {
                 tokio::task::spawn_blocking(move || count_rar_pages(&local_path)).await??
@@ -5912,23 +5900,18 @@ impl ModelController {
         };
 
         if let Some(existing) = existing {
-            let shared_source = store
-                .media_source_has_other_references(media_id, &existing.source)
-                .await?;
-            if !shared_source {
-                let m = self.source_for_library_unchecked(&library_id).await?;
-                // Virtual providers leave external files untouched. For other providers,
-                // retain the entry on failure so deletion can be retried.
-                match m.remove(&existing.source).await {
-                    Ok(()) => {}
-                    Err(error) if is_missing_file_error(&error) => {}
-                    Err(error) => return Err(error),
-                }
-                log_info(
-                    crate::tools::log::LogServiceType::Source,
-                    format!("Removed media source {}", existing.source),
-                );
+            let m = self.source_for_library_unchecked(&library_id).await?;
+            // Virtual providers leave external files untouched. For other providers,
+            // retain the entry on failure so deletion can be retried.
+            match m.remove(&existing.source).await {
+                Ok(()) => {}
+                Err(error) if is_missing_file_error(&error) => {}
+                Err(error) => return Err(error),
             }
+            log_info(
+                crate::tools::log::LogServiceType::Source,
+                format!("Removed media source {}", existing.source),
+            );
             store.remove_media(media_id.to_string()).await?;
             self.remove_media_from_embedding_index(library_id, media_id)
                 .await;
@@ -6388,57 +6371,6 @@ mod blocker_download_tests {
         let _ = mc.download_given("library", files, &share).await;
         // It can't be run again as its user: it joined nothing.
         assert!(stored(&mc).await[0].waiting.is_empty());
-    }
-}
-
-#[cfg(test)]
-mod ctr_nonce_tests {
-    use super::*;
-    use axum::{Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::get};
-    use std::sync::{Arc, Mutex};
-
-    /// The nonce of a file behind a request (a plugin's source) is read with a range of
-    /// its 16 bytes, never by asking the whole file.
-    #[tokio::test]
-    async fn the_nonce_of_a_request_is_one_ranged_read() {
-        let asked: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
-        let file: Vec<u8> = (0..=255u8).cycle().take(64 * 1024).collect();
-        let router = Router::new().route(
-            "/file",
-            get({
-                let asked = asked.clone();
-                let file = file.clone();
-                move |headers: HeaderMap| async move {
-                    let range = headers
-                        .get("range")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    asked.lock().unwrap().push(range.clone());
-                    match range.as_deref() {
-                        Some("bytes=0-15") => (
-                            StatusCode::PARTIAL_CONTENT,
-                            [("content-range", format!("bytes 0-15/{}", file.len()))],
-                            file[..16].to_vec(),
-                        )
-                            .into_response(),
-                        _ => (StatusCode::OK, file).into_response(),
-                    }
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/file", listener.local_addr().unwrap());
-        tokio::spawn(async move { axum::serve(listener, router).await });
-
-        assert_eq!(ctr_nonce_range().resolve(1000), Some((0, 15)));
-        let read = SourceRead::Request(RsRequest {
-            url,
-            status: RsRequestStatus::FinalPrivate,
-            ..Default::default()
-        });
-        let nonce = read_ctr_nonce(read, "library", None).await.unwrap();
-        assert_eq!(nonce.as_slice(), &file[..16]);
-        assert_eq!(*asked.lock().unwrap(), [Some("bytes=0-15".to_string())]);
     }
 }
 
