@@ -506,7 +506,10 @@ impl Source for PathProvider {
             let existing_source_key = Self::source_key(&existing_as_source);
             existing_source_keys.insert(existing_source_key.clone());
 
-            if !source_keys.contains(&existing_source_key) {
+            // Not a media's, but there on purpose (a library's keyring).
+            let hidden =
+                (path.file_name()).is_some_and(|name| name.to_string_lossy().starts_with('.'));
+            if !hidden && !source_keys.contains(&existing_source_key) {
                 let metadata = path.metadata()?;
                 println!("{} TO DELETE {}", existing_as_source, metadata.len());
                 result.push((path.to_string_lossy().into_owned(), metadata.len()));

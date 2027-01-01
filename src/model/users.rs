@@ -160,6 +160,15 @@ impl ConnectedUser {
         }
     }
 
+    /// Replacing the file of a media: a user of the library. An upload key only adds.
+    pub fn check_file_replacement(&self, library_id: &str) -> Result<()> {
+        if let ConnectedUser::UploadKey(_) = self {
+            return Err(Error::ShareTokenInsufficient);
+        }
+        self.check_library_role(library_id, LibraryRole::Write)?;
+        Ok(())
+    }
+
     /// The role on one file: also what a share link of that file is checked with, which
     /// only reads it.
     pub fn check_file_role(

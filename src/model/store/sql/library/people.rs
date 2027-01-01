@@ -1374,6 +1374,7 @@ else 0 end) as score", quoted, quoted, quoted, quoted, quoted, quoted);
 mod tests {
     use super::*;
     use crate::domain::people::PersonForAdd;
+    use crate::model::store::sql::library::UNDO_MEDIA_RECORD;
 
     async fn store_with(people: &[(&str, &str, bool)]) -> SqliteLibraryStore {
         let store =
@@ -1437,7 +1438,10 @@ mod tests {
         .await;
         store
             .connection
-            .call(|conn| Ok(conn.pragma_update(None, "user_version", 70)?))
+            .call(|conn| {
+                conn.execute_batch(UNDO_MEDIA_RECORD)?;
+                Ok(conn.pragma_update(None, "user_version", 70)?)
+            })
             .await
             .unwrap();
         store.migrate().await.unwrap();

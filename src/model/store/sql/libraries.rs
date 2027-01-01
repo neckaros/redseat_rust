@@ -21,7 +21,7 @@ impl SqliteStore {
         let library_id = library_id.to_string();
         let row = self.server_store.call( move |conn| {
                 let row = conn.query_row(
-                "SELECT id, name, source, root, type, crypt, settings, credentials, plugin, password  FROM Libraries WHERE id = ?1",
+                "SELECT id, name, source, root, type, crypt, settings, credentials, plugin, password, keyring FROM Libraries WHERE id = ?1",
                 [&library_id],
                 |row| {
                     Ok(ServerLibrary {
@@ -35,6 +35,7 @@ impl SqliteStore {
                         credentials:  row.get(7)?,
                         plugin:  row.get(8)?,
                         password:  row.get(9)?,
+                        keyring:  row.get(10)?,
 
                         ..Default::default()
                     })
@@ -48,7 +49,7 @@ impl SqliteStore {
 
     pub async fn get_libraries(&self) -> Result<Vec<ServerLibrary>> {
         let row = self.server_store.call( move |conn| {
-            let mut query = conn.prepare("SELECT id, name, source, root, type, crypt, settings, credentials, plugin, password   FROM Libraries")?;
+            let mut query = conn.prepare("SELECT id, name, source, root, type, crypt, settings, credentials, plugin, password, keyring FROM Libraries")?;
             let rows = query.query_map(
             [],
             |row| {
@@ -63,6 +64,7 @@ impl SqliteStore {
                     credentials:  row.get(7)?,
                     plugin:  row.get(8)?,
                     password:  row.get(9)?,
+                    keyring:  row.get(10)?,
 
                     ..Default::default()
                 })
@@ -98,8 +100,8 @@ impl SqliteStore {
     pub async fn add_library(&self, library: ServerLibrary) -> Result<()> {
         self.server_store.call( move |conn| {
 
-            conn.execute("INSERT INTO Libraries (id, name, type, source, root, settings, crypt, credentials, plugin, password)
-            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?)", params![
+            conn.execute("INSERT INTO Libraries (id, name, type, source, root, settings, crypt, credentials, plugin, password, keyring)
+            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?)", params![
                 library.id,
                 library.name,
                 library.kind,
@@ -109,13 +111,29 @@ impl SqliteStore {
                 library.crypt,
                 library.credentials,
                 library.plugin,
-                library.password
+                library.password,
+                library.keyring
             ])?;
 
             Ok(())
         }).await?;
         Ok(())
     }
+
+    pub async fn set_library_keyring(&self, library_id: &str, keyring: String) -> Result<()> {
+        let library_id = library_id.to_string();
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE Libraries SET keyring = ? WHERE id = ?",
+                    params![keyring, library_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn add_library_rights(
         &self,
         library_id: String,

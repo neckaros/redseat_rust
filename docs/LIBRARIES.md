@@ -58,6 +58,36 @@ different settings are both kept.
 
 Nothing is changed when a request is refused.
 
+## The keyring of a library (`keyring`)
+
+A library its clients encrypt (`crypt`) has a keyring once it uses the second version of
+the format (redseat-crypto, `docs/FORMAT_V2.md`): its keys, encrypted with its passphrase,
+in base64url without padding. Every user who can read the library gets it with the library
+(`GET /libraries`, `GET /libraries/:id`, the `library` event), and opens it with the
+passphrase. The server can't; it reads only its library, its revision and the id of the
+current key, to check what clients send (`docs/MEDIA_FILES.md` "Libraries with a keyring").
+
+`PUT /libraries/:id/keyring` with `{ "keyring": "..." }` (Admin role on the library) sets
+the first one, or the one that follows: a new passphrase, or new keys. It answers the
+library, and sends the `library` event.
+
+| Status | When |
+|--------|------|
+| `409 CHANGED_SINCE_READ` | It isn't the one after the stored one (its revision, plus one): another device changed it first. Read the library again, and make the change from its keyring. |
+| `400 INVALID_ENCRYPTION` | Not a keyring, or one of another library. |
+| `400` | The library isn't `crypt`, or the server encrypts it with a password. |
+
+A copy is kept with the files, `.keyring-<library id>.rsk` at the root of a library in a
+folder (with the library's images for a plugin's storage), so that they can still be opened
+without the server. `GET /libraries/:id/clean` leaves it. It is removed with the files, when the library is deleted with its
+content.
+
+A new library is created without a keyring (`400` with one): a keyring names its library,
+whose id isn't known yet. The `.rslibrary` backup of a library has its keyring. Restored,
+the library has a new id: its clients read its files with the former keyring, and set one
+of its own before they write: until then the server takes nothing new
+(`400 INVALID_ENCRYPTION`, `WrongObject`).
+
 ## Plugins to sign in again (`signIn`)
 
 A library as `GET /libraries`, `GET /libraries/:id`, the answers of `POST /libraries`

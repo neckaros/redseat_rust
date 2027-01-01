@@ -1622,6 +1622,7 @@ mod tests {
                     credentials: None,
                     plugin: None,
                     password: None,
+                    keyring: None,
                 },
                 None,
                 admin,

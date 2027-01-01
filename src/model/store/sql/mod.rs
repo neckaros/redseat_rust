@@ -193,8 +193,17 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 18 (blockers)")
             }
 
+            if version < 19 {
+                let update = String::from_utf8_lossy(include_bytes!("019 - LIBRARY KEYRING.sql"));
+                let tx = conn.transaction()?;
+                tx.execute_batch(&update)?;
+                tx.pragma_update(None, "user_version", 19)?;
+                tx.commit()?;
+                println!("Update SQL to version 19 (library keyring)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(18)
+            Ok(19)
         })
         .await?;
 
@@ -791,7 +800,8 @@ mod tests {
         connection
             .call(|connection| {
                 connection.execute_batch(
-                    "CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER, refused INTEGER, refused_reason TEXT);
+                    "CREATE TABLE Libraries (id TEXT PRIMARY KEY);
+                     CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER, refused INTEGER, refused_reason TEXT);
                      INSERT INTO Credentials VALUES ('c', 'Site', 'plugin:site.wasm', 'token', 'me', 'secret', '{}', 'u', 'r', 9, 42, 'session ended');
                      PRAGMA user_version = 15;",
                 )?;
@@ -834,7 +844,8 @@ mod tests {
         connection
             .call(|connection| {
                 connection.execute_batch(
-                    "CREATE TABLE Backups (id TEXT PRIMARY KEY);
+                    "CREATE TABLE Libraries (id TEXT PRIMARY KEY);
+                     CREATE TABLE Backups (id TEXT PRIMARY KEY);
                      CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER);
                      INSERT INTO Backups (id) VALUES ('existing');
                      CREATE TABLE progress (type TEXT, id TEXT, user_ref TEXT, parent TEXT, progress INTEGER, modified INTEGER DEFAULT 0, PRIMARY KEY (type, id, user_ref)) WITHOUT ROWID;

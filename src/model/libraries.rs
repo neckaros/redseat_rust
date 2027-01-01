@@ -548,6 +548,14 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Option<super::libraries::ServerLibraryForRead>> {
         requesting_user.check_role(&UserRole::Admin)?;
+        // A keyring names its library: a new one gets it once it has its id. A restored
+        // one has the keyring of its former id, which its clients read but don't write with.
+        if library_for_add.keyring.is_some() && importData.is_none() {
+            return Err(Error::InvalidLibraryEncryptionRequest(
+                "The keyring of a new library is set once it is created".to_string(),
+            )
+            .into());
+        }
         let library_id = nanoid!();
         let source = if library_for_add.kind == LibraryType::Iptv {
             "virtual".to_string()
@@ -565,6 +573,7 @@ impl ModelController {
             plugin: library_for_add.plugin,
             credentials: library_for_add.credentials,
             password: library_for_add.password,
+            keyring: library_for_add.keyring,
 
             ..Default::default()
         };
@@ -732,6 +741,7 @@ impl ModelController {
 
         if delete_media_content {
             self.remove_tracked_media_sources(library_id).await?;
+            Self::remove_keyring_copy(&library).await?;
         }
 
         self.send_library_status(LibraryStatusMessage {
