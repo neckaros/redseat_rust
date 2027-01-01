@@ -1,11 +1,13 @@
 use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use jsonwebtoken::errors::ErrorKind;
 use jsonwebtoken::{
     Algorithm, DecodingKey, EncodingKey, Validation, decode, decode_header, encode,
 };
-use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
+use rand::{RngCore, rngs::OsRng};
 use serde::{Deserialize, Serialize};
 use strum_macros::EnumString;
 use tokio::sync::OnceCell;
@@ -104,13 +106,15 @@ fn token_error(error: jsonwebtoken::errors::Error) -> Error {
     }
 }
 
-/// Private key of the tokens this server signs for itself (share links, internal requests),
-/// ECDSA P-384 in PKCS#8 PEM. Generated on first start.
-const LOCAL_KEY_FILE: &str = "jwt-es384.pem";
-/// The RSA-2048 key pair of older versions, deleted once the P-384 key exists. Tokens it
-/// signed live 6 hours at most, so they are simply no longer accepted.
-const LEGACY_LOCAL_KEY_FILES: [&str; 2] = ["private.pem", "pubkey.pem"];
-const LOCAL_ALGORITHM: Algorithm = Algorithm::ES384;
+/// Key of the tokens this server signs for itself (share links, internal requests): 32 random
+/// bytes in base64, generated on first start. The server alone signs and checks them, so a
+/// shared secret does it: no public key for a quantum computer to break, and short links.
+const LOCAL_KEY_FILE: &str = "jwt-hs256.key";
+const LOCAL_KEY_SIZE: usize = 32;
+/// The key pairs of older versions (RSA-2048, then P-384), deleted once the key exists. Tokens
+/// they signed live 6 hours at most, so they are simply no longer accepted.
+const LEGACY_LOCAL_KEY_FILES: [&str; 3] = ["private.pem", "pubkey.pem", "jwt-es384.pem"];
+const LOCAL_ALGORITHM: Algorithm = Algorithm::HS256;
 
 struct LocalKeys {
     encoding: EncodingKey,
@@ -130,27 +134,36 @@ pub async fn init_local_keys() -> Result<()> {
 }
 
 async fn load_or_create_local_keys() -> Result<LocalKeys> {
-    let pem = match get_server_file_string(LOCAL_KEY_FILE).await? {
-        Some(pem) => Zeroizing::new(pem),
+    let text = match get_server_file_string(LOCAL_KEY_FILE).await? {
+        Some(text) => Zeroizing::new(text),
         None => {
-            let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384)
-                .map_err(|e| Error::Error(format!("Unable to create the signing key: {e}")))?;
-            let pem = Zeroizing::new(key_pair.serialize_pem());
-            write_server_file(LOCAL_KEY_FILE, pem.as_bytes()).await?;
+            let text = new_local_key()?;
+            write_server_file(LOCAL_KEY_FILE, text.as_bytes()).await?;
             remove_legacy_local_keys().await;
-            pem
+            text
         }
     };
-    local_keys_from_pem(&pem)
+    local_keys_from_text(&text)
 }
 
-fn local_keys_from_pem(pem: &str) -> Result<LocalKeys> {
-    let key_pair = KeyPair::from_pem(pem)
-        .map_err(|e| Error::Error(format!("Invalid signing key {LOCAL_KEY_FILE}: {e}")))?;
+fn new_local_key() -> Result<Zeroizing<String>> {
+    let mut key = Zeroizing::new([0u8; LOCAL_KEY_SIZE]);
+    OsRng
+        .try_fill_bytes(key.as_mut_slice())
+        .map_err(|e| Error::Error(format!("Unable to create the signing key: {e}")))?;
+    Ok(Zeroizing::new(STANDARD.encode(key.as_slice())))
+}
+
+/// Refuses a key of another size: a truncated file must not sign with a guessable key.
+fn local_keys_from_text(text: &str) -> Result<LocalKeys> {
+    let invalid = || Error::Error(format!("Invalid signing key {LOCAL_KEY_FILE}"));
+    let key = Zeroizing::new(STANDARD.decode(text.trim()).map_err(|_| invalid())?);
+    if key.len() != LOCAL_KEY_SIZE {
+        return Err(invalid());
+    }
     Ok(LocalKeys {
-        encoding: EncodingKey::from_ec_pem(pem.as_bytes()).or(Err(Error::InvalidPublicKey))?,
-        decoding: DecodingKey::from_ec_pem(key_pair.public_key_pem().as_bytes())
-            .or(Err(Error::InvalidPublicKey))?,
+        encoding: EncodingKey::from_secret(&key),
+        decoding: DecodingKey::from_secret(&key),
     })
 }
 
@@ -191,6 +204,8 @@ fn sign_local_with_key(claims: &ClaimsLocal, key: &EncodingKey) -> Result<String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rcgen::{KeyPair, PKCS_ECDSA_P384_SHA384};
+
     #[test]
     fn verifytoken() {
         let claims = verify("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJURVNUVVNFUiIsIm5hbWUiOiJuZWNrYXJvcyIsImF1ZCI6IkZPUlRFU1RPTkxZIiwiaWF0IjoxNzA2NTM5MDMyLCJleHAiOjk3MDY1NjA2MzJ9.kpc4EKQuosxlaouTOyp-bWsTHQLGUh3Om1uFX95P5loskwSzuDPw87KfGENr1vqMEiQ08S5J-6fLNQUGVn35Jq6HFzRVPuu3MThZHjh3DuY1kkXBJLfnRgMSQYC5dKosfkXSduQ82N_lN6JZSKWvbxSqVuEpRPA1ws854iUlasE1lzqMQXT3goT0p8FNSg7IqkUl39MEqR350nCNwP72igI9A8V71K-dzbf_xqvKauN1xomxQbHV-OWZ2gzbcRMwAIbTq150WKarTLQxLqKqG-Cm_dfABmaHoefXvW7BTNW-OAwy9S0zOhPZqkAF6u55k2tWdDbi5hZ6WsbcGvh6oA", "FORTESTONLY").unwrap();
@@ -280,21 +295,31 @@ mod tests {
 
     #[test]
     fn local_token_round_trip() {
-        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P384_SHA384).unwrap();
-        let keys = local_keys_from_pem(&key_pair.serialize_pem()).unwrap();
+        let keys = local_keys_from_text(&new_local_key().unwrap()).unwrap();
         let claims = ClaimsLocal {
             cr: "test".to_string(),
             kind: ClaimsLocalType::Admin,
             exp: ClaimsLocal::generate_seconds(60),
         };
         let token = sign_local_with_key(&claims, &keys.encoding).unwrap();
-        assert_eq!(decode_header(&token).unwrap().alg, Algorithm::ES384);
+        assert_eq!(decode_header(&token).unwrap().alg, Algorithm::HS256);
         assert_eq!(
             verify_local_with_key(&token, &keys.decoding).unwrap(),
             claims
         );
 
-        let (_, other) = p384_keys();
-        assert!(verify_local_with_key(&token, &other).is_err());
+        let other = local_keys_from_text(&new_local_key().unwrap()).unwrap();
+        assert!(verify_local_with_key(&token, &other.decoding).is_err());
+        // Never taken for a user token of the cloud.
+        assert!(verify(&token, "SERVER").is_err());
+    }
+
+    #[test]
+    fn a_damaged_local_key_is_refused() {
+        let text = new_local_key().unwrap();
+        assert!(local_keys_from_text(&format!("{}\n", text.as_str())).is_ok());
+        for damaged in ["", "not base64!", &text[..20]] {
+            assert!(local_keys_from_text(damaged).is_err(), "{damaged:?}");
+        }
     }
 }
