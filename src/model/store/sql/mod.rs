@@ -810,7 +810,7 @@ mod tests {
             .call(|connection| {
                 connection.execute_batch(
                     "CREATE TABLE Libraries (id TEXT PRIMARY KEY);
-                     CREATE TABLE Backups_Files (id TEXT PRIMARY KEY);
+                     CREATE TABLE Backups_Files (id TEXT, backup TEXT, file TEXT);
                      CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER, refused INTEGER, refused_reason TEXT);
                      INSERT INTO Credentials VALUES ('c', 'Site', 'plugin:site.wasm', 'token', 'me', 'secret', '{}', 'u', 'r', 9, 42, 'session ended');
                      PRAGMA user_version = 15;",
@@ -855,7 +855,7 @@ mod tests {
             .call(|connection| {
                 connection.execute_batch(
                     "CREATE TABLE Libraries (id TEXT PRIMARY KEY);
-                     CREATE TABLE Backups_Files (id TEXT PRIMARY KEY);
+                     CREATE TABLE Backups_Files (id TEXT, backup TEXT, file TEXT);
                      CREATE TABLE Backups (id TEXT PRIMARY KEY);
                      CREATE TABLE Credentials (id TEXT PRIMARY KEY, name TEXT NOT NULL, source TEXT NOT NULL, type TEXT NOT NULL, login TEXT NOT NULL, password TEXT NOT NULL, preferences TEXT NOT NULL, user_ref TEXT, refreshtoken TEXT, expires INTEGER);
                      INSERT INTO Backups (id) VALUES ('existing');

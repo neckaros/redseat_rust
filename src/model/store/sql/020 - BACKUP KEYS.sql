@@ -9,3 +9,6 @@ CREATE TABLE Backups_Keys (
     PRIMARY KEY (backup, password)
 );
 ALTER TABLE Backups_Files ADD COLUMN key TEXT;
+-- A backup sent again whole looks up, writes and removes its files one by one.
+CREATE INDEX Backups_Files_file ON Backups_Files (file, backup);
+CREATE INDEX Backups_Files_id ON Backups_Files (id);
