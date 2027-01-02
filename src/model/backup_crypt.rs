@@ -372,6 +372,34 @@ mod tests {
         assert_eq!(files.len(), 2);
     }
 
+    /// The medias sent again after the package may be stored with a key the library got since.
+    #[tokio::test]
+    async fn the_package_has_what_changed_while_medias_were_sent_again() {
+        let (root, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mc = with_library(root.path()).await;
+        let request = request(folder.path(), true, Some("typed"), false);
+        let backup = mc.add_backup(request, &ADMIN).await.unwrap();
+        let media = add_media(&mc, root.path(), "photo.bin", b"photo").await;
+        sent_before(&mc, &backup, &media, b"photo").await;
+        // Changes the library once its first package is sent.
+        (mc.store.server_connection())
+            .call(|conn| {
+                conn.execute_batch(
+                    "CREATE TRIGGER changed AFTER INSERT ON Backups_Files WHEN NEW.file = 'db'
+                     BEGIN UPDATE Libraries SET name = 'Changed'; END;",
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let files = run(&mc, &backup).await;
+        let packages: Vec<_> = files.iter().filter(|file| file.file == "db").collect();
+        assert_eq!(packages.len(), 2);
+        let package = read(&mc, packages[0]).await.unwrap();
+        let name = b"\"name\":\"Changed\"";
+        assert!(package.windows(name.len()).any(|part| part == name));
+    }
+
     /// The files sent with a former password are read until they are sent with the new one.
     #[tokio::test]
     async fn a_new_password_has_its_own_key() {

@@ -64,7 +64,8 @@ database. **The first backup of a server that had encrypted backups in the first
 sends all of them again**, which takes long for a large one; stopped, it goes on at the next
 run. The former file of a media is removed as soon as the new one is sent, and so is the same
 database or configuration, which is then no longer there in clear or with its former key.
-Former versions with another content stay until newer ones take their place ("Version
+The package of the library is sent once more after them when it changed meanwhile, as they may
+be stored with a key it got since. Former versions with another content stay until newer ones take their place ("Version
 retention"). The files of the first version are read until then (`Backups_Files.iv`), with
 the password their backup has.
 

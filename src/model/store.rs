@@ -223,6 +223,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The server database itself, for what a test changes or reads in it.
+    #[cfg(test)]
+    pub(crate) fn server_connection(&self) -> &Connection {
+        &self.server_store
+    }
+
     pub(crate) async fn create_database_snapshot(
         &self,
         library_id: Option<&str>,

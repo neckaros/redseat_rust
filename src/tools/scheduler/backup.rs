@@ -178,17 +178,7 @@ impl RsSchedulerTask for BackupTask {
                             .await?;
                     }
 
-                    let database_snapshot = mc.create_database_snapshot(Some(library_id)).await?;
-                    // As it is now: its key may have changed while its medias were sent.
-                    let library = (mc.get_internal_library(library_id).await?).unwrap_or(library);
-                    mc.upload_backup_path(
-                        &backup.id,
-                        "db",
-                        database_snapshot.path().to_path_buf(),
-                        format!("db-{}", now().format("%Y%m%d%H%M")),
-                        Some(library),
-                    )
-                    .await?;
+                    send_library_package(&mc, &backup.id, library_id).await?;
                     let bakcup_update = BackupForUpdate {
                         size: backup_files_infos.size,
                         last: Some(now().timestamp_millis()),
@@ -197,8 +187,10 @@ impl RsSchedulerTask for BackupTask {
                     mc.update_backup(&backup.id, bakcup_update, &ConnectedUser::ServerAdmin)
                         .await?;
                     // Last, as it may be the whole backup: what is new is safe by then.
-                    if let Some((mut sending, medias)) = medias {
+                    if let Some((mut sending, medias)) = medias.filter(|(_, m)| !m.is_empty()) {
                         sending.send(&mc, &backup, library_id, medias).await?;
+                        // The key these files were stored with may be newer than the package.
+                        send_library_package(&mc, &backup.id, library_id).await?;
                     }
                 } else {
                     let message = BackupProcessStatus::new_from_backup(&backup, 2, 0, 0, 0);
@@ -446,6 +438,31 @@ impl SentMedias {
         }
         Ok(())
     }
+}
+
+/// Sends the package that restores a library as it is now, with its key: after the medias,
+/// whose files may have been stored with a key it got meanwhile. Not sent when it is the same
+/// as the last one.
+async fn send_library_package(
+    mc: &ModelController,
+    backup_id: &str,
+    library_id: &str,
+) -> RsResult<()> {
+    let snapshot = mc.create_database_snapshot(Some(library_id)).await?;
+    let library = (mc.get_internal_library(library_id).await?).ok_or_else(|| {
+        RsError::Error(format!(
+            "Unable to find library {library_id} for backup {backup_id}"
+        ))
+    })?;
+    mc.upload_backup_path(
+        backup_id,
+        "db",
+        snapshot.path().to_path_buf(),
+        format!("db-{}", now().format("%Y%m%d%H%M")),
+        Some(library),
+    )
+    .await?;
+    Ok(())
 }
 
 async fn backup_file(

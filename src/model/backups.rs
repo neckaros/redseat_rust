@@ -1150,9 +1150,10 @@ impl ModelController {
             backup.max_versions.max(1),
             backup.max_database_versions.max(1),
         );
+        let removed_ids: HashSet<&str> = obsolete.iter().map(|file| file.id.as_str()).collect();
         let kept_paths: HashSet<&str> = backup_files
             .iter()
-            .filter(|file| !obsolete.contains(file))
+            .filter(|file| !removed_ids.contains(file.id.as_str()))
             .map(|file| file.path.as_str())
             .collect();
         let mut removed = 0;
