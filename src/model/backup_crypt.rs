@@ -84,20 +84,21 @@ impl BackupObject {
     }
 }
 
-/// The file `id` of a backup, decrypted as it is read: what it says it is, then the file.
-/// One that is another file, changed or cut short ends with an error.
+/// The file `id` of a backup, decrypted as it is read: what it says it is
+/// ([`BackupFileInfos`], left as it was written: a file is read whatever it says), then the
+/// file. One that is another file, changed or cut short ends with an error.
 pub(super) async fn read_backup_object(
     mut stored: AsyncReadPinBox,
     id: &str,
     key: &BackupKey,
-) -> RsResult<(BackupFileInfos, AsyncReadPinBox)> {
+) -> RsResult<(String, AsyncReadPinBox)> {
     let header = read_header(&mut stored).await.map_err(crypto_error)?;
     let cipher = header
         .cipher(&[Subject::backup(id)], key)
         .map_err(crypto_error)?;
     let mut plain = ObjectReader::new(stored, ObjectDecryptor::new(cipher));
     let infos = read_backup_infos(&mut plain).await.map_err(crypto_error)?;
-    Ok((serde_json::from_str(&infos)?, Box::pin(plain)))
+    Ok((infos, Box::pin(plain)))
 }
 
 /// A key as the database keeps it.
@@ -182,6 +183,7 @@ mod tests {
         domain::{
             backup::{BackupFile, BackupFileKind, BackupForAdd, BackupForUpdate},
             library::{LibraryType, ServerLibrary},
+            media::{MediaForAdd, MediaForAddExt},
         },
         model::{backups::backup_media_version_key, users::ConnectedUser},
         tools::{
@@ -216,12 +218,23 @@ mod tests {
         .unwrap()
     }
 
-    async fn add_media(mc: &ModelController, name: &str, plain: &[u8]) -> String {
-        let content = std::io::Cursor::new(plain.to_vec());
-        mc.add_library_file(LIBRARY, name, None, content, &ADMIN)
+    /// A media nothing is done of after it is added: the database stays the same.
+    async fn add_media(mc: &ModelController, root: &Path, name: &str, plain: &[u8]) -> String {
+        std::fs::write(root.join(name), plain).unwrap();
+        let media = MediaForAdd {
+            name: name.to_string(),
+            source: Some(name.to_string()),
+            mimetype: "application/octet-stream".to_string(),
+            size: Some(plain.len() as u64),
+            md5: Some(format!("{:x}", Sha256::digest(plain))),
+            ..Default::default()
+        };
+        let store = mc.store.get_library_store(LIBRARY).unwrap();
+        store
+            .add_media(media.into_insert_with_id("media".to_string()))
             .await
-            .unwrap()
-            .id
+            .unwrap();
+        "media".to_string()
     }
 
     /// A media sent by a server of the first version.
@@ -279,7 +292,7 @@ mod tests {
         let (infos, mut file) = read_backup_object(stored, id, &key).await.unwrap();
         let mut plain = Vec::new();
         file.read_to_end(&mut plain).await.unwrap();
-        (infos, plain)
+        (serde_json::from_str(&infos).unwrap(), plain)
     }
 
     #[tokio::test]
@@ -287,7 +300,7 @@ mod tests {
         let (root, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mc = with_library(root.path()).await;
         let plain: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
-        let media = add_media(&mc, "photo.bin", &plain).await;
+        let media = add_media(&mc, root.path(), "photo.bin", &plain).await;
         let request = request(folder.path(), true, None, true);
         let backup = mc.add_backup(request, &ADMIN).await.unwrap();
         let password = backup.password.clone().unwrap();
@@ -343,7 +356,7 @@ mod tests {
         let mc = with_library(root.path()).await;
         let request = request(folder.path(), true, Some("typed"), false);
         let backup = mc.add_backup(request, &ADMIN).await.unwrap();
-        let media = add_media(&mc, "photo.bin", b"photo").await;
+        let media = add_media(&mc, root.path(), "photo.bin", b"photo").await;
         sent_before(&mc, &backup, &media, b"photo").await;
         let former = (mc.get_backup_backup_files(&backup.id).await.unwrap()).remove(0);
         assert_eq!(read(&mc, &former).await.unwrap(), b"photo");
@@ -364,7 +377,7 @@ mod tests {
     async fn a_new_password_has_its_own_key() {
         let (root, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let mc = with_library(root.path()).await;
-        let media = add_media(&mc, "photo.bin", b"photo").await;
+        let media = add_media(&mc, root.path(), "photo.bin", b"photo").await;
         // In clear, then with a password made here, then with one given.
         let in_clear = request(folder.path(), true, None, false);
         let mut backup = mc.add_backup(in_clear, &ADMIN).await.unwrap();
@@ -399,8 +412,8 @@ mod tests {
                 .filter(|file| file.key == Some(backup_key_id(&key)))
                 .map(|file| file.file.as_str());
             assert_eq!(current.collect::<HashSet<_>>().len(), 2);
-            // One of the media is kept.
-            assert_eq!(sent.iter().filter(|file| file.file == media).count(), 1);
+            // Nothing is left of what was in clear or had the former password.
+            assert_eq!(sent.len(), 2);
             files = sent;
         }
         let encrypt = BackupForUpdate {
@@ -412,6 +425,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(kept.password.as_deref(), Some("given"));
+
+        // The password it had before, with its former key: the latest files have another.
+        let former = BackupForUpdate {
+            password: Some("before".to_string()),
+            ..Default::default()
+        };
+        let given = BackupForUpdate {
+            password: Some("given".to_string()),
+            ..Default::default()
+        };
+        let keys = files.iter().map(|file| file.key.clone());
+        let keys: HashSet<_> = keys.collect();
+        for update in [former, given] {
+            backup = (mc.update_backup(&backup.id, update, &ADMIN))
+                .await
+                .unwrap();
+            files = run(&mc, &backup).await;
+            assert_eq!(files.len(), 2);
+        }
+        assert_eq!(
+            files
+                .iter()
+                .map(|file| file.key.clone())
+                .collect::<HashSet<_>>(),
+            keys
+        );
 
         mc.remove_backup(&backup.id, &ADMIN).await.unwrap();
         let key = mc.store.get_backup_key(&backup.id, "given").await.unwrap();
@@ -437,7 +476,7 @@ mod tests {
             ("config", BackupFileKind::Config),
         ] {
             let sent = mc
-                .upload_backup_path(backup.clone(), file, content.clone(), file.into(), None)
+                .upload_backup_path(&backup.id, file, content.clone(), file.into(), None)
                 .await
                 .unwrap();
             let path = folder.path().join(&sent.path);

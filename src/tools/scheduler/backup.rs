@@ -77,6 +77,20 @@ impl RsSchedulerTask for BackupTask {
                 );
                 continue;
             }
+            // As it is now: the backups before this one may have taken days.
+            let backup = match mc.current_backup(&backup.id).await {
+                Ok(backup) => backup,
+                // Deleted meanwhile.
+                Err(error) => {
+                    log_error(
+                        crate::tools::log::LogServiceType::Scheduler,
+                        format!("Backup {} can't start: {error}", backup.id),
+                    );
+                    let status = BackupProcessStatus::new_from_backup_error(&backup);
+                    mc.set_backup_status(status).await?;
+                    continue;
+                }
+            };
 
             let secret = match &backup.library {
                 Some(library_id) => library_secret(&mc, library_id).await,
@@ -168,7 +182,7 @@ impl RsSchedulerTask for BackupTask {
                     // As it is now: its key may have changed while its medias were sent.
                     let library = (mc.get_internal_library(library_id).await?).unwrap_or(library);
                     mc.upload_backup_path(
-                        backup.clone(),
+                        &backup.id,
                         "db",
                         database_snapshot.path().to_path_buf(),
                         format!("db-{}", now().format("%Y%m%d%H%M")),
@@ -192,7 +206,7 @@ impl RsSchedulerTask for BackupTask {
 
                     let database_snapshot = mc.create_database_snapshot(None).await?;
                     mc.upload_backup_path(
-                        backup.clone(),
+                        &backup.id,
                         "db",
                         database_snapshot.path().to_path_buf(),
                         format!("db-{}", now().format("%Y%m%d%H%M")),
@@ -209,7 +223,7 @@ impl RsSchedulerTask for BackupTask {
                             RsError::Error("Unable to get config.json path for backup".to_string())
                         })?;
                     mc.upload_backup_path(
-                        backup.clone(),
+                        &backup.id,
                         "config",
                         server_db_path,
                         format!("config-{}", now().format("%Y%m%d%H%M")),
@@ -232,7 +246,9 @@ impl RsSchedulerTask for BackupTask {
                     .await?;
                 }
 
-                let removed = mc.prune_backup_versions(&backup).await?;
+                let removed = mc
+                    .prune_backup_versions(&mc.current_backup(&backup.id).await?)
+                    .await?;
                 log_info(
                     crate::tools::log::LogServiceType::Scheduler,
                     format!(
@@ -381,6 +397,8 @@ impl SentMedias {
         medias: Vec<MediaBackup>,
     ) -> RsResult<()> {
         for backup_media in medias {
+            // As it is now; a backup deleted meanwhile ends here.
+            let backup = &mc.current_backup(&backup.id).await?;
             self.current += 1;
             let message = BackupProcessStatus::new_from_backup(
                 backup,

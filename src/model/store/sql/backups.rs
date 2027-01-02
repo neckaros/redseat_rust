@@ -300,7 +300,7 @@ impl SqliteStore {
     pub async fn get_backup_backup_files(&self, backup_id: &str) -> Result<Vec<BackupFile>> {
         let backup_id = backup_id.to_owned();
         let row = self.server_store.call( move |conn| {
-            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE backup = ? ORDER BY added DESC"))?;
+            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE backup = ? ORDER BY added DESC, rowid DESC"))?;
             let rows = query.query_map(
             [backup_id],Self::backup_file_from_row,
             )?;
@@ -326,7 +326,7 @@ impl SqliteStore {
                          SELECT file, sourcehash, key,
                                 ROW_NUMBER() OVER (
                                     PARTITION BY file
-                                    ORDER BY added DESC, modified DESC, id DESC, sourcehash DESC
+                                    ORDER BY added DESC, rowid DESC
                                 ) AS version_rank
                          FROM Backups_Files
                          WHERE backup = ? AND library = ? AND file <> 'db' AND error IS NULL
@@ -357,7 +357,7 @@ impl SqliteStore {
         let media_id = media_id.to_owned();
         let backup_id = backup_id.to_owned();
         let row = self.server_store.call( move |conn| {
-            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE file = ? and backup = ? ORDER BY added DESC"))?;
+            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE file = ? and backup = ? ORDER BY added DESC, rowid DESC"))?;
             let rows = query.query_map(
             [media_id, backup_id],Self::backup_file_from_row,
             )?;
@@ -376,7 +376,7 @@ impl SqliteStore {
         let media_id = media_id.to_owned();
         let library_id = library_id.to_owned();
         let row = self.server_store.call( move |conn| {
-            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE file = ? and library = ? ORDER BY added DESC"))?;
+            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE file = ? and library = ? ORDER BY added DESC, rowid DESC"))?;
             let rows = query.query_map(
             [media_id, library_id],Self::backup_file_from_row,
             )?;
@@ -390,7 +390,7 @@ impl SqliteStore {
     pub async fn get_library_backup_files(&self, library_id: &str) -> Result<Vec<BackupFile>> {
         let library_id = library_id.to_owned();
         let row = self.server_store.call( move |conn| {
-            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE library = ? and file <> 'db' ORDER BY added DESC"))?;
+            let mut query = conn.prepare(&format!("SELECT {BACKUP_FILE_QUERY_ELEMENTS} FROM Backups_Files WHERE library = ? and file <> 'db' ORDER BY added DESC, rowid DESC"))?;
             let rows = query.query_map(
             [library_id],
             Self::backup_file_from_row,

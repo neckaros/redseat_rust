@@ -1,5 +1,6 @@
 use crate::domain::backup::BackupProcessStatusExt;
 use std::{
+    collections::HashSet,
     future::Future,
     io::Cursor,
     path::PathBuf,
@@ -731,35 +732,37 @@ impl ModelController {
         Ok(backup)
     }
 
+    /// A backup as it is now: a run may last days, and an admin change it meanwhile.
+    ///
+    /// UNPROTECTED INTERNAL USAGE ONLY
+    pub async fn current_backup(&self, backup_id: &str) -> RsResult<Backup> {
+        (self.store.get_backup(backup_id).await?)
+            .ok_or_else(|| RsError::BackupProcessNotFound(backup_id.to_string()))
+    }
+
     /// Sends a file to a backup, encrypted when the backup has a password. `media` is the one
     /// it is the file of: without it, it is a database or a configuration.
     ///
     /// UNPROTECTED INTERNAL USAGE ONLY
     pub async fn upload_backup(
         &self,
+        backup_info: Backup,
         source_read: SourceRead,
         file_id: String,
-        backup_id: String,
         sourcehash: String,
         modified: i64,
-        library_id: Option<String>,
         media: Option<Media>,
         id: Option<String>,
     ) -> RsResult<BackupFile> {
         let id = id.unwrap_or(nanoid!());
-
-        let backup_info = self
-            .get_backup(&backup_id, &ConnectedUser::ServerAdmin)
-            .await?
-            .ok_or(RsError::BackupProcessNotFound(backup_id.to_string()))?;
 
         let key = self.backup_key(&backup_info).await?;
         let added = now().timestamp_millis();
 
         let initial_message = BackupFileProgress::new(
             file_id.clone(),
-            backup_id.clone(),
-            library_id.clone(),
+            backup_info.id.clone(),
+            backup_info.library.clone(),
             source_read.filename(),
             source_read.size(),
             id.to_string(),
@@ -788,6 +791,8 @@ impl ModelController {
             )
             .await?;
 
+        // What the storage answers, when it says it, over what the library knew.
+        let source_size = reader.size.or(source_size);
         let mut reader = ProgressReader::new(
             reader.stream,
             RsProgress {
@@ -802,7 +807,7 @@ impl ModelController {
         );
 
         // A file that isn't whole is removed from the storage.
-        let mut file = if let Some(key) = &key {
+        let (mut file, sent_size) = if let Some(key) = &key {
             let infos = BackupFileInfos {
                 kind: match (&media, file_id.as_str(), &backup_info.library) {
                     (Some(_), ..) => BackupFileKind::Media,
@@ -826,24 +831,30 @@ impl ModelController {
                 .await?;
             let file = UnsavedFile::pending(provider, path);
             let mut writer = object.writer(writer).await?;
-            copy(&mut reader, &mut writer).await?;
+            let sent_size = copy(&mut reader, &mut writer).await?;
             // Shut down, not only flushed: a plugin's upload sends only a finished file.
             writer.shutdown().await?;
-            file
+            (file, sent_size)
         } else {
             let name = media.map_or_else(|| file_id.clone(), |media| media.name);
             let (path, mut writer) = provider
                 .writer(&name, source_size, source_mime.clone())
                 .await?;
             let file = UnsavedFile::pending(provider, path);
-            copy(&mut reader, &mut writer).await?;
+            let sent_size = copy(&mut reader, &mut writer).await?;
             writer.shutdown().await?;
-            file
+            (file, sent_size)
         };
         drop(reader);
         let path = file.source().await?;
         let mut infos = MediaForUpdate::default();
-        file.saved().fill_infos(&path, &mut infos).await?;
+        if key.is_some() {
+            file.fill_infos(&path, &mut infos).await?;
+            drop(file.saved());
+        } else {
+            // First kept: named after its media, it may have taken the place of its former file.
+            file.saved().fill_infos(&path, &mut infos).await?;
+        }
 
         let mut message = initial_message.clone();
         message.status = BackupStatus::Done;
@@ -858,7 +869,7 @@ impl ModelController {
             path,
             hash: infos.md5.unwrap_or_default(),
             sourcehash,
-            size: source_size.unwrap_or_default(),
+            size: sent_size,
             modified,
             added,
             iv: None,
@@ -903,12 +914,11 @@ impl ModelController {
         let source_hash = backup_media_version_key(media_info.md5.clone(), &id);
         let backup_file = self
             .upload_backup(
+                self.current_backup(backup_id).await?,
                 source_read,
                 media_id.to_string(),
-                backup_id.to_string(),
                 source_hash,
                 media_info.max_date(),
-                Some(library_id.to_string()),
                 Some(media_info),
                 Some(id),
             )
@@ -919,7 +929,7 @@ impl ModelController {
 
     pub async fn upload_backup_path(
         &self,
-        backup_info: Backup,
+        backup_id: &str,
         file_id: &str,
         path: PathBuf,
         name: String,
@@ -946,15 +956,10 @@ impl ModelController {
             }
             None => Vec::new(),
         };
-        // A change of any makes a new backup: a former key of the library doesn't open its
-        // files, and one of the first version, or with another key, is encrypted again.
-        let key = self.backup_key(&backup_info).await?;
+        // A change of either makes a new backup: a former key doesn't open the files.
         let sourcehash = {
             let mut file = File::open(&path).await?;
             let mut hasher = Sha256::new();
-            if let Some(key) = &key {
-                hasher.update(backup_key_id(key));
-            }
             hasher.update(&settings);
             let mut buf = vec![0u8; 1024 * 1024];
             loop {
@@ -967,13 +972,18 @@ impl ModelController {
             format!("{:x}", hasher.finalize())
         };
         let id = nanoid!();
+        let backup_info = self.current_backup(backup_id).await?;
+        let key = self.backup_key(&backup_info).await?;
+        let key = key.as_ref().map(backup_key_id);
         let existing_db_bakcups = self
             .get_backup_media_backup_files(&backup_info.id, file_id, &ConnectedUser::ServerAdmin)
             .await?;
 
+        // The same file of the first version, or with another key, is sent again.
         let exist = existing_db_bakcups
             .into_iter()
-            .find(|b| b.sourcehash == sourcehash);
+            .next()
+            .filter(|b| backup_source_matches(&b.sourcehash, &sourcehash) && b.key == key);
 
         if let Some(exist) = exist {
             log_info(
@@ -1000,12 +1010,11 @@ impl ModelController {
             let source_read = SourceRead::Stream(file_stream);
             let backup_file = self
                 .upload_backup(
+                    backup_info,
                     source_read,
                     file_id.to_string(),
-                    backup_info.id.clone(),
-                    sourcehash,
+                    backup_media_version_key(Some(sourcehash), &id),
                     now().timestamp_millis(),
-                    backup_info.library.clone(),
                     None,
                     Some(id),
                 )
@@ -1141,12 +1150,21 @@ impl ModelController {
             backup.max_versions.max(1),
             backup.max_database_versions.max(1),
         );
+        let kept_paths: HashSet<&str> = backup_files
+            .iter()
+            .filter(|file| !obsolete.contains(file))
+            .map(|file| file.path.as_str())
+            .collect();
         let mut removed = 0;
-        for backup_file in obsolete {
-            match self
-                .remove_backup_file(&backup_file.id, &ConnectedUser::ServerAdmin)
-                .await
-            {
+        for backup_file in &obsolete {
+            // A storage may have written the new file in the place of the former one.
+            let result = if kept_paths.contains(backup_file.path.as_str()) {
+                (self.store.remove_backup_file(backup_file.id.clone()).await).map_err(RsError::from)
+            } else {
+                self.remove_backup_file(&backup_file.id, &ConnectedUser::ServerAdmin)
+                    .await
+            };
+            match result {
                 Ok(()) => removed += 1,
                 Err(error) => log_error(
                     crate::tools::log::LogServiceType::Scheduler,
@@ -1237,7 +1255,7 @@ fn obsolete_backup_versions(
     max_versions: u32,
     max_database_versions: u32,
 ) -> Vec<BackupFile> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
 
     let mut files = files.iter().collect::<Vec<_>>();
     files.sort_by_key(|file| std::cmp::Reverse(file.added));
@@ -1315,7 +1333,7 @@ mod tests {
                 ..Default::default()
             };
             mc.upload_backup_path(
-                backup.clone(),
+                &backup.id,
                 "db",
                 database.clone(),
                 "db".to_string(),

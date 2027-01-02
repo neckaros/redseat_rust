@@ -62,8 +62,11 @@ encrypted with the key the backup has now (it is of the first version, had anoth
 or none), the next backup sends it again, after everything that is new and after the
 database. **The first backup of a server that had encrypted backups in the first version
 sends all of them again**, which takes long for a large one; stopped, it goes on at the next
-run. The former file of a media is removed as soon as the new one is sent. The files of the
-first version are read until then (`Backups_Files.iv`), with the password their backup has.
+run. The former file of a media is removed as soon as the new one is sent, and so is the same
+database or configuration, which is then no longer there in clear or with its former key.
+Former versions with another content stay until newer ones take their place ("Version
+retention"). The files of the first version are read until then (`Backups_Files.iv`), with
+the password their backup has.
 
 # When the protection of a library is turned on or off
 
