@@ -151,6 +151,30 @@ impl PluginManager {
         Ok(Some(storage))
     }
 
+    /// What is in the folder `root` of the storage, from the optional `list_path` export of
+    /// the plugin, which takes the folder as its `source`.
+    pub async fn provider_list(
+        &self,
+        root: &str,
+        plugin_with_creds: &PluginWithCredential,
+    ) -> RsResult<Vec<RsProviderEntry>> {
+        let plugin = self.provider_plugin(plugin_with_creds).await?;
+        if !plugin.function_exists("list_path").await {
+            return Err(Error::NotImplemented(format!(
+                "{} can't list the files of its storage",
+                plugin.infos.name
+            )));
+        }
+        let path = RsProviderPath {
+            root: Some(root.to_string()),
+            source: root.to_string(),
+        };
+        let Json(entries) = self
+            .call_provider("list_path", path, plugin_with_creds)
+            .await?;
+        Ok(entries)
+    }
+
     pub async fn provider_info_file(
         &self,
         path: RsProviderPath,

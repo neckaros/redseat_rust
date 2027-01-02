@@ -1,6 +1,8 @@
 //! The files of the encrypted backups, in the second version of the format: one key for each
 //! password a backup had, kept with the backup, and what each file says it is.
 
+use std::collections::HashMap;
+
 use rand::distributions::{Alphanumeric, DistString};
 use redseat_crypto::v2::{
     self, BackupKey, MasterKey, ObjectDecryptor, ObjectEncryptor, PasswordSlot, Subject,
@@ -101,6 +103,105 @@ pub(super) async fn read_backup_object(
     Ok((infos, Box::pin(plain)))
 }
 
+/// A file of an encrypted backup, found in its storage.
+pub(super) struct FoundFile {
+    /// Its id, from its header: proved by its content, which doesn't open otherwise.
+    pub id: String,
+    pub key: BackupKey,
+    pub infos: BackupFileInfos,
+    /// The file itself.
+    pub plain: AsyncReadPinBox,
+}
+
+/// What a file of the place of a backup is.
+pub(super) enum Found {
+    File(Box<FoundFile>),
+    /// A file of an encrypted backup no password known opens.
+    OtherPassword,
+    /// Not a file this version can say anything of.
+    Other,
+}
+
+/// The keys a password opens, found in the files themselves. Each is opened once, as it takes
+/// time.
+pub(super) struct FoundKeys {
+    password: String,
+    keys: tokio::sync::Mutex<HashMap<String, Option<BackupKey>>>,
+}
+
+impl FoundKeys {
+    pub(super) fn new(password: &str) -> Self {
+        Self {
+            password: password.to_string(),
+            keys: Default::default(),
+        }
+    }
+
+    /// Those of a backup, also of its former passwords.
+    pub(super) async fn of(mc: &ModelController, backup: &Backup) -> RsResult<Self> {
+        let keys = Self::new(password_of(backup).unwrap_or_default());
+        for key in mc.store.get_backup_keys(&backup.id).await? {
+            (keys.keys.lock().await).insert(key.id.clone(), Some(key.open()?));
+        }
+        Ok(keys)
+    }
+
+    async fn open(&self, id: String, slot: &PasswordSlot) -> RsResult<Option<BackupKey>> {
+        let mut keys = self.keys.lock().await;
+        if let Some(key) = keys.get(&id) {
+            return Ok(key.clone());
+        }
+        let (password, slot) = (self.password.clone(), slot.clone());
+        let opened = tokio::task::spawn_blocking(move || BackupKey::open(&password, &slot)).await?;
+        let key = match opened {
+            Ok(key) => Some(key),
+            // No password opens what its writer damaged, or a slot no reader accepts.
+            Err(v2::Error::OutOfMemory) => return Err(crypto_error(v2::Error::OutOfMemory)),
+            Err(_) => None,
+        };
+        keys.insert(id, key.clone());
+        Ok(key)
+    }
+
+    /// What a stored file is. An error is the one of its storage: the file may be one of the
+    /// backup.
+    pub(super) async fn read(&self, mut stored: AsyncReadPinBox) -> RsResult<Found> {
+        let header = match read_header(&mut stored).await {
+            Ok(header) => header,
+            Err(error @ v2::Error::Io(_)) => return Err(crypto_error(error)),
+            Err(_) => return Ok(Found::Other),
+        };
+        let subject = header.subject().clone();
+        let (Some(id), Some(slot)) = (
+            subject.name().strip_prefix("backup/").map(str::to_string),
+            header.password(),
+        ) else {
+            return Ok(Found::Other);
+        };
+        let Some(key) = self.open(header.key_id().to_string(), slot).await? else {
+            return Ok(Found::OtherPassword);
+        };
+        let Ok(cipher) = header.cipher(&[subject], &key) else {
+            return Ok(Found::Other);
+        };
+        let mut plain = ObjectReader::new(stored, ObjectDecryptor::new(cipher));
+        let infos = match read_backup_infos(&mut plain).await {
+            Ok(infos) => infos,
+            Err(error @ v2::Error::Io(_)) => return Err(crypto_error(error)),
+            Err(_) => return Ok(Found::Other),
+        };
+        let Ok(infos) = serde_json::from_str(&infos) else {
+            return Ok(Found::Other);
+        };
+        Ok(Found::File(Box::new(FoundFile {
+            id,
+            key,
+            infos,
+            plain: Box::pin(plain),
+        })))
+    }
+}
+
 /// A key as the database keeps it.
 #[derive(Clone)]
 pub struct StoredBackupKey {
@@ -158,6 +259,19 @@ impl ModelController {
             .await?
             .open()
             .map(Some)
+    }
+
+    /// Keeps the key found in the files of a backup, to read them and add others.
+    pub(super) async fn keep_backup_key(
+        &self,
+        backup_id: &str,
+        password: &str,
+        key: &BackupKey,
+    ) -> RsResult<()> {
+        self.store
+            .add_backup_key(backup_id, password, StoredBackupKey::of(key))
+            .await?;
+        Ok(())
     }
 
     /// The key a file of a backup names, also the one of a former password.

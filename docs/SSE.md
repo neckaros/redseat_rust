@@ -47,7 +47,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | Event Name | Description | Required Permission |
 |------------|-------------|---------------------|
 | `heartbeat` | Transport keepalive emitted every 30 seconds; clients should ignore its `{}` payload | None beyond SSE authentication |
-| `library` | Library created/updated/deleted, and its plugins to sign in again changed (`signIn`) | Library read access |
+| `library` | Library created/updated/deleted, and its plugins to sign in again changed (`signIn`), or it was restored (`toRestore`) | Library read access |
 | `library-status` | Library status changes | Library admin |
 | `medias` | Media items created/updated/deleted | Library read access |
 | `upload_progress` | Upload progress | Library read access |
@@ -61,6 +61,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `channels` | IPTV channels created/updated/deleted | Library read access |
 | `backups` | Backup job events | Library admin (without the `password`) or server admin |
 | `backups-files` | Backup file progress | Server admin only |
+| `restores` | Progress of a restore, at most every 500 ms in a phase | Server admin only |
 | `media_progress` | Playback position tracking | User-specific (only progress owner) |
 | `media_rating` | Rating changes (media, movies, series, episodes, books, people) | User-specific (only rating owner) |
 | `watched` | Content marked as watched | User-specific (only watched owner) |
@@ -614,6 +615,8 @@ interface LibrarySignIn {
   since: number; // ms since epoch
 }
 // ServerLibrary.signIn?: LibrarySignIn[]
+// ServerLibrary.toRestore?: true while the library waits for its backup: it may have no
+// database yet. See docs/BACKUPS.md "Restore".
 // ServerLibrary.keyring?: string, the keys of a library encrypted by its clients; sent
 // again (`updated`) when they change. See docs/LIBRARIES.md "The keyring of a library".
 // In such a library, Media.record?: string and Media.recordRevision?: number, see
@@ -777,6 +780,19 @@ interface BackupMessage {
   backup: BackupWithStatus;
 }
 
+// A restore (docs/BACKUPS.md "Restore"). `GET /backups/restore` lists them.
+interface RestoreStatus {
+  library?: string; // none for a backup given by its place
+  phase: 'listing' | 'database' | 'files' | 'restarting' | 'done' | 'stopped' | 'failed';
+  current: number; // files read, or medias looked at, in this phase
+  total: number;
+  restored: number; // files written to the library
+  missing: number; // medias whose file is nowhere
+  failed: number; // files to try again
+  failure?: 'wrongPassword' | 'nothingFound' | 'newerServer' | 'alreadyThere' | 'files' | 'other';
+  error?: string;
+}
+
 interface BackupFileProgress {
   library?: string;
   file: string;
@@ -901,6 +917,7 @@ type SseEvent =
   | { Tags: TagMessage }
   | { Backups: BackupMessage }
   | { BackupsFiles: BackupFileProgress }
+  | { Restores: RestoreStatus }
   | { MediaProgress: MediasProgressMessage }
   | { MediaRating: MediasRatingMessage }
   | { Watched: Watched }

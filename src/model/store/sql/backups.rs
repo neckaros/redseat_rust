@@ -227,6 +227,27 @@ impl SqliteStore {
         self.backup_key_by("id", backup_id, id).await
     }
 
+    /// Every key a backup had.
+    pub async fn get_backup_keys(&self, backup_id: &str) -> Result<Vec<StoredBackupKey>> {
+        let backup_id = backup_id.to_owned();
+        let keys = self
+            .server_store
+            .call(move |conn| {
+                let mut query =
+                    conn.prepare("SELECT id, key, slot FROM Backups_Keys WHERE backup = ?")?;
+                let keys = query.query_map([backup_id], |row| {
+                    Ok(StoredBackupKey {
+                        id: row.get(0)?,
+                        key: row.get(1)?,
+                        slot: row.get(2)?,
+                    })
+                })?;
+                Ok(keys.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?;
+        Ok(keys)
+    }
+
     async fn backup_key_by(
         &self,
         column: &'static str,
@@ -443,6 +464,23 @@ impl SqliteStore {
 
             Ok(())
         }).await?;
+        Ok(())
+    }
+
+    /// [`Self::add_backup_file`] for one found in the storage: it keeps the date it was sent
+    /// at, which tells the newest version.
+    pub async fn add_found_backup_file(&self, file: BackupFile) -> Result<()> {
+        let (id, added) = (file.id.clone(), file.added);
+        self.add_backup_file(file).await?;
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE Backups_Files SET added = ? WHERE id = ?",
+                    params![added, id],
+                )?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 

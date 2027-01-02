@@ -89,6 +89,10 @@ impl SqliteStore {
                     &[&library_id],
                 )?;
                 transaction.execute("DELETE FROM Invitation WHERE library = ?", &[&library_id])?;
+                transaction.execute(
+                    "DELETE FROM Libraries_Restores WHERE library = ?",
+                    &[&library_id],
+                )?;
                 transaction.execute("DELETE FROM Libraries WHERE id = ?", &[&library_id])?;
                 transaction.commit()?;
                 Ok(())

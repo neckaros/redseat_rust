@@ -667,12 +667,13 @@ impl ModelController {
                 decrypted_backup(stored, &key)?
             }
         };
+        // A library to restore has no medias yet.
         let media = match &backup_file.library {
-            Some(library_id) => {
+            Some(library_id) if self.store.get_library_store_optional(library_id).is_some() => {
                 self.get_media(library_id, backup_file.file.clone(), requesting_user)
                     .await?
             }
-            None => None,
+            _ => None,
         };
         Ok(SourceRead::Stream(FileStreamResult {
             stream,

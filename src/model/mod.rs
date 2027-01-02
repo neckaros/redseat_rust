@@ -39,6 +39,7 @@ pub mod person_follows;
 pub mod person_links;
 pub mod person_lookups;
 mod plain_infos;
+pub mod restore;
 pub mod series;
 pub mod shared_requests;
 pub mod site_sessions;
@@ -212,6 +213,8 @@ pub struct ModelController {
     /// The sites' sessions, by domain: the plugin manager's, the
     /// server's in production ([`site_sessions::SiteSessions::server`]).
     pub site_sessions: site_sessions::SiteSessions,
+    /// The restores of backups, and the libraries waiting for theirs.
+    pub restores: restore::Restores,
     /// The open blockers and the work waiting on them: the plugin manager's, the
     /// server's in production ([`blockers::Blockers::server`]).
     pub blockers: blockers::Blockers,
@@ -277,6 +280,7 @@ impl ModelController {
             scheduler: Arc::new(RsScheduler::new()),
             chache_libraries: Arc::new(RwLock::new(HashMap::new())),
             library_sign_ins: Default::default(),
+            restores: Default::default(),
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
             encryption_passes: Default::default(),
@@ -316,7 +320,12 @@ impl ModelController {
     /// `library_id`, with nothing started. For tests only.
     #[cfg(test)]
     pub async fn for_tests(library_id: &str) -> Self {
-        let store = SqliteStore::in_memory(library_id).await;
+        Self::for_tests_on(SqliteStore::in_memory(library_id).await).await
+    }
+
+    /// The same on another database.
+    #[cfg(test)]
+    pub async fn for_tests_on(store: SqliteStore) -> Self {
         let mut plugin_manager = PluginManager::new().await.expect("plugin manager");
         // Its own sessions: a test never changes the server's.
         plugin_manager.site_sessions = site_sessions::SiteSessions::default();
@@ -352,6 +361,7 @@ impl ModelController {
         mc.give_library_keys().await?;
         mc.cache_update_all_libraries().await?;
         mc.start_credential_refusals().await?;
+        mc.start_restores().await?;
         mc.migrate_history_ids().await?;
 
         let scheduler = &mc.scheduler;

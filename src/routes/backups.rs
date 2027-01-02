@@ -1,6 +1,8 @@
 use crate::{
     Result,
-    domain::backup::{BackupFile, BackupForAdd, BackupForUpdate, BackupWithStatus},
+    domain::backup::{
+        BackupFile, BackupForAdd, BackupForUpdate, BackupRestoreRequest, BackupWithStatus,
+    },
     model::{ModelController, backups::sqlite_backup_reader, users::ConnectedUser},
     plugins::sources::{SourceRead, error::SourcesError},
     tools::scheduler::{RsSchedulerWhen, RsTaskType, backup::BackupTask},
@@ -9,7 +11,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State},
-    http::{HeaderValue, header},
+    http::{HeaderValue, StatusCode, header},
     response::Response,
     routing::{delete, get, patch, post},
 };
@@ -20,6 +22,8 @@ pub fn routes(mc: ModelController) -> Router {
     Router::new()
         .route("/", get(handler_list))
         .route("/", post(handler_post))
+        .route("/restore", get(handler_restores))
+        .route("/restore", post(handler_restore))
         .route("/:id", get(handler_get))
         .route("/:id", patch(handler_patch))
         .route("/:id", delete(handler_delete))
@@ -38,6 +42,23 @@ async fn handler_list(
     let backups = mc.get_backups_with_status(&user).await?;
     let body = Json(json!(backups));
     Ok(body)
+}
+
+async fn handler_restores(
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(mc.restore_statuses(&user)?)))
+}
+
+/// Answers once it started: how it goes is in `GET /backups/restore` and the `restores` event.
+async fn handler_restore(
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+    Json(request): Json<BackupRestoreRequest>,
+) -> Result<(StatusCode, Json<Value>)> {
+    let status = mc.restore_backup(request, &user).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!(status))))
 }
 
 async fn handler_get(

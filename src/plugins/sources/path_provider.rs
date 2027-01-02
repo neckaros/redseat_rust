@@ -358,6 +358,22 @@ impl Source for PathProvider {
         path.exists()
     }
 
+    async fn has(&self, source: &str) -> RsResult<bool> {
+        Ok(tokio::fs::try_exists(self.get_full_path(source)).await?)
+    }
+
+    async fn list(&self) -> RsResult<Vec<String>> {
+        let mut entries = tokio::fs::read_dir(&self.root).await?;
+        let mut files = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().await?.is_file() && !name.starts_with('.') {
+                files.push(name);
+            }
+        }
+        Ok(files)
+    }
+
     async fn remove(&self, source: &str) -> RsResult<()> {
         let path = self.get_full_path(&source);
         remove_file(path).await?;

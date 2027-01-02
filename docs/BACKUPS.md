@@ -70,6 +70,84 @@ be stored with a key it got since. Former versions with another content stay unt
 retention"). The files of the first version are read until then (`Backups_Files.iv`), with
 the password their backup has.
 
+# Restore
+
+`src/model/restore.rs`. A lost server comes back from the place of its own backup (the one
+without a `library`) and its password: its database and settings, with the keys of the
+libraries, the passwords of the other backups, the sign-ins and the plugins. Each library is
+then restored from its own backup. A library can also be restored alone, from the place and
+the password of its backup. All of it is for the admins of the server.
+
+**From a place.** `POST /backups/restore`, on a new server for the backup of a server:
+
+```json
+{ "source": "PluginProvider", "plugin": "<plugin id>", "credentials": "<credential id>",
+  "path": "<folder>", "password": "...", "copy": false }
+```
+
+`source`, `plugin`, `credentials` and `path` are as in `POST /backups`. The answer (202) is a
+`RestoreStatus`; the rest goes on in the background, told by the `restores` event
+(`docs/SSE.md`) and by `GET /backups/restore`, which lists the restores made since the server
+started. The files say what the place has:
+
+- **a server**: its newest database and configuration are prepared beside those in use, then
+  the server starts again with them (`restarting`). Nothing changes when it fails before.
+  Refused when this server has libraries (`alreadyThere`), and when the backup is of a newer
+  version of the server (`newerServer`). What the server had is kept as
+  `dbs/before-restore-database.db` and `before-restore-*` in its folder, until another
+  restore. It takes the id, the token and the cloud address of the lost one; its port, domain
+  and addresses stay those of this machine, and direct HTTPS asks a new certificate. The admin who asked stays
+  an admin. Plugins are files a backup doesn't have: each is copied from the same plugin
+  here, or downloaded again from its `repo`; the others are logged, to add again.
+- **a library**: it is added with its former id, its settings and keys, and its backup, as a
+  library to restore. Refused when it is on this server (`alreadyThere`). The admin who asked
+  has it. The backup has no schedule: set one.
+
+With `"copy": true` the lost server isn't lost: the restored one keeps its own registration,
+and its backups have no schedule, so they don't write over those of the server that runs.
+
+The other failures (`RestoreStatus.failure`): `wrongPassword` (the files are of an encrypted
+backup this password doesn't open), `nothingFound`, `files` (below) and `other` (`error` says
+what).
+
+**A library.** A library to restore has `toRestore` (`ServerLibraryForRead`). It is known
+with its settings but has no database yet, so its medias can't be read. When its folder isn't
+the same on this machine, change it first (`PATCH /libraries/:id`); a folder that isn't an
+absolute path here is refused (400). `POST /libraries/:id/restore` (202) then:
+
+1. reads the files of its encrypted backups the server doesn't know: its list is as old as
+   the last backup of the server;
+2. takes its database, and its keys, from the newest package. The files of the library still
+   in their storage and those of the backup are both read, also when the protection changed
+   between them: the library is then converted once it is whole;
+3. brings back the file of each media that isn't in the library. Those that are there stay as
+   they are. The version the database knows is taken first, then the newest.
+
+`missing` counts the medias whose file is nowhere. Files that couldn't be read or written end
+the restore as `failed` (`files`): asked again, it only does what is left. So it does for a
+restore stopped by `DELETE /libraries/:id/restore`, and by itself after the server starts
+again. `toRestore` goes away once it is done. Until then the backups of the library don't
+run, its protection doesn't change, and its files aren't converted.
+
+It also works on a library in use that lost files, and a library without any backup starts
+empty.
+
+**What doesn't come back**:
+- the files of a backup without a password don't say what they are: only those in the list of
+  the server backup are known. A server backup without a password, or whose files are of the
+  first version, isn't restored this way;
+- pictures the library made or found (posters, faces) aren't in the backups; the thumbnails
+  of medias are made again when they are asked;
+- what changed since the last backup of each. The server backup is best made after those of
+  the libraries, and made again after the password of one changed;
+- several backups in the same folder: give each its own.
+
+A storage has to list its files: a folder of the server, or a provider plugin with
+`list_path` (`docs/PLUGINS.md` "Provider plugins").
+
+The libraries to restore are in `Libraries_Restores`. A new setting of a library or of the
+server that only makes sense on one machine is to be put back in `staging.rs`.
+
 # When the protection of a library is turned on or off
 
 A backup has the files of a library as they are stored, and its package has the key to read

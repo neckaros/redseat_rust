@@ -421,6 +421,10 @@ impl ModelController {
         if self.deleting_libraries.read().await.contains(library_id) {
             return Err(Error::LibraryDeletionInProgress(library_id.to_string()));
         }
+        // Its keys and files are to come from its backup.
+        if self.restores.is_waiting(library_id) {
+            return Err(Error::RestoreInProgress);
+        }
         {
             let _update_guard = self.library_update_lock.lock().await;
             let library = self
@@ -627,6 +631,7 @@ impl ModelController {
         self.cache_remove_library(&library.id).await;
         self.drop_embedding_index(library_id).await;
         self.store.remove_library(library_id.to_string()).await?;
+        self.restores.forget(library_id);
         self.send_library(LibraryMessage {
             action: crate::domain::ElementAction::Deleted,
             library: library.clone(),
@@ -712,6 +717,7 @@ impl ModelController {
         self.cache_remove_library(library_id).await;
         self.drop_embedding_index(library_id).await;
         self.store.remove_library(library_id.to_string()).await?;
+        self.restores.forget(library_id);
         self.store.remove_library_from_store(library_id)?;
 
         self.send_library_status(LibraryStatusMessage {

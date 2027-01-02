@@ -211,6 +211,52 @@ impl FileKeys {
         Some(self)
     }
 
+    /// The `password` of a library restored, from the one its server saved and the one of its
+    /// package, saved before: its files still there were written with the first, those of its
+    /// backup with the second. When only one protects the library, or they don't agree on how
+    /// its files are, it is as if the protection had just been asked as the server had it:
+    /// both kinds of files are read, until they are all converted.
+    pub fn of_restored(server: Option<&str>, package: Option<&str>) -> RsResult<Option<String>> {
+        if server == package {
+            return Ok(server.map(str::to_string));
+        }
+        let server = server.map(Self::parse).transpose()?;
+        let package = package.map(Self::parse).transpose()?;
+        let keys = match (server, package) {
+            (None, None) => return Ok(None),
+            (None, Some(package)) => Self {
+                change: Some(Change::Off),
+                ..package
+            },
+            (Some(server), None) => Self {
+                change: server.change.or(Some(Change::On)),
+                ..server
+            },
+            (Some(server), Some(package)) => {
+                if let (Some(one), Some(other)) = (&server.master, &package.master)
+                    && one.id() != other.id()
+                {
+                    // Never the loss of a key only the server has.
+                    log_error(
+                        LogServiceType::Other,
+                        "The backup of a library has another key than the library: its files can't be read".to_string(),
+                    );
+                    return server.stored().map(Some);
+                }
+                Self {
+                    password: server.password.or(package.password),
+                    converted: server.converted && package.converted,
+                    change: (server.change).or(package.change.map(|_| Change::On)),
+                    master: server.master.or(package.master),
+                }
+            }
+        };
+        match keys.master {
+            Some(_) => keys.stored().map(Some),
+            None => Ok(keys.password),
+        }
+    }
+
     /// How a stored file is written, from its start (its header at least).
     pub fn form(&self, start: &[u8]) -> RsResult<Form> {
         if is_object(start) {

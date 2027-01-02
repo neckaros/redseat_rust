@@ -70,6 +70,14 @@ impl RsSchedulerTask for BackupTask {
         // The backups with files sent before a change of protection that ended meanwhile.
         let mut again = Vec::new();
         for backup in backups {
+            // Its files are to come from there.
+            if (backup.library.as_deref()).is_some_and(|library| mc.restores.is_waiting(library)) {
+                log_info(
+                    crate::tools::log::LogServiceType::Scheduler,
+                    format!("Backup {} waits for its library to be restored", backup.id),
+                );
+                continue;
+            }
             if !mc.try_start_backup(&backup).await {
                 log_info(
                     crate::tools::log::LogServiceType::Scheduler,

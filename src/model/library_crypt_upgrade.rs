@@ -138,6 +138,11 @@ impl ModelController {
         library_id: &str,
         background: bool,
     ) -> RsResult<Option<UpgradeTotals>> {
+        // Once all its files are back (`convert_restored_library`): those to come are as its
+        // backup has them.
+        if self.restores.is_waiting(library_id) {
+            return Ok(None);
+        }
         // Another pass may be under way: both would write the same files beside those they
         // replace.
         let pass = self.encryption_pass(library_id).await;

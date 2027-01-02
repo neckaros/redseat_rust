@@ -78,6 +78,12 @@ pub enum Error {
     InvalidBackupSchedule(String),
     /// A password a backup can't be encrypted with: why.
     InvalidBackupPassword(String),
+    /// A restore that can't be done: why.
+    RestoreRefused(String),
+    /// The same restore is at work.
+    RestoreInProgress,
+    /// What stopped a restore, for its status.
+    RestoreFailed(crate::domain::backup::RestoreFailure, String),
     /// A site session that can't be stored: what is wrong with it.
     InvalidSiteSession(String),
     InvalidPaginationLimit {
@@ -305,6 +311,18 @@ impl Error {
                 StatusCode::BAD_REQUEST,
                 ClientError::Custom {
                     message: format!("Invalid backup password: {reason}"),
+                },
+            ),
+            Error::RestoreRefused(reason) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::Custom {
+                    message: format!("Unable to restore: {reason}"),
+                },
+            ),
+            Error::RestoreInProgress => (
+                StatusCode::CONFLICT,
+                ClientError::Custom {
+                    message: "A restore is in progress".to_string(),
                 },
             ),
             Error::InvalidBackupSchedule(schedule) => (

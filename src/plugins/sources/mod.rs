@@ -1067,6 +1067,18 @@ pub trait Source: Send + Sync {
     async fn init(&self) -> SourcesResult<()>;
 
     async fn exists(&self, name: &str) -> bool;
+    /// [`Self::exists`], failing when the storage can't tell: a file it didn't answer about
+    /// isn't a missing one.
+    async fn has(&self, name: &str) -> RsResult<bool> {
+        Ok(self.exists(name).await)
+    }
+    /// The files at the root of the storage, as [`Self::get_file`] takes them. Only for the
+    /// place of a backup, where they all are.
+    async fn list(&self) -> RsResult<Vec<String>> {
+        Err(crate::Error::NotImplemented(
+            "This storage can't list its files".to_string(),
+        ))
+    }
     /// Fails with an error that [`is_missing_file_error`] accepts when the file is already gone.
     async fn remove(&self, name: &str) -> RsResult<()>;
     async fn fill_infos(&self, source: &str, infos: &mut MediaForUpdate) -> RsResult<()>;
@@ -1125,6 +1137,14 @@ impl Source for GuardedSource {
 
     async fn exists(&self, name: &str) -> bool {
         self.inner.exists(name).await
+    }
+
+    async fn has(&self, name: &str) -> RsResult<bool> {
+        self.inner.has(name).await
+    }
+
+    async fn list(&self) -> RsResult<Vec<String>> {
+        self.inner.list().await
     }
 
     async fn remove(&self, name: &str) -> RsResult<()> {
