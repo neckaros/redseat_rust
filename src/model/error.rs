@@ -322,7 +322,7 @@ impl Error {
             Error::RestoreInProgress => (
                 StatusCode::CONFLICT,
                 ClientError::Custom {
-                    message: "A restore is in progress".to_string(),
+                    message: "The library is being restored".to_string(),
                 },
             ),
             Error::InvalidBackupSchedule(schedule) => (

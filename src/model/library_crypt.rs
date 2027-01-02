@@ -211,63 +211,21 @@ impl FileKeys {
         Some(self)
     }
 
-    /// The `password` of a library restored, from the one its server saved and the one of its
-    /// package, saved before: its files still there were written with the first, those of its
-    /// backup with the second. When only one protects the library, or they don't agree on how
-    /// its files are, it is as if the protection had just been asked as the server had it:
-    /// both kinds of files are read, until they are all converted.
-    pub fn of_restored(server: Option<&str>, package: Option<&str>) -> RsResult<Option<String>> {
-        if server == package {
-            return Ok(server.map(str::to_string));
-        }
-        let server = server.map(Self::parse).transpose()?;
-        let package = package.map(Self::parse).transpose()?;
-        let keys = match (server, package) {
-            (None, None) => return Ok(None),
-            (None, Some(package)) => Self {
-                change: Some(Change::Off),
-                ..package
-            },
-            (Some(server), None) => Self {
-                change: server.change.or(Some(Change::On)),
-                ..server
-            },
-            (Some(server), Some(package)) => {
-                if let (Some(one), Some(other)) = (&server.master, &package.master)
-                    && one.id() != other.id()
-                {
-                    // Never the loss of a key only the server has.
-                    log_error(
-                        LogServiceType::Other,
-                        "The backup of a library has another key than the library: its files can't be read".to_string(),
-                    );
-                    return server.stored().map(Some);
-                }
-                Self {
-                    password: server.password.or(package.password),
-                    converted: server.converted && package.converted,
-                    change: (server.change).or(package.change.map(|_| Change::On)),
-                    master: server.master.or(package.master),
-                }
-            }
-        };
-        match keys.master {
-            Some(_) => keys.stored().map(Some),
-            None => Ok(keys.password),
-        }
+    /// Whether a stored file, from its start, was encrypted with the key of the library.
+    fn opens(&self, start: &[u8]) -> bool {
+        let header = ObjectHeader::parse(start);
+        (header.ok().zip(self.master.as_ref())).is_some_and(|(header, master)| {
+            header.cipher(&[header.subject().clone()], master).is_ok()
+        })
     }
 
     /// How a stored file is written, from its start (its header at least).
     pub fn form(&self, start: &[u8]) -> RsResult<Form> {
         if is_object(start) {
-            let header = ObjectHeader::parse(start);
             // An object made with another key is a file as any other: someone stored it.
-            let ours =
-                (header.as_ref().ok().zip(self.master.as_ref())).is_some_and(|(header, master)| {
-                    header.cipher(&[header.subject().clone()], master).is_ok()
-                });
-            if ours || !self.mixed() {
-                return Ok(Form::Encrypted(Box::new(header.map_err(crypto_error)?)));
+            if self.opens(start) || !self.mixed() {
+                let header = ObjectHeader::parse(start).map_err(crypto_error)?;
+                return Ok(Form::Encrypted(Box::new(header)));
             }
         }
         Ok(match self.mixed() {
@@ -386,28 +344,94 @@ pub struct StoredStream {
     rest: AsyncReadPinBox,
 }
 
-impl StoredStream {
-    pub async fn open(mut stream: AsyncReadPinBox, keys: &FileKeys) -> RsResult<Self> {
-        let mut start = Vec::with_capacity(OBJECT_START_SIZE);
-        (&mut stream)
-            .take(v2::OBJECT_MAGIC.len() as u64)
+/// The header of a stored file, or its first bytes when it has none.
+async fn read_start(stream: &mut AsyncReadPinBox) -> RsResult<Vec<u8>> {
+    let mut start = Vec::with_capacity(OBJECT_START_SIZE);
+    (&mut *stream)
+        .take(v2::OBJECT_MAGIC.len() as u64)
+        .read_to_end(&mut start)
+        .await?;
+    if is_object(&start) {
+        let fixed = OBJECT_START_SIZE - start.len();
+        (&mut *stream)
+            .take(fixed as u64)
             .read_to_end(&mut start)
             .await?;
-        if is_object(&start) {
-            let fixed = OBJECT_START_SIZE - start.len();
-            (&mut stream)
-                .take(fixed as u64)
+        // One that can't be told is no header: the form says what that means.
+        if let Ok(length) = ObjectHeader::length(&start) {
+            let fields = length - start.len();
+            (&mut *stream)
+                .take(fields as u64)
                 .read_to_end(&mut start)
                 .await?;
-            // One that can't be told is no header: the form says what that means.
-            if let Ok(length) = ObjectHeader::length(&start) {
-                let fields = length - start.len();
-                (&mut stream)
-                    .take(fields as u64)
-                    .read_to_end(&mut start)
-                    .await?;
-            }
         }
+    }
+    Ok(start)
+}
+
+/// A file of a library's backup, for the library as it is now.
+pub enum RestoredStream {
+    /// The library reads it as the backup has it.
+    Stored(AsyncReadPinBox),
+    /// In clear, to write as the library writes its files.
+    Plain(AsyncReadPinBox),
+}
+
+/// Who may have written the files of a library's backup: the protection of the library may
+/// have been turned on or off since, and its key changed with it.
+pub struct RestoredKeys<'a> {
+    /// Of the library now.
+    pub library: Option<&'a FileKeys>,
+    /// Of the library when its backup was made.
+    pub package: Option<&'a FileKeys>,
+    /// Those the server knew before the restore, when the backup had newer ones.
+    pub former: Option<&'a FileKeys>,
+}
+
+impl RestoredKeys<'_> {
+    /// The file of a media, from its backup. `None` when no key opens it.
+    pub async fn open(
+        &self,
+        mut stream: AsyncReadPinBox,
+        media_id: &str,
+    ) -> RsResult<Option<RestoredStream>> {
+        let start = read_start(&mut stream).await?;
+        let stream: AsyncReadPinBox = Box::pin(Cursor::new(start.clone()).chain(stream));
+        let object = is_object(&start);
+        if object && self.library.is_some_and(|keys| keys.opens(&start)) {
+            return Ok(Some(RestoredStream::Stored(stream)));
+        }
+        // Files in clear are only known from what the library was.
+        let clear = self
+            .package
+            .is_none_or(|keys| keys.mixed() || keys.password.is_none());
+        let keys = match object {
+            true => (self.package.into_iter().chain(self.former)).find(|keys| keys.opens(&start)),
+            false => self.package.filter(|_| !clear),
+        };
+        let Some(keys) = keys else {
+            if object && self.package.is_some_and(|keys| !keys.mixed()) {
+                return Ok(None);
+            }
+            return Ok(Some(match self.library {
+                Some(keys) if !keys.mixed() => RestoredStream::Plain(stream),
+                _ => RestoredStream::Stored(stream),
+            }));
+        };
+        let same = |library: &FileKeys| library.to_convert() && library.password == keys.password;
+        if !object && self.library.is_some_and(same) {
+            return Ok(Some(RestoredStream::Stored(stream)));
+        }
+        let subject = Subject::media(media_id);
+        let (plain, _) =
+            (StoredStream::open(stream, keys).await?).decrypt(keys, &[subject], None)?;
+        Ok(Some(RestoredStream::Plain(plain)))
+    }
+}
+
+impl StoredStream {
+    pub async fn open(mut stream: AsyncReadPinBox, keys: &FileKeys) -> RsResult<Self> {
+        let start = read_start(&mut stream).await?;
         let form = keys.form(&start)?;
         let rest: AsyncReadPinBox = match &form {
             Form::Encrypted(_) => stream,
@@ -682,6 +706,13 @@ impl ModelController {
     pub async fn library_writing_keys(&self, library_id: &str) -> RsResult<Option<FileKeys>> {
         let keys = self.library_file_keys(library_id).await?;
         Ok(keys.filter(FileKeys::encrypts))
+    }
+
+    /// [`Self::library_writing_keys`] for a new file. Refused while a restore runs: it could
+    /// take the name of a file to come.
+    pub(super) async fn library_adding_keys(&self, library_id: &str) -> RsResult<Option<FileKeys>> {
+        self.ensure_no_restore_runs(library_id)?;
+        self.library_writing_keys(library_id).await
     }
 
     /// The keys of a library the server protects, to read its files. `None` for another,

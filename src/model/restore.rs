@@ -27,21 +27,21 @@ pub use staging::apply_staged_server;
 use super::{
     ModelController,
     backup_crypt::{Found, FoundKeys},
-    error::{Error, Result},
+    error::{Error, Result, request_message},
     users::{ConnectedUser, UserRole},
 };
 use crate::{
     domain::{
         ElementAction,
         backup::{
-            Backup, BackupFileKind, BackupRestoreRequest, RestoreFailure, RestorePhase,
-            RestoreStatus,
+            Backup, BackupFileKind, BackupRestoreRequest, BackupStatus, RestoreFailure,
+            RestorePhase, RestoreStatus,
         },
         library::LibraryMessage,
     },
     error::{RsError, RsResult},
     plugins::sources::{AsyncReadPinBox, Source, is_missing_file_error},
-    routes::sse::SseEvent,
+    routes::{mw_range::RangeDefinition, sse::SseEvent},
     server::{ServerConfig, get_raw_config, get_server_local_path},
     tools::{
         clock::now,
@@ -51,6 +51,10 @@ use crate::{
 
 /// Files of a backup read at once to know what they are: only their start is.
 const READS_AT_ONCE: usize = 8;
+/// What is read of each: its header and its first part, which has what it says it is.
+const START_SIZE: u64 = 128 * 1024;
+/// Before a file that couldn't be read is read again.
+const RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(5)];
 /// Time between two events of a restore in the same phase.
 const EVENT_INTERVAL: Duration = Duration::from_millis(500);
 /// For the plugins to be loaded, before the restores a restart stopped go on.
@@ -67,6 +71,8 @@ struct RestoresState {
     /// By library; `None` for a backup given by its place.
     statuses: HashMap<Option<String>, RestoreStatus>,
     stopping: HashSet<Option<String>>,
+    /// To go on with, soon after the server starts.
+    resuming: HashSet<Option<String>>,
     told: HashMap<Option<String>, Instant>,
 }
 
@@ -84,11 +90,26 @@ impl Restores {
         self.state().libraries.insert(library_id.to_string());
     }
 
-    /// A library removed: a restore at work stops.
+    /// The library is as any other, or removed.
     pub(super) fn forget(&self, library_id: &str) {
-        let mut state = self.state();
-        state.libraries.remove(library_id);
-        state.stopping.insert(Some(library_id.to_string()));
+        self.state().libraries.remove(library_id);
+    }
+
+    /// Whether the restore is one the server stopped, and didn't take again yet.
+    fn goes_on(&self, library: &Option<String>) -> bool {
+        self.state().resuming.contains(library)
+    }
+
+    fn is_running(&self, library: &Option<String>) -> bool {
+        (self.state().statuses.get(library)).is_some_and(|status| status.phase.is_running())
+    }
+
+    /// Takes the restore of a library the server stopped, unless it was stopped, done or
+    /// started again meanwhile.
+    fn resume(&self, library: &Option<String>) -> bool {
+        let resumes = self.state().resuming.remove(library);
+        let waits = resumes && library.as_deref().is_some_and(|id| self.is_waiting(id));
+        waits && self.start(library).is_ok()
     }
 
     fn statuses(&self) -> Vec<RestoreStatus> {
@@ -109,6 +130,7 @@ impl Restores {
             ..Default::default()
         };
         state.stopping.remove(library);
+        state.resuming.remove(library);
         state.statuses.insert(library.clone(), status.clone());
         Ok(status)
     }
@@ -145,16 +167,28 @@ fn log_restore(message: String) {
     log_info(LogServiceType::Scheduler, format!("Restore: {message}"));
 }
 
-/// A file of the storage of a backup, `None` when it is gone.
+/// What an error says to the admins and to the log: never the link of a storage, which may be
+/// enough to read the file.
+fn reason(error: &RsError) -> String {
+    match error {
+        RsError::Model(Error::RestoreFailed(_, reason)) => reason.clone(),
+        RsError::Model(error) => error.public_message(),
+        RsError::Reqwest(error) => request_message(error),
+        error => format!("{error:#}"),
+    }
+}
+
+/// A file of the storage of a backup, or its start. `None` when it is gone.
 async fn open_stored(
     mc: &ModelController,
     storage: &dyn Source,
     path: &str,
+    range: Option<RangeDefinition>,
 ) -> RsResult<Option<AsyncReadPinBox>> {
     let read = async {
-        let file = storage.get_file(path, None).await?;
+        let file = storage.get_file(path, range.clone()).await?;
         let user = &ConnectedUser::ServerAdmin;
-        file.into_reader(None, None, None, Some((mc.clone(), user)), None)
+        file.into_reader(None, range, None, Some((mc.clone(), user)), None)
             .await
     };
     match read.await {
@@ -162,6 +196,45 @@ async fn open_stored(
         Err(error) if is_missing_file_error(&error) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+async fn read_part(
+    mc: &ModelController,
+    storage: &dyn Source,
+    keys: &FoundKeys,
+    path: &str,
+    range: Option<RangeDefinition>,
+) -> RsResult<Option<Found>> {
+    match open_stored(mc, storage, path, range).await? {
+        Some(stored) => Ok(Some(keys.read(stored).await?)),
+        None => Ok(None),
+    }
+}
+
+/// What a file says it is, from its start: a storage that fails once isn't the end of a
+/// restore of many files.
+async fn read_file(
+    mc: &ModelController,
+    storage: &dyn Source,
+    keys: &FoundKeys,
+    path: &str,
+) -> RsResult<Option<Found>> {
+    let start = RangeDefinition {
+        start: Some(0),
+        end: Some(START_SIZE - 1),
+    };
+    match read_part(mc, storage, keys, path, Some(start)).await {
+        // It may say more than its start holds, or its storage may not read by ranges.
+        Ok(Some(Found::Other)) | Err(_) => {}
+        found => return found,
+    }
+    for delay in RETRY_DELAYS {
+        match read_part(mc, storage, keys, path, None).await {
+            Err(_) => tokio::time::sleep(delay).await,
+            found => return found,
+        }
+    }
+    read_part(mc, storage, keys, path, None).await
 }
 
 /// What the files at `paths` say they are, as they come. Those that aren't of an encrypted
@@ -174,10 +247,8 @@ fn read_files<'a>(
 ) -> impl futures::Stream<Item = RsResult<Option<(String, Found)>>> + 'a {
     stream::iter(paths.to_vec())
         .map(move |path| async move {
-            let Some(stored) = open_stored(mc, storage, &path).await? else {
-                return Ok(None);
-            };
-            Ok(Some((path, keys.read(stored).await?)))
+            let found = read_file(mc, storage, keys, &path).await?;
+            Ok(found.map(|found| (path, found)))
         })
         .buffer_unordered(READS_AT_ONCE)
 }
@@ -221,7 +292,7 @@ impl ModelController {
             Ok(phase) => log_restore(format!("{what}: {phase:?}")),
             Err(error) => log_error(
                 LogServiceType::Scheduler,
-                format!("Restore of {what} failed: {error:#}"),
+                format!("Restore of {what} failed: {}", reason(error)),
             ),
         }
         self.change_restore(library, |status| match result {
@@ -232,11 +303,7 @@ impl ModelController {
                     RsError::Model(Error::RestoreFailed(failure, _)) => *failure,
                     _ => RestoreFailure::Other,
                 });
-                status.error = Some(match error {
-                    RsError::Model(Error::RestoreFailed(_, reason)) => reason,
-                    RsError::Model(error) => error.public_message(),
-                    error => format!("{error:#}"),
-                });
+                status.error = Some(reason(&error));
             }
         });
     }
@@ -379,35 +446,86 @@ impl ModelController {
             )
             .into());
         }
-        let status = self.restores.start(&Some(library_id.to_string()))?;
-        let started = (self.store)
-            .set_library_restore(library_id, now().timestamp_millis(), true)
-            .await;
-        if let Err(error) = started {
-            let result = Err(RsError::Error(error.to_string()));
-            self.end_restore(&Some(library_id.to_string()), result);
-            return Err(error.into());
-        }
+        let key = Some(library_id.to_string());
+        let waited = self.restores.is_waiting(library_id);
+        let status = self.restores.start(&key)?;
+        // First: a backup or a removal that starts now sees it.
         self.restores.wait(library_id);
+        if let Err(error) = self.mark_library_restore(library_id).await {
+            if !waited {
+                self.restores.forget(library_id);
+            }
+            self.end_restore(&key, Err(RsError::Error(error.to_string())));
+            return Err(error);
+        }
         self.run_library_restore(library_id.to_string());
         Ok(status)
     }
 
+    async fn mark_library_restore(&self, library_id: &str) -> RsResult<()> {
+        if self.deleting_libraries.read().await.contains(library_id) {
+            return Err(Error::LibraryDeletionInProgress(library_id.to_string()).into());
+        }
+        // It may remove the files to read.
+        let backups = self.library_backups(library_id).await?;
+        let runs = self.backup_processes.read().await.iter().any(|process| {
+            process.status == BackupStatus::InProgress
+                && backups.iter().any(|backup| backup.id == process.backup)
+        });
+        if runs {
+            let reason = "a backup of the library is running".to_string();
+            return Err(Error::RestoreRefused(reason).into());
+        }
+        (self.store)
+            .set_library_restore(library_id, now().timestamp_millis(), true)
+            .await?;
+        Ok(())
+    }
+
+    /// Refuses what a library can't take before it is whole.
+    pub(super) fn ensure_library_restored(&self, library_id: &str) -> Result<()> {
+        match self.restores.is_waiting(library_id) {
+            true => Err(Error::RestoreInProgress),
+            false => Ok(()),
+        }
+    }
+
+    /// Refuses what a library can't take while its files come back.
+    pub(super) fn ensure_no_restore_runs(&self, library_id: &str) -> Result<()> {
+        match self.restores.is_running(&Some(library_id.to_string())) {
+            true => Err(Error::RestoreInProgress),
+            false => Ok(()),
+        }
+    }
+
     /// Stops the restore of a library, once the files being written are. What is there stays.
+    /// Asked for one that doesn't run, the library is taken as it is, without what is left.
     pub async fn stop_library_restore(
         &self,
         library_id: &str,
         requesting_user: &ConnectedUser,
     ) -> RsResult<()> {
         requesting_user.check_role(&UserRole::Admin)?;
-        if self.restores.is_waiting(library_id) {
+        if !self.restores.is_waiting(library_id) {
+            return Ok(());
+        }
+        let key = Some(library_id.to_string());
+        if self.restores.is_running(&key) || self.restores.goes_on(&key) {
             (self.store)
                 .set_library_restore(library_id, now().timestamp_millis(), false)
                 .await?;
             let mut state = self.restores.state();
-            state.stopping.insert(Some(library_id.to_string()));
+            state.resuming.remove(&key);
+            state.stopping.insert(key);
+            return Ok(());
         }
-        Ok(())
+        if self.store.get_library_store_optional(library_id).is_none() {
+            return Err(Error::RestoreRefused(
+                "the library has no database yet: restore it, or remove it".to_string(),
+            )
+            .into());
+        }
+        self.end_library_restore(library_id).await
     }
 
     /// Reads the libraries to restore, and goes on with the restores the server stopped.
@@ -416,6 +534,8 @@ impl ModelController {
         for restore in self.store.get_library_restores().await? {
             self.restores.wait(&restore.library);
             if restore.started {
+                let key = Some(restore.library.clone());
+                self.restores.state().resuming.insert(key);
                 started.push(restore.library);
             }
         }
@@ -424,9 +544,7 @@ impl ModelController {
             tokio::spawn(async move {
                 tokio::time::sleep(RESUME_DELAY).await;
                 for library in started {
-                    // Stopped, or started again by an admin meanwhile.
-                    let key = Some(library.clone());
-                    if !mc.restores.is_stopping(&key) && mc.restores.start(&key).is_ok() {
+                    if mc.restores.resume(&Some(library.clone())) {
                         mc.run_library_restore(library);
                     }
                 }
@@ -452,7 +570,7 @@ impl ModelController {
     /// The library is whole: it is as any other.
     async fn end_library_restore(&self, library_id: &str) -> RsResult<()> {
         self.store.remove_library_restore(library_id).await?;
-        self.restores.state().libraries.remove(library_id);
+        self.restores.forget(library_id);
         self.tell_restored_library(library_id, ElementAction::Updated)
             .await?;
         self.convert_restored_library(library_id).await

@@ -3,7 +3,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 use futures::TryStreamExt;
@@ -33,6 +33,8 @@ use crate::{
     tools::scheduler::encryption_upgrade::{EncryptionUpgradeTask, UPGRADE_START_DELAY},
 };
 
+/// Files found in a backup added to its list together.
+const LISTED_AT_ONCE: usize = 500;
 /// More than the settings of any library and its keyring.
 const MAX_SETTINGS_SIZE: usize = 64 * 1024 * 1024;
 
@@ -45,6 +47,23 @@ async fn read_package(stream: &mut AsyncReadPinBox) -> RsResult<ServerLibraryFor
     let mut settings = vec![0; size];
     stream.read_exact(&mut settings).await?;
     Ok(serde_json::from_slice(&settings)?)
+}
+
+/// The `password` of a library of a package: one of an earlier server has no key to write with.
+fn with_key(password: Option<String>) -> RsResult<Option<String>> {
+    let Some(password) = password else {
+        return Ok(None);
+    };
+    match FileKeys::with_master_key(&password)? {
+        Some(keys) => keys.stored().map(Some),
+        None => Ok(Some(password)),
+    }
+}
+
+/// Whether what a backup says is a name can be one of a file, and not a path.
+pub(super) fn is_one_name(name: &str) -> bool {
+    let mut parts = Path::new(name).components();
+    matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none()
 }
 
 fn no_package() -> RsError {
@@ -83,7 +102,7 @@ async fn database_path(library_id: &str) -> Result<PathBuf> {
 
 impl ModelController {
     /// The backups of a library.
-    async fn library_backups(&self, library_id: &str) -> Result<Vec<Backup>> {
+    pub(super) async fn library_backups(&self, library_id: &str) -> Result<Vec<Backup>> {
         let mut backups = self.store.get_backups().await?;
         backups.retain(|backup| backup.library.as_deref() == Some(library_id));
         Ok(backups)
@@ -93,11 +112,20 @@ impl ModelController {
     /// old as the last backup of the server. Those it knows aren't read again: stopped, it
     /// goes on. The files of a backup in clear don't say what they are.
     async fn find_backup_files(&self, status: &Option<String>, backup: &Backup) -> RsResult<()> {
+        let keys = FoundKeys::of(self, backup).await?;
+        if backup.password.is_none() && keys.is_empty().await {
+            return Ok(());
+        }
         let storage = (self.plugin_manager)
             .provider_for_backup(backup.clone(), self.clone())
             .await?;
         let mut paths = match storage.list().await {
             Ok(paths) => paths,
+            // Those the server knows are read all the same.
+            Err(RsError::NotImplemented(reason)) => {
+                log_restore(format!("backup {}: {reason}", backup.id));
+                return Ok(());
+            }
             // Lost too: another backup may have the library.
             Err(error) if is_missing_file_error(&error) => {
                 log_restore(format!("the place of backup {} is gone", backup.id));
@@ -110,34 +138,50 @@ impl ModelController {
             .map(|file| file.path)
             .collect();
         paths.retain(|path| !known.contains(path));
-        let keys = FoundKeys::of(self, backup).await?;
         self.restore_phase(status, RestorePhase::Listing, paths.len());
-        let mut files = std::pin::pin!(read_files(self, &*storage, &keys, &paths));
-        while let Some(file) = files.try_next().await? {
-            if self.restores.is_stopping(status) {
-                return Ok(());
+        let files = read_files(self, &*storage, &keys, &paths);
+        let mut files = std::pin::pin!(files);
+        let mut found = Vec::new();
+        let read = async {
+            while let Some(file) = files.try_next().await? {
+                if self.restores.is_stopping(status) {
+                    break;
+                }
+                self.change_restore(status, |status| status.current += 1);
+                if let Some((path, Found::File(file))) = file
+                    && file.infos.backup == backup.id
+                    && file.infos.library == backup.library
+                {
+                    found.push(listed(path, *file));
+                    if found.len() >= LISTED_AT_ONCE {
+                        self.keep_found_files(backup, std::mem::take(&mut found))
+                            .await?;
+                    }
+                }
             }
-            self.change_restore(status, |status| status.current += 1);
-            let Some((path, Found::File(file))) = file else {
-                continue;
-            };
-            if file.infos.backup != backup.id || file.infos.library != backup.library {
-                continue;
-            }
-            self.keep_found_file(backup, listed(path, *file)).await?;
-        }
-        Ok(())
+            Ok(())
+        };
+        let read: RsResult<()> = read.await;
+        // Not read again, whatever stopped it.
+        self.keep_found_files(backup, found).await?;
+        read
     }
 
-    async fn keep_found_file(
+    async fn keep_found_files(
         &self,
         backup: &Backup,
-        (key, file): (BackupKey, BackupFile),
+        files: Vec<(BackupKey, BackupFile)>,
     ) -> RsResult<()> {
-        if let Some(password) = &backup.password {
-            self.keep_backup_key(&backup.id, password, &key).await?;
+        let mut kept = HashSet::new();
+        for (key, _) in &files {
+            if let Some(password) = &backup.password
+                && kept.insert(backup_key_id(key))
+            {
+                self.keep_backup_key(&backup.id, password, key).await?;
+            }
         }
-        Ok(self.store.add_found_backup_file(file).await?)
+        let files = files.into_iter().map(|(_, file)| file).collect();
+        Ok(self.store.add_found_backup_files(files).await?)
     }
 
     /// Adds the library whose backup is at `place`, and its backup, to restore. Nothing is
@@ -155,6 +199,10 @@ impl ModelController {
                 "The backup doesn't say its library",
             )
         })?;
+        // It names the file of its database.
+        if !is_one_name(&library_id) {
+            return Err(no_package());
+        }
         if self.store.get_library(&library_id).await?.is_some() {
             return Err(failed(
                 RestoreFailure::AlreadyThere,
@@ -179,7 +227,7 @@ impl ModelController {
         files.sort_by_key(|(_, file)| std::cmp::Reverse(file.added));
         let mut package = None;
         for (_, file) in files.iter().filter(|(_, file)| file.file == "db") {
-            if let Some(stored) = open_stored(self, found.storage, &file.path).await?
+            if let Some(stored) = open_stored(self, found.storage, &file.path, None).await?
                 && let Found::File(mut file) = found.keys.read(stored).await?
             {
                 package = Some(read_package(&mut file.plain).await?);
@@ -216,10 +264,14 @@ impl ModelController {
             settings: package.settings,
             plugin: package.plugin,
             credentials: package.credentials,
-            password: package.password,
+            password: with_key(package.password)?,
             keyring: package.keyring,
             ..Default::default()
         };
+        // Before the library: without its backup it would be restored empty. The one of a
+        // library removed here may be left.
+        self.store.remove_backup(backup.id.clone()).await?;
+        self.store.add_backup(backup.clone()).await?;
         self.store.add_library(library.clone()).await?;
         if let Ok(user) = user.user_id() {
             let (id, limits) = (library_id.clone(), LibraryLimits::default());
@@ -228,11 +280,8 @@ impl ModelController {
                 .add_library_rights(id, user, vec![LibraryRole::Admin], limits))
             .await?;
         }
-        self.store.add_backup(backup.clone()).await?;
         // Those left by a server stopped here are found again with the library's restore.
-        for file in files {
-            self.keep_found_file(&backup, file).await?;
-        }
+        self.keep_found_files(&backup, files).await?;
         self.cache_update_library(library).await;
         self.tell_restored_library(&library_id, ElementAction::Added)
             .await
@@ -279,6 +328,8 @@ impl ModelController {
     /// Gives a library its database and the files that aren't there.
     pub(super) async fn restore_library_files(&self, library_id: &str) -> RsResult<RestorePhase> {
         let status = Some(library_id.to_string());
+        // A pass converting its files stops as the library waits: the keys don't change after.
+        drop(self.encryption_pass(library_id).await.lock().await);
         let backups = self.library_backups(library_id).await?;
         for backup in &backups {
             self.find_backup_files(&status, backup).await?;
@@ -291,7 +342,30 @@ impl ModelController {
             self.restore_library_database(library_id, !backups.is_empty())
                 .await?;
         }
-        self.restore_media_files(library_id).await
+        let keys = self.backups_keys(library_id, &backups).await?;
+        self.restore_media_files(library_id, keys).await
+    }
+
+    /// What the library was protected with at the last run of each of its backups.
+    async fn backups_keys(
+        &self,
+        library_id: &str,
+        backups: &[Backup],
+    ) -> RsResult<HashMap<String, Option<FileKeys>>> {
+        let packages = (self.store)
+            .get_library_media_backup_files(library_id, "db")
+            .await?;
+        let mut keys = HashMap::new();
+        for backup in backups {
+            let of_backup = (packages.iter()).filter(|file| file.backup == backup.id);
+            let of_backup: Vec<_> = of_backup.collect();
+            if let Some((_, mut stream)) = self.open_newest(of_backup).await? {
+                let password = read_package(&mut stream).await?.password;
+                let password = password.as_deref().map(FileKeys::parse).transpose()?;
+                keys.insert(backup.id.clone(), password);
+            }
+        }
+        Ok(keys)
     }
 
     /// The database of a library, from its newest package. One without any backup starts empty:
@@ -306,7 +380,10 @@ impl ModelController {
             let (newest, mut stream) = self.open_package(&files).await?;
             let package = read_package(&mut stream).await?;
             let partial = path.with_extension("db.restoring");
-            write_database(&mut stream, &partial).await?;
+            if let Err(error) = write_database(&mut stream, &partial).await {
+                let _ = tokio::fs::remove_file(&partial).await;
+                return Err(error);
+            }
             // Before the database: it is what says that this was done.
             self.restore_library_keys(library_id, &package, newest.added)
                 .await?;
@@ -317,8 +394,10 @@ impl ModelController {
             .await
     }
 
-    /// The keys a library needs for the files it still has and for those of its backup. What
-    /// else the server knows of it stays: an admin may have changed its folder to restore it.
+    /// The keys of a library as it was last: what the server saved, or its package when it was
+    /// sent later. The files it still has are read with them, those of its backup too once
+    /// written ([`RestoredKeys`](crate::model::library_crypt::RestoredKeys)). What else the
+    /// server knows of it stays: an admin may have changed its folder to restore it.
     async fn restore_library_keys(
         &self,
         library_id: &str,
@@ -330,13 +409,16 @@ impl ModelController {
             .ok_or_else(|| Error::LibraryNotFound(library_id.to_string()))?;
         let saved = self.store.library_restore_saved(library_id).await?;
         let newer = saved.is_some_and(|saved| sent > saved);
-        let password = match newer {
-            true => package.password.clone(),
-            false => {
-                FileKeys::of_restored(library.password.as_deref(), package.password.as_deref())?
+        if newer && library.password != package.password {
+            // Before it is replaced, and once: stopped after, the library has the one of the
+            // package already.
+            let former = self.store.library_restore_former(library_id).await?;
+            if let (None, Some(password)) = (former, &library.password) {
+                (self.store.set_library_restore_former(library_id, password)).await?;
             }
-        };
-        (self.store.set_library_password(library_id, password)).await?;
+            let password = with_key(package.password.clone())?;
+            (self.store.set_library_password(library_id, password)).await?;
+        }
         if let Some(keyring) = &package.keyring {
             if newer || library.keyring.is_none() {
                 (self.store.set_library_keyring(library_id, keyring.clone())).await?;
@@ -364,7 +446,7 @@ impl ModelController {
 }
 
 /// Writes a database, and checks it: the one of a library is never a part of it.
-async fn write_database(stream: &mut AsyncReadPinBox, path: &Path) -> RsResult<()> {
+pub(super) async fn write_database(stream: &mut AsyncReadPinBox, path: &Path) -> RsResult<()> {
     let mut file = tokio::fs::File::create(path).await?;
     tokio::io::copy(stream, &mut file).await?;
     file.shutdown().await?;
@@ -372,7 +454,12 @@ async fn write_database(stream: &mut AsyncReadPinBox, path: &Path) -> RsResult<(
     drop(file);
     let path = path.to_path_buf();
     let check = tokio::task::spawn_blocking(move || -> rusqlite::Result<String> {
-        rusqlite::Connection::open(path)?.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))
+        let database = rusqlite::Connection::open(path)?;
+        // An empty file is a database too.
+        match database.query_row("PRAGMA user_version", [], |row| row.get(0))? {
+            0 => Ok("empty".to_string()),
+            _ => database.query_row("PRAGMA quick_check(1)", [], |row| row.get(0)),
+        }
     });
     match check.await? {
         Ok(check) if check == "ok" => Ok(()),

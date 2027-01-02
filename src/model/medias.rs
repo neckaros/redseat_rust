@@ -1318,7 +1318,7 @@ impl ModelController {
         // Read the encryption state only after the output provider has acquired the
         // maintenance guard. A change of protection waits for it, then converts what is written here.
         let crypted = self.cache_get_library_crypt(library_id).await;
-        let keys = self.library_writing_keys(library_id).await?;
+        let keys = self.library_adding_keys(library_id).await?;
         let id = nanoid!();
         let disk_filename = if crypted || keys.is_some() {
             id.clone()
@@ -2142,7 +2142,7 @@ impl ModelController {
             tx_progress.clone(),
         );
 
-        let keys = self.library_writing_keys(library_id).await?;
+        let keys = self.library_adding_keys(library_id).await?;
         let id = nanoid!();
         let disk_filename = if keys.is_some() {
             id.clone()
@@ -2960,7 +2960,7 @@ impl ModelController {
         }
 
         // Create zip file
-        let keys = self.library_writing_keys(library_id).await?;
+        let keys = self.library_adding_keys(library_id).await?;
         let id = media_id;
         let filename = format!("{}.zip", nanoid!());
         let disk_filename = if keys.is_some() {
@@ -3371,7 +3371,7 @@ impl ModelController {
             },
             tx_progress.clone(),
         );
-        let keys = self.library_writing_keys(library_id).await?;
+        let keys = self.library_adding_keys(library_id).await?;
         let id = media_id;
         let disk_filename = if keys.is_some() {
             id.clone()

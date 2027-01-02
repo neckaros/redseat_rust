@@ -13,7 +13,7 @@ use rusqlite::params;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_rusqlite::Connection;
 
-use super::{Found, FoundKeys, RestorePhase, failed, log_restore, open_stored, read_files};
+use super::{Found, FoundKeys, RestorePhase, failed, log_restore, open_stored, read_files, reason};
 use crate::{
     domain::backup::{BackupFileKind, RestoreFailure},
     error::{RsError, RsResult},
@@ -145,7 +145,7 @@ impl ModelController {
     }
 
     async fn open_found(&self, found: &Place<'_>, path: &str) -> RsResult<Box<FoundFile>> {
-        if let Some(stored) = open_stored(self, found.storage, path).await? {
+        if let Some(stored) = open_stored(self, found.storage, path, None).await? {
             if let Found::File(file) = found.keys.read(stored).await? {
                 return Ok(file);
             }
@@ -182,7 +182,11 @@ impl ModelController {
                 Ok(()) => log_restore(format!("plugin {} installed", plugin.name)),
                 Err(error) => log_error(
                     LogServiceType::Plugin,
-                    format!("Plugin {} is to be added again: {error:#}", plugin.name),
+                    format!(
+                        "Plugin {} is to be added again: {}",
+                        plugin.name,
+                        reason(&error)
+                    ),
                 ),
             }
         }
@@ -209,10 +213,12 @@ async fn prepare_database(
     let version: usize = (database)
         .call(|conn| {
             let check: String = conn.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
-            if check != "ok" {
+            let version = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            // An empty file is a database too.
+            if check != "ok" || version == 0 {
                 return Err(rusqlite::Error::InvalidQuery.into());
             }
-            Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+            Ok(version)
         })
         .await
         .map_err(|error| RsError::Error(format!("The database saved is damaged: {error}")))?;

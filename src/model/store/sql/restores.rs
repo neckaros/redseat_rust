@@ -68,6 +68,34 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Keeps the `password` the server had for a library, replaced by the one of its package.
+    pub async fn set_library_restore_former(&self, library_id: &str, former: &str) -> Result<()> {
+        let values = [former.to_string(), library_id.to_string()];
+        self.server_connection()
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE Libraries_Restores SET former = ? WHERE library = ?",
+                    values,
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn library_restore_former(&self, library_id: &str) -> Result<Option<String>> {
+        let library_id = library_id.to_string();
+        let former = self
+            .server_connection()
+            .call(move |conn| {
+                let query = "SELECT former FROM Libraries_Restores WHERE library = ?";
+                let former = conn.query_row(query, [library_id], |row| row.get(0));
+                Ok(former.optional()?.flatten())
+            })
+            .await?;
+        Ok(former)
+    }
+
     pub async fn remove_library_restore(&self, library_id: &str) -> Result<()> {
         let library_id = library_id.to_string();
         self.server_connection()

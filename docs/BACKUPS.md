@@ -47,6 +47,7 @@ false, changes nothing.
 
 **The key.** One random key for each password a backup had, made the first time it is needed
 (`Backups_Keys`), with the 106 bytes that open it from the password; each file carries them.
+A restored backup may have several for one password: all are kept, the last one is used.
 The files name their key (`Backups_Files.key`), so those sent with a former password are
 still read. Removing a backup removes its keys and the list of its files, which stay in their
 storage: note its password first to read them later.
@@ -117,17 +118,24 @@ absolute path here is refused (400). `POST /libraries/:id/restore` (202) then:
 
 1. reads the files of its encrypted backups the server doesn't know: its list is as old as
    the last backup of the server;
-2. takes its database, and its keys, from the newest package. The files of the library still
-   in their storage and those of the backup are both read, also when the protection changed
-   between them: the library is then converted once it is whole;
+2. takes its database from the newest package. Its keys are those the server saved, or those
+   of the package when it was sent later;
 3. brings back the file of each media that isn't in the library. Those that are there stay as
-   they are. The version the database knows is taken first, then the newest.
+   they are. The version the database knows is taken first, then the newest. A file the
+   library reads as the backup has it is copied. Another one, as the protection or the key
+   of the library changed since, is read with the key the backup has in its own package (or
+   the one the server had before the restore) and written as the library writes its files.
+   One that no key opens is logged, and an older version taken.
 
 `missing` counts the medias whose file is nowhere. Files that couldn't be read or written end
 the restore as `failed` (`files`): asked again, it only does what is left. So it does for a
 restore stopped by `DELETE /libraries/:id/restore`, and by itself after the server starts
 again. `toRestore` goes away once it is done. Until then the backups of the library don't
-run, its protection doesn't change, and its files aren't converted.
+run, its protection doesn't change, and its files aren't converted. While the restore runs,
+the library takes no new file and can't be removed (`RestoreInProgress`): stop it first.
+`DELETE` on a restore that doesn't run takes the library as it is, without the files left;
+it is refused (400) for a library that has no database yet. A restore is refused (400) while
+a backup of the library runs.
 
 It also works on a library in use that lost files, and a library without any backup starts
 empty.

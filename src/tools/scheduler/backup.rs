@@ -71,11 +71,16 @@ impl RsSchedulerTask for BackupTask {
         let mut again = Vec::new();
         for backup in backups {
             // Its files are to come from there.
-            if (backup.library.as_deref()).is_some_and(|library| mc.restores.is_waiting(library)) {
+            let restored =
+                || (backup.library.as_deref()).is_some_and(|id| mc.restores.is_waiting(id));
+            let waits = || {
                 log_info(
                     crate::tools::log::LogServiceType::Scheduler,
                     format!("Backup {} waits for its library to be restored", backup.id),
-                );
+                )
+            };
+            if restored() {
+                waits();
                 continue;
             }
             if !mc.try_start_backup(&backup).await {
@@ -83,6 +88,13 @@ impl RsSchedulerTask for BackupTask {
                     crate::tools::log::LogServiceType::Scheduler,
                     format!("Backup {} is already in progress", backup.id),
                 );
+                continue;
+            }
+            // A restore that started meanwhile didn't see this backup, or refused to start.
+            if restored() {
+                waits();
+                mc.set_backup_status(BackupProcessStatus::new_from_backup_done(&backup))
+                    .await?;
                 continue;
             }
             // As it is now: the backups before this one may have taken days.

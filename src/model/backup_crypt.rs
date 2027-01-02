@@ -146,6 +146,10 @@ impl FoundKeys {
         Ok(keys)
     }
 
+    pub(super) async fn is_empty(&self) -> bool {
+        self.keys.lock().await.is_empty()
+    }
+
     async fn open(&self, id: String, slot: &PasswordSlot) -> RsResult<Option<BackupKey>> {
         let mut keys = self.keys.lock().await;
         if let Some(key) = keys.get(&id) {
@@ -268,10 +272,9 @@ impl ModelController {
         password: &str,
         key: &BackupKey,
     ) -> RsResult<()> {
-        self.store
-            .add_backup_key(backup_id, password, StoredBackupKey::of(key))
-            .await?;
-        Ok(())
+        Ok((self.store)
+            .add_found_backup_key(backup_id, password, StoredBackupKey::of(key))
+            .await?)
     }
 
     /// The key a file of a backup names, also the one of a former password.

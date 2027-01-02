@@ -259,7 +259,8 @@ impl SqliteStore {
             .server_store
             .call(move |conn| {
                 let query = format!(
-                    "SELECT id, key, slot FROM Backups_Keys WHERE backup = ? AND {column} = ?"
+                    "SELECT id, key, slot FROM Backups_Keys WHERE backup = ? AND {column} = ?
+                     ORDER BY rowid DESC LIMIT 1"
                 );
                 let key = conn
                     .query_row(&query, values, |row| {
@@ -288,8 +289,9 @@ impl SqliteStore {
         self.server_store
             .call(move |conn| {
                 conn.execute(
-                    "INSERT OR IGNORE INTO Backups_Keys (backup, password, id, key, slot)
-                     VALUES (?, ?, ?, ?, ?)",
+                    "INSERT INTO Backups_Keys (backup, password, id, key, slot)
+                     SELECT ?1, ?2, ?3, ?4, ?5 WHERE NOT EXISTS
+                     (SELECT 1 FROM Backups_Keys WHERE backup = ?1 AND password = ?2)",
                     params![values.0, values.1, made.id, made.key, made.slot],
                 )?;
                 Ok(())
@@ -297,6 +299,28 @@ impl SqliteStore {
             .await?;
         let kept = self.get_backup_key(backup_id, password).await?;
         Ok(kept.unwrap_or(key))
+    }
+
+    /// Keeps the key of files found in the storage of a backup. The next ones are encrypted
+    /// with it, also when the backup had made one for the same password.
+    pub async fn add_found_backup_key(
+        &self,
+        backup_id: &str,
+        password: &str,
+        key: StoredBackupKey,
+    ) -> Result<()> {
+        let values = (backup_id.to_owned(), password.to_owned());
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO Backups_Keys (backup, password, id, key, slot)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![values.0, values.1, key.id, key.key, key.slot],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 
     // BACKUP FILE ============================
@@ -442,9 +466,19 @@ impl SqliteStore {
     }
 
     pub async fn add_backup_file(&self, backup: BackupFile) -> Result<()> {
-        self.server_store.call( move |conn| {
-            conn.execute("INSERT INTO Backups_Files (backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, thumbsize, infoSize, error, key)
-            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
+        self.server_store
+            .call(move |conn| Ok(Self::insert_backup_file(conn, &backup, "INSERT")?))
+            .await?;
+        Ok(())
+    }
+
+    fn insert_backup_file(
+        conn: &rusqlite::Connection,
+        backup: &BackupFile,
+        insert: &str,
+    ) -> rusqlite::Result<()> {
+        conn.execute(&format!("{insert} INTO Backups_Files (backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, thumbsize, infoSize, error, key)
+            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), params![
                 backup.backup,
                 backup.library,
                 backup.file,
@@ -461,23 +495,25 @@ impl SqliteStore {
                 backup.error,
                 backup.key
             ])?;
-
-            Ok(())
-        }).await?;
         Ok(())
     }
 
-    /// [`Self::add_backup_file`] for one found in the storage: it keeps the date it was sent
-    /// at, which tells the newest version.
-    pub async fn add_found_backup_file(&self, file: BackupFile) -> Result<()> {
-        let (id, added) = (file.id.clone(), file.added);
-        self.add_backup_file(file).await?;
+    /// Adds files found in the storage of a backup. They keep the date they were sent at,
+    /// which tells the newest version.
+    pub async fn add_found_backup_files(&self, files: Vec<BackupFile>) -> Result<()> {
         self.server_store
             .call(move |conn| {
-                conn.execute(
-                    "UPDATE Backups_Files SET added = ? WHERE id = ?",
-                    params![added, id],
-                )?;
+                let changes = conn.transaction()?;
+                for file in files {
+                    // One is there already when it was copied in the storage.
+                    Self::insert_backup_file(&changes, &file, "INSERT OR IGNORE")?;
+                    // A trigger wrote the one of now.
+                    changes.execute(
+                        "UPDATE Backups_Files SET added = ? WHERE id = ?",
+                        params![file.added, file.id],
+                    )?;
+                }
+                changes.commit()?;
                 Ok(())
             })
             .await?;

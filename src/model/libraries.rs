@@ -422,9 +422,7 @@ impl ModelController {
             return Err(Error::LibraryDeletionInProgress(library_id.to_string()));
         }
         // Its keys and files are to come from its backup.
-        if self.restores.is_waiting(library_id) {
-            return Err(Error::RestoreInProgress);
-        }
+        self.ensure_library_restored(library_id)?;
         {
             let _update_guard = self.library_update_lock.lock().await;
             let library = self
@@ -619,6 +617,7 @@ impl ModelController {
         let gate = self.library_encryption_gate(library_id).await;
         let _migration_guard = gate.read().await;
         self.ensure_library_encryption_writable(library_id).await?;
+        self.ensure_no_restore_runs(library_id)?;
         let library =
             self.store
                 .get_library(&library_id)
@@ -658,6 +657,11 @@ impl ModelController {
                 return Err(Error::LibraryDeletionInProgress(library_id).into());
             }
             deleting.insert(library_id.clone());
+            // A restore that starts now finds the library being removed.
+            if let Err(error) = self.ensure_no_restore_runs(&library_id) {
+                deleting.remove(&library_id);
+                return Err(error.into());
+            }
         }
 
         let mc = self.clone();

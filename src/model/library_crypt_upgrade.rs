@@ -190,7 +190,7 @@ impl ModelController {
         set(all.entry(library_id.to_string()).or_default());
     }
 
-    async fn encryption_pass(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(super) async fn encryption_pass(&self, library_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut passes = self.encryption_passes.write().await;
         Arc::clone(passes.entry(library_id.to_string()).or_default())
     }
@@ -338,13 +338,14 @@ impl Pass<'_> {
         }
     }
 
-    /// Whether the protection was turned on or off since, the library is being removed, or
-    /// the server stops.
+    /// Whether the protection was turned on or off since, the library is being removed or
+    /// restored, or the server stops.
     async fn stopped(&self) -> bool {
         let (mc, id) = (self.mc, self.library_id);
         let library = mc.cache_get_library(id).await;
         library.and_then(|library| library.password).as_ref() != Some(&self.secret)
             || mc.deleting_libraries.read().await.contains(id)
+            || mc.restores.is_waiting(id)
             || mc.ensure_library_encryption_writable(id).await.is_err()
             || (self.background && mc.scheduler.is_cancelled().await)
     }

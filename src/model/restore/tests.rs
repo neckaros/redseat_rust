@@ -9,7 +9,7 @@ use axum::{
     http::{Request, StatusCode},
 };
 use http_body_util::BodyExt;
-use redseat_crypto::v2::is_object;
+use redseat_crypto::v2::{Subject, is_object};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::AsyncReadExt;
@@ -19,7 +19,7 @@ use super::*;
 use crate::{
     domain::library::{LibraryRole, LibraryType, ServerLibrary},
     model::{
-        library_crypt::FileKeys,
+        library_crypt::{FileKeys, RestoredKeys, RestoredStream, tests::first_version},
         store::{SqliteStore, sql::DATABASE_VERSION},
         users::ServerUser,
     },
@@ -118,6 +118,19 @@ impl Saved {
             .id
     }
 
+    /// Gives the library these keys, or none. The files it has stay as they are.
+    async fn protect(&self, keys: Option<&FileKeys>) {
+        let (store, id) = (&self.mc.store, &self.library);
+        (store.set_library_password(id, stored_keys(keys)).await).unwrap();
+        let library = store.get_library(id).await.unwrap().unwrap();
+        self.mc.cache_update_library(library).await;
+    }
+
+    async fn keys(&self, mc: &ModelController) -> Option<String> {
+        let library = mc.store.get_library(&self.library).await.unwrap();
+        library.unwrap().password
+    }
+
     async fn back_up_library(&self) {
         run_backup(&self.mc, &format!("backup-{}", self.library)).await;
     }
@@ -161,6 +174,10 @@ impl Saved {
         let file = files.into_iter().find(|file| file.file == media).unwrap();
         self.backup.path().join(file.path)
     }
+}
+
+fn stored_keys(keys: Option<&FileKeys>) -> Option<String> {
+    keys.map(|keys| keys.stored().unwrap())
 }
 
 fn request(place: &Path, password: &str) -> BackupRestoreRequest {
@@ -485,6 +502,9 @@ async fn a_library_is_restored_alone_from_its_backup() {
     assert_eq!(backup.id, format!("backup-{library}"));
     assert_eq!(backup.library.as_deref(), Some(library.as_str()));
     assert_eq!(backup.password.as_deref(), Some(LIBRARY_PASSWORD));
+    // Never taken as it is: it has no database.
+    assert!(mc.stop_library_restore(library, &ADMIN).await.is_err());
+    assert!(mc.restores.is_waiting(library));
 
     let status = restore(&mc, library).await;
     assert_eq!(counts(&status), (RestorePhase::Done, 1, 0, 0), "{status:?}");
@@ -560,11 +580,21 @@ async fn a_restore_stopped_goes_on_when_it_is_asked() {
     assert_eq!(counts(&status), (RestorePhase::Done, 1, 0, 0));
     assert_eq!(read(mc, library, &media).await, b"photo");
 
-    // Removed while it waits.
+    // Stopped, then taken as it is.
     std::fs::remove_file(saved.path(mc, &media).await).unwrap();
-    mc.restore_library(library, &ADMIN).await.unwrap();
+    let stop = async || {
+        mc.restore_library(library, &ADMIN).await.unwrap();
+        mc.stop_library_restore(library, &ADMIN).await.unwrap();
+        assert_eq!(ended(mc, library).await.phase, RestorePhase::Stopped);
+    };
+    stop().await;
+    mc.stop_library_restore(library, &ADMIN).await.unwrap();
+    assert!(!mc.restores.is_waiting(library));
+    assert!(mc.store.get_library_restores().await.unwrap().is_empty());
+
+    // Removed while it waits.
+    stop().await;
     mc.remove_library(library, &ADMIN).await.unwrap();
-    assert_ne!(ended(mc, library).await.phase, RestorePhase::Done);
     assert!(!mc.restores.is_waiting(library));
     assert!(mc.store.get_library_restores().await.unwrap().is_empty());
 }
@@ -688,42 +718,266 @@ async fn a_library_added_from_its_backup_is_its_admins() {
     assert_eq!(user.libraries[0].roles, [LibraryRole::Admin]);
 }
 
-/// The keys of a library and of its package: none of them is lost, and files written before or
-/// after a change of protection are both read.
-#[test]
-fn a_restored_library_has_the_keys_of_all_its_files() {
-    let stored = |keys: &FileKeys| keys.stored().unwrap();
-    let of = |server: Option<&str>, package: Option<&str>| {
-        FileKeys::of_restored(server, package).unwrap()
-    };
-    let converting = FileKeys::generate(Some("former".into())).unwrap();
-    let converted = stored(&converting.clone().done().unwrap());
-    let converting = stored(&converting);
-    assert_eq!(of(None, None), None);
-    assert_eq!(
-        of(Some(&converted), Some(&converted)),
-        Some(converted.clone())
-    );
-    // The backup has files of the first version.
-    let both = of(Some(&converted), Some(&converting)).unwrap();
-    assert!(FileKeys::parse(&both).unwrap().unfinished());
-    // Of the first version only, on one side.
-    for (server, package) in [("former", &converting), (&*converting, &"former".into())] {
-        let keys = FileKeys::parse(&of(Some(server), Some(package)).unwrap()).unwrap();
-        assert!(keys.unfinished());
-    }
-    assert_eq!(of(Some("former"), Some("former")), Some("former".into()));
-    // Turned on or off since the package.
-    for (server, package) in [
-        (Some(converted.as_str()), None),
-        (None, Some(converted.as_str())),
+/// The protection of the library changed since its backup was made, or has another key.
+#[tokio::test]
+async fn a_file_comes_back_as_the_library_stores_it_now() {
+    let keys = || FileKeys::generate(None).unwrap();
+    for (name, then, now) in [
+        ("restored-turned-off", Some(keys()), None),
+        ("restored-turned-on", None, Some(keys())),
+        ("restored-other-key", Some(keys()), Some(keys())),
     ] {
-        let keys = FileKeys::parse(&of(server, package).unwrap()).unwrap();
-        assert!(keys.unfinished());
-        assert!(keys.change().is_some());
+        let saved = Saved::new(name, "PathProvider").await;
+        let (library, mc) = (&saved.library, &saved.mc);
+        saved.protect(then.as_ref()).await;
+        let media = saved.add("photo", b"photo").await;
+        saved.back_up_library().await;
+        saved.protect(now.as_ref()).await;
+        let path = saved.path(mc, &media).await;
+        std::fs::remove_file(&path).unwrap();
+
+        let status = restore(mc, library).await;
+        assert_eq!(counts(&status), (RestorePhase::Done, 1, 0, 0), "{status:?}");
+        assert_eq!(read(mc, library, &media).await, b"photo", "{name}");
+        let stored = std::fs::read(&path).unwrap();
+        assert_eq!(is_object(&stored), now.is_some(), "{name}");
+        assert_eq!(saved.keys(mc).await, stored_keys(now.as_ref()));
     }
-    // Another key: the one of the server stays.
-    let other = stored(&FileKeys::generate(None).unwrap());
-    let kept = of(Some(&other), Some(&converted)).unwrap();
-    assert_eq!(kept, other);
+}
+
+/// The library got another key after the last backup of its server.
+#[tokio::test]
+async fn the_key_a_library_had_last_comes_back_and_the_former_opens_its_files() {
+    let saved = Saved::new("restored-newer-key", "PathProvider").await;
+    let (library, mc) = (&saved.library, &saved.mc);
+    let first = saved.add("first", b"first").await;
+    saved.back_up_library().await;
+    saved.back_up_server().await;
+    let newer = FileKeys::generate(None).unwrap();
+    saved.protect(Some(&newer)).await;
+    let second = saved.add("second", b"second").await;
+    saved.back_up_library().await;
+    for media in [&first, &second] {
+        std::fs::remove_file(saved.path(mc, media).await).unwrap();
+    }
+
+    let server = tempfile::tempdir().unwrap();
+    std::fs::create_dir(server.path().join("dbs")).unwrap();
+    restore_place(&new_server().await, saved.request(), server.path())
+        .await
+        .unwrap();
+    let mc = restarted(server.path()).await;
+    let status = restore(&mc, library).await;
+    assert_eq!(counts(&status), (RestorePhase::Done, 2, 0, 0), "{status:?}");
+    assert_eq!(saved.keys(&mc).await, stored_keys(Some(&newer)));
+    assert_eq!(read(&mc, library, &first).await, b"first");
+    assert_eq!(read(&mc, library, &second).await, b"second");
+}
+
+#[tokio::test]
+async fn what_opens_a_file_of_a_backup() {
+    let keys = || FileKeys::generate(None).unwrap();
+    let (library, package, former, other) = (keys(), keys(), keys(), keys());
+    let turned_on = FileKeys::turned_on().unwrap();
+    let converting = FileKeys::generate(Some("password".into())).unwrap();
+    let converted = converting.clone().done().unwrap();
+    let clear = b"a file in clear".to_vec();
+    let by = |keys: &FileKeys| keys.encrypt(&Subject::media("media"), &clear).unwrap();
+    let first = first_version("password", &clear).await;
+    let (stored, plain, none) = (Some(true), Some(false), None);
+    for (case, now, then, before, file, expected) in [
+        (
+            "as it is",
+            Some(&library),
+            Some(&library),
+            None,
+            by(&library),
+            stored,
+        ),
+        ("in clear", None, None, None, clear.clone(), stored),
+        (
+            "turned on",
+            Some(&library),
+            None,
+            None,
+            clear.clone(),
+            plain,
+        ),
+        (
+            "being turned on",
+            Some(&turned_on),
+            None,
+            None,
+            clear.clone(),
+            stored,
+        ),
+        (
+            "turned off",
+            None,
+            Some(&package),
+            None,
+            by(&package),
+            plain,
+        ),
+        (
+            "the backup's",
+            Some(&library),
+            Some(&package),
+            None,
+            by(&package),
+            plain,
+        ),
+        (
+            "the former",
+            Some(&library),
+            Some(&library),
+            Some(&former),
+            by(&former),
+            plain,
+        ),
+        (
+            "unknown",
+            Some(&library),
+            Some(&library),
+            Some(&former),
+            by(&other),
+            none,
+        ),
+        (
+            "converted",
+            Some(&converted),
+            Some(&converting),
+            None,
+            first.clone(),
+            plain,
+        ),
+        (
+            "converting",
+            Some(&converting),
+            Some(&converting),
+            None,
+            first.clone(),
+            stored,
+        ),
+        (
+            "first, then off",
+            None,
+            Some(&converting),
+            None,
+            first.clone(),
+            plain,
+        ),
+    ] {
+        let keys = RestoredKeys {
+            library: now,
+            package: then,
+            former: before,
+        };
+        let opened = keys
+            .open(Box::pin(Cursor::new(file.clone())), "media")
+            .await;
+        let (found, mut stream) = match opened.unwrap() {
+            Some(RestoredStream::Stored(stream)) => (Some(true), stream),
+            Some(RestoredStream::Plain(stream)) => (Some(false), stream),
+            None => {
+                assert_eq!(expected, None, "{case}");
+                continue;
+            }
+        };
+        assert_eq!(found, expected, "{case}");
+        let mut bytes = Vec::new();
+        stream.read_to_end(&mut bytes).await.unwrap();
+        assert_eq!(
+            bytes,
+            if found == Some(true) {
+                file
+            } else {
+                clear.clone()
+            }
+        );
+    }
+}
+
+/// What would change the files to restore, or take their names.
+#[tokio::test]
+async fn a_library_being_restored_takes_nothing_else() {
+    let saved = Saved::new("restored-closed", "PathProvider").await;
+    let (library, mc) = (&saved.library, &saved.mc);
+    let backup = mc.store.get_backup(&format!("backup-{library}")).await;
+    assert!(mc.try_start_backup(&backup.unwrap().unwrap()).await);
+    let refused = mc.restore_library(library, &ADMIN).await;
+    assert!(matches!(
+        refused,
+        Err(RsError::Model(Error::RestoreRefused(_)))
+    ));
+    assert!(!mc.restores.is_waiting(library));
+    mc.backup_processes.write().await.clear();
+    (mc.deleting_libraries.write().await).insert(library.clone());
+    assert!(mc.restore_library(library, &ADMIN).await.is_err());
+    assert!(!mc.restores.is_waiting(library));
+    mc.deleting_libraries.write().await.clear();
+
+    mc.restores.start(&Some(library.clone())).unwrap();
+    mc.restores.wait(library);
+    let content = Cursor::new(b"photo".to_vec());
+    let added = (mc.add_library_file(library, "photo", None, content, &ADMIN)).await;
+    assert!(added.is_err());
+    let change = mc.request_library_encryption_change(library, false, &ADMIN);
+    assert!(matches!(change.await, Err(Error::RestoreInProgress)));
+    assert!(mc.remove_library(library, &ADMIN).await.is_err());
+    assert!(mc.store.get_library(library).await.unwrap().is_some());
+}
+
+/// Two servers may have made a key for the same password.
+#[tokio::test]
+async fn every_key_found_in_a_backup_is_kept() {
+    let saved = Saved::new("restored-keys", "PathProvider").await;
+    let store = &saved.mc.store;
+    let key = |id: &str| crate::model::backup_crypt::StoredBackupKey {
+        id: id.into(),
+        key: [1; 32],
+        slot: "slot".into(),
+    };
+    store
+        .add_backup_key(MAIN, PASSWORD, key("made"))
+        .await
+        .unwrap();
+    for id in ["found", "last", "last"] {
+        store
+            .add_found_backup_key(MAIN, PASSWORD, key(id))
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.get_backup_keys(MAIN).await.unwrap().len(), 3);
+    for id in ["made", "found"] {
+        let named = store.get_backup_key_named(MAIN, id).await.unwrap();
+        assert_eq!(named.unwrap().id, id);
+    }
+    let next = store.get_backup_key(MAIN, PASSWORD).await.unwrap();
+    assert_eq!(next.unwrap().id, "last");
+}
+
+#[tokio::test]
+async fn an_empty_database_is_not_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("library.db");
+    for content in [b"".to_vec(), b"not a database, whatever it is".to_vec()] {
+        let mut stream: AsyncReadPinBox = Box::pin(Cursor::new(content));
+        let written = library::write_database(&mut stream, &path).await;
+        assert!(written.is_err());
+    }
+}
+
+#[test]
+fn a_restored_file_stays_in_its_folder() {
+    for source in ["2026/a..b.jpg", "photo.jpg", "./photo.jpg"] {
+        assert!(files::is_below(source), "{source}");
+    }
+    for source in ["../photo.jpg", "a/../../photo.jpg", "/photo.jpg"] {
+        assert!(!files::is_below(source), "{source}");
+    }
+    assert!(library::is_one_name("V1StGXR8_Z5jdHi6B-myT"));
+    for name in ["", ".", "..", "a/b", "/a", "../a", "a/"] {
+        assert!(!library::is_one_name(name), "{name}");
+    }
 }

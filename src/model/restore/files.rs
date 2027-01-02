@@ -1,18 +1,31 @@
 //! The files of a library that aren't there, from its backups. They are written as the backup
-//! has them: as the library stored them, with its key.
+//! has them: as the library stored them, with its key. Those the library couldn't read, as its
+//! protection changed since, are written as it stores its files now.
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::HashMap,
+    path::{Component, Path},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use futures::StreamExt;
 use nanoid::nanoid;
-use tokio::io::AsyncWriteExt;
+use redseat_crypto::v2::Subject;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio_util::io::InspectReader;
 
-use super::{RestoreFailure, RestorePhase, failed};
+use super::{RestoreFailure, RestorePhase, failed, library::is_one_name, reason};
 use crate::{
     domain::backup::BackupFile,
     error::{RsError, RsResult},
     model::{
-        ModelController, backups::backup_source_matches, error::Error,
+        ModelController,
+        backups::backup_source_matches,
+        error::Error,
+        library_crypt::{FileKeys, RestoredKeys, RestoredStream, library_writer},
         store::sql::library::medias::MediaFile,
     },
     plugins::sources::{AsyncReadPinBox, Source, UnsavedFile},
@@ -45,7 +58,12 @@ fn versions_of<'a>(media: &MediaFile, versions: &'a [BackupFile]) -> Vec<&'a Bac
 }
 
 impl ModelController {
-    pub(super) async fn restore_media_files(&self, library_id: &str) -> RsResult<RestorePhase> {
+    /// `backups` has the keys of the library at the last run of each of its backups.
+    pub(super) async fn restore_media_files(
+        &self,
+        library_id: &str,
+        backups: HashMap<String, Option<FileKeys>>,
+    ) -> RsResult<RestorePhase> {
         let status = Some(library_id.to_string());
         let library = (self.store.get_library(library_id).await?)
             .ok_or_else(|| Error::LibraryNotFound(library_id.to_string()))?;
@@ -63,22 +81,28 @@ impl ModelController {
             versions.entry(file.file.clone()).or_default().push(file);
         }
         self.restore_phase(&status, RestorePhase::Files, medias.len());
-        let protected = library.password.is_some();
+        let former = self.store.library_restore_former(library_id).await?;
+        let keys = LibraryKeys {
+            library: self.library_file_keys(library_id).await?,
+            former: former.as_deref().map(FileKeys::parse).transpose()?,
+            backups,
+        };
         let failures = futures::stream::iter(medias)
             .take_while(|_| std::future::ready(!self.restores.is_stopping(&status)))
             .map(|media| {
                 let versions = versions.remove(&media.id).unwrap_or_default();
-                let status = &status;
+                let (status, keys) = (&status, &keys);
                 async move {
                     let restored = (self)
-                        .restore_media_file(library_id, &media, &versions, protected)
+                        .restore_media_file(library_id, &media, &versions, keys)
                         .await;
                     if let Err(error) = &restored {
                         log_error(
                             LogServiceType::Scheduler,
                             format!(
-                                "Unable to restore the file of media {}: {error:#}",
-                                media.id
+                                "Unable to restore the file of media {}: {}",
+                                media.id,
+                                reason(error)
                             ),
                         );
                     }
@@ -114,86 +138,170 @@ impl ModelController {
         library_id: &str,
         media: &MediaFile,
         versions: &[BackupFile],
-        protected: bool,
+        keys: &LibraryKeys,
     ) -> RsResult<Restored> {
         let storage = self.source_for_library(library_id).await?;
         if storage.has(&media.source).await? {
             return Ok(Restored::There);
         }
-        let Some((version, mut stream)) = (self.open_newest(versions_of(media, versions)).await)?
-        else {
+        let Some(file) = self.open_version(media, versions, keys).await? else {
             return Ok(Restored::Missing);
         };
-        // Whole for sure when encrypted: a part of it ends with an error.
-        let size = (version.key.is_none() && version.iv.is_none()).then_some(version.size);
+        let writing = (keys.library.as_ref()).filter(|keys| file.plain && keys.encrypts());
+        let subject = Subject::media(&media.id);
         if let Some(path) = storage.local_path(&media.source) {
-            write_local(&mut stream, &path, &media.id, size).await?;
+            // Never out of the folder of the library, whatever its database says.
+            if !is_below(&media.source) || !is_one_name(&media.id) {
+                return Err(RsError::Error("It has no name of a file".to_string()));
+            }
+            write_local(file, writing, &subject, &path, &media.id).await?;
             return Ok(Restored::Written);
         }
         // Another storage names its files itself: the media then has another one.
-        let name = match protected {
+        let name = match keys.library.as_ref().is_some_and(FileKeys::encrypts) {
             true => nanoid!(),
             false => media.name.clone(),
         };
-        let stored_size = (version.iv.is_none() && version.size > 0).then_some(version.size);
-        let (source, mut writer) = storage
+        let stored_size = file.stored_size;
+        let (source, writer) = storage
             .writer(&name, stored_size, media.mimetype.clone())
             .await?;
-        let mut file = UnsavedFile::pending(storage, source);
-        copy_whole(&mut stream, &mut writer, size).await?;
+        let mut unsaved = UnsavedFile::pending(storage, source);
+        let mut writer = library_writer(writing, &subject, writer)?;
+        file.copy(&mut writer).await?;
         writer.shutdown().await?;
         drop(writer);
-        let source = file.source().await?;
+        let source = unsaved.source().await?;
         if source == media.source {
-            drop(file.saved());
+            drop(unsaved.saved());
             return Ok(Restored::Written);
         }
         let store = self.store.get_library_store(library_id)?;
         let former = media.source.clone();
-        file.save(async move {
-            match store.replace_source(&former, &source).await? {
-                0 => Err(RsError::Error("The media has another file".to_string())),
-                _ => Ok(()),
-            }
-        })
-        .await?;
+        unsaved
+            .save(async move {
+                match store.replace_source(&former, &source).await? {
+                    0 => Err(RsError::Error("The media has another file".to_string())),
+                    _ => Ok(()),
+                }
+            })
+            .await?;
         Ok(Restored::Written)
+    }
+
+    /// The best version of a media's file that is still there and can be read.
+    async fn open_version(
+        &self,
+        media: &MediaFile,
+        versions: &[BackupFile],
+        keys: &LibraryKeys,
+    ) -> RsResult<Option<RestoredFile>> {
+        for version in versions_of(media, versions) {
+            let Some((_, stream)) = self.open_newest([version]).await? else {
+                continue;
+            };
+            let read = Arc::new(AtomicU64::new(0));
+            let count = read.clone();
+            let stream = InspectReader::new(stream, move |bytes: &[u8]| {
+                count.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+            });
+            let keys = RestoredKeys {
+                library: keys.library.as_ref(),
+                package: match keys.backups.get(&version.backup) {
+                    Some(package) => package.as_ref(),
+                    None => keys.library.as_ref(),
+                },
+                former: keys.former.as_ref(),
+            };
+            let (stream, plain) = match keys.open(Box::pin(stream), &media.id).await? {
+                Some(RestoredStream::Stored(stream)) => (stream, false),
+                Some(RestoredStream::Plain(stream)) => (stream, true),
+                None => {
+                    log_error(
+                        LogServiceType::Scheduler,
+                        format!(
+                            "A file of media {} in backup {} has a key nothing knows",
+                            media.id, version.backup
+                        ),
+                    );
+                    continue;
+                }
+            };
+            // Whole for sure when encrypted: a part of it ends with an error.
+            let clear = version.key.is_none() && version.iv.is_none();
+            return Ok(Some(RestoredFile {
+                stream,
+                plain,
+                read,
+                size: clear.then_some(version.size),
+                stored_size: (!plain && version.iv.is_none() && version.size > 0)
+                    .then_some(version.size),
+            }));
+        }
+        Ok(None)
     }
 }
 
-async fn copy_whole(
-    stream: &mut AsyncReadPinBox,
-    writer: &mut (impl tokio::io::AsyncWrite + Unpin),
+/// The keys the files of a library may have been written with.
+struct LibraryKeys {
+    library: Option<FileKeys>,
+    former: Option<FileKeys>,
+    /// Those of the library when each of its backups was made.
+    backups: HashMap<String, Option<FileKeys>>,
+}
+
+/// A file of a backup, being read.
+struct RestoredFile {
+    stream: AsyncReadPinBox,
+    /// In clear, to write as the library writes its files.
+    plain: bool,
+    /// Bytes read from the backup, and how many it has when it is known.
+    read: Arc<AtomicU64>,
     size: Option<u64>,
-) -> RsResult<()> {
-    let copied = tokio::io::copy(stream, writer).await?;
-    if size.is_some_and(|size| size != copied) {
-        return Err(RsError::Error(
-            "The file of the backup isn't whole".to_string(),
-        ));
+    /// The size it will have in the library, when it is known.
+    stored_size: Option<u64>,
+}
+
+impl RestoredFile {
+    async fn copy(mut self, writer: &mut (impl AsyncWrite + Unpin)) -> RsResult<()> {
+        tokio::io::copy(&mut self.stream, writer).await?;
+        if (self.size).is_some_and(|size| size != self.read.load(Ordering::Relaxed)) {
+            return Err(RsError::Error(
+                "The file of the backup isn't whole".to_string(),
+            ));
+        }
+        Ok(())
     }
-    Ok(())
+}
+
+/// Whether a path stays in the folder it is for.
+pub(super) fn is_below(path: &str) -> bool {
+    (Path::new(path).components())
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
 }
 
 /// Writes a file in the folder of a library under another name first: a file that is there is
 /// whole. The name is the same when it is tried again, so nothing is left of a server stopped
 /// meanwhile.
 async fn write_local(
-    stream: &mut AsyncReadPinBox,
+    file: RestoredFile,
+    writing: Option<&FileKeys>,
+    subject: &Subject,
     path: &Path,
     media_id: &str,
-    size: Option<u64>,
 ) -> RsResult<()> {
     let folder = path.parent().unwrap_or(Path::new("."));
     tokio::fs::create_dir_all(folder).await?;
     let partial = folder.join(format!(".{media_id}.restoring"));
     let write = async {
-        let mut file = tokio::fs::File::create(&partial).await?;
-        copy_whole(stream, &mut file, size).await?;
-        file.shutdown().await?;
-        file.sync_all().await?;
-        drop(file);
-        // A file sent to the library meanwhile may have taken the name.
+        let written = tokio::fs::File::create(&partial).await?;
+        let mut writer = library_writer(writing, subject, written)?;
+        file.copy(&mut writer).await?;
+        writer.shutdown().await?;
+        drop(writer);
+        let written = (tokio::fs::File::options().write(true).open(&partial)).await?;
+        written.sync_all().await?;
+        // A file sent to the library before may have taken the name.
         if tokio::fs::try_exists(path).await? {
             return Err(RsError::Error("Another file has its name".to_string()));
         }
