@@ -219,10 +219,16 @@ pub struct ModelController {
     /// lock for all libraries: updates are rare and short.
     pub library_update_lock: Arc<tokio::sync::Mutex<()>>,
     pub deleting_libraries: Arc<RwLock<HashSet<String>>>,
-    /// Held by a pass that converts the files of protected libraries: one at a time.
-    pub encryption_upgrade_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Serializes migration creation against file mutations within each library. Mutations
-    /// hold a read guard; creating the durable job briefly holds the matching write guard.
+    /// Held by a pass that converts the files of a library: one at a time for each.
+    pub encryption_passes: Arc<RwLock<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// How far the changes of protection made since the server started are, by library.
+    pub encryption_progress:
+        Arc<std::sync::Mutex<HashMap<String, library_crypt_upgrade::EncryptionProgress>>>,
+    /// The libraries whose protection an earlier server was changing: see
+    /// [`Self::close_unfinished_libraries`].
+    pub closed_libraries: Arc<RwLock<HashSet<String>>>,
+    /// Held to read or write the files of a library, and alone for a moment to put a
+    /// converted file in place or end a change of protection.
     pub library_encryption_gates: Arc<RwLock<HashMap<String, Arc<RwLock<()>>>>>,
     /// One lock per library, held by `get_ai_tag` from its lookups to its writes, so two
     /// medias tagged at once never make the same AI tag or folder twice.
@@ -272,7 +278,9 @@ impl ModelController {
             library_sign_ins: Default::default(),
             library_update_lock: Arc::new(tokio::sync::Mutex::new(())),
             deleting_libraries: Arc::new(RwLock::new(HashSet::new())),
-            encryption_upgrade_lock: Arc::new(tokio::sync::Mutex::new(())),
+            encryption_passes: Default::default(),
+            encryption_progress: Default::default(),
+            closed_libraries: Default::default(),
             library_encryption_gates: Arc::new(RwLock::new(HashMap::new())),
             ai_tag_locks: Arc::new(RwLock::new(HashMap::new())),
             tagging_write_gates: Arc::new(RwLock::new(HashMap::new())),
@@ -339,6 +347,7 @@ impl ModelController {
 
         mc.load_site_sessions().await?;
         mc.start_blockers().await?;
+        mc.close_unfinished_libraries().await?;
         mc.give_library_keys().await?;
         mc.cache_update_all_libraries().await?;
         mc.start_credential_refusals().await?;
@@ -346,7 +355,6 @@ impl ModelController {
 
         let scheduler = &mc.scheduler;
         scheduler.start(mc.clone()).await?;
-        mc.initialize_library_encryption_jobs().await?;
 
         scheduler
             .add(
@@ -427,10 +435,11 @@ impl ModelController {
                 scheduler::webp_images::WebpImagesTask::default(),
             )
             .await?;
-        // Files encrypted before the second version of the format, encrypted again; nothing
-        // is read of a library that has none left.
+        // Files encrypted before the second version of the format, encrypted again, and the
+        // changes of protection not finished; nothing is read of a library that has none.
         scheduler::encryption_upgrade::EncryptionUpgradeTask::schedule(
             &mc,
+            None,
             scheduler::encryption_upgrade::UPGRADE_START_DELAY,
         )
         .await?;
@@ -520,25 +529,45 @@ impl ModelController {
         }
     }
 
+    /// Closes the libraries whose protection a server before this one was changing: some of
+    /// their files are encrypted, some aren't, and only that server knows which.
+    pub async fn close_unfinished_libraries(&self) -> Result<()> {
+        for library_id in self.store.unfinished_library_encryptions().await? {
+            crate::tools::log::log_error(
+                crate::tools::log::LogServiceType::Other,
+                format!(
+                    "Library {library_id} is closed: an earlier version of the server was changing its protection. Finish it with that version, then update the server again"
+                ),
+            );
+            self.closed_libraries.write().await.insert(library_id);
+        }
+        Ok(())
+    }
+
+    /// Gives a library its new keys, or none: in the database, then for its next reads and
+    /// writes. Called with [`Self::library_update_lock`] held.
+    pub(crate) async fn set_library_keys(
+        &self,
+        library_id: &str,
+        keys: Option<&FileKeys>,
+    ) -> RsResult<ServerLibrary> {
+        let stored = keys.map(FileKeys::stored).transpose()?;
+        self.store.set_library_password(library_id, stored).await?;
+        let library = (self.store.get_library(library_id).await?)
+            .ok_or_else(|| Error::LibraryNotFound(library_id.to_string()))?;
+        self.cache_update_library(library.clone()).await;
+        Ok(library)
+    }
+
     pub async fn ensure_library_encryption_writable(&self, library_id: &str) -> Result<()> {
-        if self
-            .store
-            .get_library_encryption_job(library_id)
-            .await?
-            .is_some_and(|job| job.blocks_io())
-        {
+        if self.closed_libraries.read().await.contains(library_id) {
             return Err(Error::LibraryEncryptionInProgress(library_id.to_string()));
         }
         Ok(())
     }
 
     pub async fn ensure_library_encryption_readable(&self, library_id: &str) -> Result<()> {
-        if self
-            .store
-            .get_library_encryption_job(library_id)
-            .await?
-            .is_some_and(|job| job.blocks_io())
-        {
+        if self.closed_libraries.read().await.contains(library_id) {
             return Err(Error::LibraryEncryptionUnavailable(library_id.to_string()));
         }
         Ok(())
@@ -685,16 +714,18 @@ impl ModelController {
     }
 
     /// The image stored at `path` of the library's folder of images, decrypted in a library
-    /// the server protects (`keys`).
+    /// the server protects. The keys are read here, once the file is opened: the protection
+    /// may be turned on while the folder is held, and the file written after.
     async fn plain_image(
+        &self,
+        library_id: &str,
         reader: FileStreamResult<AsyncReadPinBox>,
-        keys: &Option<FileKeys>,
         path: &str,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
-        let Some(keys) = keys else {
+        let Some(keys) = self.library_file_keys(library_id).await? else {
             return Ok(reader);
         };
-        let mut reader = decrypt_stream(reader, keys, &[image_subject(path)]).await?;
+        let mut reader = decrypt_stream(reader, &keys, &[image_subject(path)]).await?;
         reader.accept_range = false;
         Ok(reader)
     }
@@ -720,12 +751,13 @@ impl ModelController {
 
     /// The image of a slot, stored at `path`, decrypted, with the media type of its bytes.
     async fn library_image_stream(
+        &self,
+        library_id: &str,
         reader: SourceRead,
-        keys: &Option<FileKeys>,
         path: &str,
     ) -> RsResult<FileStreamResult<AsyncReadPinBox>> {
         if let SourceRead::Stream(reader) = reader {
-            with_sniffed_image_mime(Self::plain_image(reader, keys, path).await?).await
+            with_sniffed_image_mime(self.plain_image(library_id, reader, path).await?).await
         } else {
             Err(SourcesError::NotFound(Some("library_image - not a stream".to_string())).into())
         }
@@ -744,8 +776,6 @@ impl ModelController {
         self.cache_check_library_notcrypt(library_id).await?;
 
         let m = self.library_source_for_library(library_id).await?;
-        // Read once the folder holds the library's guard: a change of protection is over.
-        let keys = self.library_file_keys(library_id).await?;
         let reader_response = Self::open_library_image_file(&m, folder, id, &kind, &size).await;
 
         if let Some(int_size) = size.clone() {
@@ -783,7 +813,9 @@ impl ModelController {
                                 None,
                             )
                             .await?;
-                        let reader = Self::plain_image(reader, &keys, &original_filepath).await?;
+                        let reader = self
+                            .plain_image(library_id, reader, &original_filepath)
+                            .await?;
                         let image = resize_image_reader(
                             reader.stream,
                             512,
@@ -813,7 +845,9 @@ impl ModelController {
                             ),
                         );
                         let reader = m.get_file(&source_filepath, None).await?;
-                        return Self::library_image_stream(reader, &keys, &source_filepath).await;
+                        return self
+                            .library_image_stream(library_id, reader, &source_filepath)
+                            .await;
                     }
                 }
             }
@@ -823,7 +857,8 @@ impl ModelController {
             m.remove(&source_filepath).await?;
             return Err(RsError::CorruptedImage);
         }
-        Self::library_image_stream(reader, &keys, &source_filepath).await
+        self.library_image_stream(library_id, reader, &source_filepath)
+            .await
     }
     pub async fn has_library_image(
         &self,
@@ -888,7 +923,7 @@ impl ModelController {
         let m = self
             .library_source_for_library_unchecked(library_id)
             .await?;
-        let keys = (self.library_file_keys(library_id).await).map_err(file_keys_error)?;
+        let keys = (self.library_writing_keys(library_id).await).map_err(file_keys_error)?;
 
         let _lock = image_files::IMAGE_FILES_LOCK.lock().await;
         Self::remove_image_slot_files(&m, folder, id, kind, size).await;

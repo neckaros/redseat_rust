@@ -16,9 +16,9 @@ use tokio::sync::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use self::{
-    backup::BackupTask, embedding::EmbeddingTask, encrypt_library::EncryptLibraryTask,
-    face_recognition::FaceRecognitionTask, iptv_refresh::IptvRefreshTask, refresh::RefreshTask,
-    request_progress::RequestProgressTask, series::SerieTask, webp_images::WebpImagesTask,
+    backup::BackupTask, embedding::EmbeddingTask, face_recognition::FaceRecognitionTask,
+    iptv_refresh::IptvRefreshTask, refresh::RefreshTask, request_progress::RequestProgressTask,
+    series::SerieTask, webp_images::WebpImagesTask,
 };
 
 use super::{
@@ -28,7 +28,6 @@ use super::{
 
 pub mod backup;
 pub mod embedding;
-pub mod encrypt_library;
 pub mod encryption_upgrade;
 pub mod face_recognition;
 pub mod gps_repair;
@@ -194,6 +193,16 @@ impl RsScheduler {
         }
     }
 
+    /// When the tasks of a kind start, those not started yet.
+    #[cfg(test)]
+    pub async fn queued(&self, kind: RsTaskType) -> Vec<u64> {
+        let state = self.state.lock().await;
+        (state.queue.iter())
+            .filter(|item| item.kind == kind)
+            .map(|item| item.schedule_time().unwrap())
+            .collect()
+    }
+
     pub async fn is_cancelled(&self) -> bool {
         if let Some(token) = &*self.token.read().await {
             token.is_cancelled()
@@ -326,7 +335,6 @@ pub enum RsTaskType {
     Refresh,
     Face,
     RequestProgress,
-    EncryptLibrary,
     EncryptionUpgrade,
     IptvRefresh,
     Embedding,
@@ -365,10 +373,6 @@ impl RsSchedulerItem {
             }
             RsTaskType::RequestProgress => {
                 let deserialized: RequestProgressTask = serde_json::from_str(&self.task)?;
-                Ok(Box::pin(deserialized))
-            }
-            RsTaskType::EncryptLibrary => {
-                let deserialized: EncryptLibraryTask = serde_json::from_str(&self.task)?;
                 Ok(Box::pin(deserialized))
             }
             RsTaskType::IptvRefresh => {

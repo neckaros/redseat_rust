@@ -369,8 +369,9 @@ async fn decrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> Rs
     }
 }
 
+/// `data` as the library of `key` writes it: in clear while its protection is turned off.
 fn encrypt(data: Vec<u8>, key: Option<&FileKeys>, subject: &Subject) -> RsResult<Vec<u8>> {
-    match key {
+    match key.filter(|key| key.encrypts()) {
         Some(key) => key.encrypt(subject, &data),
         None => Ok(data),
     }
@@ -635,8 +636,8 @@ mod tests {
             &provider, ".movies", "m1", kind, &None,
         )
         .await?;
-        let mut stream =
-            super::super::ModelController::library_image_stream(reader, &None, &path).await?;
+        let mc = super::super::ModelController::for_tests("images").await;
+        let mut stream = mc.library_image_stream("images", reader, &path).await?;
         let mut bytes = Vec::new();
         tokio::io::AsyncReadExt::read_to_end(&mut stream.stream, &mut bytes).await?;
         let mime = stream.mime.unwrap_or_default();

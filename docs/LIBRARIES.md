@@ -101,18 +101,31 @@ keeps it: nobody is asked for anything. All the calls need the Admin role on the
 | `GET /libraries/:id/encryption` | `LibraryEncryptionStatus`: how far a change is. |
 | `GET /libraries/:id/encryption/key` | `{ "recoveryKey": "..." }`, never cached: the key as text, to keep apart. With it the files can be opened without the server (`docs/FORMAT_V2.md` of redseat-crypto). `404` when the library isn't protected. |
 
-The first two answer `202` and go on in the background, the files of the library being
-unavailable meanwhile (`library-status` events, `docs/SSE.md`). They answer `400` when the
-library is already so, is `crypt` or is virtual. To change the key, stop the protection and
-start it again. A library created with a `password` is protected from the start, with a key
+The first two answer `202`. What is written from then on is as asked; the files and images
+already there are converted one by one in the background, and the library stays usable: both
+kinds are read until none is left (`docs/MEDIA_FILES.md` "Conversion of the files",
+`library-status` events in `docs/SSE.md`). It goes on after a restart of the server. Asked
+again meanwhile, a change is tried again at once; asked the other way, it goes back. They
+answer `400` when the library is already so, is `crypt` or is virtual. To change the key,
+stop the protection and, once it is done, start it again.
+
+The `phase` of the status is `running`, `failed` when files couldn't be converted
+(`lastError`: the change is tried again a day later, the library being used meanwhile),
+`completed` for a change that ended since the server started, or `idle`. During a change
+`targetPasswordProtected` says what was asked, and `processedItems` of `totalItems` how far
+it is. A library created with a `password` is protected from the start, with a key
 of its own.
 
 The key is in the database of the server (`Libraries.password`, as JSON: `masterKey`, the
 recovery key; `password`, the one its files were encrypted with by earlier servers;
-`converted`, once no such file is left) and in the `.rslibrary` backup of the library: a
+`converted`, once no such file is left; `change`, `on` or `off` while the protection is being
+turned on or off) and in the `.rslibrary` backup of the library: a
 library restored from it reads its files. A library protected by an earlier server gets
-its key when the server starts (`give_library_keys`), a library whose protection is under
-way too.
+its key when the server starts (`give_library_keys`).
+
+Earlier servers closed a library while they changed its protection, and kept what was done
+in a table of their own (`library_encryption_jobs`). A library left in the middle of it
+stays closed, and the log says so: only that server can finish it.
 
 ## Plugins to sign in again (`signIn`)
 

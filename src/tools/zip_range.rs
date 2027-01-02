@@ -717,6 +717,13 @@ mod tests {
         (stored, opened)
     }
 
+    /// A file in clear, in a library whose protection is being turned on.
+    fn not_encrypted_yet(plain: &[u8]) -> (Vec<u8>, StoredFile) {
+        let keys = FileKeys::turned_on().unwrap();
+        let opened = StoredFile::of_bytes(plain, &keys, &[Subject::media("album")]).unwrap();
+        (plain.to_vec(), opened)
+    }
+
     /// A source answering byte ranges of the file it holds; counts its requests.
     struct RangeServer {
         url: String,
@@ -803,6 +810,7 @@ mod tests {
         let files = [
             ("second", encrypted(&album(6))),
             ("first", encrypted_before(&album(6)).await),
+            ("in clear", not_encrypted_yet(&album(6))),
         ];
         for (version, (stored, opened)) in files {
             let server = RangeServer::start(stored).await;

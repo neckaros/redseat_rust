@@ -361,6 +361,23 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// The files of a library's medias in its backups are no longer as the library has them:
+    /// the next backup sends them again. They stay there as former versions.
+    pub async fn forget_backup_versions(&self, library_id: &str) -> Result<()> {
+        let library_id = library_id.to_owned();
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE Backups_Files SET sourcehash = 'version:missing:' || id
+                     WHERE library = ? AND file NOT IN ('db', 'config')",
+                    [library_id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     pub async fn remove_backup_file(&self, id: String) -> Result<()> {
         self.server_store
             .call(move |conn| {
@@ -525,5 +542,12 @@ mod tests {
         assert_eq!(states.len(), 1);
         assert_eq!(states[0].file, "media");
         assert_eq!(states[0].source_hash, "version:new-hash:new");
+
+        store.forget_backup_versions("library").await.unwrap();
+        let states = store
+            .get_backup_media_states("backup", "library")
+            .await
+            .unwrap();
+        assert_eq!(states[0].source_hash, "version:missing:new");
     }
 }

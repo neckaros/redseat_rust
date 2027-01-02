@@ -8,9 +8,10 @@ use crate::domain::deleted;
 use crate::domain::movie::Movie;
 use crate::domain::serie::{Serie, SerieStatus};
 use crate::error::RsError;
-use crate::model::backups::backup_source_matches;
+use crate::model::backups::{backup_media_version_key, backup_source_matches};
 use crate::model::deleted::DeletedQuery;
 use crate::model::episodes::{EpisodeForUpdate, EpisodeQuery};
+use crate::model::library_crypt::FileKeys;
 use crate::model::movies::MovieQuery;
 use crate::model::series::SerieForUpdate;
 use crate::model::store::sql::backups::BackupMediaState;
@@ -38,7 +39,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, future::Future, panic::AssertUnwindSafe};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use super::RsSchedulerTask;
+use super::{RsSchedulerTask, RsSchedulerWhen, RsTaskType};
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct BackupTask {
@@ -65,6 +66,8 @@ impl RsSchedulerTask for BackupTask {
             }
         }
 
+        // The backups with files sent before a change of protection that ended meanwhile.
+        let mut again = Vec::new();
         for backup in backups {
             if !mc.try_start_backup(&backup).await {
                 log_info(
@@ -74,6 +77,10 @@ impl RsSchedulerTask for BackupTask {
                 continue;
             }
 
+            let secret = match &backup.library {
+                Some(library_id) => library_secret(&mc, library_id).await,
+                None => None,
+            };
             let result = catch_backup_panic(&backup.id, async {
                 if let Some(library_id) = &backup.library {
                     let mut backup_files_infos = mc
@@ -291,6 +298,11 @@ impl RsSchedulerTask for BackupTask {
                 Ok(()) => {
                     mc.set_backup_status(BackupProcessStatus::new_from_backup_done(&backup))
                         .await?;
+                    if let Some(library_id) = &backup.library {
+                        if protection_changed(&secret, &library_secret(&mc, library_id).await) {
+                            again.push(backup.id.clone());
+                        }
+                    }
                 }
                 Err(error) => {
                     mc.set_backup_status(BackupProcessStatus::new_from_backup_error(&backup))
@@ -304,8 +316,27 @@ impl RsSchedulerTask for BackupTask {
             crate::tools::log::LogServiceType::Scheduler,
             "Backed up all configured targets".to_string(),
         );
+        // Last: a task asked for again takes the place of the one that runs.
+        for backup in again {
+            let task = BackupTask {
+                specific_backup: Some(backup),
+            };
+            (mc.scheduler)
+                .add(RsTaskType::Backup, RsSchedulerWhen::At(0), task)
+                .await?;
+        }
         Ok(())
     }
+}
+
+/// Whether the protection of a library ended being turned on or off during a backup: the
+/// files sent before are not read with the key it has now.
+fn protection_changed(before: &Option<String>, now: &Option<String>) -> bool {
+    let changing = |secret: &Option<String>| {
+        (secret.as_deref())
+            .is_some_and(|secret| FileKeys::parse(secret).is_ok_and(|keys| keys.change().is_some()))
+    };
+    !changing(now) && (changing(before) || before.is_some() != now.is_some())
 }
 
 async fn catch_backup_panic<F>(backup_id: &str, run: F) -> RsResult<()>
@@ -353,7 +384,8 @@ async fn backup_file(
     mc: &ModelController,
 ) -> RsResult<BackupFile> {
     let id = nanoid!();
-    let backedup = mc
+    let secret = library_secret(mc, library_id).await;
+    let mut backedup = mc
         .upload_backup_media(
             &backup.id,
             library_id,
@@ -362,15 +394,28 @@ async fn backup_file(
             &ConnectedUser::ServerAdmin,
         )
         .await?;
+    // Sent as it is stored. When the protection of the library changed meanwhile, the next
+    // backup sends it again; a change only ends while nobody holds the library.
+    let gate = mc.library_encryption_gate(library_id).await;
+    let _held = gate.read().await;
+    if library_secret(mc, library_id).await != secret {
+        backedup.sourcehash = backup_media_version_key(None, &backedup.id);
+    }
     mc.add_backup_file(backedup.clone(), &ConnectedUser::ServerAdmin)
         .await?;
 
     Ok(backedup)
 }
 
+/// The key of a library the server protects, and how far a change of its protection is.
+async fn library_secret(mc: &ModelController, library_id: &str) -> Option<String> {
+    (mc.cache_get_library(library_id).await).and_then(|library| library.password)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{catch_backup_panic, pending_backup_medias};
+    use super::{catch_backup_panic, pending_backup_medias, protection_changed};
+    use crate::model::library_crypt::FileKeys;
     use crate::model::store::sql::backups::BackupMediaState;
     use crate::model::store::sql::library::medias::MediaBackup;
 
@@ -421,6 +466,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["changed", "missing", "unhashed"]
         );
+    }
+
+    #[test]
+    fn a_backup_is_made_again_when_a_change_of_protection_ended_meanwhile() {
+        let stored = |keys: &FileKeys| Some(keys.stored().unwrap());
+        let on = FileKeys::turned_on().unwrap();
+        let done = on.clone().done().unwrap();
+        let off = done.clone().turned(false).unwrap();
+        let (on, done, off) = (stored(&on), stored(&done), stored(&off));
+        // The files of the first version are still read once they are converted.
+        let first = FileKeys::generate(Some("password".to_string())).unwrap();
+        let second = first.clone().done().unwrap();
+        let (first, second) = (stored(&first), stored(&second));
+        assert!(!protection_changed(&first, &second));
+        for (before, now) in [(&on, &done), (&None, &done), (&off, &None)] {
+            assert!(protection_changed(before, now));
+        }
+        // Both kinds of files are read with the key of a change that isn't done.
+        for (before, now) in [(&None, &on), (&done, &off), (&done, &done), (&None, &None)] {
+            assert!(!protection_changed(before, now));
+        }
     }
 
     #[tokio::test]

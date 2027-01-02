@@ -92,8 +92,8 @@ async fn convert_library(
     let totals = convert_library_images(
         &root,
         move || async move {
-            // What an image write holds, so that an encryption change waits for the
-            // image being converted and the key stays the same while it is.
+            // What an image write holds: a change of protection starts to convert files
+            // once the image being converted is written.
             let gate = mc
                 .library_encryption_gate(library_id)
                 .await
