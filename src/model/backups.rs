@@ -1239,17 +1239,21 @@ impl ModelController {
 }
 
 fn backup_content_version(file: &BackupFile) -> String {
+    match backup_content_hash(file) {
+        Some(hash) => hash.to_string(),
+        None => format!("missing:{}", file.id),
+    }
+}
+
+/// The hash of the content a file of a backup has, when it is known.
+pub(super) fn backup_content_hash(file: &BackupFile) -> Option<&str> {
     let sourcehash = file.sourcehash.as_str();
     if sourcehash.is_empty() || sourcehash == "none" || sourcehash.starts_with("version:missing:") {
-        return format!("missing:{}", file.id);
+        return None;
     }
-
-    sourcehash
-        .strip_prefix("version:")
-        .and_then(|version| version.rsplit_once(':'))
-        .map(|(hash, _)| hash)
-        .unwrap_or(sourcehash)
-        .to_string()
+    let version = sourcehash.strip_prefix("version:");
+    let hash = version.and_then(|version| version.rsplit_once(':'));
+    Some(hash.map_or(sourcehash, |(hash, _)| hash))
 }
 
 fn obsolete_backup_versions(

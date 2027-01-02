@@ -93,6 +93,8 @@ started. The files say what the place has:
 
 - **a server**: its newest database and configuration are prepared beside those in use, then
   the server starts again with them (`restarting`). Nothing changes when it fails before.
+  When they can't take their place at that start (a folder it can't write in), the server
+  stops and says so in its log: it never runs with a part of them, and the next start goes on.
   Refused when this server has libraries (`alreadyThere`), and when the backup is of a newer
   version of the server (`newerServer`). What the server had is kept as
   `dbs/before-restore-database.db` and `before-restore-*` in its folder, until another
@@ -121,7 +123,8 @@ absolute path here is refused (400). `POST /libraries/:id/restore` (202) then:
 2. takes its database from the newest package. Its keys are those the server saved, or those
    of the package when it was sent later;
 3. brings back the file of each media that isn't in the library. Those that are there stay as
-   they are. The version the database knows is taken first, then the newest. A file the
+   they are. The version the database knows is taken first, then the newest: the media
+   then has the hash and size of that one. A file the
    library reads as the backup has it is copied. Another one, as the protection or the key
    of the library changed since, is read with the key the backup has in its own package (or
    the one the server had before the restore) and written as the library writes its files.

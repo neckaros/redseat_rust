@@ -745,6 +745,32 @@ async fn a_file_comes_back_as_the_library_stores_it_now() {
     }
 }
 
+/// Only an older version is left: the media is known by what its file has now.
+#[tokio::test]
+async fn an_older_version_is_known_as_such() {
+    let saved = Saved::new("restored-older", "PathProvider").await;
+    let (library, mc) = (&saved.library, &saved.mc);
+    let media = saved.add("photo", b"older").await;
+    saved.back_up_library().await;
+    let store = mc.store.get_library_store(library).unwrap();
+    let content = async || {
+        let medias = store.get_media_files().await.unwrap();
+        let size = mc.get_media(library, media.clone(), &ADMIN).await.unwrap();
+        (medias[0].md5.clone().unwrap(), size.unwrap().item.size)
+    };
+    let older = content().await;
+    assert_eq!(older.1, Some(5));
+    store
+        .set_media_content(&media, "newer", Some(99))
+        .await
+        .unwrap();
+    std::fs::remove_file(saved.path(mc, &media).await).unwrap();
+    let status = restore(mc, library).await;
+    assert_eq!(counts(&status), (RestorePhase::Done, 1, 0, 0), "{status:?}");
+    assert_eq!(read(mc, library, &media).await, b"older");
+    assert_eq!(content().await, older);
+}
+
 /// The library got another key after the last backup of its server.
 #[tokio::test]
 async fn the_key_a_library_had_last_comes_back_and_the_former_opens_its_files() {

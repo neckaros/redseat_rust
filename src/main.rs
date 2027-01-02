@@ -111,12 +111,17 @@ async fn main() -> Result<()> {
             "The server was restored from its backup".to_string(),
         ),
         Ok(false) => {}
-        Err(error) => log_error(
-            LogServiceType::Register,
-            format!(
-                "The restored server can't take its place, tried again at the next start: {error}"
-            ),
-        ),
+        // It may have taken only a part of it: never one server with the identity of another.
+        Err(error) => {
+            log_error(
+                LogServiceType::Register,
+                format!(
+                    "The restored server can't take its place in {}, the server stops: start it again once this is solved: {error}",
+                    folder.display()
+                ),
+            );
+            return Err(error.into());
+        }
     }
 
     extism::set_log_callback(

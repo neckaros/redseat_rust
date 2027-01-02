@@ -1003,6 +1003,21 @@ impl SqliteLibraryStore {
             .await?)
     }
 
+    /// What the file of a media holds, once it has another content.
+    pub async fn set_media_content(&self, id: &str, md5: &str, size: Option<u64>) -> Result<()> {
+        let (id, md5) = (id.to_string(), md5.to_string());
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE medias SET md5 = ?, size = ? WHERE id = ?",
+                    params![md5, size, id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
+    }
+
     /// The medias with a position that the listing returns for `query` and `limits`,
     /// grouped into the cells of a world grid of `cell` degrees, from latitude -90 and
     /// longitude -180. Each cell gives the average position of its medias, their number

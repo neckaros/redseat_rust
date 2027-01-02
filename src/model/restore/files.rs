@@ -23,10 +23,11 @@ use crate::{
     error::{RsError, RsResult},
     model::{
         ModelController,
-        backups::backup_source_matches,
+        backups::{backup_content_hash, backup_source_matches},
         error::Error,
         library_crypt::{FileKeys, RestoredKeys, RestoredStream, library_writer},
         store::sql::library::medias::MediaFile,
+        users::ConnectedUser,
     },
     plugins::sources::{AsyncReadPinBox, Source, UnsavedFile},
     tools::log::{LogServiceType, log_error},
@@ -144,9 +145,32 @@ impl ModelController {
         if storage.has(&media.source).await? {
             return Ok(Restored::There);
         }
-        let Some(file) = self.open_version(media, versions, keys).await? else {
+        let Some(mut file) = self.open_version(media, versions, keys).await? else {
             return Ok(Restored::Missing);
         };
+        let content = file.content.take();
+        self.write_media_file(library_id, media, storage, file, keys)
+            .await?;
+        if let Some(hash) = content {
+            // The newest content may be sent again: it isn't the one of this media any more.
+            let user = &ConnectedUser::ServerAdmin;
+            let size = (self.library_file(library_id, &media.id, None, Default::default(), user))
+                .await?
+                .size();
+            let store = self.store.get_library_store(library_id)?;
+            store.set_media_content(&media.id, &hash, size).await?;
+        }
+        Ok(Restored::Written)
+    }
+
+    async fn write_media_file(
+        &self,
+        library_id: &str,
+        media: &MediaFile,
+        storage: Box<dyn Source>,
+        file: RestoredFile,
+        keys: &LibraryKeys,
+    ) -> RsResult<()> {
         let writing = (keys.library.as_ref()).filter(|keys| file.plain && keys.encrypts());
         let subject = Subject::media(&media.id);
         if let Some(path) = storage.local_path(&media.source) {
@@ -154,8 +178,7 @@ impl ModelController {
             if !is_below(&media.source) || !is_one_name(&media.id) {
                 return Err(RsError::Error("It has no name of a file".to_string()));
             }
-            write_local(file, writing, &subject, &path, &media.id).await?;
-            return Ok(Restored::Written);
+            return write_local(file, writing, &subject, &path, &media.id).await;
         }
         // Another storage names its files itself: the media then has another one.
         let name = match keys.library.as_ref().is_some_and(FileKeys::encrypts) {
@@ -174,7 +197,7 @@ impl ModelController {
         let source = unsaved.source().await?;
         if source == media.source {
             drop(unsaved.saved());
-            return Ok(Restored::Written);
+            return Ok(());
         }
         let store = self.store.get_library_store(library_id)?;
         let former = media.source.clone();
@@ -186,7 +209,7 @@ impl ModelController {
                 }
             })
             .await?;
-        Ok(Restored::Written)
+        Ok(())
     }
 
     /// The best version of a media's file that is still there and can be read.
@@ -229,11 +252,14 @@ impl ModelController {
             };
             // Whole for sure when encrypted: a part of it ends with an error.
             let clear = version.key.is_none() && version.iv.is_none();
+            let content = backup_content_hash(version)
+                .filter(|hash| media.md5.as_deref().is_some_and(|md5| md5 != *hash));
             return Ok(Some(RestoredFile {
                 stream,
                 plain,
                 read,
                 size: clear.then_some(version.size),
+                content: content.map(str::to_string),
                 stored_size: (!plain && version.iv.is_none() && version.size > 0)
                     .then_some(version.size),
             }));
@@ -258,6 +284,8 @@ struct RestoredFile {
     /// Bytes read from the backup, and how many it has when it is known.
     read: Arc<AtomicU64>,
     size: Option<u64>,
+    /// The hash of what it has, when it isn't the content the media had last.
+    content: Option<String>,
     /// The size it will have in the library, when it is known.
     stored_size: Option<u64>,
 }
