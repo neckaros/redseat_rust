@@ -342,7 +342,8 @@ enum LibraryEventForSocket {
 }
 
 /// The event as `user` sees it. A library is sent with its plugins to sign in again,
-/// as they are when the event is sent.
+/// as they are when the event is sent. Only an admin of the server sees the password of a
+/// backup, as on `/backups`.
 fn event_data_for_user(
     event: &SseEvent,
     user: &ConnectedUser,
@@ -353,6 +354,11 @@ fn event_data_for_user(
             message.library.sign_in = sign_ins.of(&message.library.id);
             serde_json::to_string(&LibraryEventForSocket::Library(message)).ok()
         }),
+        SseEvent::Backups(message) if user.check_role(&UserRole::Admin).is_err() => {
+            let mut message = message.clone();
+            message.backup.backup.password = None;
+            serde_json::to_string(&SseEvent::Backups(message)).ok()
+        }
         _ => serde_json::to_string(event).ok(),
     }
 }
@@ -578,6 +584,39 @@ mod tests {
         assert_eq!(message.backup.backup.id, "backup-1");
         assert!(message.backup.status.is_none());
         assert!(matches!(message.action, ElementAction::Updated));
+    }
+
+    /// An admin of its library follows a backup, without what opens its files.
+    #[test]
+    fn only_an_admin_of_the_server_sees_the_password_of_a_backup() {
+        let backup = serde_json::from_value(serde_json::json!({
+            "id": "backup-1", "name": "Backup", "source": "PathProvider", "path": "/b",
+            "library": "library-1", "password": "the password", "size": 0,
+            "maxVersions": 1, "maxDatabaseVersions": 1,
+        }))
+        .unwrap();
+        let event = backup_snapshot_events(vec![BackupWithStatus {
+            backup,
+            status: None,
+        }])
+        .remove(0);
+        let library_admin = ConnectedUser::Server(ServerUser {
+            id: "user".to_string(),
+            role: UserRole::Read,
+            libraries: vec![ServerUserLibrariesRights {
+                id: "library-1".to_string(),
+                name: "Library".to_string(),
+                kind: LibraryType::Photos,
+                roles: vec![LibraryRole::Admin],
+                limits: Default::default(),
+            }],
+            ..Default::default()
+        });
+        assert!(event.should_send_to(&library_admin));
+        let data = |user| event_data_for_user(&event, user, &LibrarySignIns::default()).unwrap();
+        assert!(!data(&library_admin).contains("the password"));
+        assert!(data(&library_admin).contains("backup-1"));
+        assert!(data(&ConnectedUser::ServerAdmin).contains("the password"));
     }
 
     #[test]

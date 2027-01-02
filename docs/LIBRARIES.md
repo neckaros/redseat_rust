@@ -119,7 +119,7 @@ of its own.
 The key is in the database of the server (`Libraries.password`, as JSON: `masterKey`, the
 recovery key; `password`, the one its files were encrypted with by earlier servers;
 `converted`, once no such file is left; `change`, `on` or `off` while the protection is being
-turned on or off) and in the `.rslibrary` backup of the library: a
+turned on or off) and in the `.rslibrary` backup of the library (`docs/BACKUPS.md` "Encrypted backups"): a
 library restored from it reads its files. A library protected by an earlier server gets
 its key when the server starts (`give_library_keys`).
 

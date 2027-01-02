@@ -39,6 +39,7 @@ redseat-rust/
 | API data types (DTOs, SSE events) | `rs-plugin-common-interfaces/src/domain` (`../redseat-interfaces`) | Shared with the Rust client `redseat-api`; `src/domain/*` re-exports them and keeps server-only helpers as `*Ext` traits. A new API type goes in the shared crate |
 | Scheduled tasks | `src/tools/scheduler/` | 15s tick loop |
 | Library update and settings | `src/model/libraries.rs` + `src/domain/library.rs` | See `docs/LIBRARIES.md`; a new setting goes in both `ServerLibrarySettings` and `ServerLibrarySettingsPatch` |
+| Backups: passwords and their keys, what an encrypted file says it is, files sent again, versions kept | `src/model/backups.rs` + `src/model/backup_crypt.rs` + `src/tools/scheduler/backup.rs` | See `docs/BACKUPS.md`, keep it updated; a file names its key, so a new password never makes former files unreadable |
 | Direct HTTPS (label, certificate, addresses) | `src/direct/` | See `docs/DIRECT_HTTPS.md`, keep it updated |
 | Requests: statuses, what reading one takes, the fallback, `permanent`, readiness of virtual medias | `src/plugins/url.rs` (`PluginManager::request`) + `src/plugins/sources/mod.rs` (`into_reader`, `into_response`) | See `docs/PLUGINS.md` "Requests" and `docs/MEDIA_FILES.md` "Virtual libraries: readiness", keep them updated |
 | Media files, ranges, encrypted files | `src/model/medias.rs` (`library_file`) + `src/routes/mw_range.rs` | See `docs/MEDIA_FILES.md`, keep it updated |

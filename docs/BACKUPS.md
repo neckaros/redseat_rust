@@ -23,6 +23,53 @@ carries its key (`docs/LIBRARIES.md` "Protection by the server"): give the backu
 when it goes to the same storage as the files. The package is sent again when the settings
 of the library or its key change, not only its database.
 
+# Encrypted backups
+
+A backup with a `password` has its files encrypted in the second version of the format
+(`docs/FORMAT_V2.md` of `redseat-crypto`, `src/model/backup_crypt.rs`). Without one they are
+copied as the library stores them.
+
+**The password.** `POST /backups` and `PATCH /backups/:id` take one. For the backup of a
+library, `"encrypt": true` is enough: the server makes the password (32 letters and digits)
+and its answer has it. A backup that already has a password keeps it. For a server backup
+(no `library`), `encrypt` without a `password` is refused (400): once the server is lost, its
+password has to be somewhere else, so the app proposes one to keep in a password manager.
+The passwords of the backups are in the database of the server, in clear, and an admin of
+the server reads them on `/backups`. They are also in the server backup, so its password is
+the one to keep. Once encrypted, a backup stays so: an empty `password`, or `encrypt` set to
+false, changes nothing.
+
+**What an app should say**, from what `GET /backups` and `GET /libraries` already give:
+- the backup of a library is encrypted and there is no server backup: its password is lost
+  with the server unless it is copied;
+- a library the server protects has a backup without a password in the storage of its own
+  files: that storage then has the key beside what it opens, as the package carries it.
+
+**The key.** One random key for each password a backup had, made the first time it is needed
+(`Backups_Keys`), with the 106 bytes that open it from the password; each file carries them.
+The files name their key (`Backups_Files.key`), so those sent with a former password are
+still read. Removing a backup removes its keys and the list of its files, which stay in their
+storage: note its password first to read them later.
+
+**What each file says it is**, before the file itself once decrypted (`BackupFileInfos`, in
+JSON): a media with all the library knew of it, the package of a library, the database or the
+configuration of the server; the backup and library it belongs to, its dates, its size and
+its `sourcehash`. The names in the storage are random: the list of the files of a
+backup can be made again from the files and the password alone.
+
+**Files sent again.** When a media is unchanged and its latest file in the backup isn't
+encrypted with the key the backup has now (it is of the first version, had another password
+or none), the next backup sends it again, after everything that is new and after the
+database. **The first backup of a server that had encrypted backups in the first version
+sends all of them again**, which takes long for a large one; stopped, it goes on at the next
+run. The former file of each is removed as soon as the new one is sent, and the same database or
+configuration at the end of the run: it is then no longer there in clear or with its former
+key.
+The package of the library is sent once more after them when it changed meanwhile, as they may
+be stored with a key it got since. Former versions with another content stay until newer ones take their place ("Version
+retention"). The files of the first version are read until then (`Backups_Files.iv`), with
+the password their backup has.
+
 # When the protection of a library is turned on or off
 
 A backup has the files of a library as they are stored, and its package has the key to read
@@ -35,7 +82,10 @@ which a change ends is made again right after, as are the files sent while it ch
 
 After each run, a backup keeps the newest `maxVersions` content versions of each
 media and `maxDatabaseVersions` of the `db` and `config` files, and removes the
-older ones from the storage and from the database.
+older ones from the storage and from the database. Those of medias sent
+again with another key go one by one, as it may be the whole backup, and only while the
+package sent by the run has the key of the library: what is left always opens with the
+package beside it.
 
 A version whose file is already gone from the storage (deleted by hand, or a
 provider plugin answering 404) is dropped from the database like any other. A

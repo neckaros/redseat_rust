@@ -76,6 +76,8 @@ pub enum Error {
     MediaIdTaken(String),
     InvalidLibrarySettings(String),
     InvalidBackupSchedule(String),
+    /// A password a backup can't be encrypted with: why.
+    InvalidBackupPassword(String),
     /// A site session that can't be stored: what is wrong with it.
     InvalidSiteSession(String),
     InvalidPaginationLimit {
@@ -297,6 +299,12 @@ impl Error {
                 StatusCode::BAD_REQUEST,
                 ClientError::Custom {
                     message: message.clone(),
+                },
+            ),
+            Error::InvalidBackupPassword(reason) => (
+                StatusCode::BAD_REQUEST,
+                ClientError::Custom {
+                    message: format!("Invalid backup password: {reason}"),
                 },
             ),
             Error::InvalidBackupSchedule(schedule) => (
