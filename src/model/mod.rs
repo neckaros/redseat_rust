@@ -1,3 +1,4 @@
+pub mod backup_crypt;
 pub mod backups;
 pub mod blockers;
 pub mod credentials;

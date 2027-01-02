@@ -178,6 +178,7 @@ mod tests {
             modified: added,
             added,
             iv: None,
+            key: None,
             thumb_size: None,
             info_size: None,
             error: None,

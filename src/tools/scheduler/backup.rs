@@ -8,6 +8,7 @@ use crate::domain::deleted;
 use crate::domain::movie::Movie;
 use crate::domain::serie::{Serie, SerieStatus};
 use crate::error::RsError;
+use crate::model::backup_crypt::backup_key_id;
 use crate::model::backups::{backup_media_version_key, backup_source_matches};
 use crate::model::deleted::DeletedQuery;
 use crate::model::episodes::{EpisodeForUpdate, EpisodeQuery};
@@ -94,10 +95,12 @@ impl RsSchedulerTask for BackupTask {
                                 library_id, backup.id
                             )))?;
 
+                    let mut medias = None;
                     if library.source != "virtual" {
                         let backed_up = mc.get_backup_media_states(&backup.id, library_id).await?;
                         let media_query = backup.filter.clone().unwrap_or_default();
-                        let backup_medias = pending_backup_medias(
+                        let key = mc.backup_key(&backup).await?;
+                        let pending = pending_backup_medias(
                             mc.get_medias_to_backup(
                                 library_id,
                                 media_query,
@@ -105,21 +108,19 @@ impl RsSchedulerTask for BackupTask {
                             )
                             .await?,
                             &backed_up,
+                            key.as_ref().map(backup_key_id).as_deref(),
                         );
-                        let total = backup_medias.len() as u64;
-                        let total_size: u64 =
-                            backup_medias.iter().filter_map(|backup| backup.size).sum();
+                        let mut sending = SentMedias::of(&pending);
                         log_info(
                             crate::tools::log::LogServiceType::Scheduler,
                             format!(
-                                "Backing up {} medias for size of {} from library {}",
-                                backup_medias.len(),
-                                human_bytes(total_size as f64),
-                                library_id
+                                "Backing up {} medias for size of {} from library {} ({} to encrypt again)",
+                                sending.total,
+                                human_bytes(sending.total_size as f64),
+                                library_id,
+                                pending.with_other_key.len(),
                             ),
                         );
-                        //println!("medias backups: {:?}", backup_medias);
-
                         let deleted = mc
                             .get_deleted(
                                 library_id,
@@ -153,52 +154,10 @@ impl RsSchedulerTask for BackupTask {
                                 );
                             }
                         }
-                        let mut done_size = 0u64;
-                        let mut current = 0u64;
-                        for backup_media in backup_medias {
-                            current += 1;
-                            let message = BackupProcessStatus::new_from_backup(
-                                &backup, total, current, total_size, done_size,
-                            );
-                            mc.set_backup_status(message).await?;
-                            log_info(
-                                crate::tools::log::LogServiceType::Scheduler,
-                                format!(
-                                    "Backing up library {} file: {} ({})",
-                                    library_id,
-                                    backup_media.id,
-                                    human_bytes(backup_media.size.unwrap_or(0) as f64)
-                                ),
-                            );
-
-                            let backedup =
-                                backup_file(&backup_media, &backup, library_id, &mc).await;
-
-                            if let Err(e) = backedup {
-                                log_error(
-                                    crate::tools::log::LogServiceType::Scheduler,
-                                    format!(
-                                        "Backing up library {} file {} failed with error: {}",
-                                        library_id,
-                                        backup_media.id,
-                                        e.to_string()
-                                    ),
-                                );
-                                let error = BackupError::new(
-                                    backup.id.clone(),
-                                    library_id.to_string(),
-                                    backup_media.id.clone(),
-                                    e,
-                                );
-                                mc.add_backup_error(error, &ConnectedUser::ServerAdmin)
-                                    .await?;
-                            }
-                            done_size += backup_media.size.unwrap_or(0);
-                            log_info(
-                                crate::tools::log::LogServiceType::Scheduler,
-                                format!("Remaining backup size: {}", total_size - done_size),
-                            );
-                        }
+                        sending
+                            .send(&mc, &backup, library_id, pending.changed)
+                            .await?;
+                        medias = Some((sending, pending.with_other_key));
 
                         backup_files_infos = mc
                             .get_backup_files_infos(&backup.id, &ConnectedUser::ServerAdmin)
@@ -223,6 +182,10 @@ impl RsSchedulerTask for BackupTask {
                     };
                     mc.update_backup(&backup.id, bakcup_update, &ConnectedUser::ServerAdmin)
                         .await?;
+                    // Last, as it may be the whole backup: what is new is safe by then.
+                    if let Some((mut sending, medias)) = medias {
+                        sending.send(&mc, &backup, library_id, medias).await?;
+                    }
                 } else {
                     let message = BackupProcessStatus::new_from_backup(&backup, 2, 0, 0, 0);
                     mc.set_backup_status(message).await?;
@@ -351,30 +314,120 @@ where
     }
 }
 
+/// The medias a backup sends.
+struct PendingMedias {
+    /// New, or changed since they were sent.
+    changed: Vec<MediaBackup>,
+    /// The same as their file in the backup, which isn't encrypted with the key it has now: it
+    /// is of the first version, or had another password or none.
+    with_other_key: Vec<MediaBackup>,
+}
+
 fn pending_backup_medias(
     medias: Vec<MediaBackup>,
     backed_up: &[BackupMediaState],
-) -> Vec<MediaBackup> {
-    let latest_backups = backed_up
+    key: Option<&str>,
+) -> PendingMedias {
+    let latest_backups: HashMap<&str, &BackupMediaState> = backed_up
         .iter()
-        .fold(HashMap::<&str, &str>::new(), |mut latest, file| {
-            latest.insert(file.file.as_str(), file.source_hash.as_str());
-            latest
+        .map(|file| (file.file.as_str(), file))
+        .collect();
+
+    let mut pending = PendingMedias {
+        changed: Vec::new(),
+        with_other_key: Vec::new(),
+    };
+    for media in medias {
+        let source_hash = (media.source_hash.as_deref()).filter(|hash| !hash.is_empty());
+        let same = source_hash.and_then(|source_hash| {
+            (latest_backups.get(media.id.as_str()))
+                .filter(|file| backup_source_matches(&file.source_hash, source_hash))
         });
+        match same {
+            None => pending.changed.push(media),
+            Some(file) if file.key.as_deref() != key => pending.with_other_key.push(media),
+            Some(_) => {}
+        }
+    }
+    pending
+}
 
-    medias
-        .into_iter()
-        .filter(|media| {
-            let Some(source_hash) = media.source_hash.as_deref().filter(|hash| !hash.is_empty())
-            else {
-                return true;
-            };
+/// How far the medias of a backup are.
+struct SentMedias {
+    total: u64,
+    total_size: u64,
+    current: u64,
+    done_size: u64,
+}
 
-            latest_backups
-                .get(media.id.as_str())
-                .is_none_or(|stored_hash| !backup_source_matches(stored_hash, source_hash))
-        })
-        .collect()
+impl SentMedias {
+    fn of(pending: &PendingMedias) -> Self {
+        let medias = || pending.changed.iter().chain(&pending.with_other_key);
+        Self {
+            total: medias().count() as u64,
+            total_size: medias().filter_map(|media| media.size).sum(),
+            current: 0,
+            done_size: 0,
+        }
+    }
+
+    /// Sends medias. One that fails is noted in the errors of the backup, and the next ones
+    /// are sent.
+    async fn send(
+        &mut self,
+        mc: &ModelController,
+        backup: &Backup,
+        library_id: &str,
+        medias: Vec<MediaBackup>,
+    ) -> RsResult<()> {
+        for backup_media in medias {
+            self.current += 1;
+            let message = BackupProcessStatus::new_from_backup(
+                backup,
+                self.total,
+                self.current,
+                self.total_size,
+                self.done_size,
+            );
+            mc.set_backup_status(message).await?;
+            log_info(
+                crate::tools::log::LogServiceType::Scheduler,
+                format!(
+                    "Backing up library {} file: {} ({})",
+                    library_id,
+                    backup_media.id,
+                    human_bytes(backup_media.size.unwrap_or(0) as f64)
+                ),
+            );
+
+            if let Err(e) = backup_file(&backup_media, backup, library_id, mc).await {
+                log_error(
+                    crate::tools::log::LogServiceType::Scheduler,
+                    format!(
+                        "Backing up library {} file {} failed with error: {}",
+                        library_id, backup_media.id, e
+                    ),
+                );
+                let error = BackupError::new(
+                    backup.id.clone(),
+                    library_id.to_string(),
+                    backup_media.id.clone(),
+                    e,
+                );
+                mc.add_backup_error(error, &ConnectedUser::ServerAdmin)
+                    .await?;
+            }
+            self.done_size += backup_media.size.unwrap_or(0);
+            log_info(
+                crate::tools::log::LogServiceType::Scheduler,
+                format!(
+                    "Remaining backup size: {}",
+                    self.total_size - self.done_size
+                ),
+            );
+        }
+        Ok(())
+    }
 }
 
 async fn backup_file(
@@ -402,6 +455,8 @@ async fn backup_file(
         backedup.sourcehash = backup_media_version_key(None, &backedup.id);
     }
     mc.add_backup_file(backedup.clone(), &ConnectedUser::ServerAdmin)
+        .await?;
+    mc.prune_backup_file_versions(backup, &backup_media.id)
         .await?;
 
     Ok(backedup)
@@ -447,25 +502,31 @@ mod tests {
                 source_hash: None,
             },
         ];
-        let backups = vec![
-            BackupMediaState {
-                file: "current".to_string(),
-                source_hash: "version:same-hash:backup-id".to_string(),
-            },
-            BackupMediaState {
-                file: "changed".to_string(),
-                source_hash: "old-hash".to_string(),
-            },
-        ];
-
-        let pending = pending_backup_medias(medias, &backups);
-        assert_eq!(
-            pending
-                .into_iter()
-                .map(|media| media.id)
-                .collect::<Vec<_>>(),
-            vec!["changed", "missing", "unhashed"]
-        );
+        let backups = |key: Option<&str>| {
+            [
+                ("current", "version:same-hash:backup-id"),
+                ("changed", "old-hash"),
+            ]
+            .map(|(file, source_hash)| BackupMediaState {
+                file: file.to_string(),
+                source_hash: source_hash.to_string(),
+                key: key.map(str::to_string),
+            })
+        };
+        let ids = |medias: Vec<MediaBackup>| -> Vec<String> {
+            medias.into_iter().map(|media| media.id).collect()
+        };
+        for key in [None, Some("key")] {
+            let pending = pending_backup_medias(medias.clone(), &backups(key), key);
+            assert_eq!(ids(pending.changed), ["changed", "missing", "unhashed"]);
+            assert!(pending.with_other_key.is_empty());
+        }
+        // Of the first version, or sent with another password.
+        for key in [None, Some("former")] {
+            let pending = pending_backup_medias(medias.clone(), &backups(key), Some("key"));
+            assert_eq!(ids(pending.changed), ["changed", "missing", "unhashed"]);
+            assert_eq!(ids(pending.with_other_key), ["current"]);
+        }
     }
 
     #[test]

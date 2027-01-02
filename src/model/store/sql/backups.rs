@@ -5,7 +5,7 @@ use super::Result;
 use crate::{
     domain::backup::{Backup, BackupError, BackupFile, BackupForUpdate},
     error::RsError,
-    model::store::SqliteStore,
+    model::{backup_crypt::StoredBackupKey, store::SqliteStore},
 };
 
 pub struct BackupInfos {
@@ -16,9 +16,11 @@ pub struct BackupInfos {
 pub struct BackupMediaState {
     pub file: String,
     pub source_hash: String,
+    /// The key its latest file is encrypted with.
+    pub key: Option<String>,
 }
 
-const BACKUP_FILE_QUERY_ELEMENTS: &str = "backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, infoSize, thumbsize, error";
+const BACKUP_FILE_QUERY_ELEMENTS: &str = "backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, infoSize, thumbsize, error, key";
 
 impl SqliteStore {
     fn backup_file_from_row(row: &Row) -> rusqlite::Result<BackupFile> {
@@ -37,6 +39,7 @@ impl SqliteStore {
             info_size: row.get(11)?,
             thumb_size: row.get(12)?,
             error: row.get(13)?,
+            key: row.get(14)?,
         })
     }
 
@@ -185,14 +188,94 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Removes a backup, with the list of its files and its keys. The files stay in their
+    /// storage.
     pub async fn remove_backup(&self, credential_id: String) -> Result<()> {
         self.server_store
             .call(move |conn| {
-                conn.execute("DELETE FROM Backups WHERE id = ?", &[&credential_id])?;
+                let transaction = conn.transaction()?;
+                for query in [
+                    "DELETE FROM Backups_Files WHERE backup = ?",
+                    "DELETE FROM Backups_Errors WHERE backup = ?",
+                    "DELETE FROM Backups_Keys WHERE backup = ?",
+                    "DELETE FROM Backups WHERE id = ?",
+                ] {
+                    transaction.execute(query, [&credential_id])?;
+                }
+                transaction.commit()?;
                 Ok(())
             })
             .await?;
         Ok(())
+    }
+
+    /// The key a backup has for this password, once one was made.
+    pub async fn get_backup_key(
+        &self,
+        backup_id: &str,
+        password: &str,
+    ) -> Result<Option<StoredBackupKey>> {
+        self.backup_key_by("password", backup_id, password).await
+    }
+
+    /// The key of a backup with this id.
+    pub async fn get_backup_key_named(
+        &self,
+        backup_id: &str,
+        id: &str,
+    ) -> Result<Option<StoredBackupKey>> {
+        self.backup_key_by("id", backup_id, id).await
+    }
+
+    async fn backup_key_by(
+        &self,
+        column: &'static str,
+        backup_id: &str,
+        value: &str,
+    ) -> Result<Option<StoredBackupKey>> {
+        let values = [backup_id.to_owned(), value.to_owned()];
+        let key = self
+            .server_store
+            .call(move |conn| {
+                let query = format!(
+                    "SELECT id, key, slot FROM Backups_Keys WHERE backup = ? AND {column} = ?"
+                );
+                let key = conn
+                    .query_row(&query, values, |row| {
+                        Ok(StoredBackupKey {
+                            id: row.get(0)?,
+                            key: row.get(1)?,
+                            slot: row.get(2)?,
+                        })
+                    })
+                    .optional()?;
+                Ok(key)
+            })
+            .await?;
+        Ok(key)
+    }
+
+    /// Keeps the key a backup has for a password, and gives the one kept: the first one.
+    pub async fn add_backup_key(
+        &self,
+        backup_id: &str,
+        password: &str,
+        key: StoredBackupKey,
+    ) -> Result<StoredBackupKey> {
+        let values = (backup_id.to_owned(), password.to_owned());
+        let made = key.clone();
+        self.server_store
+            .call(move |conn| {
+                conn.execute(
+                    "INSERT OR IGNORE INTO Backups_Keys (backup, password, id, key, slot)
+                     VALUES (?, ?, ?, ?, ?)",
+                    params![values.0, values.1, made.id, made.key, made.slot],
+                )?;
+                Ok(())
+            })
+            .await?;
+        let kept = self.get_backup_key(backup_id, password).await?;
+        Ok(kept.unwrap_or(key))
     }
 
     // BACKUP FILE ============================
@@ -238,9 +321,9 @@ impl SqliteStore {
             .server_store
             .call(move |conn| {
                 let mut query = conn.prepare(
-                    "SELECT file, sourcehash
+                    "SELECT file, sourcehash, key
                      FROM (
-                         SELECT file, sourcehash,
+                         SELECT file, sourcehash, key,
                                 ROW_NUMBER() OVER (
                                     PARTITION BY file
                                     ORDER BY added DESC, modified DESC, id DESC, sourcehash DESC
@@ -254,6 +337,7 @@ impl SqliteStore {
                     Ok(BackupMediaState {
                         file: row.get(0)?,
                         source_hash: row.get(1)?,
+                        key: row.get(2)?,
                     })
                 })?;
                 let states =
@@ -338,8 +422,8 @@ impl SqliteStore {
 
     pub async fn add_backup_file(&self, backup: BackupFile) -> Result<()> {
         self.server_store.call( move |conn| {
-            conn.execute("INSERT INTO Backups_Files (backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, thumbsize, infoSize, error)
-            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
+            conn.execute("INSERT INTO Backups_Files (backup, library, file, id, path, hash, sourcehash, size, modified, added, iv, thumbsize, infoSize, error, key)
+            VALUES (?, ?, ? ,?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", params![
                 backup.backup,
                 backup.library,
                 backup.file,
@@ -353,7 +437,8 @@ impl SqliteStore {
                 backup.iv,
                 backup.thumb_size,
                 backup.info_size,
-                backup.error
+                backup.error,
+                backup.key
             ])?;
 
             Ok(())
@@ -468,6 +553,7 @@ mod tests {
             modified,
             added: modified,
             iv: None,
+            key: None,
             thumb_size: None,
             info_size: None,
             error: None,

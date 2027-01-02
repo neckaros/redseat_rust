@@ -28,8 +28,9 @@ use tokio_util::io::{ReaderStream, StreamReader};
 use crate::{
     domain::{
         backup::{
-            self, Backup, BackupError, BackupFile, BackupFileProgress, BackupForAdd,
-            BackupForUpdate, BackupMessage, BackupProcessStatus, BackupStatus, BackupWithStatus,
+            self, Backup, BackupError, BackupFile, BackupFileInfos, BackupFileKind,
+            BackupFileProgress, BackupForAdd, BackupForUpdate, BackupMessage, BackupProcessStatus,
+            BackupStatus, BackupWithStatus,
         },
         library::{LibraryRole, ServerLibrary},
         media::{self, DEFAULT_MIME, Media, MediaForUpdate},
@@ -38,16 +39,13 @@ use crate::{
     error::{RsError, RsResult},
     model::libraries::ServerLibraryForAdd,
     plugins::sources::{
-        AsyncReadPinBox, FileStreamResult, SourceRead, async_reader_progress::ProgressReader,
-        error::SourcesError, is_missing_file_error,
+        AsyncReadPinBox, FileStreamResult, SourceRead, UnsavedFile,
+        async_reader_progress::ProgressReader, error::SourcesError, is_missing_file_error,
     },
     routes::mw_range::RangeDefinition,
     tools::{
         clock::now,
-        encryption::{
-            AesTokioDecryptStream, AesTokioEncryptStream, ceil_to_multiple_of_16, derive_key,
-            estimated_encrypted_size, random_iv,
-        },
+        encryption::{AesTokioDecryptStream, derive_key},
         log::{log_error, log_info},
         scheduler::{RsSchedulerWhen, RsTaskType, backup::BackupTask, parse_cron_schedule},
     },
@@ -55,6 +53,7 @@ use crate::{
 
 use super::{
     ModelController,
+    backup_crypt::{BackupObject, backup_key_id, chosen_password, read_backup_object},
     error::{Error, Result},
     medias::{MediaFileQuery, MediaQuery, MediaSource},
     store::{
@@ -65,8 +64,9 @@ use super::{
 };
 use crate::routes::sse::SseEvent;
 
-/// Decrypts a backup's file as it is read. A failure (the storage's, a wrong password, a
-/// damaged file) ends the read with an error, never as if the file were complete.
+/// Decrypts a backup's file of the first version as it is read. A failure (the storage's, a
+/// wrong password, a damaged file) ends the read with an error, never as if the file were
+/// complete.
 fn decrypted_backup(mut encrypted: AsyncReadPinBox, key: &[u8; 32]) -> Result<AsyncReadPinBox> {
     let (writer, plain) = tokio::io::duplex(256 * 1024);
     let mut decrypter = AesTokioDecryptStream::new(writer, key, None)
@@ -385,13 +385,28 @@ impl ModelController {
     pub async fn update_backup(
         &self,
         backup_id: &str,
-        update: BackupForUpdate,
+        mut update: BackupForUpdate,
         requesting_user: &ConnectedUser,
-    ) -> Result<Backup> {
+    ) -> RsResult<Backup> {
         requesting_user.check_role(&UserRole::Admin)?;
         let schedule_changed = update.schedule.is_some();
         if let Some(schedule) = update.schedule.as_ref() {
             Self::validate_backup_schedule(schedule.as_deref())?;
+        }
+        if update.encrypt || update.password.is_some() {
+            let mut backup = (self.store.get_backup(backup_id).await?)
+                .ok_or_else(|| RsError::BackupProcessNotFound(backup_id.to_string()))?;
+            update.password = chosen_password(
+                update.password,
+                backup.password.as_deref(),
+                update.encrypt,
+                backup.library.is_some(),
+            )?;
+            if update.password.is_some() {
+                // First: a password no key can be made with is refused.
+                backup.password = update.password.clone();
+                self.backup_key(&backup).await?;
+            }
         }
         self.store.update_backup(backup_id, update).await?;
         let backup =
@@ -423,9 +438,15 @@ impl ModelController {
         &self,
         backup: BackupForAdd,
         requesting_user: &ConnectedUser,
-    ) -> Result<Backup> {
+    ) -> RsResult<Backup> {
         requesting_user.check_role(&UserRole::Admin)?;
         Self::validate_backup_schedule(backup.schedule.as_deref())?;
+        let password = chosen_password(
+            backup.password,
+            None,
+            backup.encrypt,
+            backup.library.is_some(),
+        )?;
         let backup = Backup {
             id: nanoid!(),
             name: backup.name,
@@ -436,12 +457,14 @@ impl ModelController {
             schedule: backup.schedule,
             filter: backup.filter,
             last: backup.last,
-            password: backup.password,
+            password,
             size: 0,
             plugin: backup.plugin,
             max_versions: backup.max_versions.max(1),
             max_database_versions: backup.max_database_versions.max(1),
         };
+        // First: a password no key can be made with is refused.
+        self.backup_key(&backup).await?;
         self.store.add_backup(backup.clone()).await?;
         self.sync_backup_schedule(&backup).await?;
         Ok(backup)
@@ -597,6 +620,16 @@ impl ModelController {
                 .cloned()?
         };
 
+        self.open_backup_file(backup_file, requesting_user).await
+    }
+
+    /// A file of a backup, decrypted when it is encrypted. The file says how: the password of
+    /// its backup may have been set or changed since.
+    async fn open_backup_file(
+        &self,
+        backup_file: BackupFile,
+        requesting_user: &ConnectedUser,
+    ) -> RsResult<SourceRead> {
         let backup_info = self
             .get_backup(&backup_file.backup, requesting_user)
             .await?
@@ -608,40 +641,48 @@ impl ModelController {
             .plugin_manager
             .provider_for_backup(backup_info.clone(), self.clone())
             .await?;
-        let mut source_read = source.get_file(&backup_file.path, None).await?;
+        let source_read = source.get_file(&backup_file.path, None).await?;
+        if backup_file.key.is_none() && backup_file.iv.is_none() {
+            return Ok(source_read);
+        }
 
-        let source = if let Some(password) = backup_info.password.clone() {
-            let reader = source_read
-                .into_reader(
-                    Some(&library_id.to_string()),
-                    None,
-                    None,
-                    Some((self.clone(), requesting_user)),
-                    None,
-                )
-                .await?;
-
-            let media = self
-                .get_media(library_id, media_id.to_string(), requesting_user)
-                .await?;
-
-            let key = derive_key(backup_info.password.clone().unwrap_or_default());
-
-            SourceRead::Stream(FileStreamResult {
-                stream: decrypted_backup(reader.stream, &key)?,
-                // Not the media's: the backup holds the file as it was stored that day.
-                size: None,
-                accept_range: false,
-                range: None,
-                mime: media.as_ref().map(|m| m.item.mimetype.to_owned()),
-                name: media.as_ref().map(|m| m.item.name.to_owned()),
-                cleanup: None,
-            })
-        } else {
-            source_read
+        let stored = source_read
+            .into_reader(
+                backup_file.library.as_deref(),
+                None,
+                None,
+                Some((self.clone(), requesting_user)),
+                None,
+            )
+            .await?
+            .stream;
+        let stream = match &backup_file.key {
+            Some(key) => {
+                let key = self.backup_key_named(&backup_info.id, key).await?;
+                read_backup_object(stored, &backup_file.id, &key).await?.1
+            }
+            None => {
+                let key = derive_key(backup_info.password.unwrap_or_default());
+                decrypted_backup(stored, &key)?
+            }
         };
-
-        Ok(source)
+        let media = match &backup_file.library {
+            Some(library_id) => {
+                self.get_media(library_id, backup_file.file.clone(), requesting_user)
+                    .await?
+            }
+            None => None,
+        };
+        Ok(SourceRead::Stream(FileStreamResult {
+            stream,
+            // Not the media's: the backup holds the file as it was stored that day.
+            size: None,
+            accept_range: false,
+            range: None,
+            mime: media.as_ref().map(|m| m.item.mimetype.to_owned()),
+            name: media.as_ref().map(|m| m.item.name.to_owned()),
+            cleanup: None,
+        }))
     }
 
     pub async fn check_role_for_backup_id(
@@ -667,8 +708,6 @@ impl ModelController {
     }
 
     /// Get the SourceRead for a backup file
-    ///
-    /// If no `backup_file_id` is provided, the last backup will be fetched
     pub async fn get_backup_file_reader(
         &self,
         backup_file_id: &str,
@@ -678,54 +717,7 @@ impl ModelController {
 
         ModelController::check_role_for_backup(&backup_file, requesting_user)?;
 
-        let backup_info = self
-            .get_backup(&backup_file.backup, requesting_user)
-            .await?
-            .ok_or(RsError::BackupProcessNotFound(
-                backup_file.backup.to_string(),
-            ))?;
-
-        let source = self
-            .plugin_manager
-            .provider_for_backup(backup_info.clone(), self.clone())
-            .await?;
-        let mut source_read = source.get_file(&backup_file.path, None).await?;
-
-        let source = if let Some(password) = backup_info.password.clone() {
-            let reader = source_read
-                .into_reader(
-                    backup_file.library.as_deref(),
-                    None,
-                    None,
-                    Some((self.clone(), requesting_user)),
-                    None,
-                )
-                .await?;
-
-            let media = if let Some(library_id) = backup_file.library {
-                self.get_media(&library_id, backup_file.file.clone(), requesting_user)
-                    .await?
-            } else {
-                None
-            };
-
-            let key = derive_key(backup_info.password.clone().unwrap_or_default());
-
-            SourceRead::Stream(FileStreamResult {
-                stream: decrypted_backup(reader.stream, &key)?,
-                // Not the media's: the backup holds the file as it was stored that day.
-                size: None,
-                accept_range: false,
-                range: None,
-                mime: media.as_ref().map(|m| m.item.mimetype.to_owned()),
-                name: media.as_ref().map(|m| m.item.name.to_owned()),
-                cleanup: None,
-            })
-        } else {
-            source_read
-        };
-
-        Ok(source)
+        self.open_backup_file(backup_file, requesting_user).await
     }
 
     pub async fn add_backup_file(
@@ -739,6 +731,9 @@ impl ModelController {
         Ok(backup)
     }
 
+    /// Sends a file to a backup, encrypted when the backup has a password. `media` is the one
+    /// it is the file of: without it, it is a database or a configuration.
+    ///
     /// UNPROTECTED INTERNAL USAGE ONLY
     pub async fn upload_backup(
         &self,
@@ -748,7 +743,7 @@ impl ModelController {
         sourcehash: String,
         modified: i64,
         library_id: Option<String>,
-        infos: Option<Media>,
+        media: Option<Media>,
         id: Option<String>,
     ) -> RsResult<BackupFile> {
         let id = id.unwrap_or(nanoid!());
@@ -758,14 +753,8 @@ impl ModelController {
             .await?
             .ok_or(RsError::BackupProcessNotFound(backup_id.to_string()))?;
 
-        let media_info_string = if let Some(infos) = infos.as_ref() {
-            Some(serde_json::to_string(infos)?)
-        } else {
-            None
-        };
-        let media_info_string_len = media_info_string.as_ref().map(|i| i.len() as u64);
-        let media_info_string_enc_len =
-            media_info_string_len.map(|l| ceil_to_multiple_of_16(l as usize) as u64);
+        let key = self.backup_key(&backup_info).await?;
+        let added = now().timestamp_millis();
 
         let initial_message = BackupFileProgress::new(
             file_id.clone(),
@@ -812,119 +801,72 @@ impl ModelController {
             tx_progress.clone(),
         );
 
-        let backup = if let Some(password) = backup_info.password.clone() {
-            let key = derive_key(password.clone());
-            let iv = random_iv()?;
-            let encrypted_size = if let Some(source_size) = source_size {
-                Some(estimated_encrypted_size(
-                    source_size,
-                    0,
-                    media_info_string_len.clone().unwrap_or(0),
-                ))
-            } else {
-                None
-            };
-            let writer = provider
-                .writer(&id, encrypted_size, source_mime.clone())
-                .await?;
-            let mut crypt_stream = AesTokioEncryptStream::new(
-                writer.1,
-                &key,
-                &iv,
-                source_mime.clone(),
-                None,
-                media_info_string,
-            )?;
-
-            let read_process = tokio::spawn(async move {
-                let mut buffer = vec![0; 1024];
-                loop {
-                    let bytes_read = reader.read(&mut buffer).await?;
-                    if bytes_read == 0 {
-                        break;
-                    }
-                    crypt_stream.write_encrypted(&buffer[..bytes_read]).await?;
-                }
-
-                // Shut down, not only flushed: a plugin's upload sends only a finished file.
-                let mut writer = crypt_stream.finish().await?;
-                writer.shutdown().await?;
-
-                Ok::<_, RsError>(())
-            })
-            .map_err(|r| RsError::Error("Unable to spawn encryption process".to_string()));
-            read_process.await??;
-            let backup_file_source = writer.0.await??;
-
-            let mut infos = MediaForUpdate::default();
-            provider.fill_infos(&backup_file_source, &mut infos).await?;
-
-            let mut message = initial_message.clone();
-            message.status = BackupStatus::Done;
-            message.progress = infos.size.clone().unwrap_or(0);
-            message.size = infos.size.clone();
-            self.send_backup_file_status(message);
-            let backup = BackupFile {
-                id,
-                backup: backup_info.id,
-                library: backup_info.library,
-                file: file_id,
-                path: backup_file_source,
-                hash: infos.md5.clone().unwrap_or_default(),
-                sourcehash,
-                size: source_size.unwrap_or_default(),
-                modified,
-                added: now().timestamp_millis(),
-                iv: Some(hex::encode(&iv)),
-                thumb_size: None,
-                info_size: media_info_string_enc_len,
-                error: None,
-            };
-            backup
-        } else {
-            let mut writer = provider
-                .writer(
-                    &infos
-                        .as_ref()
-                        .map(|i| i.name.clone())
-                        .unwrap_or(file_id.clone()),
-                    source_size,
-                    source_mime.clone(),
-                )
-                .await?;
-            copy(&mut reader, &mut writer.1).await?;
-            writer.1.flush().await?;
-            writer.1.shutdown().await?;
-            let backup_file_source = writer.0.await??;
-            drop(reader);
-
-            let mut infos = MediaForUpdate::default();
-            provider.fill_infos(&backup_file_source, &mut infos).await?;
-
-            let mut message = initial_message.clone();
-            message.status = BackupStatus::Done;
-            message.progress = infos.size.clone().unwrap_or(0);
-            message.size = infos.size.clone();
-            self.send_backup_file_status(message);
-            let backup = BackupFile {
-                id,
-                backup: backup_info.id,
+        // A file that isn't whole is removed from the storage.
+        let mut file = if let Some(key) = &key {
+            let infos = BackupFileInfos {
+                kind: match (&media, file_id.as_str(), &backup_info.library) {
+                    (Some(_), ..) => BackupFileKind::Media,
+                    (None, _, Some(_)) => BackupFileKind::Library,
+                    (None, "config", None) => BackupFileKind::Config,
+                    (None, _, None) => BackupFileKind::Database,
+                },
+                backup: backup_info.id.clone(),
                 library: backup_info.library.clone(),
-                file: file_id,
-                path: backup_file_source,
-                hash: infos.md5.clone().unwrap_or_default(),
-                sourcehash,
-                size: source_size.unwrap_or_default(),
+                file: file_id.clone(),
+                sourcehash: sourcehash.clone(),
                 modified,
-                added: now().timestamp_millis(),
-                iv: None,
-                thumb_size: None,
-                info_size: None,
-                error: None,
+                added,
+                size: source_size,
+                media,
             };
-            backup
+            let object = BackupObject::new(&id, key, &infos)?;
+            let stored_size = (source_size.map(|size| object.stored_size(size))).transpose()?;
+            let (path, writer) = provider
+                .writer(&id, stored_size, Some(DEFAULT_MIME.to_string()))
+                .await?;
+            let file = UnsavedFile::pending(provider, path);
+            let mut writer = object.writer(writer).await?;
+            copy(&mut reader, &mut writer).await?;
+            // Shut down, not only flushed: a plugin's upload sends only a finished file.
+            writer.shutdown().await?;
+            file
+        } else {
+            let name = media.map_or_else(|| file_id.clone(), |media| media.name);
+            let (path, mut writer) = provider
+                .writer(&name, source_size, source_mime.clone())
+                .await?;
+            let file = UnsavedFile::pending(provider, path);
+            copy(&mut reader, &mut writer).await?;
+            writer.shutdown().await?;
+            file
         };
-        Ok(backup)
+        drop(reader);
+        let path = file.source().await?;
+        let mut infos = MediaForUpdate::default();
+        file.saved().fill_infos(&path, &mut infos).await?;
+
+        let mut message = initial_message.clone();
+        message.status = BackupStatus::Done;
+        message.progress = infos.size.unwrap_or(0);
+        message.size = infos.size;
+        self.send_backup_file_status(message);
+        Ok(BackupFile {
+            id,
+            backup: backup_info.id,
+            library: backup_info.library,
+            file: file_id,
+            path,
+            hash: infos.md5.unwrap_or_default(),
+            sourcehash,
+            size: source_size.unwrap_or_default(),
+            modified,
+            added,
+            iv: None,
+            key: key.as_ref().map(backup_key_id),
+            thumb_size: None,
+            info_size: None,
+            error: None,
+        })
     }
 
     pub async fn upload_backup_media(
@@ -1004,10 +946,15 @@ impl ModelController {
             }
             None => Vec::new(),
         };
-        // A change of either makes a new backup: a former key doesn't open the files.
+        // A change of any makes a new backup: a former key of the library doesn't open its
+        // files, and one of the first version, or with another key, is encrypted again.
+        let key = self.backup_key(&backup_info).await?;
         let sourcehash = {
             let mut file = File::open(&path).await?;
             let mut hasher = Sha256::new();
+            if let Some(key) = &key {
+                hasher.update(backup_key_id(key));
+            }
             hasher.update(&settings);
             let mut buf = vec![0u8; 1024 * 1024];
             loop {
@@ -1039,7 +986,6 @@ impl ModelController {
             reader.extend_from_slice(&fs::read(path).await?);
             let file_size = reader.len() as u64;
 
-            println!("Backup {} prepared", file_id);
             let async_reader: AsyncReadPinBox = Box::pin(Cursor::new(reader));
 
             let file_stream = FileStreamResult {
@@ -1052,7 +998,6 @@ impl ModelController {
                 cleanup: None,
             };
             let source_read = SourceRead::Stream(file_stream);
-            println!("Backup {} uploading", file_id);
             let backup_file = self
                 .upload_backup(
                     source_read,
@@ -1065,11 +1010,9 @@ impl ModelController {
                     Some(id),
                 )
                 .await?;
-            println!("Backup {} uploaded", file_id);
             let backup_file = self
                 .add_backup_file(backup_file, &ConnectedUser::ServerAdmin)
                 .await?;
-            println!("upload path");
             Ok(backup_file)
         }
     }
@@ -1173,8 +1116,28 @@ impl ModelController {
     /// UNPROTECTED INTERNAL USAGE ONLY
     pub async fn prune_backup_versions(&self, backup: &Backup) -> RsResult<usize> {
         let backup_files = self.get_backup_backup_files(&backup.id).await?;
+        self.prune_versions(backup, &backup_files).await
+    }
+
+    /// [`Self::prune_backup_versions`] for one file, just sent: a backup sent again whole
+    /// doesn't take twice its place in the storage.
+    ///
+    /// UNPROTECTED INTERNAL USAGE ONLY
+    pub async fn prune_backup_file_versions(&self, backup: &Backup, file: &str) -> RsResult<usize> {
+        let backup_files = self
+            .store
+            .get_backup_media_backup_files(&backup.id, file)
+            .await?;
+        self.prune_versions(backup, &backup_files).await
+    }
+
+    async fn prune_versions(
+        &self,
+        backup: &Backup,
+        backup_files: &[BackupFile],
+    ) -> RsResult<usize> {
         let obsolete = obsolete_backup_versions(
-            &backup_files,
+            backup_files,
             backup.max_versions.max(1),
             backup.max_database_versions.max(1),
         );
@@ -1305,6 +1268,7 @@ fn obsolete_backup_versions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::encryption::{AesTokioEncryptStream, random_iv};
 
     fn backup_stream(data: Vec<u8>, known_size: bool) -> FileStreamResult<AsyncReadPinBox> {
         FileStreamResult {
@@ -1543,6 +1507,7 @@ mod tests {
             modified: added,
             added,
             iv: None,
+            key: None,
             thumb_size: None,
             info_size: None,
             error: None,

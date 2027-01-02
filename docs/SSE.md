@@ -59,7 +59,7 @@ Missing files do not prevent entry deletion. Event payloads are unchanged.
 | `people` | People created/updated/deleted | Library read access |
 | `tags` | Tags created/updated/deleted | Library read access |
 | `channels` | IPTV channels created/updated/deleted | Library read access |
-| `backups` | Backup job events | Library admin or server admin |
+| `backups` | Backup job events | Library admin (without the `password`) or server admin |
 | `backups-files` | Backup file progress | Server admin only |
 | `media_progress` | Playback position tracking | User-specific (only progress owner) |
 | `media_rating` | Rating changes (media, movies, series, episodes, books, people) | User-specific (only rating owner) |
