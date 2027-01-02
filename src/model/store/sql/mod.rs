@@ -6,6 +6,7 @@ pub mod library;
 pub mod library_encryption;
 pub mod plugin_convert_queue;
 pub mod plugins;
+pub mod restores;
 pub mod site_sessions;
 pub mod users;
 
@@ -40,6 +41,9 @@ pub fn pagination_clause(limit: Option<u32>, offset: Option<u32>) -> Result<Stri
         (None, None) => Ok(String::new()),
     }
 }
+
+/// The version of the server database, the one of its last migration.
+pub const DATABASE_VERSION: usize = 21;
 
 pub async fn migrate_database(connection: &Connection) -> Result<usize> {
     let version = connection
@@ -211,8 +215,18 @@ pub async fn migrate_database(connection: &Connection) -> Result<usize> {
                 println!("Update SQL to version 20 (backup keys)")
             }
 
+            if version < 21 {
+                let update =
+                    String::from_utf8_lossy(include_bytes!("021 - LIBRARIES RESTORES.sql"));
+                let tx = conn.transaction()?;
+                tx.execute_batch(&update)?;
+                tx.pragma_update(None, "user_version", 21)?;
+                tx.commit()?;
+                println!("Update SQL to version 21 (libraries to restore)")
+            }
+
             conn.execute("VACUUM;", params![])?;
-            Ok(20)
+            Ok(DATABASE_VERSION)
         })
         .await?;
 

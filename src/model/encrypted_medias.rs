@@ -315,6 +315,8 @@ impl ModelController {
         if keyring.library() != library_id {
             return Err(invalid(v2::Error::WrongObject));
         }
+        // The one of its backup may be newer than the one the server has.
+        self.ensure_library_restored(library_id)?;
 
         // Held from the read of the one it replaces: of two devices, one is refused.
         let _update_guard = self.library_update_lock.lock().await;
@@ -454,6 +456,9 @@ impl ModelController {
         requesting_user.check_library_role(library_id, LibraryRole::Write)?;
         let upload_key = requesting_user.check_upload_key(library_id).ok();
         let upload_key = upload_key.map(|key| key.id.clone());
+        if let Err(error) = self.ensure_no_restore_runs(library_id) {
+            return Err(refuse(reader, error).await);
+        }
         let checked = match self.writing_key_id(library_id).await {
             Ok(key) => NewMedia::take(&mut infos, thumb.as_deref(), &key).map(|new| (key, new)),
             Err(error) => Err(error),
@@ -576,6 +581,9 @@ impl ModelController {
         requesting_user: &ConnectedUser,
     ) -> RsResult<Media> {
         requesting_user.check_file_replacement(library_id)?;
+        if let Err(error) = self.ensure_no_restore_runs(library_id) {
+            return Err(refuse(reader, error).await);
+        }
         let key = match self.writing_key_id(library_id).await {
             Ok(key) => key,
             Err(error) => return Err(refuse(reader, error).await),

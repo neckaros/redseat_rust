@@ -737,6 +737,9 @@ impl SourceRead {
                                     )
                                     .await;
                             }
+                            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                                return Err(SourcesError::NotFound(None).into());
+                            }
                             return Err(Error::ServiceError(
                                 "Unable to convert request to reader".to_string(),
                                 Some(format!("HTTP Error code: {:?}", r.status())),
@@ -1067,6 +1070,18 @@ pub trait Source: Send + Sync {
     async fn init(&self) -> SourcesResult<()>;
 
     async fn exists(&self, name: &str) -> bool;
+    /// [`Self::exists`], failing when the storage can't tell: a file it didn't answer about
+    /// isn't a missing one.
+    async fn has(&self, name: &str) -> RsResult<bool> {
+        Ok(self.exists(name).await)
+    }
+    /// The files at the root of the storage, as [`Self::get_file`] takes them. Only for the
+    /// place of a backup, where they all are.
+    async fn list(&self) -> RsResult<Vec<String>> {
+        Err(crate::Error::NotImplemented(
+            "This storage can't list its files".to_string(),
+        ))
+    }
     /// Fails with an error that [`is_missing_file_error`] accepts when the file is already gone.
     async fn remove(&self, name: &str) -> RsResult<()>;
     async fn fill_infos(&self, source: &str, infos: &mut MediaForUpdate) -> RsResult<()>;
@@ -1125,6 +1140,14 @@ impl Source for GuardedSource {
 
     async fn exists(&self, name: &str) -> bool {
         self.inner.exists(name).await
+    }
+
+    async fn has(&self, name: &str) -> RsResult<bool> {
+        self.inner.has(name).await
+    }
+
+    async fn list(&self) -> RsResult<Vec<String>> {
+        self.inner.list().await
     }
 
     async fn remove(&self, name: &str) -> RsResult<()> {
@@ -1930,6 +1953,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), 403);
+    }
+
+    /// What is gone is known as such: a backup may still list a file removed since.
+    #[tokio::test]
+    async fn a_file_a_host_no_longer_has_is_missing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, axum::Router::new()).await });
+        let request = RsRequest {
+            url,
+            status: RsRequestStatus::FinalPrivate,
+            ..Default::default()
+        };
+        let read = SourceRead::Request(request)
+            .into_reader(None, None, None, None, None)
+            .await;
+        assert!(is_missing_file_error(&read.err().unwrap()));
     }
 
     /// How a [`cutting_host`] answers.

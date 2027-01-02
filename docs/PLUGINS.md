@@ -836,12 +836,17 @@ not kept.
 ## Provider plugins
 
 `src/plugins/provider.rs` calls the provider exports (`download_request`, `upload_request`,
-`upload_response`, `remove_file`, `file_info`, optional `storage_info`). Each call gets the
+`upload_response`, `remove_file`, `file_info`, optional `storage_info` and `list_path`). Each call gets the
 plugin's settings as `plugin_settings` and the library's or backup's credential.
 
 An upload is sent only once the server's writer is shut down: a write stopped before
 fails the upload rather than storing a partial file (`docs/MEDIA_FILES.md` "A file
 written but not saved").
+
+`list_path` gives what is in the folder of a backup, to restore it (`docs/BACKUPS.md`
+"Restore"): an `RsProviderPath` with the folder as `source` (and `root`), answered by a list of
+`RsProviderEntry` whose `source` is the one `download_request` takes. Without it the plugin
+stores backups that can't be restored from their place alone.
 
 A provider answers **404** when the file is not on the storage: the server turns it into
 `SourcesError::NotFound` (an HTTP 404 for clients; "already gone" when removing). Any

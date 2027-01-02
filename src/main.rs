@@ -103,6 +103,27 @@ async fn main() -> Result<()> {
         "Initializing config".to_string(),
     );
 
+    // Before the configuration and the databases are opened.
+    let folder = server::get_server_local_path().await?;
+    match model::restore::apply_staged_server(&folder) {
+        Ok(true) => log_info(
+            LogServiceType::Register,
+            "The server was restored from its backup".to_string(),
+        ),
+        Ok(false) => {}
+        // It may have taken only a part of it: never one server with the identity of another.
+        Err(error) => {
+            log_error(
+                LogServiceType::Register,
+                format!(
+                    "The restored server can't take its place in {}, the server stops: start it again once this is solved: {error}",
+                    folder.display()
+                ),
+            );
+            return Err(error.into());
+        }
+    }
+
     extism::set_log_callback(
         |line| {
             println!("Extism Log: {}", line);

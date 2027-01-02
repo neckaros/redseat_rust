@@ -2,8 +2,8 @@ use nanoid::nanoid;
 
 pub use rs_plugin_common_interfaces::domain::backup::{
     Backup, BackupError, BackupFile, BackupFileInfos, BackupFileKind, BackupFileProgress,
-    BackupForAdd, BackupForUpdate, BackupMessage, BackupProcessStatus, BackupStatus,
-    BackupWithStatus,
+    BackupForAdd, BackupForUpdate, BackupMessage, BackupProcessStatus, BackupRestoreRequest,
+    BackupStatus, BackupWithStatus, RestoreFailure, RestorePhase, RestoreStatus,
 };
 
 use crate::{error::RsError, tools::clock::now};

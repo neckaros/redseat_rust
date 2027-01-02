@@ -318,7 +318,10 @@ impl ModelController {
             ) {
                 continue;
             }
-            let store = self.store.get_library_store(&library.id)?;
+            // Its database is to come from a backup.
+            let Some(store) = self.store.get_library_store_optional(&library.id) else {
+                continue;
+            };
 
             if library.kind == LibraryType::Movies && !legacy_movie_ids.is_empty() {
                 for movie in store.get_movies(MovieQuery::default()).await? {

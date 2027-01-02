@@ -391,9 +391,10 @@ impl ModelController {
         }
     }
 
-    /// The library with the plugins to sign in again.
+    /// The library with the plugins to sign in again, and whether it is to restore.
     pub(super) fn with_sign_in(&self, mut library: ServerLibraryForRead) -> ServerLibraryForRead {
         library.sign_in = self.library_sign_ins.of(&library.id);
+        library.to_restore = self.restores.is_waiting(&library.id);
         library
     }
 }

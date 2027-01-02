@@ -18,7 +18,7 @@ use chrono::{Datelike, Utc};
 use futures::{AsyncReadExt, Stream, TryFutureExt, TryStreamExt, ready};
 use nanoid::nanoid;
 use rs_plugin_common_interfaces::{
-    provider::{RsProviderAddRequest, RsProviderPath},
+    provider::{RsProviderAddRequest, RsProviderEntryType, RsProviderPath},
     request::RsRequest,
 };
 use tokio::{
@@ -53,7 +53,7 @@ use crate::{
 use super::{
     AsyncReadPinBox, AsyncSeekableWrite, BoxedStringFuture, FileStreamResult, Source, SourceRead,
     error::{SourcesError, SourcesResult},
-    local_provider,
+    is_missing_file_error, local_provider,
 };
 
 fn stream_with_idle_timeout<R>(mut stream: ReaderStream<R>) -> impl Stream<Item = io::Result<Bytes>>
@@ -318,6 +318,32 @@ impl Source for PluginProvider {
             .await
             .is_ok()
     }
+
+    async fn has(&self, source: &str) -> RsResult<bool> {
+        let path = RsProviderPath {
+            root: Some(self.root.clone()),
+            source: source.to_string(),
+        };
+        match (self.plugin_manager)
+            .provider_info_file(path, &self.plugin)
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(error) if is_missing_file_error(&error) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn list(&self) -> RsResult<Vec<String>> {
+        let entries = (self.plugin_manager)
+            .provider_list(&self.root, &self.plugin)
+            .await?;
+        Ok((entries.into_iter())
+            .filter(|entry| entry.kind != RsProviderEntryType::Directory)
+            .map(|entry| entry.source)
+            .collect())
+    }
+
     async fn remove(&self, source: &str) -> RsResult<()> {
         self.plugin_manager
             .provider_remove_file(

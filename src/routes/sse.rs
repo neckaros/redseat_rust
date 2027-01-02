@@ -22,7 +22,7 @@ use rs_plugin_common_interfaces::domain::person_follow::{
 use crate::{
     Result,
     domain::{
-        backup::{BackupFileProgress, BackupMessage, BackupWithStatus},
+        backup::{BackupFileProgress, BackupMessage, BackupWithStatus, RestoreStatus},
         blocker::BlockersMessage,
         book::BooksMessage,
         channel::ChannelMessage,
@@ -44,6 +44,7 @@ use crate::{
         libraries::LibrarySocketMessage,
         media_progresses::MediasProgressMessage,
         media_ratings::MediasRatingMessage,
+        restore::Restores,
         tagging::TaggingProgressMessage,
         users::{ConnectedUser, UserRole},
     },
@@ -66,6 +67,7 @@ pub enum SseEvent {
     Tags(TagMessage),
     Backups(BackupMessage),
     BackupsFiles(BackupFileProgress),
+    Restores(RestoreStatus),
     MediaProgress(MediasProgressMessage),
     MediaRating(MediasRatingMessage),
     Watched(Watched),
@@ -97,6 +99,7 @@ impl SseEvent {
             SseEvent::Tags(_) => "tags",
             SseEvent::Backups(_) => "backups",
             SseEvent::BackupsFiles(_) => "backups-files",
+            SseEvent::Restores(_) => "restores",
             SseEvent::MediaProgress(_) => "media_progress",
             SseEvent::MediaRating(_) => "media_rating",
             SseEvent::Watched(_) => "watched",
@@ -128,6 +131,7 @@ impl SseEvent {
             SseEvent::Tags(m) => Some(&m.library),
             SseEvent::Backups(m) => m.backup.backup.library.as_deref(),
             SseEvent::BackupsFiles(m) => m.library.as_deref(),
+            SseEvent::Restores(m) => m.library.as_deref(),
             SseEvent::MediaProgress(m) => Some(&m.library),
             SseEvent::MediaRating(m) => Some(&m.library),
             SseEvent::Watched(_) => None,
@@ -152,7 +156,9 @@ impl SseEvent {
             SseEvent::LibraryStatus(m) => user
                 .check_library_role(&m.library, LibraryRole::Admin)
                 .is_ok(),
-            SseEvent::BackupsFiles(_) => user.check_role(&UserRole::Admin).is_ok(),
+            SseEvent::BackupsFiles(_) | SseEvent::Restores(_) => {
+                user.check_role(&UserRole::Admin).is_ok()
+            }
             // Admins only, as the blockers' routes (a share token is never one).
             SseEvent::Blockers(_) => user.is_admin(),
 
@@ -266,11 +272,12 @@ async fn handler_sse(
     }
 
     let sign_ins = mc.library_sign_ins.clone();
+    let restores = mc.restores.clone();
     // Create stream that filters events for this user
     let stream = async_stream::stream! {
         for event in initial_backup_events {
             if event_matches_subscription(&event, &user, library_filter.as_deref()) {
-                if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
+                if let Some(data) = event_data_for_user(&event, &user, &sign_ins, &restores) {
                     yield Ok::<Event, Infallible>(Event::default()
                         .event(event.event_name())
                         .data(data));
@@ -280,7 +287,7 @@ async fn handler_sse(
 
         for event in queued_events {
             if event_matches_subscription(&event, &user, library_filter.as_deref()) {
-                if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
+                if let Some(data) = event_data_for_user(&event, &user, &sign_ins, &restores) {
                     yield Ok::<Event, Infallible>(Event::default()
                         .event(event.event_name())
                         .data(data));
@@ -296,7 +303,7 @@ async fn handler_sse(
                     }
 
                     // Serialize and send event
-                    if let Some(data) = event_data_for_user(&event, &user, &sign_ins) {
+                    if let Some(data) = event_data_for_user(&event, &user, &sign_ins, &restores) {
                         yield Ok::<Event, Infallible>(Event::default()
                             .event(event.event_name())
                             .data(data));
@@ -348,10 +355,12 @@ fn event_data_for_user(
     event: &SseEvent,
     user: &ConnectedUser,
     sign_ins: &LibrarySignIns,
+    restores: &Restores,
 ) -> Option<String> {
     match event {
         SseEvent::Library(message) => message.for_socket(user).and_then(|mut message| {
             message.library.sign_in = sign_ins.of(&message.library.id);
+            message.library.to_restore = restores.is_waiting(&message.library.id);
             serde_json::to_string(&LibraryEventForSocket::Library(message)).ok()
         }),
         SseEvent::Backups(message) if user.check_role(&UserRole::Admin).is_err() => {
@@ -479,6 +488,7 @@ mod tests {
             &event,
             &ConnectedUser::ServerAdmin,
             &LibrarySignIns::default(),
+            &crate::model::restore::Restores::default(),
         )
         .unwrap();
         let json: serde_json::Value = serde_json::from_str(&serialized).unwrap();
@@ -613,7 +623,15 @@ mod tests {
             ..Default::default()
         });
         assert!(event.should_send_to(&library_admin));
-        let data = |user| event_data_for_user(&event, user, &LibrarySignIns::default()).unwrap();
+        let data = |user| {
+            event_data_for_user(
+                &event,
+                user,
+                &LibrarySignIns::default(),
+                &crate::model::restore::Restores::default(),
+            )
+            .unwrap()
+        };
         assert!(!data(&library_admin).contains("the password"));
         assert!(data(&library_admin).contains("backup-1"));
         assert!(data(&ConnectedUser::ServerAdmin).contains("the password"));

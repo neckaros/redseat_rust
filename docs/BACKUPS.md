@@ -47,6 +47,7 @@ false, changes nothing.
 
 **The key.** One random key for each password a backup had, made the first time it is needed
 (`Backups_Keys`), with the 106 bytes that open it from the password; each file carries them.
+A restored backup may have several for one password: all are kept, the last one is used.
 The files name their key (`Backups_Files.key`), so those sent with a former password are
 still read. Removing a backup removes its keys and the list of its files, which stay in their
 storage: note its password first to read them later.
@@ -69,6 +70,94 @@ The package of the library is sent once more after them when it changed meanwhil
 be stored with a key it got since. Former versions with another content stay until newer ones take their place ("Version
 retention"). The files of the first version are read until then (`Backups_Files.iv`), with
 the password their backup has.
+
+# Restore
+
+`src/model/restore.rs`. A lost server comes back from the place of its own backup (the one
+without a `library`) and its password: its database and settings, with the keys of the
+libraries, the passwords of the other backups, the sign-ins and the plugins. Each library is
+then restored from its own backup. A library can also be restored alone, from the place and
+the password of its backup. All of it is for the admins of the server.
+
+**From a place.** `POST /backups/restore`, on a new server for the backup of a server:
+
+```json
+{ "source": "PluginProvider", "plugin": "<plugin id>", "credentials": "<credential id>",
+  "path": "<folder>", "password": "...", "copy": false }
+```
+
+`source`, `plugin`, `credentials` and `path` are as in `POST /backups`. The answer (202) is a
+`RestoreStatus`; the rest goes on in the background, told by the `restores` event
+(`docs/SSE.md`) and by `GET /backups/restore`, which lists the restores made since the server
+started. The files say what the place has:
+
+- **a server**: its newest database and configuration are prepared beside those in use, then
+  the server starts again with them (`restarting`). Nothing changes when it fails before.
+  When they can't take their place at that start (a folder it can't write in), the server
+  stops and says so in its log: it never runs with a part of them, and the next start goes on.
+  Refused when this server has libraries (`alreadyThere`), and when the backup is of a newer
+  version of the server (`newerServer`). What the server had is kept as
+  `dbs/before-restore-database.db` and `before-restore-*` in its folder, until another
+  restore. It takes the id, the token and the cloud address of the lost one; its port, domain
+  and addresses stay those of this machine, and direct HTTPS asks a new certificate. The admin who asked stays
+  an admin. Plugins are files a backup doesn't have: each is copied from the same plugin
+  here, or downloaded again from its `repo`; the others are logged, to add again.
+- **a library**: it is added with its former id, its settings and keys, and its backup, as a
+  library to restore. Refused when it is on this server (`alreadyThere`). The admin who asked
+  has it. The backup has no schedule: set one.
+
+With `"copy": true` the lost server isn't lost: the restored one keeps its own registration,
+and its backups have no schedule, so they don't write over those of the server that runs.
+
+The other failures (`RestoreStatus.failure`): `wrongPassword` (the files are of an encrypted
+backup this password doesn't open), `nothingFound`, `files` (below) and `other` (`error` says
+what).
+
+**A library.** A library to restore has `toRestore` (`ServerLibraryForRead`). It is known
+with its settings but has no database yet, so its medias can't be read. When its folder isn't
+the same on this machine, change it first (`PATCH /libraries/:id`); a folder that isn't an
+absolute path here is refused (400). `POST /libraries/:id/restore` (202) then:
+
+1. reads the files of its encrypted backups the server doesn't know: its list is as old as
+   the last backup of the server;
+2. takes its database from the newest package. Its keys are those the server saved, or those
+   of the package when it was sent later;
+3. brings back the file of each media that isn't in the library. Those that are there stay as
+   they are. The version the database knows is taken first, then the newest: the media
+   then has the hash and size of that one. A file the
+   library reads as the backup has it is copied. Another one, as the protection or the key
+   of the library changed since, is read with the key the backup has in its own package (or
+   the one the server had before the restore) and written as the library writes its files.
+   One that no key opens is logged, and an older version taken.
+
+`missing` counts the medias whose file is nowhere. Files that couldn't be read or written end
+the restore as `failed` (`files`): asked again, it only does what is left. So it does for a
+restore stopped by `DELETE /libraries/:id/restore`, and by itself after the server starts
+again. `toRestore` goes away once it is done. Until then the backups of the library don't
+run, its protection doesn't change, and its files aren't converted. While the restore runs,
+the library takes no new file and can't be removed (`RestoreInProgress`): stop it first.
+`DELETE` on a restore that doesn't run takes the library as it is, without the files left;
+it is refused (400) for a library that has no database yet. A restore is refused (400) while
+a backup of the library runs.
+
+It also works on a library in use that lost files, and a library without any backup starts
+empty.
+
+**What doesn't come back**:
+- the files of a backup without a password don't say what they are: only those in the list of
+  the server backup are known. A server backup without a password, or whose files are of the
+  first version, isn't restored this way;
+- pictures the library made or found (posters, faces) aren't in the backups; the thumbnails
+  of medias are made again when they are asked;
+- what changed since the last backup of each. The server backup is best made after those of
+  the libraries, and made again after the password of one changed;
+- several backups in the same folder: give each its own.
+
+A storage has to list its files: a folder of the server, or a provider plugin with
+`list_path` (`docs/PLUGINS.md` "Provider plugins").
+
+The libraries to restore are in `Libraries_Restores`. A new setting of a library or of the
+server that only makes sense on one machine is to be put back in `staging.rs`.
 
 # When the protection of a library is turned on or off
 

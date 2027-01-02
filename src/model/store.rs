@@ -41,6 +41,16 @@ impl SqliteStore {
         store
     }
 
+    /// The server database at `path`, without its libraries. For tests only.
+    #[cfg(test)]
+    pub async fn open_server(path: &std::path::Path) -> Self {
+        let server_store = Connection::open(path).await.expect("server database");
+        Self {
+            server_store,
+            libraries_stores: RwLock::new(HashMap::new()),
+        }
+    }
+
     /// The database of one more library, in memory. For tests only.
     pub async fn add_in_memory_library(&self, library_id: &str) {
         let library = SqliteLibraryStore::new(
@@ -86,15 +96,26 @@ impl SqliteStore {
         };
 
         let libraries = new.get_libraries().await?;
+        let restores = new.get_library_restores().await?;
         for library in libraries {
-            log_info(
-                LogServiceType::Database,
-                format!("Loading database: {}", &library.name),
-            );
             let server_db_path =
                 get_server_file_path_array(vec![&"dbs", &format!("db-{}.db", &library.id)])
                     .await
                     .map_err(|_| Error::CannotOpenDatabase)?;
+            // Opened once restored: never an empty one in its place.
+            if (restores.iter()).any(|restore| restore.library == library.id)
+                && !server_db_path.exists()
+            {
+                log_info(
+                    LogServiceType::Database,
+                    format!("Library {} waits to be restored", &library.name),
+                );
+                continue;
+            }
+            log_info(
+                LogServiceType::Database,
+                format!("Loading database: {}", &library.name),
+            );
             let library_connection = Connection::open(server_db_path).await?;
             let library_store = SqliteLibraryStore::new(library_connection).await?;
             new.apply_tagging_legacy(&library.id, library.crypt == Some(true), &library_store)
@@ -223,8 +244,7 @@ impl SqliteStore {
         Ok(())
     }
 
-    /// The server database itself, for what a test changes or reads in it.
-    #[cfg(test)]
+    /// The server database itself.
     pub(crate) fn server_connection(&self) -> &Connection {
         &self.server_store
     }

@@ -127,6 +127,14 @@ Earlier servers closed a library while they changed its protection, and kept wha
 in a table of their own (`library_encryption_jobs`). A library left in the middle of it
 stays closed, and the log says so: only that server can finish it.
 
+## A library to restore (`toRestore`)
+
+A library that comes from a backup and isn't whole yet has `toRestore` (true, left out
+otherwise) where `signIn` is given. It may have no database: its medias can't be read, its
+settings can be changed (its folder above all). `POST /libraries/:id/restore` restores it
+and `DELETE` stops it, or takes the library as it is when none runs. While one runs, the
+library takes no new file and can't be removed. See `docs/BACKUPS.md` "Restore".
+
 ## Plugins to sign in again (`signIn`)
 
 A library as `GET /libraries`, `GET /libraries/:id`, the answers of `POST /libraries`

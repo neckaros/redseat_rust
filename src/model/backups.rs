@@ -667,12 +667,13 @@ impl ModelController {
                 decrypted_backup(stored, &key)?
             }
         };
+        // A library to restore has no medias yet.
         let media = match &backup_file.library {
-            Some(library_id) => {
+            Some(library_id) if self.store.get_library_store_optional(library_id).is_some() => {
                 self.get_media(library_id, backup_file.file.clone(), requesting_user)
                     .await?
             }
-            None => None,
+            _ => None,
         };
         Ok(SourceRead::Stream(FileStreamResult {
             stream,
@@ -1238,17 +1239,21 @@ impl ModelController {
 }
 
 fn backup_content_version(file: &BackupFile) -> String {
+    match backup_content_hash(file) {
+        Some(hash) => hash.to_string(),
+        None => format!("missing:{}", file.id),
+    }
+}
+
+/// The hash of the content a file of a backup has, when it is known.
+pub(super) fn backup_content_hash(file: &BackupFile) -> Option<&str> {
     let sourcehash = file.sourcehash.as_str();
     if sourcehash.is_empty() || sourcehash == "none" || sourcehash.starts_with("version:missing:") {
-        return format!("missing:{}", file.id);
+        return None;
     }
-
-    sourcehash
-        .strip_prefix("version:")
-        .and_then(|version| version.rsplit_once(':'))
-        .map(|(hash, _)| hash)
-        .unwrap_or(sourcehash)
-        .to_string()
+    let version = sourcehash.strip_prefix("version:");
+    let hash = version.and_then(|version| version.rsplit_once(':'));
+    Some(hash.map_or(sourcehash, |(hash, _)| hash))
 }
 
 fn obsolete_backup_versions(

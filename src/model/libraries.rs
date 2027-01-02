@@ -421,6 +421,8 @@ impl ModelController {
         if self.deleting_libraries.read().await.contains(library_id) {
             return Err(Error::LibraryDeletionInProgress(library_id.to_string()));
         }
+        // Its keys and files are to come from its backup.
+        self.ensure_library_restored(library_id)?;
         {
             let _update_guard = self.library_update_lock.lock().await;
             let library = self
@@ -615,6 +617,7 @@ impl ModelController {
         let gate = self.library_encryption_gate(library_id).await;
         let _migration_guard = gate.read().await;
         self.ensure_library_encryption_writable(library_id).await?;
+        self.ensure_no_restore_runs(library_id)?;
         let library =
             self.store
                 .get_library(&library_id)
@@ -627,6 +630,7 @@ impl ModelController {
         self.cache_remove_library(&library.id).await;
         self.drop_embedding_index(library_id).await;
         self.store.remove_library(library_id.to_string()).await?;
+        self.restores.forget(library_id);
         self.send_library(LibraryMessage {
             action: crate::domain::ElementAction::Deleted,
             library: library.clone(),
@@ -653,6 +657,11 @@ impl ModelController {
                 return Err(Error::LibraryDeletionInProgress(library_id).into());
             }
             deleting.insert(library_id.clone());
+            // A restore that starts now finds the library being removed.
+            if let Err(error) = self.ensure_no_restore_runs(&library_id) {
+                deleting.remove(&library_id);
+                return Err(error.into());
+            }
         }
 
         let mc = self.clone();
@@ -712,6 +721,7 @@ impl ModelController {
         self.cache_remove_library(library_id).await;
         self.drop_embedding_index(library_id).await;
         self.store.remove_library(library_id.to_string()).await?;
+        self.restores.forget(library_id);
         self.store.remove_library_from_store(library_id)?;
 
         self.send_library_status(LibraryStatusMessage {

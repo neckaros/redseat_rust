@@ -51,6 +51,8 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/encryption", delete(handler_encryption_delete))
         .route("/:id/encryption/key", get(handler_encryption_key))
         .route("/:id/keyring", put(handler_keyring_put))
+        .route("/:id/restore", post(handler_restore))
+        .route("/:id/restore", delete(handler_restore_stop))
         .route("/:id/deleted", get(handler_list_deleted))
         .route("/:id/progresses", get(handler_list_progress))
         .route("/:id/ratings", get(handler_list_ratings))
@@ -62,6 +64,25 @@ pub fn routes(mc: ModelController) -> Router {
         .route("/:id/invitation", post(handler_invitation))
         .merge(delete_routes)
         .with_state(mc)
+}
+
+/// Answers once it started: how it goes is in `GET /backups/restore` and the `restores` event.
+async fn handler_restore(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<(StatusCode, Json<Value>)> {
+    let status = mc.restore_library(&library_id, &user).await?;
+    Ok((StatusCode::ACCEPTED, Json(json!(status))))
+}
+
+async fn handler_restore_stop(
+    Path(library_id): Path<String>,
+    State(mc): State<ModelController>,
+    user: ConnectedUser,
+) -> Result<StatusCode> {
+    mc.stop_library_restore(&library_id, &user).await?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn handler_encryption_status(

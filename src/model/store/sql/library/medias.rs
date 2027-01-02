@@ -76,6 +76,17 @@ pub struct MediaBackup {
     pub source_hash: Option<String>,
 }
 
+/// A media and its file ([`SqliteLibraryStore::get_media_files`]).
+pub struct MediaFile {
+    pub id: String,
+    pub name: String,
+    pub source: String,
+    pub mimetype: Option<String>,
+    pub md5: Option<String>,
+    /// Encrypted by its client, with what opens its file and only this one.
+    pub has_record: bool,
+}
+
 /// What [`SqliteLibraryStore::replace_media_file`] writes.
 pub struct ReplacedFile {
     /// The media's `modified` when its client read it.
@@ -938,6 +949,30 @@ impl SqliteLibraryStore {
         Ok(rows)
     }
 
+    /// The medias that have a file, and what tells which file.
+    pub async fn get_media_files(&self) -> Result<Vec<MediaFile>> {
+        Ok(self
+            .connection
+            .call(|conn| {
+                let mut query = conn.prepare(
+                    "SELECT id, name, source, mimetype, md5, record IS NOT NULL FROM medias
+                     WHERE source IS NOT NULL AND source <> '' ORDER BY id",
+                )?;
+                let files = query.query_map([], |row| {
+                    Ok(MediaFile {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        source: row.get(2)?,
+                        mimetype: row.get(3)?,
+                        md5: row.get(4)?,
+                        has_record: row.get(5)?,
+                    })
+                })?;
+                Ok(files.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await?)
+    }
+
     /// Whether a thumbnail was ever written for a media.
     pub async fn has_thumbnails(&self) -> Result<bool> {
         Ok(self
@@ -966,6 +1001,21 @@ impl SqliteLibraryStore {
                 )?)
             })
             .await?)
+    }
+
+    /// What the file of a media holds, once it has another content.
+    pub async fn set_media_content(&self, id: &str, md5: &str, size: Option<u64>) -> Result<()> {
+        let (id, md5) = (id.to_string(), md5.to_string());
+        self.connection
+            .call(move |conn| {
+                conn.execute(
+                    "UPDATE medias SET md5 = ?, size = ? WHERE id = ?",
+                    params![md5, size, id],
+                )?;
+                Ok(())
+            })
+            .await?;
+        Ok(())
     }
 
     /// The medias with a position that the listing returns for `query` and `limits`,

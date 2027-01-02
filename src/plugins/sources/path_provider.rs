@@ -358,6 +358,22 @@ impl Source for PathProvider {
         path.exists()
     }
 
+    async fn has(&self, source: &str) -> RsResult<bool> {
+        Ok(tokio::fs::try_exists(self.get_full_path(source)).await?)
+    }
+
+    async fn list(&self) -> RsResult<Vec<String>> {
+        let mut entries = tokio::fs::read_dir(&self.root).await?;
+        let mut files = Vec::new();
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.file_type().await?.is_file() && !name.starts_with('.') {
+                files.push(name);
+            }
+        }
+        Ok(files)
+    }
+
     async fn remove(&self, source: &str) -> RsResult<()> {
         let path = self.get_full_path(&source);
         remove_file(path).await?;
@@ -398,7 +414,7 @@ impl Source for PathProvider {
         let guess = mime_guess::from_path(&source);
         let filename = path.file_name().map(|f| f.to_string_lossy().into_owned());
 
-        let file = File::open(&path).await.map_err(|err| {
+        let mut file = File::open(&path).await.map_err(|err| {
             if err.kind() == std::io::ErrorKind::NotFound {
                 SourcesError::NotFound(path.to_str().map(|a| a.to_string()))
             } else {
@@ -406,15 +422,18 @@ impl Source for PathProvider {
             }
         })?;
         let total_size = file.metadata().await?.len();
-        let mut filereader = BufReader::with_capacity(FILE_IO_BUFFER_SIZE, file);
         let mime = guess.first().map(|g| g.to_string());
 
         if let Some(range) = &range {
             let (start, end) = range
                 .resolve(total_size)
                 .ok_or(crate::Error::RangeNotSatisfiable(total_size))?;
-            filereader.seek(std::io::SeekFrom::Start(start)).await?;
+            file.seek(std::io::SeekFrom::Start(start)).await?;
             let size = end - start + 1;
+            // Never more read than asked: the start of many files is, to know what they are.
+            let buffer = usize::try_from(size)
+                .map_or(FILE_IO_BUFFER_SIZE, |size| size.min(FILE_IO_BUFFER_SIZE));
+            let filereader = BufReader::with_capacity(buffer, file);
             return Ok(SourceRead::Stream(FileStreamResult {
                 stream: Box::pin(filereader.take(size)),
                 size: Some(size),
@@ -430,6 +449,7 @@ impl Source for PathProvider {
             }));
         }
 
+        let filereader = BufReader::with_capacity(FILE_IO_BUFFER_SIZE, file);
         Ok(SourceRead::Stream(FileStreamResult {
             stream: Box::pin(filereader),
             size: Some(total_size),

@@ -56,7 +56,7 @@ async fn handler_restart(user: ConnectedUser) -> Result<Json<Value>> {
 
 /// Exits for the daemon to start the server again (201), the processes the server keeps
 /// running stopped first (the exit runs no destructor).
-async fn restart() -> ! {
+pub(crate) async fn restart() -> ! {
     crate::tools::gallery_dl::matcher::shutdown().await;
     std::process::exit(201);
 }
