@@ -400,6 +400,42 @@ mod tests {
         assert!(package.windows(name.len()).any(|part| part == name));
     }
 
+    /// The package it has opens the former files: they stay until the next one is saved.
+    #[tokio::test]
+    async fn a_run_that_stops_before_the_package_removes_nothing() {
+        let (root, folder) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mc = with_library(root.path()).await;
+        let request = request(folder.path(), true, Some("typed"), false);
+        let backup = mc.add_backup(request, &ADMIN).await.unwrap();
+        let media = add_media(&mc, root.path(), "photo.bin", b"changed").await;
+        sent_before(&mc, &backup, &media, b"photo").await;
+        let database = mc.store.server_connection();
+        let change = async |query: &'static str| {
+            database
+                .call(move |conn| Ok(conn.execute_batch(query)?))
+                .await
+                .unwrap()
+        };
+        change(
+            "CREATE TRIGGER fails BEFORE INSERT ON Backups_Files WHEN NEW.file = 'db'
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .await;
+        let task = BackupTask {
+            specific_backup: Some(backup.id.clone()),
+        };
+        assert!(task.execute(mc.clone()).await.is_err());
+        assert!(folder.path().join("former").exists());
+        assert_eq!(
+            mc.get_backup_backup_files(&backup.id).await.unwrap().len(),
+            2
+        );
+
+        change("DROP TRIGGER fails;").await;
+        assert_eq!(run(&mc, &backup).await.len(), 2);
+        assert!(!folder.path().join("former").exists());
+    }
+
     /// The files sent with a former password are read until they are sent with the new one.
     #[tokio::test]
     async fn a_new_password_has_its_own_key() {

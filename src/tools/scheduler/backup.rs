@@ -178,7 +178,7 @@ impl RsSchedulerTask for BackupTask {
                             .await?;
                     }
 
-                    send_library_package(&mc, &backup.id, library_id).await?;
+                    let package = send_library_package(&mc, &backup.id, library_id).await?;
                     let bakcup_update = BackupForUpdate {
                         size: backup_files_infos.size,
                         last: Some(now().timestamp_millis()),
@@ -188,6 +188,7 @@ impl RsSchedulerTask for BackupTask {
                         .await?;
                     // Last, as it may be the whole backup: what is new is safe by then.
                     if let Some((mut sending, medias)) = medias.filter(|(_, m)| !m.is_empty()) {
+                        sending.package = Some(package);
                         sending.send(&mc, &backup, library_id, medias).await?;
                         // The key these files were stored with may be newer than the package.
                         send_library_package(&mc, &backup.id, library_id).await?;
@@ -366,6 +367,8 @@ struct SentMedias {
     total_size: u64,
     current: u64,
     done_size: u64,
+    /// The key of the library in the package this run sent, once it did.
+    package: Option<Option<String>>,
 }
 
 impl SentMedias {
@@ -376,6 +379,7 @@ impl SentMedias {
             total_size: medias().filter_map(|media| media.size).sum(),
             current: 0,
             done_size: 0,
+            package: None,
         }
     }
 
@@ -410,7 +414,14 @@ impl SentMedias {
                 ),
             );
 
-            if let Err(e) = backup_file(&backup_media, backup, library_id, mc).await {
+            let sent = backup_file(&backup_media, backup, library_id, mc).await;
+            // The former file goes now only when the package opens the new one: a run that
+            // stops before the next package leaves a backup that can be restored.
+            if sent.is_ok() && self.package == Some(library_secret(mc, library_id).await) {
+                mc.prune_backup_file_versions(backup, &backup_media.id)
+                    .await?;
+            }
+            if let Err(e) = sent {
                 log_error(
                     crate::tools::log::LogServiceType::Scheduler,
                     format!(
@@ -442,18 +453,19 @@ impl SentMedias {
 
 /// Sends the package that restores a library as it is now, with its key: after the medias,
 /// whose files may have been stored with a key it got meanwhile. Not sent when it is the same
-/// as the last one.
+/// as the last one. Gives the key it has.
 async fn send_library_package(
     mc: &ModelController,
     backup_id: &str,
     library_id: &str,
-) -> RsResult<()> {
+) -> RsResult<Option<String>> {
     let snapshot = mc.create_database_snapshot(Some(library_id)).await?;
     let library = (mc.get_internal_library(library_id).await?).ok_or_else(|| {
         RsError::Error(format!(
             "Unable to find library {library_id} for backup {backup_id}"
         ))
     })?;
+    let secret = library.password.clone();
     mc.upload_backup_path(
         backup_id,
         "db",
@@ -462,7 +474,7 @@ async fn send_library_package(
         Some(library),
     )
     .await?;
-    Ok(())
+    Ok(secret)
 }
 
 async fn backup_file(
@@ -490,8 +502,6 @@ async fn backup_file(
         backedup.sourcehash = backup_media_version_key(None, &backedup.id);
     }
     mc.add_backup_file(backedup.clone(), &ConnectedUser::ServerAdmin)
-        .await?;
-    mc.prune_backup_file_versions(backup, &backup_media.id)
         .await?;
 
     Ok(backedup)

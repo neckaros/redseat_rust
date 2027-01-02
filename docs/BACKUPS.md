@@ -62,8 +62,9 @@ encrypted with the key the backup has now (it is of the first version, had anoth
 or none), the next backup sends it again, after everything that is new and after the
 database. **The first backup of a server that had encrypted backups in the first version
 sends all of them again**, which takes long for a large one; stopped, it goes on at the next
-run. The former file of a media is removed as soon as the new one is sent, and so is the same
-database or configuration, which is then no longer there in clear or with its former key.
+run. The former file of each is removed as soon as the new one is sent, and the same database or
+configuration at the end of the run: it is then no longer there in clear or with its former
+key.
 The package of the library is sent once more after them when it changed meanwhile, as they may
 be stored with a key it got since. Former versions with another content stay until newer ones take their place ("Version
 retention"). The files of the first version are read until then (`Backups_Files.iv`), with
@@ -79,10 +80,12 @@ which a change ends is made again right after, as are the files sent while it ch
 
 # Version retention
 
-A backup keeps the newest `maxVersions` content versions of each
+After each run, a backup keeps the newest `maxVersions` content versions of each
 media and `maxDatabaseVersions` of the `db` and `config` files, and removes the
-older ones from the storage and from the database: those of a media once its new file is
-sent, and all of them after each run.
+older ones from the storage and from the database. Those of medias sent
+again with another key go one by one, as it may be the whole backup, and only while the
+package sent by the run has the key of the library: what is left always opens with the
+package beside it.
 
 A version whose file is already gone from the storage (deleted by hand, or a
 provider plugin answering 404) is dropped from the database like any other. A
